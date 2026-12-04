@@ -34,6 +34,7 @@ fn sample_service(name: &str, caps: Option<Capabilities>) -> ServiceSpec {
         pre_deploy: None,
         capabilities: caps,
         internal_ci: false,
+        bundle_digest: None,
     }
 }
 
@@ -51,12 +52,14 @@ fn sample_job(name: &str, caps: Option<Capabilities>) -> JobSpec {
         max_retries: 2,
         capabilities: caps,
         internal_ci: false,
+        bundle_digest: None,
     }
 }
 
 fn sample_worker(name: &str, classes: Vec<DoClassSpec>, caps: Option<Capabilities>) -> WorkerSpec {
     WorkerSpec {
         name: WorkerName(name.into()),
+        runtime: Default::default(),
         wasm_digest: dummy_digest('a'),
         wasm_len: 1024,
         assets_digest: None,
@@ -313,4 +316,69 @@ fn fail_closed_validation_and_live_capability_graph() {
     let dot = graph.to_dot();
     assert!(dot.contains("digraph alakir_capabilities"));
     assert!(dot.contains("\"worker:edge\" -> \"service:morphology\""));
+}
+
+#[test]
+fn service_and_job_bundle_digest_validation_and_cas_roots() {
+    let mut state = ClusterState::new();
+
+    // Invalid bundle_digest fails closed on both Service and JobDef.
+    let mut bad_svc = sample_service("api", None);
+    bad_svc.bundle_digest = Some(CasDigest("not-a-valid-digest".into()));
+    assert_eq!(
+        state.apply_mut(&Command::DeployService { spec: bad_svc }),
+        CommandOutcome::Conflict
+    );
+
+    let mut bad_job = sample_job("migrate", None);
+    bad_job.bundle_digest = Some(CasDigest("sha256:short".into()));
+    assert_eq!(
+        state.apply_mut(&Command::UpsertJobDef {
+            spec: bad_job,
+            now_ms: 10,
+        }),
+        CommandOutcome::Conflict
+    );
+
+    // Valid bundle_digest is accepted and protected in `cas_roots()` across active + history + job defs.
+    let d1 = dummy_digest('1');
+    let d2 = dummy_digest('2');
+    let d_job = dummy_digest('3');
+
+    let mut svc1 = sample_service("api", None);
+    svc1.bundle_digest = Some(d1.clone());
+    assert_eq!(
+        state.apply_mut(&Command::DeployService { spec: svc1 }),
+        CommandOutcome::Ok
+    );
+    let mut svc2 = sample_service("api", None);
+    svc2.bundle_digest = Some(d2.clone());
+    assert_eq!(
+        state.apply_mut(&Command::DeployService { spec: svc2 }),
+        CommandOutcome::Ok
+    );
+
+    let mut job = sample_job("migrate", None);
+    job.bundle_digest = Some(d_job.clone());
+    assert_eq!(
+        state.apply_mut(&Command::UpsertJobDef {
+            spec: job,
+            now_ms: 20,
+        }),
+        CommandOutcome::Ok
+    );
+
+    let roots = state.cas_roots();
+    assert!(
+        roots.contains(&d1),
+        "historical service bundle_digest must stay rooted for rollback"
+    );
+    assert!(
+        roots.contains(&d2),
+        "active service bundle_digest must stay rooted"
+    );
+    assert!(
+        roots.contains(&d_job),
+        "job_def bundle_digest must stay rooted"
+    );
 }

@@ -47,6 +47,7 @@ fn make_state_with_routes() -> ClusterState {
         pre_deploy: None,
         capabilities: None,
         internal_ci: false,
+        bundle_digest: None,
     };
     let spec_api = ServiceSpec {
         name: ServiceName("api".into()),
@@ -69,6 +70,7 @@ fn make_state_with_routes() -> ClusterState {
         pre_deploy: None,
         capabilities: None,
         internal_ci: false,
+        bundle_digest: None,
     };
 
     s = s.apply(&Command::DeployService {

@@ -150,6 +150,7 @@ fn make_spec(
         pre_deploy: None,
         capabilities: None,
         internal_ci: false,
+        bundle_digest: None,
     }
 }
 

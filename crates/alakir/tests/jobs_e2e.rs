@@ -31,6 +31,7 @@ fn make_job(name: &str, store: &str, max_retries: u32) -> JobSpec {
         max_retries,
         capabilities: None,
         internal_ci: false,
+        bundle_digest: None,
     }
 }
 

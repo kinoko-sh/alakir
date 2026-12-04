@@ -205,9 +205,10 @@ pub struct ObjectMeta {
     pub inbox: VecDeque<QueuedMsg>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub outbox: BTreeMap<u64, PendingEffect>,
-    /// Durable alarms ordered by `fire_at_ms` (`fire_at_ms -> tag`).
+    /// Durable alarms ordered by `(fire_at_ms, tag)` so multiple distinct tags at the same
+    /// millisecond never overwrite each other.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub alarms: BTreeMap<u64, String>,
+    pub alarms: BTreeSet<(u64, String)>,
     /// True once the DO emitted `Cmd::DestroySelf`: rejects further steps and awaits outbox drain + GC.
     #[cfg_attr(feature = "serde", serde(default))]
     pub destroyed: bool,
@@ -219,10 +220,7 @@ impl ObjectMeta {
     }
 
     pub fn due_alarm(&self, now_ms: u64) -> Option<(u64, String)> {
-        self.alarms
-            .first_key_value()
-            .filter(|&(&at, _)| at <= now_ms)
-            .map(|(&at, tag)| (at, tag.clone()))
+        self.alarms.first().filter(|(at, _)| *at <= now_ms).cloned()
     }
 
     /// True iff this DO has zero pending work, zero unflushed WAL, and no active owner —
@@ -805,17 +803,15 @@ impl ShardGroup {
                 // Clear the fired alarm ONLY if it still matches `(fire_at_ms, tag)`,
                 // then apply explicit cancels and newly scheduled alarms so an alarm
                 // scheduled inside `alarm()` is NEVER clobbered!
-                if let Some((at, tag)) = &sc.fired_alarm
-                    && meta.alarms.get(at) == Some(tag)
-                {
-                    meta.alarms.remove(at);
+                if let Some((at, tag)) = &sc.fired_alarm {
+                    meta.alarms.remove(&(*at, tag.clone()));
                 }
                 for cancel_tag in &sc.cancel_alarms {
-                    meta.alarms.retain(|_, t| t != cancel_tag);
+                    meta.alarms.retain(|(_, t)| t != cancel_tag);
                 }
                 for (at, tag) in &sc.set_alarms {
-                    meta.alarms.retain(|_, t| t != tag);
-                    meta.alarms.insert(*at, tag.clone());
+                    meta.alarms.retain(|(_, t)| t != tag);
+                    meta.alarms.insert((*at, tag.clone()));
                 }
 
                 for (&eid, kind) in effect_ids.iter().zip(sc.new_effects.iter()) {

@@ -135,6 +135,7 @@ async fn test_mock_runtime_lifecycle() {
             pre_deploy: None,
             capabilities: None,
             internal_ci: false,
+            bundle_digest: None,
         },
         secret_versions: BTreeMap::new(),
         desired: AllocDesired::Run,

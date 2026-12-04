@@ -129,6 +129,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
                 ..Default::default()
             }),
             internal_ci: false,
+            bundle_digest: None,
         }],
         workers: Vec::new(),
         jobs: Vec::new(),
@@ -200,9 +201,11 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             pre_deploy: None,
             capabilities: Some(svc_caps),
             internal_ci: false,
+            bundle_digest: None,
         }],
         workers: vec![WorkerSpec {
             name: WorkerName("demo".into()),
+            runtime: Default::default(),
             wasm_digest: wasm_put.digest.clone(),
             wasm_len: wasm_bytes.len() as u64,
             assets_digest: None,
@@ -230,6 +233,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             max_retries: 2,
             capabilities: Some(job_caps),
             internal_ci: false,
+            bundle_digest: None,
         }],
         crons: Vec::new(),
     };
@@ -512,6 +516,58 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     assert_eq!(run_wf.worker.as_deref(), Some("demo"));
     assert_eq!(run_wf.class.as_deref(), Some("Workflow"));
     assert_eq!(run_wf.output_utf8.as_deref(), Some("echo:hello-workflow"));
+
+    // 7. Per-resource CRUD GET/HEAD parity (used by Alchemy `read()` & drift detection):
+    let svc_get: serde_json::Value = client.get("/v1/services/backend").await.unwrap();
+    assert_eq!(svc_get["name"], "backend");
+    assert_eq!(svc_get["generation"], 1);
+    assert!(
+        client
+            .get::<serde_json::Value>("/v1/services/missing")
+            .await
+            .is_err()
+    );
+
+    let worker_get: serde_json::Value = client.get("/v1/workers/demo").await.unwrap();
+    assert_eq!(worker_get["name"], "demo");
+    assert!(
+        client
+            .get::<serde_json::Value>("/v1/workers/missing")
+            .await
+            .is_err()
+    );
+
+    let job_get: serde_json::Value = client.get("/v1/jobs/defs/import-dict").await.unwrap();
+    assert_eq!(job_get["name"], "import-dict");
+    assert!(
+        client
+            .get::<serde_json::Value>("/v1/jobs/defs/missing")
+            .await
+            .is_err()
+    );
+
+    // Secret GET returns metadata + sha256 only (never plaintext); HEAD returns 200/404.
+    let sec_meta: serde_json::Value = client.get("/v1/secrets/APP_TOKEN").await.unwrap();
+    assert_eq!(sec_meta["name"], "APP_TOKEN");
+    assert!(sec_meta["sha256"].as_str().is_some_and(|h| h.len() == 64));
+    assert!(!sec_meta.to_string().contains("super-app-token"));
+    assert!(client.head("/v1/secrets/APP_TOKEN").await.unwrap());
+    assert!(!client.head("/v1/secrets/NO_SUCH_SECRET").await.unwrap());
+
+    // KV prefix listing endpoint returns keys matching prefix.
+    client
+        .put(
+            "/v1/kv/alchemy/demo/k1",
+            &alakir::api::KvCasRequest {
+                expected_version: None,
+                value: b"v1".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    let kv_list: serde_json::Value = client.get("/v1/kv?prefix=alchemy/demo/").await.unwrap();
+    assert_eq!(kv_list["keys"].as_array().map(Vec::len), Some(1));
+    assert_eq!(kv_list["keys"][0]["key"], "alchemy/demo/k1");
 
     handle.shutdown().await.unwrap();
 }

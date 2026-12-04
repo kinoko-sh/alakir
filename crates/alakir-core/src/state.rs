@@ -399,6 +399,34 @@ impl ClusterState {
                 }
             }
         }
+        for svc in self.services.values() {
+            if let Some(b) = &svc.spec.bundle_digest
+                && b.is_valid()
+            {
+                roots.insert(b.clone());
+            }
+            for rev in &svc.history {
+                if let Some(b) = &rev.spec.bundle_digest
+                    && b.is_valid()
+                {
+                    roots.insert(b.clone());
+                }
+            }
+        }
+        for job in self.job_defs.values() {
+            if let Some(b) = &job.spec.bundle_digest
+                && b.is_valid()
+            {
+                roots.insert(b.clone());
+            }
+        }
+        for cron in self.crons.values() {
+            if let Some(b) = &cron.job.bundle_digest
+                && b.is_valid()
+            {
+                roots.insert(b.clone());
+            }
+        }
         roots
     }
 
@@ -459,6 +487,9 @@ impl ClusterState {
                 }
             }
             Command::DeployService { spec } => {
+                if spec.bundle_digest.as_ref().is_some_and(|d| !d.is_valid()) {
+                    return CommandOutcome::Conflict;
+                }
                 if let Some(caps) = &spec.capabilities {
                     let known = KnownResources::from_state(self);
                     // Enforce secrets, databases, and binding consistency fail-closed in Raft.
@@ -687,7 +718,10 @@ impl ClusterState {
                 return CommandOutcome::JobRun(id);
             }
             Command::UpsertJobDef { spec, now_ms } => {
-                if spec.name.is_empty() || spec.exec.is_empty() {
+                if spec.name.is_empty()
+                    || spec.exec.is_empty()
+                    || spec.bundle_digest.as_ref().is_some_and(|d| !d.is_valid())
+                {
                     return CommandOutcome::Conflict;
                 }
                 if let Some(caps) = &spec.capabilities {

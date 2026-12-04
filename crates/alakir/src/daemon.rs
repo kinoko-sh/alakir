@@ -1320,6 +1320,22 @@ impl DaemonCtx {
                             }
                         }
                     }
+                    if decrypt_err.is_none()
+                        && let Some(digest) = &alloc.spec.bundle_digest
+                    {
+                        match self.cas.materialize_file(digest, "mjs").await {
+                            Ok(bundle_path) => {
+                                alloc.spec.env.insert(
+                                    "ALAKIR_BUNDLE".into(),
+                                    bundle_path.to_string_lossy().into_owned(),
+                                );
+                            }
+                            Err(e) => {
+                                decrypt_err =
+                                    Some(format!("materialize bundle_digest {}: {e}", digest.0));
+                            }
+                        }
+                    }
                     if decrypt_err.is_none() {
                         match self.alloc_socks.ensure_socket(
                             &alloc,
@@ -2763,6 +2779,32 @@ impl DaemonCtx {
         }
 
         // Linearizable Chubby endpoints (await exact Raft commit before replying!).
+        if segs.as_slice() == ["v1", "kv"] && req.method == "GET" {
+            let prefix = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("prefix="))
+                .map(percent_decode_segment)
+                .unwrap_or_default();
+            let keys: Vec<serde_json::Value> = self
+                .engine
+                .state
+                .kv
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, e)| {
+                    serde_json::json!({
+                        "key": k,
+                        "version": e.version,
+                        "updated_at_ms": e.updated_at_ms,
+                    })
+                })
+                .collect();
+            let _ = reply.send(HttpResponse::json(
+                200,
+                &serde_json::json!({ "keys": keys }),
+            ));
+            return;
+        }
         if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "kv" {
             let key = segs[2..].join("/");
             match req.method.as_str() {
@@ -2957,6 +2999,7 @@ impl DaemonCtx {
                         .values()
                         .map(|w| WorkerView {
                             name: w.name.clone(),
+                            runtime: w.spec.runtime,
                             generation: w.generation,
                             wasm_digest: w.spec.wasm_digest.clone(),
                             wasm_len: w.spec.wasm_len,
@@ -2975,6 +3018,31 @@ impl DaemonCtx {
                         200,
                         &WorkersListResponse { workers, shards },
                     ));
+                }
+                ("GET", ["v1", "workers", name]) => {
+                    let wname = WorkerName(percent_decode_segment(name));
+                    let resp = match self.engine.state.workers.get(&wname) {
+                        Some(w) => HttpResponse::json(
+                            200,
+                            &WorkerView {
+                                name: w.name.clone(),
+                                runtime: w.spec.runtime,
+                                generation: w.generation,
+                                wasm_digest: w.spec.wasm_digest.clone(),
+                                wasm_len: w.spec.wasm_len,
+                                assets_digest: w.spec.assets_digest.clone(),
+                                routes: w.spec.routes.clone(),
+                                do_classes: w.spec.do_classes.clone(),
+                                max_fuel: w.spec.max_fuel,
+                                max_memory_mb: w.spec.max_memory_mb,
+                                reply_timeout_ms: w.spec.reply_timeout_ms,
+                                capabilities: w.spec.capabilities.clone(),
+                                created_at_ms: w.created_at_ms,
+                            },
+                        ),
+                        None => HttpResponse::error(404, format!("worker not found: {}", wname.0)),
+                    };
+                    let _ = reply.send(resp);
                 }
                 ("POST", ["v1", "workers"]) => {
                     match parse_json::<DeployWorkerRequest>(&req.body, "DeployWorkerRequest") {
@@ -3084,6 +3152,7 @@ impl DaemonCtx {
 
                             let spec = WorkerSpec {
                                 name: d.name,
+                                runtime: d.runtime,
                                 wasm_digest,
                                 wasm_len,
                                 assets_digest: d.assets_digest,
@@ -4336,10 +4405,74 @@ impl DaemonCtx {
                     Err(resp) => resp,
                 }
             }
+            ("GET", ["v1", "services", name]) => {
+                let sname = ServiceName(percent_decode_segment(name));
+                match self.engine.state.services.get(&sname) {
+                    Some(svc) => {
+                        let endpoint = derive_service_map(&self.engine.state).remove(&sname);
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "name": svc.name,
+                                "generation": svc.generation,
+                                "spec": svc.spec,
+                                "endpoint": endpoint,
+                            }),
+                        )
+                    }
+                    None => HttpResponse::error(404, format!("service not found: {}", sname.0)),
+                }
+            }
             ("DELETE", ["v1", "services", name]) => {
                 self.propose_or_forward(Command::DeleteService {
                     name: ServiceName((*name).to_string()),
                 })
+            }
+            ("GET", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
+                let name = rest
+                    .iter()
+                    .map(|s| percent_decode_segment(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let sec_name = SecretName(name.clone());
+                match self.engine.state.secrets.get(&sec_name) {
+                    Some(entry) => {
+                        let aad = format!("secret:{name}");
+                        let sha256 = self
+                            .secret_key
+                            .decrypt(aad.as_bytes(), &entry.ciphertext)
+                            .ok()
+                            .and_then(|plain| {
+                                CasStore::compute_digest(&plain).hex().map(str::to_string)
+                            });
+                        HttpResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "name": name,
+                                "version": entry.version,
+                                "sha256": sha256,
+                            }),
+                        )
+                    }
+                    None => HttpResponse::error(404, format!("secret not found: {name}")),
+                }
+            }
+            ("HEAD", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
+                let name = rest
+                    .iter()
+                    .map(|s| percent_decode_segment(s))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if self
+                    .engine
+                    .state
+                    .secrets
+                    .contains_key(&SecretName(name.clone()))
+                {
+                    HttpResponse::head(200, "application/json", 0)
+                } else {
+                    HttpResponse::error(404, format!("secret not found: {name}"))
+                }
             }
             ("PUT", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
                 let name = rest
@@ -4509,10 +4642,24 @@ impl DaemonCtx {
                 }
                 Err(resp) => resp,
             },
+            ("GET", ["v1", "jobs", "defs", name]) => {
+                let decoded = percent_decode_segment(name);
+                match self.engine.state.job_defs.get(&decoded) {
+                    Some(def) => HttpResponse::json(200, def),
+                    None => HttpResponse::error(404, format!("job def not found: {decoded}")),
+                }
+            }
             ("DELETE", ["v1", "jobs", "defs", name]) => {
                 self.propose_or_forward(Command::DeleteJobDef {
                     name: percent_decode_segment(name),
                 })
+            }
+            ("GET", ["v1", "crons", name]) => {
+                let cname = CronName(percent_decode_segment(name));
+                match self.engine.state.crons.get(&cname) {
+                    Some(cron) => HttpResponse::json(200, cron),
+                    None => HttpResponse::error(404, format!("cron not found: {}", cname.0)),
+                }
             }
             ("PUT", ["v1", "crons", name]) => {
                 match parse_json::<UpsertCronRequest>(&req.body, "UpsertCronRequest") {
@@ -4689,8 +4836,15 @@ fn outcome_to_response(outcome: &CommandOutcome) -> HttpResponse {
     }
 }
 
-/// Reject privileged internal-CI fields, empty `store_path`, or absolute `exec[0]` on public
-/// job submission endpoints so callers can never spoof `ALAKIR_CI_JOB` or execute arbitrary host binaries.
+/// Allowed host runtime interpreters for CAS-bundled workloads (`bundle_digest: Some(_)`,
+/// `store_path: ""`). Keeps arbitrary host binaries blocked while supporting Alchemy/JS bundles.
+fn is_allowed_bundle_runtime(bin: &str) -> bool {
+    matches!(bin, "bun" | "node" | "deno")
+}
+
+/// Reject privileged internal-CI fields, empty `store_path` (unless paired with `bundle_digest`
+/// and an allowlisted JS runtime), or absolute `exec[0]` on public job submission endpoints so
+/// callers can never spoof `ALAKIR_CI_JOB` or execute arbitrary host binaries.
 fn validate_public_job_spec(spec: &JobSpec, allow_internal_ci: bool) -> Option<String> {
     let wants_internal = spec.internal_ci || spec.env.contains_key("ALAKIR_CI_JOB");
     if wants_internal {
@@ -4706,6 +4860,14 @@ fn validate_public_job_spec(spec: &JobSpec, allow_internal_ci: bool) -> Option<S
         return None;
     }
     if spec.store_path.0.is_empty() {
+        if spec.bundle_digest.is_some()
+            && spec
+                .exec
+                .first()
+                .is_some_and(|e| is_allowed_bundle_runtime(e))
+        {
+            return None;
+        }
         return Some("job spec requires non-empty store_path".to_string());
     }
     if spec
@@ -4725,9 +4887,15 @@ fn validate_public_service_spec(spec: &ServiceSpec) -> Option<String> {
         );
     }
     if spec.store_path.0.is_empty() {
-        return Some("service spec requires non-empty store_path".to_string());
-    }
-    if spec
+        if !(spec.bundle_digest.is_some()
+            && spec
+                .exec
+                .first()
+                .is_some_and(|e| is_allowed_bundle_runtime(e)))
+        {
+            return Some("service spec requires non-empty store_path".to_string());
+        }
+    } else if spec
         .exec
         .first()
         .is_some_and(|e| std::path::Path::new(e).is_absolute())

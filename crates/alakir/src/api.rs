@@ -8,7 +8,7 @@ use alakir_core::state::ClusterState;
 use alakir_core::types::{
     AllocId, CasDigest, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain,
     JobSpec, NodeId, NodeRole, PgSpec, Resources, SecretName, ServiceName, ServiceSpec, ShardId,
-    WgIp, WorkerName, WorkerRoute, WorkerSpec,
+    WgIp, WorkerName, WorkerRoute, WorkerRuntime, WorkerSpec,
 };
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use serde::de::DeserializeOwned;
@@ -393,6 +393,9 @@ pub struct CasGcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployWorkerRequest {
     pub name: WorkerName,
+    /// Execution flavour (`"wasm"` default, or `"js"` for TypeScript/Effect `ObjectHost` DOs).
+    #[serde(default)]
+    pub runtime: WorkerRuntime,
     /// Preferred: pre-uploaded S3 CAS digest of the Wasm module.
     #[serde(default)]
     pub wasm_digest: Option<CasDigest>,
@@ -430,6 +433,8 @@ pub struct DeployWorkerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerView {
     pub name: WorkerName,
+    #[serde(default)]
+    pub runtime: WorkerRuntime,
     pub generation: u64,
     pub wasm_digest: CasDigest,
     pub wasm_len: u64,

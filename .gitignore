@@ -16,5 +16,7 @@ kinoko/temporal/temporal_driver
 kinoko/ci/alakir
 kinoko/global/alakir-prev
 kinoko/global/alakir-next
+node_modules/
+.alchemy/
 .env
 .env.*
