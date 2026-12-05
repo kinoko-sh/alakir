@@ -2925,7 +2925,7 @@ function ciRenderDagSvg(run, g) {
     const sub = n.status === 'Cached' ? '⚡ hit in /nix-cache'
       : n.status === 'Running' ? `● ${workerTxt} · ${fmtDur(t?.durMs)}`
       : n.status === 'Failed' ? `✗ fail (${n.attempts}x) · ${workerTxt}`
-      : n.status === 'Skipped' ? '⊘ blocked upstream'
+      : n.status === 'Skipped' ? (n.error && n.error.startsWith('superseded') ? '⊘ superseded' : '⊘ blocked upstream')
       : n.status === 'Queued' ? '◷ waiting for deps'
       : `✓ ${workerTxt} · ${fmtDur(t?.durMs)}`;
     const critBox = S.ci.criticalPath && g.critNodes.has(n.id)

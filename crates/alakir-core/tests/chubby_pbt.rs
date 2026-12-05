@@ -101,6 +101,7 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
             holder: "node-1".into(),
             ttl_ms: 10_000,
             now_ms: 1_000,
+            generation: None,
         })
         .is_ok()
     );
@@ -115,6 +116,7 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
             holder: "node-2".into(),
             ttl_ms: 10_000,
             now_ms: 5_000,
+            generation: None,
         })
         .is_ok()
     );
@@ -124,6 +126,7 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
             holder: "node-1".into(),
             ttl_ms: 10_000,
             now_ms: 5_000,
+            generation: None,
         })
         .is_ok()
     );
@@ -179,6 +182,7 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
             holder: "node-2".into(),
             ttl_ms: 10_000,
             now_ms: 16_000,
+            generation: None,
         })
         .is_ok()
     );
@@ -208,10 +212,149 @@ fn test_lease_mutual_exclusion_fencing_and_expiry() {
             holder: "node-3".into(),
             ttl_ms: 10_000,
             now_ms: 16_500,
+            generation: None,
         })
         .is_ok()
     );
     assert_eq!(s.leases["pg/primary"].fence_token, 3);
+}
+
+#[test]
+fn test_monotonic_lease_gate_hwm_and_supersession() {
+    let mut s = ClusterState::new();
+
+    // Ephemeral vs durable backup classification.
+    let plain_cmd = Command::AcquireLease {
+        name: "ci/effect/deploy".into(),
+        holder: "run-1".into(),
+        ttl_ms: 10_000,
+        now_ms: 1_000,
+        generation: None,
+    };
+    let mono_cmd = Command::AcquireLease {
+        name: "ci/effect/deploy".into(),
+        holder: "run-2".into(),
+        ttl_ms: 10_000,
+        now_ms: 1_000,
+        generation: Some(2),
+    };
+    assert!(plain_cmd.is_ephemeral_lease_op());
+    assert!(!mono_cmd.is_ephemeral_lease_op());
+
+    // Generation 0 is permanently stale against initial hwm=0.
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-0".into(),
+            ttl_ms: 10_000,
+            now_ms: 1_000,
+            generation: Some(0),
+        }),
+        CommandOutcome::LeaseStale { high_water_mark: 0 }
+    );
+
+    // Faster run-2 acquires first -> hwm advances to 2.
+    let CommandOutcome::Lease(l2) = s.apply_mut(&mono_cmd) else {
+        panic!("expected run-2 to acquire monotonic lease");
+    };
+    assert_eq!(s.lease_generations["ci/effect/deploy"], 2);
+
+    // While run-2 is active:
+    // - older run-1 gets permanent LeaseStale(2) immediately (no busy-wait!).
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-1".into(),
+            ttl_ms: 10_000,
+            now_ms: 2_000,
+            generation: Some(1),
+        }),
+        CommandOutcome::LeaseStale { high_water_mark: 2 }
+    );
+    // - duplicate run-2 also gets LeaseStale(2).
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-2-retry".into(),
+            ttl_ms: 10_000,
+            now_ms: 2_000,
+            generation: Some(2),
+        }),
+        CommandOutcome::LeaseStale { high_water_mark: 2 }
+    );
+    // - newer run-3 gets transient Conflict (busy -> serialize, do NOT advance hwm yet!).
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-3".into(),
+            ttl_ms: 10_000,
+            now_ms: 2_000,
+            generation: Some(3),
+        }),
+        CommandOutcome::Conflict
+    );
+    assert_eq!(s.lease_generations["ci/effect/deploy"], 2);
+
+    // Release run-2: active lock is cleared, but hwm=2 persists!
+    assert_eq!(
+        s.apply_mut(&Command::ReleaseLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-2".into(),
+            fence_token: l2.fence_token,
+        }),
+        CommandOutcome::Ok
+    );
+    assert!(!s.leases.contains_key("ci/effect/deploy"));
+    assert_eq!(s.lease_generations["ci/effect/deploy"], 2);
+
+    // Even after release, late run-1 is STILL permanently rejected as LeaseStale(2)!
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-1".into(),
+            ttl_ms: 10_000,
+            now_ms: 3_000,
+            generation: Some(1),
+        }),
+        CommandOutcome::LeaseStale { high_water_mark: 2 }
+    );
+
+    // Newer run-3 now acquires cleanly and advances hwm to 3!
+    let CommandOutcome::Lease(l3) = s.apply_mut(&Command::AcquireLease {
+        name: "ci/effect/deploy".into(),
+        holder: "run-3".into(),
+        ttl_ms: 10_000,
+        now_ms: 3_000,
+        generation: Some(3),
+    }) else {
+        panic!("expected run-3 to acquire monotonic lease after run-2 release");
+    };
+    assert!(l3.fence_token > l2.fence_token);
+    assert_eq!(s.lease_generations["ci/effect/deploy"], 3);
+
+    // Even after run-3's lease expires without release, hwm=3 persists so run-2 can never sneak in!
+    assert_eq!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-2".into(),
+            ttl_ms: 10_000,
+            now_ms: 20_000,
+            generation: Some(2),
+        }),
+        CommandOutcome::LeaseStale { high_water_mark: 3 }
+    );
+    // And run-4 acquires cleanly after run-3 expiry!
+    assert!(
+        s.apply_mut(&Command::AcquireLease {
+            name: "ci/effect/deploy".into(),
+            holder: "run-4".into(),
+            ttl_ms: 10_000,
+            now_ms: 20_000,
+            generation: Some(4),
+        })
+        .is_ok()
+    );
+    assert_eq!(s.lease_generations["ci/effect/deploy"], 4);
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +545,7 @@ fn pbt_chubby_raft_chaos_fencing_and_cas_linearizability() {
                                     holder: format!("node-{}", actor.0),
                                     ttl_ms,
                                     now_ms,
+                                    generation: None,
                                 },
                                 true,
                                 true,
@@ -644,4 +788,190 @@ fn test_read_index_rejects_partitioned_stale_leader() {
             .any(|&(nid, rid, _)| nid == new_leader && rid == 3),
         "majority leader MUST emit ReadReady"
     );
+}
+
+#[test]
+fn pbt_monotonic_lease_gate_raft_chaos() {
+    // 50 chaos seeds on a 3-voter Raft cluster with snapshots, random leader kills, and partitions:
+    // - Verifies every winning generation on a monotonic concurrency gate is strictly increasing
+    //   across releases, TTL expiries, snapshots, and leader failovers (zero rollbacks!).
+    // - Verifies `LeaseStale { high_water_mark }` is ONLY returned when `requested_gen <= hwm`.
+    // - Verifies persisted `lease_generations[name]` never decreases on any voter.
+    for seed in 0..50u64 {
+        let mut rng = Rng::new(seed ^ 0xA1A4_1700);
+        let voters = vec![NodeId(1), NodeId(2), NodeId(3)];
+        let membership = MembershipConfig::new(voters.clone());
+        let mut cfg = EngineConfig::default();
+        cfg.raft.election_timeout_min = 4;
+        cfg.raft.election_timeout_max = 8;
+        cfg.raft.heartbeat_interval = 2;
+        cfg.snapshot_interval = 12;
+
+        let mut nodes: BTreeMap<NodeId, NodeEngine> = voters
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    NodeEngine::new(id, cfg, membership.clone(), seed + id.0 * 29),
+                )
+            })
+            .collect();
+        let mut down: BTreeSet<NodeId> = BTreeSet::new();
+        let mut in_flight: Vec<(
+            NodeId,
+            NodeId,
+            alakir_core::raft::RaftMsg<Command, ClusterState>,
+        )> = Vec::new();
+        let mut now_ms: u64 = 1_000;
+        let lease_name = "ci/effect/deploy-upcloud";
+
+        // Track `(log_index, requested_gen, holder)` for pending monotonic acquisitions.
+        let mut pending: Vec<(u64, u64, String)> = Vec::new();
+        let mut active_holder: Option<(String, u64, u64)> = None; // (holder, fence_token, expires_at)
+        let mut max_won_gen: u64 = 0;
+        let mut max_hwm_seen: u64 = 0;
+        let mut total_grants: u64 = 0;
+        let mut total_stales: u64 = 0;
+
+        for tick in 0..180u64 {
+            now_ms += 100;
+
+            if tick % 25 == 12 {
+                if down.is_empty() {
+                    let victim = voters[(rng.next_u64() as usize) % voters.len()];
+                    down.insert(victim);
+                } else {
+                    down.clear();
+                }
+            }
+
+            // Deliver Raft messages between live nodes.
+            let batch = std::mem::take(&mut in_flight);
+            for (from, to, msg) in batch {
+                if down.contains(&from) || down.contains(&to) {
+                    continue;
+                }
+                if let Some(n) = nodes.get_mut(&to) {
+                    for eff in n.step(NodeEvent::RaftMessage { from, msg, now_ms }) {
+                        if let NodeEffect::SendRaft { to: dst, msg: m } = eff {
+                            in_flight.push((to, dst, m));
+                        }
+                    }
+                }
+            }
+
+            // Tick all live nodes.
+            for &id in &voters {
+                if down.contains(&id) {
+                    continue;
+                }
+                if let Some(n) = nodes.get_mut(&id) {
+                    for eff in n.step(NodeEvent::Tick { now_ms }) {
+                        if let NodeEffect::SendRaft { to: dst, msg: m } = eff {
+                            in_flight.push((id, dst, m));
+                        }
+                    }
+                }
+            }
+
+            let leader_id = voters
+                .iter()
+                .copied()
+                .find(|id| !down.contains(id) && nodes[id].is_leader());
+
+            if let Some(lid) = leader_id {
+                let commit_idx = nodes[&lid].raft.commit_index();
+                let mut still_pending = Vec::new();
+                for (idx, req_gen, holder) in pending.drain(..) {
+                    if idx <= commit_idx {
+                        match nodes[&lid].applied_result(idx).cloned() {
+                            Some(CommandOutcome::Lease(lease)) => {
+                                assert!(
+                                    req_gen > max_won_gen,
+                                    "seed {seed}: monotonic gate rolled back! won gen {req_gen} <= prior max {max_won_gen}"
+                                );
+                                max_won_gen = req_gen;
+                                active_holder =
+                                    Some((holder, lease.fence_token, lease.expires_at_ms));
+                                total_grants += 1;
+                            }
+                            Some(CommandOutcome::LeaseStale { high_water_mark }) => {
+                                assert!(
+                                    req_gen <= high_water_mark,
+                                    "seed {seed}: LeaseStale({high_water_mark}) returned for gen {req_gen}"
+                                );
+                                total_stales += 1;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        still_pending.push((idx, req_gen, holder));
+                    }
+                }
+                pending = still_pending;
+
+                // Assert HWM never regresses on the leader!
+                let cur_hwm = nodes[&lid]
+                    .state
+                    .lease_generations
+                    .get(lease_name)
+                    .copied()
+                    .unwrap_or(0);
+                assert!(
+                    cur_hwm >= max_hwm_seen,
+                    "seed {seed}: lease_generations regressed {cur_hwm} < {max_hwm_seen}"
+                );
+                max_hwm_seen = cur_hwm;
+
+                // Periodically release active holder or propose out-of-order monotonic acquires.
+                if let Some((h, tok, exp)) = active_holder.clone() {
+                    if now_ms >= exp {
+                        active_holder = None;
+                    } else if rng.next_u64().is_multiple_of(3) {
+                        let c = Command::ReleaseLease {
+                            name: lease_name.into(),
+                            holder: h,
+                            fence_token: tok,
+                        };
+                        let leader = nodes.get_mut(&lid).unwrap();
+                        for eff in leader.step(NodeEvent::Propose(c)) {
+                            if let NodeEffect::SendRaft { to, msg } = eff {
+                                in_flight.push((lid, to, msg));
+                            }
+                        }
+                        active_holder = None;
+                    }
+                }
+
+                // Propose an out-of-order generation: sometimes <= max_won_gen (stale), sometimes > max_won_gen.
+                if tick % 2 == 0 {
+                    let req_gen = if rng.next_u64().is_multiple_of(2) && max_won_gen > 0 {
+                        1 + (rng.next_u64() % max_won_gen) // intentionally stale!
+                    } else {
+                        max_won_gen + 1 + (rng.next_u64() % 4) // newer generation (sometimes jumps!)
+                    };
+                    let holder = format!("run-{req_gen}");
+                    let c = Command::AcquireLease {
+                        name: lease_name.into(),
+                        holder: holder.clone(),
+                        ttl_ms: 400,
+                        now_ms,
+                        generation: Some(req_gen),
+                    };
+                    let leader = nodes.get_mut(&lid).unwrap();
+                    for eff in leader.step(NodeEvent::Propose(c)) {
+                        if let NodeEffect::SendRaft { to, msg } = eff {
+                            in_flight.push((lid, to, msg));
+                        }
+                    }
+                    pending.push((leader.raft.last_log_index(), req_gen, holder));
+                }
+            }
+        }
+
+        assert!(
+            total_grants >= 3 && total_stales >= 1,
+            "seed {seed}: expected both monotonic grants ({total_grants}) and stale rejections ({total_stales})"
+        );
+    }
 }

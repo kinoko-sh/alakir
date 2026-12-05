@@ -99,6 +99,7 @@ async fn test_linearizable_kv_cas_and_fenced_leases_e2e() {
                 name: "pg/primary".into(),
                 holder: "node-1".into(),
                 ttl_ms: 400,
+                generation: None,
             },
         )
         .await
@@ -114,6 +115,7 @@ async fn test_linearizable_kv_cas_and_fenced_leases_e2e() {
                 name: "pg/primary".into(),
                 holder: "node-2".into(),
                 ttl_ms: 400,
+                generation: None,
             },
         )
         .await;
@@ -144,6 +146,7 @@ async fn test_linearizable_kv_cas_and_fenced_leases_e2e() {
                 name: "pg/primary".into(),
                 holder: "node-2".into(),
                 ttl_ms: 5_000,
+                generation: None,
             },
         )
         .await
@@ -181,11 +184,107 @@ async fn test_linearizable_kv_cas_and_fenced_leases_e2e() {
                 name: "pg/primary".into(),
                 holder: "node-3".into(),
                 ttl_ms: 5_000,
+                generation: None,
             },
         )
         .await
         .unwrap();
     assert_eq!(l3.fence_token, 3);
+
+    // 3. Monotonic concurrency-gate leases: generation HWM persists across release & rejects stale with HTTP 410.
+    let g2: Lease = cli
+        .post(
+            "/v1/leases/acquire",
+            &LeaseAcquireRequest {
+                name: "ci/effect/deploy-prod".into(),
+                holder: "run-2".into(),
+                ttl_ms: 5_000,
+                generation: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Older generation while held -> HTTP 410 Gone with high_water_mark=2.
+    let stale_while_held = cli
+        .post::<_, Lease>(
+            "/v1/leases/acquire",
+            &LeaseAcquireRequest {
+                name: "ci/effect/deploy-prod".into(),
+                holder: "run-1".into(),
+                ttl_ms: 5_000,
+                generation: Some(1),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_while_held.contains("410") && stale_while_held.contains("\"high_water_mark\":2"),
+        "expected HTTP 410 with high_water_mark=2, got: {stale_while_held}"
+    );
+
+    // Newer generation while held -> HTTP 409 Conflict (transient busy, serialize!).
+    let busy_newer = cli
+        .post::<_, Lease>(
+            "/v1/leases/acquire",
+            &LeaseAcquireRequest {
+                name: "ci/effect/deploy-prod".into(),
+                holder: "run-3".into(),
+                ttl_ms: 5_000,
+                generation: Some(3),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        busy_newer.contains("409"),
+        "expected HTTP 409 busy for newer generation, got: {busy_newer}"
+    );
+
+    // Release gen=2 -> gen=1 STILL returns 410 (HWM persisted!), while gen=3 now succeeds!
+    cli.post_json(
+        "/v1/leases/release",
+        &LeaseReleaseRequest {
+            name: "ci/effect/deploy-prod".into(),
+            holder: "run-2".into(),
+            fence_token: g2.fence_token,
+        },
+    )
+    .await
+    .unwrap();
+    let stale_after_release = cli
+        .post::<_, Lease>(
+            "/v1/leases/acquire",
+            &LeaseAcquireRequest {
+                name: "ci/effect/deploy-prod".into(),
+                holder: "run-1".into(),
+                ttl_ms: 5_000,
+                generation: Some(1),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_after_release.contains("410")
+            && stale_after_release.contains("\"high_water_mark\":2"),
+        "expected HTTP 410 after release, got: {stale_after_release}"
+    );
+    let g3: Lease = cli
+        .post(
+            "/v1/leases/acquire",
+            &LeaseAcquireRequest {
+                name: "ci/effect/deploy-prod".into(),
+                holder: "run-3".into(),
+                ttl_ms: 5_000,
+                generation: Some(3),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(g3.fence_token > g2.fence_token);
 
     handle.shutdown().await.unwrap();
 }

@@ -236,9 +236,10 @@ Cmd =
 
   // --- Distributed Leases (Chubby) ---
   | AcquireLease {
-      id:     u64,
-      name:   string,
-      ttl_ms: u64,
+      id:         u64,
+      name:       string,
+      ttl_ms:     u64,
+      generation: u64?,       // optional monotonic high-water-mark gate (> 0); rejects <= hwm with LeaseStale
     }
   | RenewLease {
       id:          u64,
@@ -291,6 +292,7 @@ EffectOutput =
   | CasErr { message: string }
   | LeaseOk { fence_token: u64, expires_at_ms: u64 }
   | LeaseConflict { message: string }
+  | LeaseStale { high_water_mark: u64 }
   | LeaseErr { message: string }
   | CapabilityDenied { capability: string, detail: string }
 ```

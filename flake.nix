@@ -557,6 +557,7 @@ REMOTE_SELF
           };
           placement = { };
           system = "x86_64-linux";
+          concurrency_group = "deploy-upcloud";
         }
       ];
 

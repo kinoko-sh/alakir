@@ -326,6 +326,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         name: "svc/leader".into(),
         holder: "backend-1".into(),
         ttl_ms: 5_000,
+        generation: None,
     })
     .unwrap();
     let lease_ok = http_request_unix(
@@ -342,6 +343,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         name: "other/leader".into(),
         holder: "backend-1".into(),
         ttl_ms: 5_000,
+        generation: None,
     })
     .unwrap();
     let lease_denied = http_request_unix(

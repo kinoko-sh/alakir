@@ -1772,6 +1772,7 @@ impl DaemonCtx {
                                         holder: holder.clone(),
                                         ttl_ms: db.spec.lease_ttl_ms,
                                         now_ms: now,
+                                        generation: None,
                                     });
                                 }
                             }
@@ -3900,6 +3901,7 @@ impl DaemonCtx {
                                 holder: b.holder,
                                 ttl_ms: b.ttl_ms,
                                 now_ms: now_ms(),
+                                generation: b.generation,
                             },
                             reply,
                         ),
@@ -4676,6 +4678,14 @@ fn outcome_to_response(outcome: &CommandOutcome) -> HttpResponse {
         CommandOutcome::Conflict => {
             HttpResponse::error(409, "conflict: CAS version or lease precondition failed")
         }
+        CommandOutcome::LeaseStale { high_water_mark } => HttpResponse::json(
+            410,
+            &serde_json::json!({
+                "error": format!("lease generation superseded by high-water mark {high_water_mark}"),
+                "stale": true,
+                "high_water_mark": high_water_mark,
+            }),
+        ),
     }
 }
 
@@ -4756,6 +4766,7 @@ async fn forward_control_lease_cmd(
             name,
             holder,
             ttl_ms,
+            generation,
             ..
         } => (
             "/v1/leases/acquire",
@@ -4763,6 +4774,7 @@ async fn forward_control_lease_cmd(
                 name,
                 holder,
                 ttl_ms,
+                generation,
             }),
         ),
         Command::RenewLease {
@@ -4809,6 +4821,22 @@ async fn forward_control_lease_cmd(
             Ok(Ok(val)) => return HttpResponse::json(200, &val),
             Ok(Err(e)) if e.to_string().contains("HTTP 409:") => {
                 return HttpResponse::error(409, "lease conflict");
+            }
+            Ok(Err(e)) if e.to_string().contains("HTTP 410:") => {
+                let s = e.to_string();
+                if let Some(body) = s.split_once("HTTP 410: ").map(|(_, b)| b.trim())
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
+                {
+                    return HttpResponse::json(410, &val);
+                }
+                return HttpResponse::json(
+                    410,
+                    &serde_json::json!({
+                        "error": "lease generation superseded",
+                        "stale": true,
+                        "high_water_mark": 0,
+                    }),
+                );
             }
             Ok(Err(e)) => last_err = e.to_string(),
             Err(_) => last_err = "lease forward timed out".to_string(),

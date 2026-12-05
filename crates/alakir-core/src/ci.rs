@@ -30,10 +30,26 @@ pub const CI_CLASS_INDEX: &str = "Index";
 /// Prefix for Core Raft Chubby leases deduplicating concurrent pure-Nix derivation builds
 /// by output store hash (`ci/drv/<out_hash>`).
 pub const CI_DRV_LEASE_PREFIX: &str = "ci/drv/";
+/// Prefix for Core Raft monotonic Chubby leases serializing impure CI effects by
+/// `concurrency_group` (`ci/effect/<group>`).
+pub const CI_EFFECT_LEASE_PREFIX: &str = "ci/effect/";
 
 /// Build the hash-level Chubby lease name for a Nix output store hash.
 pub fn ci_drv_lease_name(out_hash: &str) -> String {
     format!("{CI_DRV_LEASE_PREFIX}{out_hash}")
+}
+
+/// Build the monotonic concurrency-gate Chubby lease name for an impure CI effect group.
+pub fn ci_effect_lease_name(group: &str) -> String {
+    format!("{CI_EFFECT_LEASE_PREFIX}{group}")
+}
+
+/// Parse the strictly monotonic numeric sequence from a CI `run_id` (`"run-42"` -> `Some(42)`).
+pub fn parse_run_seq(run_id: &str) -> Option<u64> {
+    run_id
+        .strip_prefix("run-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 /// Maximum recent runs retained inline in `CiRepoState` (bounds DO state size).
 pub const MAX_REPO_RECENT_RUNS: usize = 50;
@@ -166,6 +182,14 @@ pub struct ImpureEffectSpec {
     pub placement: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default = "default_effect_system"))]
     pub system: String,
+    /// Optional monotonic concurrency group (e.g. `"deploy-upcloud"`). When set, the effect
+    /// acquires a monotonic Core Raft lease `ci/effect/<group>` with `generation = run_seq`:
+    /// concurrent runs serialize and superseded older runs skip cleanly without rolling back.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub concurrency_group: Option<String>,
 }
 
 /// Distinguishes pure content-addressed Nix builds from impure post-build CD effects.
@@ -193,6 +217,11 @@ pub enum CiNodeKind {
         system: String,
         #[cfg_attr(feature = "serde", serde(default))]
         job_run_id: Option<u64>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        concurrency_group: Option<String>,
     },
 }
 
@@ -525,6 +554,7 @@ pub fn attach_impure_effects(
                     placement: eff.placement.clone(),
                     system: eff.system.clone(),
                     job_run_id: None,
+                    concurrency_group: eff.concurrency_group.clone(),
                 },
                 deps,
                 status: CiNodeStatus::Queued,
@@ -1156,6 +1186,28 @@ impl CiRunState {
         true
     }
 
+    /// Mark a runnable `Queued` impure effect `Skipped` because a newer generation already won
+    /// its monotonic concurrency gate (`LeaseStale`). Does not fail the overall run.
+    pub fn skip_superseded_node(&mut self, node_id: &str, reason: String, now_ms: u64) -> bool {
+        if self.status != CiRunStatus::Running {
+            return false;
+        }
+        let ok = self.nodes.get(node_id).is_some_and(|n| {
+            n.status == CiNodeStatus::Queued && matches!(n.kind, CiNodeKind::ImpureEffect { .. })
+        });
+        if !ok {
+            return false;
+        }
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.status = CiNodeStatus::Skipped;
+            node.finished_at_ms = Some(now_ms);
+            node.error = Some(reason);
+        }
+        self.skip_dependents_of(node_id, now_ms);
+        self.recompute_status(now_ms);
+        true
+    }
+
     /// Record completion of a `Running` node, propagating `Skipped` to downstream dependents on failure.
     pub fn complete_node(
         &mut self,
@@ -1330,7 +1382,7 @@ impl CiRunState {
         let any_failed = self
             .nodes
             .values()
-            .any(|n| matches!(n.status, CiNodeStatus::Failed | CiNodeStatus::Skipped));
+            .any(|n| n.status == CiNodeStatus::Failed);
         self.status = if any_failed {
             CiRunStatus::Failed
         } else {

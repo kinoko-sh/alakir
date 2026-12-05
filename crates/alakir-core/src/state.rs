@@ -51,6 +51,10 @@ pub struct ClusterState {
     /// Distributed leases with strictly monotonic fencing tokens.
     #[cfg_attr(feature = "serde", serde(default))]
     pub leases: BTreeMap<String, Lease>,
+    /// Persisted per-lease monotonic high-water marks (`lease_name -> max acquired generation`)
+    /// for monotonic concurrency gates (survives `ReleaseLease` and lease expiry).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lease_generations: BTreeMap<String, u64>,
     /// Managed Postgres databases (Mini-Neon separated storage: Safekeeper + PageServer + CoW branches).
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: BTreeMap<DbName, Database>,
@@ -74,6 +78,11 @@ pub struct ClusterState {
 pub enum CommandOutcome {
     Ok,
     Conflict,
+    /// Monotonic lease acquisition permanently rejected because a generation `>= requested`
+    /// already claimed this lease (`high_water_mark` is the persisted HWM).
+    LeaseStale {
+        high_water_mark: u64,
+    },
     Kv(KvEntry),
     Lease(Lease),
     JobRun(JobRunId),
@@ -81,7 +90,7 @@ pub enum CommandOutcome {
 
 impl CommandOutcome {
     pub fn is_ok(&self) -> bool {
-        !matches!(self, Self::Conflict)
+        !matches!(self, Self::Conflict | Self::LeaseStale { .. })
     }
 }
 
@@ -212,11 +221,22 @@ pub enum Command {
     },
     /// Acquire a lease if absent or expired (`now_ms >= expires_at_ms`), allocating a fresh
     /// strictly monotonic `fence_token`.
+    ///
+    /// When `generation` is `Some(g)`:
+    /// - If `g == 0` or `g <= lease_generations[name]`, permanently rejected with
+    ///   `CommandOutcome::LeaseStale` (even if the lease is currently free).
+    /// - Otherwise, if held & unexpired, transiently rejected with `CommandOutcome::Conflict`.
+    /// - Otherwise, granted and `lease_generations[name]` advances monotonically to `g`.
     AcquireLease {
         name: String,
         holder: String,
         ttl_ms: u64,
         now_ms: u64,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        generation: Option<u64>,
     },
     /// Renew an active lease only if `holder` and `fence_token` match and lease has not expired.
     RenewLease {
@@ -304,7 +324,11 @@ impl Command {
     pub fn is_ephemeral_lease_op(&self) -> bool {
         matches!(
             self,
-            Self::AcquireLease { .. } | Self::RenewLease { .. } | Self::ReleaseLease { .. }
+            Self::AcquireLease {
+                generation: None,
+                ..
+            } | Self::RenewLease { .. }
+                | Self::ReleaseLease { .. }
         )
     }
 }
@@ -331,6 +355,7 @@ impl ClusterState {
             crons: BTreeMap::new(),
             kv: BTreeMap::new(),
             leases: BTreeMap::new(),
+            lease_generations: BTreeMap::new(),
             databases: BTreeMap::new(),
             workers: BTreeMap::new(),
             do_shards: BTreeMap::new(),
@@ -868,9 +893,18 @@ impl ClusterState {
                 holder,
                 ttl_ms,
                 now_ms,
+                generation,
             } => {
                 if *ttl_ms == 0 || name.is_empty() || holder.is_empty() {
                     return CommandOutcome::Conflict;
+                }
+                if let Some(g) = *generation {
+                    let hwm = self.lease_generations.get(name).copied().unwrap_or(0);
+                    if g == 0 || g <= hwm {
+                        return CommandOutcome::LeaseStale {
+                            high_water_mark: hwm,
+                        };
+                    }
                 }
                 if let Some(existing) = self.leases.get(name)
                     && !existing.is_expired(*now_ms)
@@ -879,6 +913,9 @@ impl ClusterState {
                 }
                 let fence_token = self.next_fence_token;
                 self.next_fence_token = self.next_fence_token.saturating_add(1);
+                if let Some(g) = *generation {
+                    self.lease_generations.insert(name.clone(), g);
+                }
                 let lease = Lease {
                     name: name.clone(),
                     holder: holder.clone(),

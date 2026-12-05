@@ -562,6 +562,7 @@ async fn ci_github_webhook_check_runs_rerun_and_impure_effect_job_e2e() {
         secret_env: BTreeMap::from([("DEPLOY_TOKEN".into(), "deploy/aws_token".into())]),
         placement: BTreeMap::new(),
         system: host_nix_system().to_string(),
+        concurrency_group: None,
     };
     let runtime = Arc::new(MockRuntime::new());
     let runner = Arc::new(MockNixRunner::with_effects(vec![effect]));
@@ -1343,6 +1344,148 @@ async fn test_ci_hash_level_drv_lease_dedup_and_work_stealing_e2e() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(clean_leases, "no ci/run/* or ci/drv/* leases may leak");
+
+    let _ = daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_ci_impure_effect_monotonic_concurrency_gate_supersedes_older_run() {
+    let _metrics_shared = s3_metrics_gate().read().await;
+    let dir = temp_dir("ci-mono-gate");
+    let cfg = NodeConfig::init_cluster(
+        &dir,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+
+    let eng = EngineConfig {
+        raft: RaftConfig {
+            heartbeat_interval: 1,
+            election_timeout_min: 2,
+            election_timeout_max: 4,
+            max_entries_per_append: 32,
+        },
+        ..Default::default()
+    };
+
+    let effect = ImpureEffectSpec {
+        name: "deploy-upcloud".into(),
+        only_ref: Some("refs/heads/main".into()),
+        needs: vec![],
+        store_path: "checks.x86_64-linux.clean".into(),
+        exec: vec!["bin/deploy-upcloud".into()],
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        placement: BTreeMap::new(),
+        system: host_nix_system().to_string(),
+        concurrency_group: Some("deploy-upcloud".into()),
+    };
+    let runtime = Arc::new(MockRuntime::new());
+    let runner = Arc::new(MockNixRunner::with_effects(vec![effect]));
+    // Let MockNixRunner's `flaky` target pass on first attempt so the pure DAG succeeds cleanly.
+    runner.flaky_builds.store(1, Ordering::SeqCst);
+    let github = Arc::new(MockGitHubClient::new());
+    let daemon = spawn_daemon_with_ci_backends(
+        &dir,
+        runtime.clone(),
+        Arc::new(MockWgRuntime::new()),
+        eng,
+        IngressConfig::default(),
+        DiscoveryConfig::default(),
+        CacheConfig::default(),
+        runner.clone(),
+        github.clone(),
+    )
+    .await
+    .unwrap();
+
+    let api_addr = daemon.api_addr.to_string();
+    let client = ApiClient::new(&api_addr).with_token(Some(api_token));
+
+    for _ in 0..80 {
+        if let Ok(st) = client.get::<StateResponse>("/v1/state").await
+            && st.leader_ready
+            && !st.state.nodes.is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Simulate a faster newer run (generation 10) having already acquired and released
+    // `ci/effect/deploy-upcloud` before older run-1 reaches its deploy step.
+    let newer_lease: alakir_core::types::Lease = client
+        .post(
+            "/v1/leases/acquire",
+            &alakir::api::LeaseAcquireRequest {
+                name: "ci/effect/deploy-upcloud".into(),
+                holder: "ci-effect-do-org/mono/run-10".into(),
+                ttl_ms: 15_000,
+                generation: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .post_json(
+            "/v1/leases/release",
+            &alakir::api::LeaseReleaseRequest {
+                name: "ci/effect/deploy-upcloud".into(),
+                holder: "ci-effect-do-org/mono/run-10".into(),
+                fence_token: newer_lease.fence_token,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Trigger run-1 on refs/heads/main -> pure build passes, effect hits LeaseStale(10) -> Skipped,
+    // overall run finishes Passed with ZERO deploy job executed!
+    let r1_init: CiRunState = client
+        .post(
+            "/v1/ci/runs",
+            &StartCiRunRequest {
+                repo: "org/mono".into(),
+                flake_ref: "github:org/mono/oldcommit".into(),
+                attrs: vec!["checks.x86_64-linux.clean".into()],
+                git_rev: Some("oldcommit".into()),
+                git_ref: Some("refs/heads/main".into()),
+                trigger: Some("github:push".into()),
+                installation_id: None,
+                no_cache: false,
+                effects: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1_init.run_id, "run-1");
+
+    let run1 = wait_for_run_terminal(&client, "org/mono", "run-1").await;
+    assert_eq!(
+        run1.status,
+        CiRunStatus::Passed,
+        "superseded deploy must not fail the overall CI run"
+    );
+    let eff = &run1.nodes["effect:deploy-upcloud"];
+    assert_eq!(eff.status, CiNodeStatus::Skipped);
+    assert!(
+        eff.error
+            .as_deref()
+            .is_some_and(|e| e.contains("superseded") && e.contains("run-10")),
+        "expected superseded reason mentioning run-10, got: {:?}",
+        eff.error
+    );
+    let CiNodeKind::ImpureEffect { job_run_id, .. } = &eff.kind else {
+        panic!("expected ImpureEffect node");
+    };
+    assert_eq!(
+        *job_run_id, None,
+        "superseded effect must NEVER spawn a deploy JobRun"
+    );
 
     let _ = daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

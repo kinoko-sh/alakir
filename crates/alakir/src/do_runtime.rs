@@ -514,6 +514,7 @@ pub trait DoClusterBridge: Send + Sync {
         _name: String,
         _holder: String,
         _ttl_ms: u64,
+        _generation: Option<u64>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async { EffectOutput::LeaseErr("leases not configured on bridge".into()) })
     }
@@ -1140,13 +1141,17 @@ impl DoRuntime {
                         name,
                         holder,
                         ttl_ms,
+                        generation,
                     } => {
                         let rt = self.clone();
                         if let Err(reason) = rt.check_lease_cap(worker, &name) {
                             inflight.spawn(async move { (id, EffectOutput::LeaseErr(reason)) });
                         } else {
                             inflight.spawn(async move {
-                                let out = rt.bridge.exec_acquire_lease(name, holder, ttl_ms).await;
+                                let out = rt
+                                    .bridge
+                                    .exec_acquire_lease(name, holder, ttl_ms, generation)
+                                    .await;
                                 (id, out)
                             });
                         }
@@ -2249,10 +2254,15 @@ impl DoRuntime {
                         name,
                         holder,
                         ttl_ms,
+                        generation,
                     } => {
                         let res = match self.check_lease_cap(&src_key.worker, &name) {
                             Err(reason) => EffectOutput::LeaseErr(reason),
-                            Ok(()) => self.bridge.exec_acquire_lease(name, holder, ttl_ms).await,
+                            Ok(()) => {
+                                self.bridge
+                                    .exec_acquire_lease(name, holder, ttl_ms, generation)
+                                    .await
+                            }
                         };
                         (id, false, res)
                     }

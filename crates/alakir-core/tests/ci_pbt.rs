@@ -340,6 +340,7 @@ fn impure_effects_respect_ref_filters_wait_for_pure_deps_inject_env_and_never_ca
         secret_env: BTreeMap::from([("AWS_KEY".into(), "deploy/aws".into())]),
         placement: BTreeMap::new(),
         system: "x86_64-linux".into(),
+        concurrency_group: None,
     };
 
     // 1. PR ref -> effect filtered out; run passes immediately on 100% cache hit.
@@ -418,4 +419,78 @@ fn impure_effects_respect_ref_filters_wait_for_pure_deps_inject_env_and_never_ca
     assert_eq!(hashes.len(), 1, "only pure target emits a cache hash");
     assert_eq!(run.nodes[&tests_id].status, CiNodeStatus::Queued);
     assert_eq!(run.nodes["effect:deploy-prod"].status, CiNodeStatus::Queued);
+}
+
+#[test]
+fn test_impure_effect_concurrency_group_and_superseded_skip() {
+    assert_eq!(alakir_core::ci::parse_run_seq("run-42"), Some(42));
+    assert_eq!(alakir_core::ci::parse_run_seq("run-0"), None);
+    assert_eq!(alakir_core::ci::parse_run_seq("custom"), None);
+    assert_eq!(
+        alakir_core::ci::ci_effect_lease_name("deploy-upcloud"),
+        "ci/effect/deploy-upcloud"
+    );
+
+    let (pkg_p, pkg_d, pkg_h) = drv(1, "app-bin", "x86_64-linux", &[]);
+    let mut drvs = BTreeMap::new();
+    drvs.insert(pkg_p.clone(), pkg_d);
+    let targets = vec![EvaluatedTarget {
+        attr: "packages.x86_64-linux.default".into(),
+        drv_path: pkg_p,
+        system: "x86_64-linux".into(),
+    }];
+    let cached = BTreeSet::from([pkg_h]);
+
+    let effect = ImpureEffectSpec {
+        name: "deploy-upcloud".into(),
+        only_ref: Some("refs/heads/main".into()),
+        needs: vec![],
+        store_path: "packages.x86_64-linux.default".into(),
+        exec: vec!["bin/deploy".into()],
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        placement: BTreeMap::new(),
+        system: "x86_64-linux".into(),
+        concurrency_group: Some("deploy-upcloud".into()),
+    };
+
+    let mut dag = build_ci_dag(&targets, &drvs, &cached, false);
+    attach_impure_effects(&mut dag, &[effect], Some("refs/heads/main"));
+    let CiNodeKind::ImpureEffect {
+        concurrency_group, ..
+    } = &dag["effect:deploy-upcloud"].kind
+    else {
+        panic!("expected ImpureEffect node");
+    };
+    assert_eq!(concurrency_group.as_deref(), Some("deploy-upcloud"));
+
+    let mut run = CiRunState::new(
+        "run-1".into(),
+        "org/repo".into(),
+        "github:org/repo/aaa".into(),
+        vec![],
+        Some("aaa".into()),
+        Some("refs/heads/main".into()),
+        "github:push".into(),
+        false,
+        1_000,
+    );
+    run.apply_eval_result(dag, None, 1_010);
+    assert_eq!(run.status, CiRunStatus::Running);
+
+    // Superseding the impure effect marks it Skipped while keeping the overall run Passed!
+    assert!(run.skip_superseded_node(
+        "effect:deploy-upcloud",
+        "superseded by newer generation (run-2)".into(),
+        1_050,
+    ));
+    assert_eq!(
+        run.nodes["effect:deploy-upcloud"].status,
+        CiNodeStatus::Skipped
+    );
+    assert_eq!(
+        run.nodes["effect:deploy-upcloud"].error.as_deref(),
+        Some("superseded by newer generation (run-2)")
+    );
+    assert_eq!(run.status, CiRunStatus::Passed);
 }

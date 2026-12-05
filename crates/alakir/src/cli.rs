@@ -631,6 +631,9 @@ pub enum LeaseAction {
         holder: String,
         #[arg(long, default_value_t = 10_000)]
         ttl_ms: u64,
+        /// Optional monotonic generation (> 0); rejected with HTTP 410 if <= persisted high-water mark.
+        #[arg(long)]
+        generation: Option<u64>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -1561,6 +1564,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 name,
                 holder,
                 ttl_ms,
+                generation,
                 api,
             } => {
                 let lease: Lease = client_for(api)
@@ -1570,6 +1574,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                             name,
                             holder,
                             ttl_ms,
+                            generation,
                         },
                     )
                     .await?;

@@ -11,7 +11,7 @@ use alakir_core::ci::{
     CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiActiveExec, CiDagNode,
     CiDrvLeaseState, CiIndexState, CiNodeKind, CiPendingEffect, CiRepoState, CiRunState,
     CiRunStatus, CiRunSummary, CiWorkflowEnvCtx, ImpureEffectSpec, build_effect_env,
-    ci_drv_lease_name, resolve_effect_store_path,
+    ci_drv_lease_name, ci_effect_lease_name, parse_run_seq, resolve_effect_store_path,
 };
 use alakir_core::types::{
     AllocKind, CasDigest, JobSpec, JobStatus, NodeId, Resources, SecretName, StorePath,
@@ -598,8 +598,117 @@ fn wf_emit_acquire_drv_lease(
             name: lease_name,
             holder,
             ttl_ms,
+            generation: None,
         },
     );
+}
+
+fn wf_emit_acquire_effect_lease(
+    st: &mut CiRunState,
+    node_id: &str,
+    group: &str,
+    cmds: &mut Vec<Cmd>,
+) {
+    let lease_name = ci_effect_lease_name(group);
+    let holder = format!("ci-effect-do-{}/{}", st.repo, st.run_id);
+    let ttl_ms = st.workflow.env_ctx.lease_ttl_ms.max(1_000);
+    let generation = parse_run_seq(&st.run_id);
+    let id = st.workflow.alloc_cmd_id();
+    wf_emit(
+        st,
+        cmds,
+        CiPendingEffect::AcquireDrvLease {
+            node_id: node_id.to_string(),
+            lease_name: lease_name.clone(),
+            holder: holder.clone(),
+        },
+        Cmd::AcquireLease {
+            id,
+            name: lease_name,
+            holder,
+            ttl_ms,
+            generation,
+        },
+    );
+}
+
+fn wf_start_impure_effect(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &mut Vec<Cmd>) {
+    let existing_lease = st
+        .workflow
+        .active_nodes
+        .get_mut(node_id)
+        .and_then(|e| e.drv_lease.take());
+    if !st.claim_node(node_id, NodeId(0), now_ms) {
+        st.workflow.active_nodes.remove(node_id);
+        if let Some(dl) = existing_lease {
+            wf_release_drv_lease(st, dl, cmds);
+        }
+        return;
+    }
+    let Some(claimed_node) = st.nodes.get(node_id).cloned() else {
+        st.workflow.active_nodes.remove(node_id);
+        if let Some(dl) = existing_lease {
+            wf_release_drv_lease(st, dl, cmds);
+        }
+        return;
+    };
+    match wf_build_impure_effect_job_spec(st, &claimed_node) {
+        Ok((spec, log_header)) => {
+            let job_name = spec.name.clone();
+            st.workflow.active_nodes.insert(
+                node_id.to_string(),
+                CiActiveExec {
+                    job_name: job_name.clone(),
+                    job_run_id: None,
+                    input_digest: None,
+                    submitted_at_ms: now_ms,
+                    submit_attempts: 1,
+                    drv_lease: existing_lease,
+                    is_impure: true,
+                    log_header,
+                    fetching_output: false,
+                    missing_output_polls: 0,
+                },
+            );
+            if let Ok(body) = serde_json::to_vec(&spec) {
+                let id = st.workflow.alloc_cmd_id();
+                wf_emit(
+                    st,
+                    cmds,
+                    CiPendingEffect::SubmitNodeJob {
+                        node_id: node_id.to_string(),
+                        job_name,
+                        is_impure: true,
+                    },
+                    Cmd::HttpFetch {
+                        id,
+                        method: "POST".into(),
+                        url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
+                        headers: BTreeMap::from([(
+                            "content-type".into(),
+                            "application/json".into(),
+                        )]),
+                        body,
+                        timeout_ms: Some(10_000),
+                        detached: false,
+                    },
+                );
+            }
+            wf_emit_summary_and_checks(st, cmds);
+            wf_schedule_poll(cmds, now_ms);
+        }
+        Err(err_msg) => {
+            st.workflow.active_nodes.remove(node_id);
+            if let Some(dl) = existing_lease {
+                wf_release_drv_lease(st, dl, cmds);
+            }
+            let _ = st.complete_node(node_id, false, None, Some(err_msg), now_ms);
+            wf_emit_summary_and_checks(st, cmds);
+            if st.status.is_terminal() {
+                wf_cleanup_terminal(st, false, cmds);
+            }
+        }
+    }
 }
 
 /// Pure Elm-style DAG dispatcher: starts all runnable unleased nodes in parallel, kicks off
@@ -637,65 +746,15 @@ fn wf_advance(st: &mut CiRunState, now_ms: u64, cmds: &mut Vec<Cmd>) {
                     wf_start_pure_nix_build(st, &node.id, now_ms, cmds);
                 }
             }
-            CiNodeKind::ImpureEffect { .. } => {
-                if !st.claim_node(&node.id, NodeId(0), now_ms) {
-                    continue;
-                }
-                let Some(claimed_node) = st.nodes.get(&node.id).cloned() else {
-                    continue;
-                };
-                match wf_build_impure_effect_job_spec(st, &claimed_node) {
-                    Ok((spec, log_header)) => {
-                        let job_name = spec.name.clone();
-                        st.workflow.active_nodes.insert(
-                            node.id.clone(),
-                            CiActiveExec {
-                                job_name: job_name.clone(),
-                                job_run_id: None,
-                                input_digest: None,
-                                submitted_at_ms: now_ms,
-                                submit_attempts: 1,
-                                drv_lease: None,
-                                is_impure: true,
-                                log_header,
-                                fetching_output: false,
-                                missing_output_polls: 0,
-                            },
-                        );
-                        if let Ok(body) = serde_json::to_vec(&spec) {
-                            let id = st.workflow.alloc_cmd_id();
-                            wf_emit(
-                                st,
-                                cmds,
-                                CiPendingEffect::SubmitNodeJob {
-                                    node_id: node.id.clone(),
-                                    job_name,
-                                    is_impure: true,
-                                },
-                                Cmd::HttpFetch {
-                                    id,
-                                    method: "POST".into(),
-                                    url: format!("{INTERNAL_BASE_URL}/v1/jobs"),
-                                    headers: BTreeMap::from([(
-                                        "content-type".into(),
-                                        "application/json".into(),
-                                    )]),
-                                    body,
-                                    timeout_ms: Some(10_000),
-                                    detached: false,
-                                },
-                            );
-                        }
-                        wf_emit_summary_and_checks(st, cmds);
-                        wf_schedule_poll(cmds, now_ms);
-                    }
-                    Err(err_msg) => {
-                        let _ = st.complete_node(&node.id, false, None, Some(err_msg), now_ms);
-                        wf_emit_summary_and_checks(st, cmds);
-                        if st.status.is_terminal() {
-                            wf_cleanup_terminal(st, false, cmds);
-                            return;
-                        }
+            CiNodeKind::ImpureEffect {
+                concurrency_group, ..
+            } => {
+                if let Some(group) = concurrency_group.as_deref().filter(|g| !g.is_empty()) {
+                    wf_emit_acquire_effect_lease(st, &node.id, group, cmds);
+                } else {
+                    wf_start_impure_effect(st, &node.id, now_ms, cmds);
+                    if st.status.is_terminal() {
+                        return;
                     }
                 }
             }
@@ -899,61 +958,83 @@ fn wf_handle_effect_result(
             node_id,
             lease_name,
             holder,
-        } => match result {
-            EffectOutput::LeaseOk {
-                fence_token,
-                expires_at_ms,
-                ..
-            } => {
-                let dl = CiDrvLeaseState {
-                    name: lease_name,
-                    holder,
+        } => {
+            let is_impure = matches!(
+                st.nodes.get(&node_id).map(|n| &n.kind),
+                Some(CiNodeKind::ImpureEffect { .. })
+            );
+            match result {
+                EffectOutput::LeaseOk {
                     fence_token,
                     expires_at_ms,
-                    last_renew_ms: now_ms,
-                };
-                st.workflow.active_nodes.insert(
-                    node_id.clone(),
-                    CiActiveExec {
-                        job_name: String::new(),
-                        job_run_id: None,
-                        input_digest: None,
-                        submitted_at_ms: now_ms,
-                        submit_attempts: 0,
-                        drv_lease: Some(dl),
-                        is_impure: false,
-                        log_header: String::new(),
-                        fetching_output: false,
-                        missing_output_polls: 0,
-                    },
-                );
-                let check_hashes: Option<Vec<String>> = st.nodes.get(&node_id).and_then(|n| {
-                    if !n.force_rebuild
-                        && let CiNodeKind::PureNix { output_hashes, .. } = &n.kind
-                        && !output_hashes.is_empty()
-                    {
-                        Some(output_hashes.clone())
+                    ..
+                } => {
+                    let dl = CiDrvLeaseState {
+                        name: lease_name,
+                        holder,
+                        fence_token,
+                        expires_at_ms,
+                        last_renew_ms: now_ms,
+                    };
+                    st.workflow.active_nodes.insert(
+                        node_id.clone(),
+                        CiActiveExec {
+                            job_name: String::new(),
+                            job_run_id: None,
+                            input_digest: None,
+                            submitted_at_ms: now_ms,
+                            submit_attempts: 0,
+                            drv_lease: Some(dl),
+                            is_impure,
+                            log_header: String::new(),
+                            fetching_output: false,
+                            missing_output_polls: 0,
+                        },
+                    );
+                    if is_impure {
+                        wf_start_impure_effect(st, &node_id, now_ms, cmds);
                     } else {
-                        None
+                        let check_hashes: Option<Vec<String>> =
+                            st.nodes.get(&node_id).and_then(|n| {
+                                if !n.force_rebuild
+                                    && let CiNodeKind::PureNix { output_hashes, .. } = &n.kind
+                                    && !output_hashes.is_empty()
+                                {
+                                    Some(output_hashes.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(hashes) = check_hashes {
+                            wf_emit_cache_check(st, &node_id, &hashes, true, cmds);
+                        } else {
+                            wf_start_pure_nix_build(st, &node_id, now_ms, cmds);
+                        }
                     }
-                });
-                if let Some(hashes) = check_hashes {
-                    wf_emit_cache_check(st, &node_id, &hashes, true, cmds);
-                } else {
-                    wf_start_pure_nix_build(st, &node_id, now_ms, cmds);
                 }
+                EffectOutput::LeaseStale { high_water_mark } => {
+                    let reason = format!(
+                        "superseded by newer generation (run-{high_water_mark}) on concurrency gate `{lease_name}`"
+                    );
+                    if st.skip_superseded_node(&node_id, reason, now_ms) {
+                        wf_emit_summary_and_checks(st, cmds);
+                    }
+                    wf_advance(st, now_ms, cmds);
+                }
+                EffectOutput::LeaseConflict | EffectOutput::LeaseErr(_) => {
+                    // Loser does NOT block sibling nodes — defer only this contested node and
+                    // retry shortly via alarm (instant cache hit once pure winner releases, or
+                    // serialized next turn once impure winner finishes!).
+                    st.workflow.deferred_nodes.insert(node_id);
+                    let backoff_ms = if is_impure { 1_000 } else { 200 };
+                    cmds.push(Cmd::SetAlarm {
+                        fire_at_ms: now_ms.saturating_add(backoff_ms),
+                        tag: ALARM_RETRY_DEFERRED.into(),
+                    });
+                }
+                _ => {}
             }
-            EffectOutput::LeaseConflict | EffectOutput::LeaseErr(_) => {
-                // Loser does NOT block sibling nodes — defer only this contested node and
-                // retry shortly via alarm (instant cache hit once winner releases!).
-                st.workflow.deferred_nodes.insert(node_id);
-                cmds.push(Cmd::SetAlarm {
-                    fire_at_ms: now_ms.saturating_add(200),
-                    tag: ALARM_RETRY_DEFERRED.into(),
-                });
-            }
-            _ => {}
-        },
+        }
         CiPendingEffect::RenewDrvLease { node_id } => {
             if let Some(exec) = st.workflow.active_nodes.get_mut(&node_id)
                 && let Some(dl) = exec.drv_lease.as_mut()
@@ -1130,7 +1211,11 @@ fn wf_handle_effect_result(
                 EffectOutput::CasPutOk { digest } => Some(CasDigest(digest)),
                 _ => None,
             };
-            st.workflow.active_nodes.remove(&node_id);
+            if let Some(mut exec) = st.workflow.active_nodes.remove(&node_id)
+                && let Some(dl) = exec.drv_lease.take()
+            {
+                wf_release_drv_lease(st, dl, cmds);
+            }
             st.set_effect_job_run_id(&node_id, job_run_id);
             let _ = st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
             wf_emit_summary_and_checks(st, cmds);
@@ -1501,6 +1586,9 @@ fn wf_reconcile_from_job_batch(
                         JobStatus::Pending | JobStatus::Running { .. } => None,
                     };
                     if let Some((succeeded, error)) = done {
+                        if let Some(dl) = exec.drv_lease.take() {
+                            wf_release_drv_lease(st, dl, cmds);
+                        }
                         exec.fetching_output = true;
                         st.workflow
                             .active_nodes
@@ -1530,6 +1618,9 @@ fn wf_reconcile_from_job_batch(
                     }
                 } else if batch.next_job_id > jid {
                     // Pruned before poll observed completion — fail cleanly instead of hanging forever.
+                    if let Some(dl) = exec.drv_lease.take() {
+                        wf_release_drv_lease(st, dl, cmds);
+                    }
                     st.workflow.active_nodes.remove(&node_id);
                     let _ = st.complete_node(
                         &node_id,
@@ -1548,6 +1639,9 @@ fn wf_reconcile_from_job_batch(
                 && now_ms.saturating_sub(exec.submitted_at_ms) >= 2_000
             {
                 if exec.submit_attempts >= 5 {
+                    if let Some(dl) = exec.drv_lease.take() {
+                        wf_release_drv_lease(st, dl, cmds);
+                    }
                     st.workflow.active_nodes.remove(&node_id);
                     let _ = st.complete_node(
                         &node_id,
@@ -2816,5 +2910,267 @@ mod tests {
             assert!(dec.workflow.active_nodes.is_empty());
             assert!(dec.job_outputs.is_empty());
         }
+    }
+
+    #[test]
+    fn test_impure_effect_monotonic_concurrency_gate_serialize_and_supersede() {
+        let mk_run = |run_id: &str| {
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                "effect:deploy-upcloud".into(),
+                CiDagNode {
+                    id: "effect:deploy-upcloud".into(),
+                    label: "effect:deploy-upcloud".into(),
+                    kind: CiNodeKind::ImpureEffect {
+                        name: "deploy-upcloud".into(),
+                        store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-deploy".into(),
+                        exec: vec!["bin/alakir-deploy".into()],
+                        env: BTreeMap::new(),
+                        secret_env: BTreeMap::new(),
+                        placement: BTreeMap::new(),
+                        system: "x86_64-linux".into(),
+                        job_run_id: None,
+                        concurrency_group: Some("deploy-upcloud".into()),
+                    },
+                    deps: Vec::new(),
+                    status: CiNodeStatus::Queued,
+                    worker_node: None,
+                    attempts: 0,
+                    force_rebuild: true,
+                    started_at_ms: None,
+                    finished_at_ms: None,
+                    log_digest: None,
+                    error: None,
+                    github_check_id: None,
+                },
+            );
+            let mut st = CiRunState::new(
+                run_id.into(),
+                "org/repo".into(),
+                "github:org/repo/abc".into(),
+                vec![],
+                Some("abc".into()),
+                Some("refs/heads/main".into()),
+                "github:push".into(),
+                false,
+                1_000,
+            );
+            st.workflow.env_ctx = CiWorkflowEnvCtx {
+                lease_ttl_ms: 15_000,
+                ..Default::default()
+            };
+            st.apply_eval_result(nodes, None, 1_010);
+            st
+        };
+
+        // Scenario A: run-1 arrives after run-2 already deployed -> AcquireLease(gen=1) gets
+        // LeaseStale(2) -> effect marked Skipped, run finishes Passed, zero JobRun submitted!
+        let r1 = mk_run("run-1");
+        let (r1_b, _, r1_cmds) = step_run(
+            &encode_cbor(&r1).unwrap(),
+            Msg::Call {
+                from: None,
+                call_id: 1,
+                payload: encode_cbor(&CiRunCall::Kick).unwrap(),
+            },
+            1_020,
+        );
+        let acq1 = r1_cmds.iter().find_map(|c| match c {
+            Cmd::AcquireLease {
+                id,
+                name,
+                generation,
+                ..
+            } => Some((*id, name.clone(), *generation)),
+            _ => None,
+        });
+        assert_eq!(
+            acq1,
+            Some((1, "ci/effect/deploy-upcloud".to_string(), Some(1)))
+        );
+        let (_, r1_after, r1_after_cmds) = step_run(
+            &r1_b,
+            Msg::EffectResult {
+                id: 1,
+                result: EffectOutput::LeaseStale { high_water_mark: 2 },
+            },
+            1_030,
+        );
+        assert_eq!(r1_after.status, CiRunStatus::Passed);
+        assert_eq!(
+            r1_after.nodes["effect:deploy-upcloud"].status,
+            CiNodeStatus::Skipped
+        );
+        assert!(
+            r1_after.nodes["effect:deploy-upcloud"]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("superseded") && e.contains("run-2"))
+        );
+        assert!(
+            !r1_after_cmds
+                .iter()
+                .any(|c| matches!(c, Cmd::HttpFetch { url, .. } if url.ends_with("/v1/jobs"))),
+            "superseded run must NEVER submit an effect JobRun"
+        );
+
+        // Scenario B: run-2 hits Busy (LeaseConflict) while run-1 deploys -> defers via alarm,
+        // retries on ALARM_RETRY_DEFERRED -> acquires LeaseOk(gen=2) -> submits job -> releases
+        // lease immediately once JobRun succeeds!
+        let r2 = mk_run("run-2");
+        let (r2_b, _, r2_cmds) = step_run(
+            &encode_cbor(&r2).unwrap(),
+            Msg::Call {
+                from: None,
+                call_id: 1,
+                payload: encode_cbor(&CiRunCall::Kick).unwrap(),
+            },
+            2_000,
+        );
+        let (acq2_id, acq2_gen) = r2_cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::AcquireLease { id, generation, .. } => Some((*id, *generation)),
+                _ => None,
+            })
+            .expect("expected AcquireLease for run-2");
+        assert_eq!(acq2_gen, Some(2));
+
+        // Busy -> deferred with retry alarm.
+        let (r2_b, r2_busy, busy_cmds) = step_run(
+            &r2_b,
+            Msg::EffectResult {
+                id: acq2_id,
+                result: EffectOutput::LeaseConflict,
+            },
+            2_010,
+        );
+        assert!(
+            r2_busy
+                .workflow
+                .deferred_nodes
+                .contains("effect:deploy-upcloud")
+        );
+        assert!(busy_cmds.iter().any(|c| matches!(
+            c,
+            Cmd::SetAlarm { tag, .. } if tag == ALARM_RETRY_DEFERRED
+        )));
+
+        // Alarm fires -> retries AcquireLease(gen=2).
+        let (r2_b, _, retry_cmds) = step_run(
+            &r2_b,
+            Msg::Alarm {
+                tag: ALARM_RETRY_DEFERRED.into(),
+                fired_at_ms: 3_010,
+            },
+            3_010,
+        );
+        let retry_acq_id = retry_cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::AcquireLease {
+                    id,
+                    generation: Some(2),
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("expected retried AcquireLease(gen=2)");
+
+        // LeaseOk -> submits effect JobRun while holding `drv_lease`.
+        let (r2_b, r2_running, start_cmds) = step_run(
+            &r2_b,
+            Msg::EffectResult {
+                id: retry_acq_id,
+                result: EffectOutput::LeaseOk {
+                    name: "ci/effect/deploy-upcloud".into(),
+                    holder: "ci-effect-do-org/repo/run-2".into(),
+                    fence_token: 42,
+                    expires_at_ms: 18_010,
+                },
+            },
+            3_020,
+        );
+        assert_eq!(
+            r2_running.nodes["effect:deploy-upcloud"].status,
+            CiNodeStatus::Running
+        );
+        assert!(
+            r2_running.workflow.active_nodes["effect:deploy-upcloud"]
+                .drv_lease
+                .is_some()
+        );
+        let submit_id = start_cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::HttpFetch { id, url, .. } if url.ends_with("/v1/jobs") => Some(*id),
+                _ => None,
+            })
+            .expect("expected POST /v1/jobs after acquiring monotonic lease");
+
+        // JobRun accepted (#77) -> poll observes Succeeded -> releases concurrency-gate lease!
+        let (r2_b, _, _) = step_run(
+            &r2_b,
+            Msg::EffectResult {
+                id: submit_id,
+                result: EffectOutput::Http {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: br#"{"job_run_id":77}"#.to_vec(),
+                },
+            },
+            3_030,
+        );
+        let (r2_b, _, poll_cmds) = step_run(
+            &r2_b,
+            Msg::Alarm {
+                tag: ALARM_POLL.into(),
+                fired_at_ms: 4_600,
+            },
+            4_600,
+        );
+        let poll_id = poll_cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::HttpFetch { id, url, .. } if url.ends_with("/v1/jobs/status") => Some(*id),
+                _ => None,
+            })
+            .expect("expected /v1/jobs/status poll");
+        let batch = JobStatusBatchResponse {
+            next_job_id: 78,
+            jobs: BTreeMap::from([(
+                77,
+                JobStatusEntry {
+                    id: 77,
+                    status: JobStatus::Succeeded,
+                    node_id: Some(NodeId(1)),
+                    attempts: 1,
+                    finished_at_ms: Some(4_500),
+                },
+            )]),
+        };
+        let (_, _, done_cmds) = step_run(
+            &r2_b,
+            Msg::EffectResult {
+                id: poll_id,
+                result: EffectOutput::Http {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&batch).unwrap(),
+                },
+            },
+            4_610,
+        );
+        assert!(
+            done_cmds.iter().any(|c| matches!(
+                c,
+                Cmd::ReleaseLease {
+                    name,
+                    fence_token: 42,
+                    ..
+                } if name == "ci/effect/deploy-upcloud"
+            )),
+            "completing impure effect must immediately release its concurrency-gate lease"
+        );
     }
 }

@@ -348,6 +348,7 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
                     holder: b.holder,
                     ttl_ms: b.ttl_ms,
                     now_ms: now_ms(),
+                    generation: b.generation,
                 },
             )
             .await

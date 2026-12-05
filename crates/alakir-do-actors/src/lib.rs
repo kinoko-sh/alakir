@@ -538,6 +538,9 @@ impl Actor for WorkflowActor {
                     } => format!("lease:{name}#{fence_token}"),
                     EffectOutput::LeaseReleased => "lease:released".into(),
                     EffectOutput::LeaseConflict => "lease:conflict".into(),
+                    EffectOutput::LeaseStale { high_water_mark } => {
+                        format!("lease:stale:{high_water_mark}")
+                    }
                     EffectOutput::LeaseErr(e) => format!("leaseerr:{e}"),
                 });
                 let mut cmds = Vec::new();

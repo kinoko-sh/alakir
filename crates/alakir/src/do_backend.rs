@@ -797,6 +797,7 @@ impl DoClusterBridge for DaemonDoBridge {
         name: String,
         holder: String,
         ttl_ms: u64,
+        generation: Option<u64>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
             let now_ms = std::time::SystemTime::now()
@@ -812,6 +813,7 @@ impl DoClusterBridge for DaemonDoBridge {
                         holder,
                         ttl_ms,
                         now_ms,
+                        generation,
                     },
                     reply: tx,
                 })
@@ -833,6 +835,15 @@ impl DoClusterBridge for DaemonDoBridge {
                     }
                 }
                 Ok(Ok(resp)) if resp.status == 409 => EffectOutput::LeaseConflict,
+                Ok(Ok(resp)) if resp.status == 410 => {
+                    let hwm = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                        .ok()
+                        .and_then(|v| v.get("high_water_mark").and_then(|x| x.as_u64()))
+                        .unwrap_or(0);
+                    EffectOutput::LeaseStale {
+                        high_water_mark: hwm,
+                    }
+                }
                 Ok(Ok(resp)) => EffectOutput::LeaseErr(format!(
                     "lease acquire HTTP {}: {}",
                     resp.status,

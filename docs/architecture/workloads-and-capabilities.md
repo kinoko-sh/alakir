@@ -32,7 +32,7 @@ Every Alakir primitive is available to **every** workload type — a native Nix 
 | **Clock & Entropy** | Current wall time, deterministic UUID/random | `ctx.now_ms()`, `ctx.uuid_v4()`, `ctx.random_u64()` *(host-supplied on `StepInput`, 100% DST-pure)* | Standard OS syscalls |
 | **Logging** | Structured actor/service logs | `ctx.log(...)` *(pure `StepOutput.logs` → `/v1/logs/worker/...`)* | stdout/stderr (`journald` → `/v1/logs/...`) |
 | **CAS** | `put(bytes) -> digest`, `get(digest)`, `head(digest)` | `Cmd::CasPut`, `Cmd::CasGet`, `Cmd::ReadAsset` | `ALAKIR_SOCK` `/v1/cas/...` |
-| **Leases** | `acquire`, `renew`, `release` (monotonic `fence_token`) | `Cmd::AcquireLease`, `Cmd::RenewLease`, `Cmd::ReleaseLease` | `ALAKIR_SOCK` `/v1/leases/...` |
+| **Leases** | `acquire` (with optional monotonic `generation` HWM), `renew`, `release` (monotonic `fence_token`) | `Cmd::AcquireLease`, `Cmd::RenewLease`, `Cmd::ReleaseLease` | `ALAKIR_SOCK` `/v1/leases/...` |
 | **Databases** | Parameterized SQL / `pgwire` | `Cmd::QueryDb { id, db, sql, params }` | `DATABASE_URL` + `ALAKIR_SOCK` |
 | **Durable Objects** | Elixir-style sync **`call`** & async **`cast`** | `Cmd::CallDo { id, target, payload, timeout_ms }`, `Cmd::CastDo { target, payload }`, `Cmd::ReplyCall` | `ALAKIR_SOCK` `/v1/do/...` |
 | **Services** | Internal HTTP/TCP (`<svc>.alakir`) | `Cmd::HttpFetch` (with configurable `timeout_ms`) | `<svc>.alakir` DNS/VIP |

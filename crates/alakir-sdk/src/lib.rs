@@ -450,6 +450,10 @@ pub enum EffectOutput {
     },
     LeaseReleased,
     LeaseConflict,
+    /// Monotonic lease permanently rejected because a generation `>= requested` already won this lease.
+    LeaseStale {
+        high_water_mark: u64,
+    },
     LeaseErr(String),
 }
 
@@ -560,12 +564,17 @@ pub enum Cmd {
         id: u64,
         path: String,
     },
-    /// Acquire a cluster distributed lease with strictly monotonic fencing token (`EffectOutput::LeaseOk` / `LeaseConflict`).
+    /// Acquire a cluster distributed lease with strictly monotonic fencing token
+    /// (`EffectOutput::LeaseOk` / `LeaseConflict` / `LeaseStale`).
     AcquireLease {
         id: u64,
         name: String,
         holder: String,
         ttl_ms: u64,
+        /// Optional caller-assigned monotonic generation (`> 0`). When `Some(g)`, permanently
+        /// rejected with `EffectOutput::LeaseStale` if a generation `>= g` already won this lease.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     /// Renew an active lease held by `(holder, fence_token)` (`EffectOutput::LeaseOk` / `LeaseConflict`).
     RenewLease {
@@ -715,6 +724,24 @@ impl Cmd {
             name: name.into(),
             holder: holder.into(),
             ttl_ms,
+            generation: None,
+        }
+    }
+
+    /// Acquire a monotonic concurrency-gate lease that permanently rejects generations `<= hwm`.
+    pub fn acquire_monotonic_lease(
+        id: u64,
+        name: impl Into<String>,
+        holder: impl Into<String>,
+        ttl_ms: u64,
+        generation: u64,
+    ) -> Self {
+        Self::AcquireLease {
+            id,
+            name: name.into(),
+            holder: holder.into(),
+            ttl_ms,
+            generation: Some(generation),
         }
     }
 
