@@ -17,6 +17,20 @@ pub struct NixCache {
 }
 
 impl NixCache {
+    /// Choose the real Nix GC roots directory (`/nix/var/nix/gcroots/alakir`) when Nix is
+    /// installed and writable, so `nix-collect-garbage` and `min-free` auto-GC never delete
+    /// store paths of live Alakir services/jobs. Falls back to `<data_dir>/gcroots` otherwise.
+    pub fn default_gcroots_dir(data_dir: &Path) -> PathBuf {
+        let sys_roots = Path::new("/nix/var/nix/gcroots");
+        if sys_roots.is_dir() {
+            let alakir_roots = sys_roots.join("alakir");
+            if fs::create_dir_all(&alakir_roots).is_ok() {
+                return alakir_roots;
+            }
+        }
+        data_dir.join("gcroots")
+    }
+
     pub fn new(cache_url: Option<String>, gcroots_dir: PathBuf) -> Self {
         Self {
             cache_url,

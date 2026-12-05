@@ -806,6 +806,9 @@ REMOTE_SELF
 
           config = lib.mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ];
+            systemd.tmpfiles.rules = [
+              "d /nix/var/nix/gcroots/alakir 0755 root root -"
+            ];
             networking.firewall = lib.mkIf cfg.openFirewall {
               trustedInterfaces = [ "alakir0" ];
               allowedTCPPorts = [ 80 443 7400 7401 ];

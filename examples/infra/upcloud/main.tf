@@ -28,7 +28,7 @@ locals {
     "node-3" = { private_ip = "10.20.1.12", is_bootstrap = false, join_delay = 5 }
   }
 
-  bootstrap_ip = local.nodes["node-1"].private_ip
+  bootstrap_ip       = local.nodes["node-1"].private_ip
   bucket_name        = "${var.cluster_name}-${random_id.bucket_suffix.hex}"
   s3_domain          = one([for e in upcloud_managed_object_storage.alakir.endpoint : e.domain_name if e.type == "private"])
   s3_public_domain   = one([for e in upcloud_managed_object_storage.alakir.endpoint : e.domain_name if e.type == "public"])

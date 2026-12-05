@@ -32,7 +32,22 @@
     linkConfig.RequiredForOnline = "routable";
   };
 
-  nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    auto-optimise-store = true;
+    # Space-triggered GC during CI builds so 50 GB node SSDs never hit ENOSPC:
+    # triggers below 8 GiB free and reclaims up to 18 GiB free while respecting
+    # live Alakir workload pins under /nix/var/nix/gcroots/alakir.
+    min-free = 8 * 1024 * 1024 * 1024;
+    max-free = 18 * 1024 * 1024 * 1024;
+  };
+  nix.gc = {
+    automatic = true;
+    dates = "daily";
+    randomizedDelaySec = "30min";
+    options = "--delete-older-than 3d";
+  };
+  services.journald.settings.Journal.SystemMaxUse = "500M";
   zramSwap.enable = true;
 
   environment.systemPackages = with pkgs; [

@@ -2076,7 +2076,8 @@ async fn build_runtimes(
                     .ok()
             })
             .map(|nk| nk.public_key_string());
-        let nix = crate::runtime::nix::NixCache::new(cache_url, data_dir.join("gcroots"))
+        let gcroots_dir = crate::runtime::nix::NixCache::default_gcroots_dir(data_dir);
+        let nix = crate::runtime::nix::NixCache::new(cache_url, gcroots_dir)
             .with_auth(cache_pubkey, cfg.api_token.clone());
         let rt =
             crate::runtime::systemd::SystemdRuntime::connect_system(nix, data_dir.join("creds"))
