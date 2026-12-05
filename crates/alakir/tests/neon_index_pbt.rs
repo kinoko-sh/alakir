@@ -2104,3 +2104,85 @@ async fn test_mixed_version_n_minus_1_rollback_detection_and_lazy_resync() {
         "after lazy resync, both N-1 row and N row must be served by cold 4 KiB paged B+Trees"
     );
 }
+
+#[tokio::test]
+async fn test_bulk_delete_above_threshold_and_bounded_lru_page_cache() {
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    // Tiny 8-page buffer pool to aggressively exercise O(log N) `by_tick` LRU eviction!
+    let compute = NeonCompute::with_page_cache_bytes(backend.clone(), 8 * 4096);
+    let db = DbName("bulk_del_lru".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE rows_t (id INT PRIMARY KEY, grp INT NOT NULL, body TEXT NOT NULL);",
+        )
+        .await
+        .unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_rows_grp ON rows_t (grp);")
+        .await
+        .unwrap();
+
+    let mut vals = Vec::with_capacity(650);
+    for i in 1..=650 {
+        let body = "b".repeat(55);
+        vals.push(format!("({i}, {}, '{body}-{i}')", i % 10));
+    }
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("INSERT INTO rows_t VALUES {};", vals.join(",")),
+        )
+        .await
+        .unwrap();
+
+    // LRU cap must be strictly enforced across multi-block batch inserts!
+    assert!(
+        compute.page_cache_usage().await.entries <= 8,
+        "page_cache exceeded 8-page LRU cap: {:?}",
+        compute.page_cache_usage().await
+    );
+
+    // Bulk DELETE > 512 rows triggers the single-rebuild B+Tree fast path!
+    compute
+        .execute_sql(&db, &br, "DELETE FROM rows_t WHERE id <= 600;")
+        .await
+        .unwrap();
+
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    let cnt = compute
+        .execute_sql(&db, &br, "SELECT COUNT(*) FROM rows_t")
+        .await
+        .unwrap();
+    assert_eq!(cnt.rows, vec![vec![Some("50".into())]]);
+
+    compute.wipe_buffer_pool().await;
+    let gone = compute
+        .execute_sql(&db, &br, "SELECT id FROM rows_t WHERE id = 250")
+        .await
+        .unwrap();
+    assert!(gone.rows.is_empty());
+    let kept = compute
+        .execute_sql(&db, &br, "SELECT id FROM rows_t WHERE grp = 5 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.rows,
+        vec![
+            vec![Some("605".into())],
+            vec![Some("615".into())],
+            vec![Some("625".into())],
+            vec![Some("635".into())],
+            vec![Some("645".into())],
+        ]
+    );
+    assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 2);
+    assert!(compute.page_cache_usage().await.entries <= 8);
+}

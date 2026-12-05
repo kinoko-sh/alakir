@@ -32,8 +32,8 @@ use tokio::sync::Mutex;
 
 use crate::neon_btree::{
     BTreeEntryKey, BTreePageStore, IndexVal, RowTid, btree_bulk_build, btree_insert,
-    btree_point_lookup, btree_range_scan, btree_read_meta, btree_remove, encode_btree_page,
-    sql_tuple_to_index_key,
+    btree_insert_batch, btree_point_lookup, btree_range_scan, btree_read_meta, btree_remove,
+    encode_btree_page, sql_tuple_to_index_key,
 };
 use crate::neon_sql::{
     Catalog, FkAction, ForeignKeyMeta, HeapPage, IndexBound, IndexMeta, IndexScanPlan,
@@ -603,6 +603,8 @@ struct PageCacheState {
     tick: u64,
     /// `(db, branch, lsn, page_id) -> (4 KiB page bytes, last_access_tick)`
     entries: BTreeMap<PageCacheKey, (Vec<u8>, u64)>,
+    /// Secondary LRU index (`last_access_tick -> key`) so eviction is O(log N) instead of O(N)!
+    by_tick: BTreeMap<u64, PageCacheKey>,
 }
 
 /// Stateless page-cached SQL compute engine backed strictly by `GetPage@LSN` + `AppendWal`.
@@ -662,7 +664,10 @@ impl NeonCompute {
 
     /// Drop the entire ephemeral in-memory buffer pool & index cache (simulates compute wipe!).
     pub async fn wipe_buffer_pool(&self) {
-        self.page_cache.lock().await.entries.clear();
+        let mut pguard = self.page_cache.lock().await;
+        pguard.entries.clear();
+        pguard.by_tick.clear();
+        drop(pguard);
         self.table_cache.lock().await.clear();
     }
 
@@ -769,18 +774,20 @@ impl NeonCompute {
     ) {
         guard.tick = guard.tick.saturating_add(1);
         let tick = guard.tick;
-        guard.entries.insert(cache_key.clone(), (bytes, tick));
+        if let Some((_, old_tick)) = guard.entries.insert(cache_key.clone(), (bytes, tick)) {
+            guard.by_tick.remove(&old_tick);
+        }
+        guard.by_tick.insert(tick, cache_key.clone());
         while guard.entries.len() > max_cached_pages {
-            let victim = guard
-                .entries
-                .iter()
-                .filter(|(k, _)| *k != &cache_key)
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| k.clone());
-            let Some(k) = victim else {
+            let Some((_, victim)) = guard.by_tick.pop_first() else {
                 break;
             };
-            guard.entries.remove(&k);
+            if victim == cache_key {
+                // Re-insert current key if max_cached_pages == 0 edge case.
+                guard.by_tick.insert(tick, victim);
+                break;
+            }
+            guard.entries.remove(&victim);
         }
     }
 
@@ -797,9 +804,11 @@ impl NeonCompute {
         let cache_key = (db.0.clone(), branch.0.clone(), lsn, page_id);
         {
             let mut guard = self.page_cache.lock().await;
-            if guard.entries.contains_key(&cache_key) {
+            if let Some(old_tick) = guard.entries.get(&cache_key).map(|(_, t)| *t) {
                 guard.tick = guard.tick.saturating_add(1);
                 let tick = guard.tick;
+                guard.by_tick.remove(&old_tick);
+                guard.by_tick.insert(tick, cache_key.clone());
                 if let Some((bytes, t)) = guard.entries.get_mut(&cache_key) {
                     *t = tick;
                     return Ok(bytes.clone());
@@ -3454,6 +3463,10 @@ impl NeonCompute {
         self.ensure_table_btrees_synced(db, branch, base_lsn, meta, staged)
             .await?;
 
+        const BULK_DELETE_BTREE_REBUILD_THRESHOLD: usize = 512;
+        let use_bulk_rebuild = deleted_tids.len() > BULK_DELETE_BTREE_REBUILD_THRESHOLD
+            && !table_persisted_btrees(meta).is_empty();
+
         let mut by_blk: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
         for tid in deleted_tids {
             by_blk.entry(tid.blkno).or_default().push(tid.slot);
@@ -3473,10 +3486,28 @@ impl NeonCompute {
                 }
             }
             stage_page(staged, PageId::new(meta.rel_id, blkno), &hp)?;
-            self.apply_btree_block_rewrite(
-                db, branch, base_lsn, meta, blkno, &orig_rows, &hp.rows, staged,
-            )
-            .await?;
+            if !use_bulk_rebuild {
+                self.apply_btree_block_rewrite(
+                    db, branch, base_lsn, meta, blkno, &orig_rows, &hp.rows, staged,
+                )
+                .await?;
+            }
+        }
+        if use_bulk_rebuild {
+            // Bulk DELETE (>512 rows): rebuild all persisted B+Trees once from surviving heap
+            // blocks instead of issuing thousands of individual `btree_remove` CBOR round-trips!
+            for def in table_persisted_btrees(meta) {
+                self.zero_btree_rel_pages(db, branch, def.index_rel_id, base_lsn, staged)
+                    .await;
+            }
+            let mut blocks = Vec::with_capacity(meta.nblocks as usize);
+            for blkno in 0..meta.nblocks {
+                let hp = self
+                    .load_heap_page_overlay(db, branch, meta.rel_id, blkno, base_lsn, Some(staged))
+                    .await?;
+                blocks.push(hp);
+            }
+            rebuild_all_table_btrees(meta, &blocks, staged)?;
         }
         Ok(())
     }
@@ -4325,12 +4356,22 @@ impl NeonCompute {
             (tail_blk, hp)
         };
 
+        const EMPTY_SYNCED_HEAP_JSON_LEN: usize = 31; // `{"rows":[],"btree_synced":true}`
+        let mut cur_json_len = serde_json::to_vec(&cur)
+            .map_err(|e| SqlError::new("54000", e.to_string()))?
+            .len();
+
         let mut tids = Vec::with_capacity(new_rows.len());
         for r in new_rows {
-            let slot = cur.rows.len();
-            cur.rows.push(r.clone());
-            if encode_page(&cur).is_err() {
-                let popped = cur.rows.pop().unwrap();
+            let row_len = serde_json::to_vec(r)
+                .map_err(|e| SqlError::new("54000", e.to_string()))?
+                .len();
+            let added = if cur.rows.is_empty() {
+                row_len
+            } else {
+                1 + row_len
+            };
+            if cur_json_len + added > MAX_PAGE_PAYLOAD {
                 if cur.rows.is_empty() {
                     return Err(SqlError::new(
                         "54000",
@@ -4341,15 +4382,22 @@ impl NeonCompute {
                 blkno = blkno
                     .checked_add(1)
                     .ok_or_else(|| SqlError::new("54000", "table exceeded maximum block count"))?;
+                if EMPTY_SYNCED_HEAP_JSON_LEN + row_len > MAX_PAGE_PAYLOAD {
+                    return Err(SqlError::new(
+                        "54000",
+                        "row size exceeds 4 KiB heap page limit",
+                    ));
+                }
                 cur = HeapPage {
-                    rows: vec![popped],
+                    rows: vec![r.clone()],
                     btree_synced: true,
                 };
-                encode_page(&cur).map_err(|_| {
-                    SqlError::new("54000", "row size exceeds 4 KiB heap page limit")
-                })?;
+                cur_json_len = EMPTY_SYNCED_HEAP_JSON_LEN + row_len;
                 tids.push(RowTid::new(blkno, 0));
             } else {
+                let slot = cur.rows.len();
+                cur.rows.push(r.clone());
+                cur_json_len += added;
                 tids.push(RowTid::new(blkno, slot as u16));
             }
         }
@@ -4508,7 +4556,12 @@ impl NeonCompute {
             return Ok(());
         }
         for def in &defs {
-            let mut touched = false;
+            let mut batch: Vec<(Vec<IndexVal>, RowTid)> = Vec::with_capacity(rows.len());
+            for (row, &tid) in rows.iter().zip(tids.iter()) {
+                if let Some(key) = eval_btree_key(meta, row, def) {
+                    batch.push((key, tid));
+                }
+            }
             let mut store = ComputeBTreeStoreMut {
                 compute: self,
                 db,
@@ -4517,23 +4570,9 @@ impl NeonCompute {
                 lsn: base_lsn,
                 staged,
             };
-            for (row, &tid) in rows.iter().zip(tids.iter()) {
-                if let Some(key) = eval_btree_key(meta, row, def) {
-                    btree_insert(&mut store, key, tid, meta.nblocks)
-                        .await
-                        .map_err(|e| SqlError::new("54000", e.to_string()))?;
-                    touched = true;
-                }
-            }
-            if !touched
-                && let Ok(Some(mut m)) = btree_read_meta(&mut store).await
-                && m.synced_nblocks != meta.nblocks
-            {
-                m.synced_nblocks = meta.nblocks;
-                let bytes =
-                    encode_btree_page(&m).map_err(|e| SqlError::new("54000", e.to_string()))?;
-                store.write_page(0, bytes);
-            }
+            btree_insert_batch(&mut store, batch, meta.nblocks)
+                .await
+                .map_err(|e| SqlError::new("54000", e.to_string()))?;
         }
         Ok(())
     }
@@ -5646,10 +5685,19 @@ fn write_table_rows_to_staged(
         btree_synced: true,
     };
 
+    const EMPTY_SYNCED_HEAP_JSON_LEN: usize = 31;
+    let mut cur_json_len = EMPTY_SYNCED_HEAP_JSON_LEN;
+
     for r in rows {
-        cur.rows.push(r.clone());
-        if encode_page(&cur).is_err() {
-            let popped = cur.rows.pop().unwrap();
+        let row_len = serde_json::to_vec(r)
+            .map_err(|e| SqlError::new("54000", e.to_string()))?
+            .len();
+        let added = if cur.rows.is_empty() {
+            row_len
+        } else {
+            1 + row_len
+        };
+        if cur_json_len + added > MAX_PAGE_PAYLOAD {
             if cur.rows.is_empty() {
                 return Err(SqlError::new(
                     "54000",
@@ -5657,12 +5705,20 @@ fn write_table_rows_to_staged(
                 ));
             }
             blocks.push(cur);
+            if EMPTY_SYNCED_HEAP_JSON_LEN + row_len > MAX_PAGE_PAYLOAD {
+                return Err(SqlError::new(
+                    "54000",
+                    "row size exceeds 4 KiB heap page limit",
+                ));
+            }
             cur = HeapPage {
-                rows: vec![popped],
+                rows: vec![r.clone()],
                 btree_synced: true,
             };
-            encode_page(&cur)
-                .map_err(|_| SqlError::new("54000", "row size exceeds 4 KiB heap page limit"))?;
+            cur_json_len = EMPTY_SYNCED_HEAP_JSON_LEN + row_len;
+        } else {
+            cur.rows.push(r.clone());
+            cur_json_len += added;
         }
     }
     blocks.push(cur);

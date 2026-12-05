@@ -722,6 +722,7 @@ pub async fn spawn_daemon_with_ci_backends(
         raft_backup_target,
         raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
         raft_backup_inflight: Arc::new(AtomicBool::new(false)),
+        neon_s3_sync_inflight: Arc::new(AtomicBool::new(false)),
     };
 
     let task = tokio::spawn(run_loop(
@@ -873,6 +874,8 @@ struct DaemonCtx {
     /// `(last_backed_up_term, last_backed_up_applied_index)` for dirty-only S3 backups.
     raft_backup_state: Arc<tokio::sync::Mutex<(u64, u64)>>,
     raft_backup_inflight: Arc<AtomicBool>,
+    /// Single-flight guard for background non-blocking Mini-Neon S3 flush & compaction.
+    neon_s3_sync_inflight: Arc<AtomicBool>,
 }
 
 impl DaemonCtx {
@@ -1661,9 +1664,20 @@ impl DaemonCtx {
                 })
             });
             neon.reconcile_membership(&self.engine.state.databases, &self.peer_transport);
-            if do_s3_sync {
-                neon.sync_s3_and_compact(&self.peer_transport).await;
-            }
+        }
+        if do_s3_sync
+            && self
+                .neon_s3_sync_inflight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let neon = self.neon.clone();
+            let transport = self.peer_transport.clone();
+            let inflight = self.neon_s3_sync_inflight.clone();
+            tokio::spawn(async move {
+                NeonStorageManager::sync_s3_and_compact_unlocked(&neon, &transport).await;
+                inflight.store(false, Ordering::Release);
+            });
         }
 
         // 2. Drive per-branch Chubby compute leases, `pgwire` listener, auto-suspend, and storage reports.

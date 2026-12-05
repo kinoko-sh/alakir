@@ -12,6 +12,7 @@
 //!   atomic `BEGIN`/`SAVEPOINT`/`ROLLBACK`, `AT LSN` time-travel, and zero-copy branches for free.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use alakir_core::safekeeper::PAGE_SIZE;
@@ -518,14 +519,16 @@ pub fn btree_bulk_build<S: BTreePageStore>(
 }
 
 fn estimate_entry_bytes(entry: &BTreeEntryKey) -> usize {
-    let mut n = 16usize;
+    // Strict upper bound on CBOR serialized bytes for `(Vec<IndexVal>, RowTid)`:
+    // outer 2-tuple (2) + inner vec hdr (3) + `RowTid { blkno, slot }` map (~21) = ~26 bytes.
+    let mut n = 30usize;
     for v in &entry.0 {
         n += match v {
-            IndexVal::Null | IndexVal::Bool(_) => 4,
-            IndexVal::Int(_) | IndexVal::FloatBits(_) | IndexVal::Timestamptz(_) => 12,
-            IndexVal::Interval(_, _) => 20,
-            IndexVal::Text(s) | IndexVal::Jsonb(s) => s.len() + 6,
-            IndexVal::Array(a) => a.len() * 12 + 8,
+            IndexVal::Null | IndexVal::Bool(_) => 10,
+            IndexVal::Int(_) | IndexVal::FloatBits(_) | IndexVal::Timestamptz(_) => 20,
+            IndexVal::Interval(_, _) => 32,
+            IndexVal::Text(s) | IndexVal::Jsonb(s) => s.len() + 14,
+            IndexVal::Array(a) => a.len() * 20 + 16,
         };
     }
     n
@@ -715,6 +718,252 @@ pub async fn btree_insert<S: BTreePageStore>(
     meta.synced_nblocks = synced_nblocks;
     store.write_page(0, encode_btree_page(&meta)?);
     Ok(true)
+}
+
+/// Insert a batch of `(key, tid)` entries into the paged 4 KiB B+Tree while caching all decoded
+/// `BTreeNode`s and `BTreeMetaPage` in memory for the duration of the batch, CBOR-encoding each
+/// dirty/split 4 KiB page **once** at flush time (~20–200× faster than per-row `btree_insert`!).
+/// Returns the number of newly inserted entries.
+pub async fn btree_insert_batch<S: BTreePageStore>(
+    store: &mut S,
+    entries: Vec<(Vec<IndexVal>, RowTid)>,
+    synced_nblocks: u32,
+) -> io::Result<usize> {
+    if entries.is_empty() {
+        if let Some(mut meta) = load_meta(store).await?
+            && meta.synced_nblocks != synced_nblocks
+        {
+            meta.synced_nblocks = synced_nblocks;
+            store.write_page(0, encode_btree_page(&meta)?);
+        }
+        return Ok(0);
+    }
+
+    let mut meta = load_meta(store)
+        .await?
+        .unwrap_or_else(|| BTreeMetaPage::empty(synced_nblocks));
+    let mut nodes: BTreeMap<u32, BTreeNode> = BTreeMap::new();
+    let mut est_bytes: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut dirty: BTreeSet<u32> = BTreeSet::new();
+    let mut inserted_count = 0usize;
+
+    async fn get_or_load<'a, S: BTreePageStore>(
+        store: &mut S,
+        nodes: &'a mut BTreeMap<u32, BTreeNode>,
+        est_bytes: &mut BTreeMap<u32, usize>,
+        blkno: u32,
+    ) -> io::Result<&'a mut BTreeNode> {
+        if let std::collections::btree_map::Entry::Vacant(e) = nodes.entry(blkno) {
+            let n = load_node(store, blkno).await?;
+            let est = estimate_node_bytes(&n);
+            est_bytes.insert(blkno, est);
+            e.insert(n);
+        }
+        Ok(nodes.get_mut(&blkno).unwrap())
+    }
+
+    fn estimate_node_bytes(node: &BTreeNode) -> usize {
+        match node {
+            BTreeNode::Leaf { entries, .. } => {
+                48 + entries.iter().map(estimate_entry_bytes).sum::<usize>()
+            }
+            BTreeNode::Internal { sep_keys, children } => {
+                48 + sep_keys.iter().map(estimate_entry_bytes).sum::<usize>() + children.len() * 6
+            }
+        }
+    }
+
+    for (key, tid) in entries {
+        let entry: BTreeEntryKey = (key, tid);
+        let entry_est = estimate_entry_bytes(&entry);
+
+        if meta.root_blk == 0 {
+            let leaf_blk = meta.nblocks.max(1);
+            let leaf = BTreeNode::Leaf {
+                entries: vec![entry],
+                next_leaf: 0,
+            };
+            encode_btree_page(&leaf)?;
+            nodes.insert(leaf_blk, leaf);
+            est_bytes.insert(leaf_blk, 48 + entry_est);
+            dirty.insert(leaf_blk);
+            meta.root_blk = leaf_blk;
+            meta.nblocks = leaf_blk + 1;
+            meta.height = 1;
+            meta.entry_count = 1;
+            inserted_count += 1;
+            continue;
+        }
+
+        // 1. Descend root -> leaf using the batch-local decoded node cache.
+        let mut path: Vec<(u32, usize)> = Vec::with_capacity(meta.height as usize);
+        let mut cur_blk = meta.root_blk;
+        loop {
+            let node = get_or_load(store, &mut nodes, &mut est_bytes, cur_blk).await?;
+            match node {
+                BTreeNode::Leaf { .. } => break,
+                BTreeNode::Internal { sep_keys, children } => {
+                    let ci = child_index_for(sep_keys, &entry);
+                    let next_child = children[ci];
+                    path.push((cur_blk, ci));
+                    cur_blk = next_child;
+                }
+            }
+        }
+
+        // 2. Insert into cached leaf in sorted position.
+        let (needs_check, duplicate) = {
+            let BTreeNode::Leaf { entries, .. } = nodes.get_mut(&cur_blk).unwrap() else {
+                unreachable!();
+            };
+            match entries.binary_search(&entry) {
+                Ok(_) => (false, true),
+                Err(i) => {
+                    entries.insert(i, entry);
+                    let est = est_bytes.entry(cur_blk).or_insert(48);
+                    *est += entry_est;
+                    (*est > MAX_BTREE_PAYLOAD.saturating_sub(128), false)
+                }
+            }
+        };
+        if duplicate {
+            continue;
+        }
+        meta.entry_count = meta.entry_count.saturating_add(1);
+        inserted_count += 1;
+        dirty.insert(cur_blk);
+
+        // Conservative upper-bound check: skip CBOR trial-encode while safely below 4 KiB!
+        if !needs_check {
+            continue;
+        }
+        if encode_btree_page(nodes.get(&cur_blk).unwrap()).is_ok() {
+            continue;
+        }
+
+        // 3. Leaf overflow -> split left (`cur_blk`) & right (`promoted_right_blk`) in memory!
+        let (promoted_key_init, promoted_right_init) = {
+            let BTreeNode::Leaf { entries, next_leaf } = nodes.get_mut(&cur_blk).unwrap() else {
+                unreachable!();
+            };
+            if entries.len() < 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "single index key exceeds 4 KiB B+Tree page limit",
+                ));
+            }
+            let split_at = entries.len() / 2;
+            let right_entries = entries.split_off(split_at);
+            let old_next = *next_leaf;
+            let right_blk = meta.nblocks;
+            meta.nblocks += 1;
+            *next_leaf = right_blk;
+            let pk = right_entries[0].clone();
+            let right_node = BTreeNode::Leaf {
+                entries: right_entries,
+                next_leaf: old_next,
+            };
+            let left_est = 48 + entries.iter().map(estimate_entry_bytes).sum::<usize>();
+            let right_est = estimate_node_bytes(&right_node);
+            est_bytes.insert(cur_blk, left_est);
+            est_bytes.insert(right_blk, right_est);
+            nodes.insert(right_blk, right_node);
+            dirty.insert(cur_blk);
+            dirty.insert(right_blk);
+            (pk, right_blk)
+        };
+
+        // 4. Propagate split up cached ancestors.
+        let mut left_child_blk = cur_blk;
+        let mut promoted_key = promoted_key_init;
+        let mut promoted_right_blk = promoted_right_init;
+        let mut split_absorbed = false;
+
+        while let Some((parent_blk, child_idx)) = path.pop() {
+            let sep_est = estimate_entry_bytes(&promoted_key) + 6;
+            let parent_needs_check = {
+                let parent = get_or_load(store, &mut nodes, &mut est_bytes, parent_blk).await?;
+                let BTreeNode::Internal { sep_keys, children } = parent else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected internal B+Tree node on ancestor path",
+                    ));
+                };
+                sep_keys.insert(child_idx, promoted_key.clone());
+                children.insert(child_idx + 1, promoted_right_blk);
+                let est = est_bytes.entry(parent_blk).or_insert(48);
+                *est += sep_est;
+                dirty.insert(parent_blk);
+                *est > MAX_BTREE_PAYLOAD.saturating_sub(128)
+            };
+
+            if !parent_needs_check || encode_btree_page(nodes.get(&parent_blk).unwrap()).is_ok() {
+                split_absorbed = true;
+                break;
+            }
+
+            let (mid_sep, new_parent_right) = {
+                let BTreeNode::Internal { sep_keys, children } =
+                    nodes.get_mut(&parent_blk).unwrap()
+                else {
+                    unreachable!();
+                };
+                if sep_keys.len() < 3 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "internal B+Tree node keys exceed 4 KiB page limit",
+                    ));
+                }
+                let mid = sep_keys.len() / 2;
+                let right_seps = sep_keys.split_off(mid + 1);
+                let mid_sep = sep_keys.pop().unwrap();
+                let right_children = children.split_off(mid + 1);
+                let new_right = meta.nblocks;
+                meta.nblocks += 1;
+                let left_est = 48
+                    + sep_keys.iter().map(estimate_entry_bytes).sum::<usize>()
+                    + children.len() * 6;
+                let right_internal = BTreeNode::Internal {
+                    sep_keys: right_seps,
+                    children: right_children,
+                };
+                let right_est = estimate_node_bytes(&right_internal);
+                est_bytes.insert(parent_blk, left_est);
+                est_bytes.insert(new_right, right_est);
+                nodes.insert(new_right, right_internal);
+                dirty.insert(parent_blk);
+                dirty.insert(new_right);
+                (mid_sep, new_right)
+            };
+            left_child_blk = parent_blk;
+            promoted_key = mid_sep;
+            promoted_right_blk = new_parent_right;
+        }
+
+        if !split_absorbed {
+            let new_root_blk = meta.nblocks;
+            meta.nblocks += 1;
+            let new_root = BTreeNode::Internal {
+                sep_keys: vec![promoted_key],
+                children: vec![left_child_blk, promoted_right_blk],
+            };
+            est_bytes.insert(new_root_blk, estimate_node_bytes(&new_root));
+            nodes.insert(new_root_blk, new_root);
+            dirty.insert(new_root_blk);
+            meta.root_blk = new_root_blk;
+            meta.height = meta.height.saturating_add(1);
+        }
+    }
+
+    // 5. Flush each dirty 4 KiB node page to CBOR ONCE + write meta page ONCE.
+    for blk in dirty {
+        if let Some(node) = nodes.get(&blk) {
+            store.write_page(blk, encode_btree_page(node)?);
+        }
+    }
+    meta.synced_nblocks = synced_nblocks;
+    store.write_page(0, encode_btree_page(&meta)?);
+    Ok(inserted_count)
 }
 
 /// Remove `(key, tid)` from the paged B+Tree (`O(height)` page reads, 1 dirty leaf page written).
@@ -1032,5 +1281,54 @@ mod tests {
             let all_expected: Vec<RowTid> = model.iter().map(|(_, t)| *t).collect();
             assert_eq!(all_got, all_expected, "seed={seed} final full scan");
         }
+    }
+
+    #[tokio::test]
+    async fn btree_insert_batch_matches_reference_across_multilevel_splits() {
+        let mut store = MemPageStore::new();
+        let mut model: BTreeSet<BTreeEntryKey> = BTreeSet::new();
+        let mut rng: u64 = 0xBEEF_CAFE_1234_5678;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 12 batches × 400 rows = 4,800 entries (forcing multi-level leaf & internal splits!).
+        for batch_idx in 0..12u32 {
+            let mut batch = Vec::with_capacity(400);
+            for j in 0..400u32 {
+                let id = batch_idx * 400 + j;
+                let text = format!("form:{:07}:k:{}", next_u64() % 500_000, j % 4);
+                let k = vec![IndexVal::Text(text)];
+                let tid = RowTid::new(id / 20, (id % 20) as u16);
+                model.insert((k.clone(), tid));
+                batch.push((k, tid));
+            }
+            let added = btree_insert_batch(&mut store, batch, (batch_idx + 1) * 20)
+                .await
+                .unwrap();
+            assert_eq!(added, 400);
+        }
+
+        let meta = btree_read_meta(&mut store).await.unwrap().unwrap();
+        assert_eq!(meta.entry_count as usize, model.len());
+        assert!(
+            meta.height >= 2,
+            "expected multi-level tree, got height={}",
+            meta.height
+        );
+
+        let all_got = btree_range_scan(
+            &mut store,
+            &[],
+            &IndexBound::Unbounded,
+            &IndexBound::Unbounded,
+        )
+        .await
+        .unwrap();
+        let all_expected: Vec<RowTid> = model.iter().map(|(_, t)| *t).collect();
+        assert_eq!(all_got, all_expected);
     }
 }

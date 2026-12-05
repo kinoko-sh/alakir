@@ -17,10 +17,6 @@
 
 ## Mini-Neon Storage & Indexing Improvements
 
-0. **Flip `PeerFrame` sender from JSON to CBOR (follow-up after rolling deploy)**
-   - `neon_compute.rs` now performs incremental `HeapPage` tail append on `INSERT` (`append_table_rows_to_staged`), `peer.rs` already decodes both `0x01 || CBOR` and JSON with `128 MiB` max frames & size-scaled write timeouts, and `neon_backend.rs` scales Safekeeper commit deadlines.
-   - Once all cluster nodes are running this release, flip `PeerMesh::send` in `peer.rs` from `serde_json::to_vec` to `encode_peer_frame_cbor` for ~3.5× smaller Raft WAL frames with zero downtime.
-
 1. **Index-only scans & `ORDER BY` / range optimizations**
    - Support index-only scans (and `CREATE INDEX ... INCLUDE (...)` covering columns) to avoid heap page lookups when all referenced columns are present in the index.
    - Support composite prefix + trailing range predicates (`WHERE a = $1 AND b >= $2 AND b < $3`) and `ORDER BY ... [ASC|DESC] LIMIT k` directly from index order without sorting the full result set.

@@ -1160,6 +1160,577 @@ impl NeonStorageManager {
         }
     }
 
+    /// Lock-free background S3 sync & compaction driver: NEVER holds `neon.lock()` across S3 HTTP
+    /// I/O or CPU-intensive `compact_timeline` work (which runs on `spawn_blocking`), preventing
+    /// Safekeeper Raft heartbeat starvation and spurious leader elections during bulk ingestion!
+    pub async fn sync_s3_and_compact_unlocked(neon: &SharedNeonStorage, transport: &PeerTransport) {
+        let db_names: Vec<DbName> = {
+            let guard = neon.lock().await;
+            guard.pageservers.keys().cloned().collect()
+        };
+
+        for db_name in db_names {
+            // ── Phase 1 (lock <1ms): collect timelines needing S3 index sync/refresh ──────────
+            let (target, all_tids, leaders_need_sync, followers_need_refresh) = {
+                let mut guard = neon.lock().await;
+                let Some(ps) = guard.pageservers.get(&db_name) else {
+                    continue;
+                };
+                let target = ps.target.clone();
+                let all_tids: Vec<String> = ps
+                    .branch_defs
+                    .keys()
+                    .chain(ps.core.timelines.keys())
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+
+                let mut leaders_need_sync: Vec<(String, u64)> = Vec::new();
+                let mut followers_need_refresh: BTreeSet<String> = BTreeSet::new();
+
+                for tid in &all_tids {
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get(&key)
+                        && sk.group.is_leader()
+                    {
+                        let term = sk.group.raft.current_term();
+                        if term > 0 && sk.leader_synced_s3_term != term {
+                            leaders_need_sync.push((tid.clone(), term));
+                        }
+                    }
+                    let chain = guard
+                        .pageservers
+                        .get(&db_name)
+                        .map(|p| p.ancestor_chain_root_first(tid))
+                        .unwrap_or_default();
+                    for anc in chain {
+                        let sk_key = (db_name.clone(), BranchName(anc.clone()));
+                        let (sk_flushed, sk_committed) =
+                            guard.safekeepers.get(&sk_key).map_or((0, 0), |sk| {
+                                (
+                                    sk.group.horizon.flushed_to_s3_lsn,
+                                    sk.group.horizon.committed_lsn,
+                                )
+                            });
+                        let ps_mut = guard.pageservers.get_mut(&db_name).unwrap();
+                        ps_mut.ensure_branch_materialized(&anc);
+                        let (missing_tl, local_dcl, local_last) =
+                            match ps_mut.core.timelines.get(&anc) {
+                                None => (true, 0, 0),
+                                Some(tl) => (false, tl.disk_consistent_lsn, tl.last_record_lsn),
+                            };
+                        let tail = guard
+                            .safekeepers
+                            .get(&sk_key)
+                            .map(|sk| sk.group.wal_since(local_last))
+                            .unwrap_or_default();
+                        let has_gap = tail
+                            .first()
+                            .is_some_and(|e| e.lsn > local_last.saturating_add(1))
+                            || (sk_committed > local_last && tail.is_empty());
+                        if missing_tl || local_dcl < sk_flushed || has_gap {
+                            followers_need_refresh.insert(anc);
+                        }
+                    }
+                }
+                (target, all_tids, leaders_need_sync, followers_need_refresh)
+            };
+
+            // ── Phase 2 (UNLOCKED S3 GETs): fetch needed timeline indexes ─────────────────────
+            let mut to_fetch_idx: BTreeSet<String> = followers_need_refresh;
+            for (tid, _) in &leaders_need_sync {
+                to_fetch_idx.insert(tid.clone());
+            }
+            let mut fetched_indexes: BTreeMap<String, Result<Option<Timeline>, ()>> =
+                BTreeMap::new();
+            for tid in to_fetch_idx {
+                let res = match get_object(&target, &LivePageServer::timeline_index_key(&tid)).await
+                {
+                    Ok(raw) => serde_json::from_slice::<Timeline>(&raw)
+                        .map(Some)
+                        .map_err(|_| ()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(_) => Err(()),
+                };
+                fetched_indexes.insert(tid, res);
+            }
+
+            // ── Phase 3 (lock <1ms): merge indexes, replay local Safekeeper WAL, take dirty ───
+            let (synced_leaders, dirty_batch) = {
+                let mut guard = neon.lock().await;
+                let mut merged_tids = BTreeSet::new();
+                if let Some(ps) = guard.pageservers.get_mut(&db_name) {
+                    let mut any_updated = false;
+                    for (tid, res) in &fetched_indexes {
+                        if let Ok(Some(remote)) = res
+                            && ps.core.merge_s3_timeline(remote.clone())
+                        {
+                            any_updated = true;
+                            merged_tids.insert(tid.clone());
+                        }
+                    }
+                    if any_updated {
+                        let _ = ps.persist_local_index();
+                    }
+                }
+                for (tid, term) in &leaders_need_sync {
+                    if !matches!(fetched_indexes.get(tid), Some(Ok(_))) {
+                        continue;
+                    }
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get_mut(&key)
+                        && sk.group.is_leader()
+                        && sk.group.raft.current_term() == *term
+                    {
+                        sk.leader_synced_s3_term = *term;
+                        if merged_tids.contains(tid)
+                            && let Some(ps) = guard.pageservers.get_mut(&db_name)
+                        {
+                            ps.dirty_layers.retain(|obj| match obj {
+                                LayerObject::Delta(d) => d.timeline_id != *tid,
+                                LayerObject::Image(i) => i.timeline_id != *tid,
+                            });
+                        }
+                    }
+                }
+
+                let mut synced_leaders: BTreeMap<String, u64> = BTreeMap::new();
+                for tid in &all_tids {
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get(&key)
+                        && sk.group.is_leader()
+                    {
+                        let term = sk.group.raft.current_term();
+                        if term > 0 && sk.leader_synced_s3_term == term {
+                            synced_leaders.insert(tid.clone(), term);
+                        }
+                    }
+                    // Pure in-memory replay of Safekeeper committed WAL tail into PageServer.
+                    let chain = guard
+                        .pageservers
+                        .get(&db_name)
+                        .map(|p| p.ancestor_chain_root_first(tid))
+                        .unwrap_or_default();
+                    for anc in chain {
+                        let sk_key = (db_name.clone(), BranchName(anc.clone()));
+                        let allow_auto_flush = guard.safekeepers.get(&sk_key).is_some_and(|sk| {
+                            let t = sk.group.raft.current_term();
+                            sk.group.is_leader() && sk.leader_synced_s3_term == t && t > 0
+                        });
+                        if let Some(ps) = guard.pageservers.get_mut(&db_name) {
+                            ps.ensure_branch_materialized(&anc);
+                        }
+                        let ps_last = guard
+                            .pageservers
+                            .get(&db_name)
+                            .and_then(|p| p.core.timelines.get(&anc))
+                            .map_or(0, |t| t.last_record_lsn);
+                        let tail = guard
+                            .safekeepers
+                            .get(&sk_key)
+                            .map(|sk| sk.group.wal_since(ps_last))
+                            .unwrap_or_default();
+                        if let Some(ps) = guard.pageservers.get_mut(&db_name) {
+                            for c in &tail {
+                                match ps.core.ingest_wal_with_flush(&anc, c, allow_auto_flush) {
+                                    Ok(Some(delta)) => {
+                                        ps.cache_layer(delta.id().to_string(), delta.clone());
+                                        ps.dirty_layers.push(delta);
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let dirty_batch = if !synced_leaders.is_empty()
+                    && let Some(ps) = guard.pageservers.get_mut(&db_name)
+                {
+                    std::mem::take(&mut ps.dirty_layers)
+                } else {
+                    Vec::new()
+                };
+                (synced_leaders, dirty_batch)
+            };
+
+            if synced_leaders.is_empty() {
+                // Followers still compact flushed Safekeeper Raft logs cleanly!
+                let mut guard = neon.lock().await;
+                for tid in &all_tids {
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get_mut(&key)
+                        && let Some(effs) = sk.group.compact_flushed()
+                    {
+                        let out = alakir_core::safekeeper::SafekeeperStepOut {
+                            effects: effs,
+                            ..Default::default()
+                        };
+                        guard.finish_safekeeper_step(&key, out, transport);
+                    }
+                }
+                continue;
+            }
+
+            // ── Phase 4 (UNLOCKED S3 PUTs): upload dirty Delta/Image layers ──────────────────
+            let mut touched: BTreeSet<String> = BTreeSet::new();
+            let mut uploaded_ok: Vec<LayerObject> = Vec::with_capacity(dirty_batch.len());
+            let mut upload_failed_rest: Vec<LayerObject> = Vec::new();
+            for (idx, obj) in dirty_batch.iter().enumerate() {
+                let bytes = encode_layer_object(obj);
+                if let Err(e) = put_object(&target, obj.id(), bytes).await {
+                    eprintln!("alakir: pageserver S3 upload failed ({}): {e}", db_name.0);
+                    upload_failed_rest.extend(dirty_batch.into_iter().skip(idx));
+                    break;
+                }
+                let tid = match obj {
+                    LayerObject::Delta(d) => d.timeline_id.clone(),
+                    LayerObject::Image(i) => i.timeline_id.clone(),
+                };
+                touched.insert(tid);
+                uploaded_ok.push(obj.clone());
+            }
+
+            // ── Phase 5 (lock <1ms): cache uploaded layers & plan background compactions ─────
+            struct CompactJob {
+                tid: String,
+                leader_term: u64,
+                expected_seq: u64,
+                core_clone: PageServerCore,
+                cached_layers: BTreeMap<LayerId, LayerObject>,
+                missing_ids: Vec<LayerId>,
+            }
+            let (upload_ok, compact_jobs) = {
+                let mut guard = neon.lock().await;
+                let Some(ps) = guard.pageservers.get_mut(&db_name) else {
+                    continue;
+                };
+                for obj in uploaded_ok {
+                    ps.cache_layer(obj.id().to_string(), obj);
+                }
+                if !upload_failed_rest.is_empty() {
+                    ps.dirty_layers.extend(upload_failed_rest);
+                    (false, Vec::new())
+                } else {
+                    let _ = ps.persist_local_index();
+                    let mut jobs = Vec::new();
+                    for (tid, &leader_term) in &synced_leaders {
+                        let compact_info = ps.core.timelines.get(tid).and_then(|t| {
+                            (t.deltas_since_last_image()
+                                >= ps.core.config.compaction_delta_threshold)
+                                .then_some((t.disk_consistent_lsn, t.next_layer_seq))
+                        });
+                        if let Some((dcl, expected_seq)) = compact_info {
+                            // Identify every layer needed to reconstruct `dcl` along ancestor chain.
+                            let mut needed_ids = Vec::new();
+                            let mut cur_tl = Some(tid.clone());
+                            let mut cur_lsn = dcl;
+                            while let Some(ct) = cur_tl {
+                                let Some(tl) = ps.core.timelines.get(&ct) else {
+                                    break;
+                                };
+                                if cur_lsn == 0 {
+                                    break;
+                                }
+                                let stop_img = tl
+                                    .image_layers
+                                    .iter()
+                                    .rev()
+                                    .find(|i| i.lsn <= cur_lsn && i.lsn > tl.fork_lsn);
+                                let floor_lsn = stop_img.map_or(tl.fork_lsn, |i| i.lsn);
+                                for d in tl.delta_layers.iter().rev() {
+                                    if d.end_lsn <= floor_lsn {
+                                        break;
+                                    }
+                                    if d.start_lsn > cur_lsn {
+                                        continue;
+                                    }
+                                    needed_ids.push(d.id.clone());
+                                }
+                                if let Some(img) = stop_img {
+                                    needed_ids.push(img.id.clone());
+                                    break;
+                                }
+                                if let Some(parent_id) = &tl.parent {
+                                    cur_lsn = tl.fork_lsn;
+                                    cur_tl = Some(parent_id.clone());
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut cached_layers = BTreeMap::new();
+                            let mut missing_ids = Vec::new();
+                            for lid in needed_ids {
+                                if let Some(obj) = ps.layer_cache.get(&lid) {
+                                    cached_layers.insert(lid, obj.clone());
+                                } else {
+                                    missing_ids.push(lid);
+                                }
+                            }
+                            jobs.push(CompactJob {
+                                tid: tid.clone(),
+                                leader_term,
+                                expected_seq,
+                                core_clone: ps.core.clone(),
+                                cached_layers,
+                                missing_ids,
+                            });
+                        }
+                    }
+                    (true, jobs)
+                }
+            };
+
+            if !upload_ok {
+                continue;
+            }
+
+            // ── Phase 6 (UNLOCKED S3 GETs + spawn_blocking compaction + S3 PUT ImageLayer) ──
+            struct CompactedResult {
+                tid: String,
+                leader_term: u64,
+                used_seq: u64,
+                img: LayerObject,
+                fetched: Vec<(LayerId, LayerObject)>,
+            }
+            let mut compacted_results: Vec<CompactedResult> = Vec::new();
+            for mut job in compact_jobs {
+                let mut fetched = Vec::new();
+                let mut fetch_ok = true;
+                for lid in job.missing_ids {
+                    match get_object(&target, &lid)
+                        .await
+                        .and_then(|raw| decode_layer_object(&raw))
+                    {
+                        Ok(obj) => {
+                            job.cached_layers.insert(lid.clone(), obj.clone());
+                            fetched.push((lid, obj));
+                        }
+                        Err(_) => {
+                            fetch_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !fetch_ok {
+                    continue;
+                }
+                let tid_c = job.tid.clone();
+                let mut core_c = job.core_clone;
+                let layers_c = job.cached_layers;
+                let compact_res = tokio::task::spawn_blocking(move || {
+                    core_c.compact_timeline(&tid_c, |id| layers_c.get(id))
+                })
+                .await;
+                if let Ok(Ok(Some(img))) = compact_res {
+                    let bytes = encode_layer_object(&img);
+                    if let Err(e) = put_object(&target, img.id(), bytes).await {
+                        eprintln!(
+                            "alakir: pageserver compacted image S3 upload failed ({}/{}): {e}",
+                            db_name.0, job.tid
+                        );
+                        continue;
+                    }
+                    touched.insert(job.tid.clone());
+                    compacted_results.push(CompactedResult {
+                        tid: job.tid,
+                        leader_term: job.leader_term,
+                        used_seq: job.expected_seq,
+                        img,
+                        fetched,
+                    });
+                }
+            }
+
+            // ── Phase 7 (lock <1ms): adopt compacted ImageLayers, plan auto-GC & index snaps ─
+            struct IndexPublishJob {
+                tid: String,
+                leader_term: u64,
+                key: String,
+                bytes: Vec<u8>,
+                dcl: Lsn,
+                is_gc_tid: bool,
+            }
+            let (publish_jobs, auto_deleted) = {
+                let mut guard = neon.lock().await;
+                let mut adopted_leaders: BTreeMap<String, u64> = BTreeMap::new();
+                for (tid, &leader_term) in &synced_leaders {
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get(&key)
+                        && sk.group.is_leader()
+                        && sk.group.raft.current_term() == leader_term
+                    {
+                        adopted_leaders.insert(tid.clone(), leader_term);
+                    }
+                }
+                let mut publish_jobs = Vec::new();
+                let mut auto_deleted = Vec::new();
+                let NeonStorageManager {
+                    safekeepers,
+                    pageservers,
+                    ..
+                } = &mut *guard;
+                if let Some(ps) = pageservers.get_mut(&db_name) {
+                    for res in compacted_results {
+                        for (lid, obj) in res.fetched {
+                            ps.cache_layer(lid, obj);
+                        }
+                        if adopted_leaders.get(&res.tid) != Some(&res.leader_term) {
+                            continue;
+                        }
+                        if let LayerObject::Image(ref im) = res.img
+                            && let Some(tl) = ps.core.timelines.get_mut(&res.tid)
+                            && tl.image_layers.last().is_none_or(|i| i.lsn < im.lsn)
+                        {
+                            tl.image_layers.push(im.meta());
+                            tl.next_layer_seq = tl.next_layer_seq.max(res.used_seq + 1);
+                            tl.index_generation = tl.index_generation.saturating_add(1);
+                            ps.cache_layer(res.img.id().to_string(), res.img);
+                        }
+                    }
+
+                    let mut auto_gc_tids: BTreeSet<String> = BTreeSet::new();
+                    let mut auto_gc_horizons: BTreeMap<String, Lsn> = BTreeMap::new();
+                    for tid in adopted_leaders.keys() {
+                        if let Some(tl) = ps.core.timelines.get(tid)
+                            && tl.image_layers.len() > 2
+                        {
+                            let keep_lsn = tl.image_layers[tl.image_layers.len() - 2].lsn;
+                            auto_gc_tids.insert(tid.clone());
+                            auto_gc_horizons.insert(tid.clone(), keep_lsn);
+                        }
+                    }
+                    for (parent, fork_lsn) in ps
+                        .branch_defs
+                        .values()
+                        .filter_map(|(p, l)| p.as_ref().map(|parent| (parent.clone(), *l)))
+                    {
+                        auto_gc_horizons
+                            .entry(parent)
+                            .and_modify(|h| *h = (*h).min(fork_lsn));
+                    }
+                    if !auto_gc_tids.is_empty() {
+                        let del = ps
+                            .core
+                            .run_gc_for_timelines(&auto_gc_horizons, Some(&auto_gc_tids));
+                        if !del.is_empty() {
+                            touched.extend(auto_gc_tids.iter().cloned());
+                            auto_deleted = del;
+                        }
+                    }
+
+                    for (tid, &leader_term) in &adopted_leaders {
+                        let sk_flushed = safekeepers
+                            .get(&(db_name.clone(), BranchName(tid.clone())))
+                            .map_or(0, |sk| sk.group.horizon.flushed_to_s3_lsn);
+                        if let Some(tl) = ps.core.timelines.get_mut(tid) {
+                            let dcl = tl.disk_consistent_lsn;
+                            if dcl > 0 && (touched.contains(tid) || dcl > sk_flushed) {
+                                tl.leader_term = tl.leader_term.max(leader_term);
+                                let snap = tl.durable_snapshot();
+                                if let Ok(bytes) = serde_json::to_vec(&snap) {
+                                    publish_jobs.push(IndexPublishJob {
+                                        tid: tid.clone(),
+                                        leader_term,
+                                        key: LivePageServer::timeline_index_key(tid),
+                                        bytes,
+                                        dcl: snap.disk_consistent_lsn,
+                                        is_gc_tid: auto_gc_tids.contains(tid),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let _ = ps.persist_local_index();
+                }
+                (publish_jobs, auto_deleted)
+            };
+
+            // ── Phase 8 (UNLOCKED S3 GET fence + S3 PUT index + S3 DELETE dead layers) ───────
+            let mut horizons_to_advance: Vec<(BranchName, Lsn)> = Vec::new();
+            let mut newer_remotes: Vec<Timeline> = Vec::new();
+            let mut gc_publish_ok = true;
+
+            for pj in publish_jobs {
+                if let Ok(raw) = get_object(&target, &pj.key).await
+                    && let Ok(remote) = serde_json::from_slice::<Timeline>(&raw)
+                    && remote.leader_term > pj.leader_term
+                {
+                    if pj.is_gc_tid {
+                        gc_publish_ok = false;
+                    }
+                    eprintln!(
+                        "alakir: pageserver S3 index publish failed ({}/{}): deposed safekeeper leader (term {}) refused S3 index overwrite",
+                        db_name.0, pj.tid, pj.leader_term
+                    );
+                    newer_remotes.push(remote);
+                    continue;
+                }
+                match put_object(&target, &pj.key, pj.bytes).await {
+                    Ok(()) => {
+                        horizons_to_advance.push((BranchName(pj.tid), pj.dcl));
+                    }
+                    Err(e) => {
+                        if pj.is_gc_tid {
+                            gc_publish_ok = false;
+                        }
+                        eprintln!(
+                            "alakir: pageserver S3 index publish failed ({}/{}): {e}",
+                            db_name.0, pj.tid
+                        );
+                    }
+                }
+            }
+
+            if gc_publish_ok && !auto_deleted.is_empty() {
+                for obj_id in &auto_deleted {
+                    let _ = delete_object(&target, obj_id).await;
+                }
+            }
+
+            // ── Phase 9 (lock <1ms): merge deposed remotes, advance S3 horizons & compact WAL ─
+            {
+                let mut guard = neon.lock().await;
+                if let Some(ps) = guard.pageservers.get_mut(&db_name) {
+                    for rem in newer_remotes {
+                        ps.core.merge_s3_timeline(rem);
+                    }
+                    if gc_publish_ok {
+                        for obj_id in &auto_deleted {
+                            ps.layer_cache.remove(obj_id);
+                            ps.layer_access.remove(obj_id);
+                        }
+                    }
+                    let _ = ps.persist_local_index();
+                }
+                for (br, dcl) in horizons_to_advance {
+                    let key = (db_name.clone(), br);
+                    if let Some(sk) = guard.safekeepers.get_mut(&key)
+                        && sk.group.is_leader()
+                        && dcl > sk.group.horizon.flushed_to_s3_lsn
+                        && let Ok(out) = sk.group.propose_s3_horizon(dcl)
+                    {
+                        guard.finish_safekeeper_step(&key, out, transport);
+                    }
+                }
+                for tid in &all_tids {
+                    let key = (db_name.clone(), BranchName(tid.clone()));
+                    if let Some(sk) = guard.safekeepers.get_mut(&key)
+                        && let Some(effs) = sk.group.compact_flushed()
+                    {
+                        let out = alakir_core::safekeeper::SafekeeperStepOut {
+                            effects: effs,
+                            ..Default::default()
+                        };
+                        guard.finish_safekeeper_step(&key, out, transport);
+                    }
+                }
+            }
+        }
+    }
+
     /// Force-flush a branch's ephemeral layer to S3 and compact into an ImageLayer (must run on
     /// the branch's Safekeeper leader to keep S3 layer sequences and `index.json` strictly single-writer!).
     pub async fn flush_and_compact_branch(
