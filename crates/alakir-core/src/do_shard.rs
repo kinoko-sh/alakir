@@ -207,11 +207,68 @@ pub struct ObjectMeta {
     pub outbox: BTreeMap<u64, PendingEffect>,
     /// Durable alarms ordered by `(fire_at_ms, tag)` so multiple distinct tags at the same
     /// millisecond never overwrite each other.
-    #[cfg_attr(feature = "serde", serde(default))]
+    ///
+    /// Accepts both the current `BTreeSet<(u64, String)>` sequence encoding and the legacy
+    /// `BTreeMap<u64, String>` map encoding (CBOR integer keys or JSON string keys) so rolling
+    /// upgrades across pre-#19 DO shard snapshots never fail to deserialize.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "deserialize_alarms_compat")
+    )]
     pub alarms: BTreeSet<(u64, String)>,
     /// True once the DO emitted `Cmd::DestroySelf`: rejects further steps and awaits outbox drain + GC.
     #[cfg_attr(feature = "serde", serde(default))]
     pub destroyed: bool,
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_alarms_compat<'de, D>(deserializer: D) -> Result<BTreeSet<(u64, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AlarmsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for AlarmsVisitor {
+        type Value = BTreeSet<(u64, String)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence of (u64, String) pairs or a legacy u64->String map")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = BTreeSet::new();
+            while let Some(item) = seq.next_element::<(u64, String)>()? {
+                out.insert(item);
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            #[derive(serde::Deserialize)]
+            #[serde(untagged)]
+            enum LegacyKey {
+                Int(u64),
+                Str(String),
+            }
+            let mut out = BTreeSet::new();
+            while let Some((k, tag)) = map.next_entry::<LegacyKey, String>()? {
+                let ts = match k {
+                    LegacyKey::Int(n) => n,
+                    LegacyKey::Str(s) => s.parse::<u64>().map_err(serde::de::Error::custom)?,
+                };
+                out.insert((ts, tag));
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(AlarmsVisitor)
 }
 
 impl ObjectMeta {

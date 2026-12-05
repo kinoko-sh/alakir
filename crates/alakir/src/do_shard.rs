@@ -738,12 +738,31 @@ impl DoShardManager {
             let ps_dir = shard_dir.join("pageserver");
             let wal_dir = shard_dir.join("wal");
 
-            let Ok((wal, loaded)) = DoShardWalStore::open(&wal_dir) else {
-                continue;
+            let (wal, loaded) = match DoShardWalStore::open(&wal_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "alakir: FAILED to open DO shard-{} WAL at {}: {e}",
+                        spec.id.0,
+                        wal_dir.display()
+                    );
+                    continue;
+                }
             };
-            let Ok(ps) = DoPageServer::open(ps_dir, archive_for(spec.id), self.max_cached_layers)
-            else {
-                continue;
+            let ps = match DoPageServer::open(
+                ps_dir.clone(),
+                archive_for(spec.id),
+                self.max_cached_layers,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "alakir: FAILED to open DO shard-{} pageserver at {}: {e}",
+                        spec.id.0,
+                        ps_dir.display()
+                    );
+                    continue;
+                }
             };
             let seed = self.node_id.0.wrapping_mul(0x9E37_79B9)
                 ^ ((spec.id.0 as u64).wrapping_add(1).wrapping_mul(0xBF58_476D));
@@ -2434,5 +2453,64 @@ impl DoShardManager {
             limit,
             items,
         }
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alakir_core::do_shard::ObjectMeta;
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyObjectMeta {
+        owner: Option<u64>,
+        fence_token: u64,
+        lease_expires_at_ms: u64,
+        committed_lsn: u64,
+        flushed_to_s3_lsn: u64,
+        alarms: BTreeMap<u64, String>,
+    }
+
+    #[test]
+    fn object_meta_deserializes_legacy_cbor_and_json_map_alarms() {
+        let mut legacy_alarms = BTreeMap::new();
+        legacy_alarms.insert(1_000, "poll".to_string());
+        legacy_alarms.insert(2_500, "watchdog".to_string());
+        let legacy = LegacyObjectMeta {
+            owner: None,
+            fence_token: 7,
+            lease_expires_at_ms: 0,
+            committed_lsn: 12,
+            flushed_to_s3_lsn: 12,
+            alarms: legacy_alarms,
+        };
+
+        // 1. Legacy CBOR map (`{ 1000: "poll", 2500: "watchdog" }`)
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&legacy, &mut cbor_bytes).unwrap();
+        let dec_cbor: ObjectMeta = ciborium::from_reader(cbor_bytes.as_slice()).unwrap();
+        assert_eq!(dec_cbor.fence_token, 7);
+        assert_eq!(
+            dec_cbor.alarms,
+            BTreeSet::from([(1_000, "poll".to_string()), (2_500, "watchdog".to_string())])
+        );
+
+        // 2. Legacy JSON map (`{ "1000": "poll", "2500": "watchdog" }`)
+        let json_bytes = serde_json::to_vec(&legacy).unwrap();
+        let dec_json: ObjectMeta = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(dec_json.alarms, dec_cbor.alarms);
+
+        // 3. New CBOR & JSON sequence format (`[[1000, "poll"], [1000, "retry"]]`)
+        let mut modern = dec_cbor;
+        modern.alarms.insert((1_000, "retry".to_string()));
+        let mut mod_cbor = Vec::new();
+        ciborium::into_writer(&modern, &mut mod_cbor).unwrap();
+        let rt_cbor: ObjectMeta = ciborium::from_reader(mod_cbor.as_slice()).unwrap();
+        assert_eq!(rt_cbor.alarms, modern.alarms);
+        let rt_json: ObjectMeta =
+            serde_json::from_slice(&serde_json::to_vec(&modern).unwrap()).unwrap();
+        assert_eq!(rt_json.alarms, modern.alarms);
     }
 }
