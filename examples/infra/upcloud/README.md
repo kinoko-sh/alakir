@@ -51,6 +51,28 @@ ssh root@$(tofu output -json node_public_ips | jq -r '."node-1"') \
     --archive $BUCKET/myapp --archive-endpoint $ENDPOINT --archive-region europe-1"
 ```
 
+## Remote OpenTofu state (UpCloud Object Storage)
+
+After the initial `tofu apply`, migrate state off your laptop into the UpCloud S3 bucket (public endpoint, still protected by your S3 credentials; cluster nodes stay on the private SDN endpoint):
+
+```bash
+cat > backend.hcl <<EOF
+bucket                      = "$(tofu output -raw s3_bucket)"
+key                         = "tfstate/upcloud/terraform.tfstate"
+region                      = "europe-1"
+endpoints                   = { s3 = "$(tofu output -raw s3_public_endpoint)" }
+skip_credentials_validation = true
+skip_metadata_api_check     = true
+skip_region_validation      = true
+skip_requesting_account_id  = true
+skip_s3_checksum            = true
+use_path_style              = true
+EOF
+
+set -a && . .generated/extra/var/lib/alakir/s3.env && set +a
+tofu init -migrate-state -backend-config=backend.hcl
+```
+
 ## Teardown
 
 ```bash

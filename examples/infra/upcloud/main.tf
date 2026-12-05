@@ -29,9 +29,11 @@ locals {
   }
 
   bootstrap_ip = local.nodes["node-1"].private_ip
-  bucket_name  = "${var.cluster_name}-${random_id.bucket_suffix.hex}"
-  s3_domain    = one([for e in upcloud_managed_object_storage.alakir.endpoint : e.domain_name if e.type == "private"])
-  s3_endpoint  = "https://${local.s3_domain}"
+  bucket_name        = "${var.cluster_name}-${random_id.bucket_suffix.hex}"
+  s3_domain          = one([for e in upcloud_managed_object_storage.alakir.endpoint : e.domain_name if e.type == "private"])
+  s3_public_domain   = one([for e in upcloud_managed_object_storage.alakir.endpoint : e.domain_name if e.type == "public"])
+  s3_endpoint        = "https://${local.s3_domain}"
+  s3_public_endpoint = "https://${local.s3_public_domain}"
 }
 
 # --- Private SDN Network (10.20.1.0/24) + Anti-Affinity Server Group ---
@@ -74,6 +76,12 @@ resource "upcloud_managed_object_storage" "alakir" {
     name   = "private"
     type   = "private"
     uuid   = upcloud_network.main.id
+  }
+
+  network {
+    family = "IPv4"
+    name   = "public"
+    type   = "public"
   }
 }
 

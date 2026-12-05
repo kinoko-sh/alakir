@@ -37,6 +37,11 @@ output "s3_endpoint" {
   value       = local.s3_endpoint
 }
 
+output "s3_public_endpoint" {
+  description = "UpCloud Managed Object Storage public S3 endpoint URL (for remote OpenTofu state backend)."
+  value       = local.s3_public_endpoint
+}
+
 output "neon_s3_uri_prefix" {
   description = "Pass --archive <this>/<db-name> --archive-endpoint <s3_endpoint> --archive-region <s3_region> when creating a Mini-Neon database."
   value       = "s3://${upcloud_managed_object_storage_bucket.alakir.name}"
