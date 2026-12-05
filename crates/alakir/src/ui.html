@@ -639,6 +639,7 @@ const S = {
   connected: false,
   page: 'apps', // apps | app-overview | app-deploys | app-deploy-detail | app-logs | app-workflows | app-wf-detail | app-dbs | app-db-detail | app-dos | app-do-detail | app-secrets | sys-cluster | sys-kv | sys-storage
   app: null,
+  showInternalApps: localStorage.getItem('alakir_show_internal') === '1',
   detail: {},   // current zoomed entity: { gen, wfId, wfNs, dbName, branch, doWorker, doClass, doId }
   // Filters & pagination
   wfSub: 'runs', wfQ: '', wfStatus: 'ALL', wfDef: 'ALL', wfPage: 1,
@@ -748,7 +749,8 @@ function buildApps() {
   const ensure = name => {
     if (!appsMap.has(name)) {
       appsMap.set(name, {
-        name, service: null, worker: null, dbs: [], allocs: [],
+        name, internal: name.startsWith('_'), nativeDesc: null,
+        service: null, worker: null, dbs: [], allocs: [],
         workflows: [], schedules: [], taskQueues: [], dos: [],
         routes: [], healthyAllocs: 0, targetReplicas: 0, failedWfs: 0,
       });
@@ -785,24 +787,45 @@ function buildApps() {
     ensure(n).dbs.push(db);
   }
 
+  // Always surface built-in native system apps when toggled on (even when DOs are hibernated on S3)
+  if (S.showInternalApps) {
+    ensure('_ci').nativeDesc = 'Native CI · Index · Repo · Run';
+    ensure('_temporal').nativeDesc = 'Native Temporal · Workflow · Schedule · TaskQueue';
+  }
+
   // Attach Temporal objects by namespace & user DOs by worker name
   for (const o of dos) {
     if (o.worker === '_temporal') {
       const appName = o.ns || 'default';
-      const a = ensure(appName);
-      if (o.cls === 'Workflow') {
-        const cached = S.wfSummaries[o.key];
-        if (cached && cached.status === 'Failed') a.failedWfs++;
-        a.workflows.push(o);
-      } else if (o.cls === 'Schedule') a.schedules.push(o);
-      else if (o.cls === 'TaskQueue') a.taskQueues.push(o);
-      a.dos.push(o);
+      const targets = S.showInternalApps ? [ensure(appName), ensure('_temporal')] : [ensure(appName)];
+      for (const a of targets) {
+        if (o.cls === 'Workflow') {
+          const cached = S.wfSummaries[o.key];
+          if (cached && cached.status === 'Failed') a.failedWfs++;
+          a.workflows.push(o);
+        } else if (o.cls === 'Schedule') a.schedules.push(o);
+        else if (o.cls === 'TaskQueue') a.taskQueues.push(o);
+        a.dos.push(o);
+      }
     } else {
       ensure(o.worker).dos.push(o);
     }
   }
 
-  return [...appsMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return [...appsMap.values()]
+    .filter(a => S.showInternalApps || !a.internal)
+    .sort((a, b) => (a.internal === b.internal ? a.name.localeCompare(b.name) : (a.internal ? 1 : -1)));
+}
+
+function toggleInternalApps() {
+  S.showInternalApps = !S.showInternalApps;
+  localStorage.setItem('alakir_show_internal', S.showInternalApps ? '1' : '0');
+  if (!S.showInternalApps && S.app && S.app.startsWith('_')) {
+    S.app = null;
+    if (S.page.startsWith('app-')) S.page = 'apps';
+  }
+  renderSidebar();
+  renderMain();
 }
 
 function currentApp() {
@@ -936,7 +959,10 @@ function renderSidebar() {
   }
 
   $('sidebarNav').innerHTML = `
-    <div class="nav-sec">Apps</div>
+    <div class="nav-sec" style="display:flex;justify-content:space-between;align-items:center">
+      <span>Apps</span>
+      <button onclick="toggleInternalApps()" title="Toggle built-in system apps (_ci, _temporal)" style="background:none;border:1px solid var(--line);border-radius:4px;padding:1px 6px;font-size:10px;color:var(--mut);cursor:pointer;font-family:var(--mono)">${S.showInternalApps ? '− internal' : '+ internal'}</button>
+    </div>
     ${appHtml}
     <div class="nav-spacer"></div>
     <div class="sys-block">
@@ -961,7 +987,7 @@ function renderMain() {
   const setTop = (crumb, acts = '') => { $('crumb').innerHTML = crumb; $('topActions').innerHTML = acts; };
 
   if (S.page === 'apps') {
-    setTop('Apps', `<button class="btn" onclick="openDeployModal()">+ Deploy Service</button><button class="btn btn-ink" onclick="openCreateDbModal()">+ New Database</button>`);
+    setTop('Apps', `<button class="btn" onclick="toggleInternalApps()">${S.showInternalApps ? 'Hide Internal Apps' : 'Show Internal Apps'}</button><button class="btn" onclick="openDeployModal()">+ Deploy Service</button><button class="btn btn-ink" onclick="openCreateDbModal()">+ New Database</button>`);
     m.innerHTML = renderAppsHome();
   } else if (S.page === 'app-overview' && a) {
     const url = a.routes[0]?.host || '';
@@ -1059,14 +1085,15 @@ function renderAppsHome() {
             <div class="app-name-row">
               <span class="app-name">${esc(a.name)}</span>
               <span class="badge ${ok ? 'b-ok' : 'b-bad'}">${ok ? 'LIVE' : 'DEGRADED'}</span>
+              ${a.internal ? `<span class="badge">INTERNAL</span>` : ''}
               ${a.failedWfs ? `<span class="badge b-bad">${a.failedWfs} FAILED WF</span>` : ''}
             </div>
-            <div class="app-url">${esc(url)}</div>
+            <div class="app-url">${esc(a.internal ? (a.nativeDesc || 'built-in system worker') : url)}</div>
           </div>
-          <div class="app-right"><div>Release <strong>${gen}</strong></div><div>${[a.service?'service':null, a.worker?'wasm':null, a.dbs.length?'db':null, (a.workflows.length+a.schedules.length)?'workflows':null].filter(Boolean).length || 1} components</div></div>
+          <div class="app-right"><div>Release <strong>${a.internal ? 'built-in' : gen}</strong></div><div>${[a.service?'service':null, a.worker?'wasm':null, a.internal?'native':null, a.dbs.length?'db':null, (a.workflows.length+a.schedules.length)?'workflows':null].filter(Boolean).length || 1} components</div></div>
         </div>
         <div class="app-parts">
-          <div><div class="part-k">${a.service ? 'Web Service' : 'Wasm Worker'}</div><div class="part-v">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas} healthy` : (a.worker ? `gen ${a.worker.generation}` : '—')}</div><div class="part-s">${a.service ? `${a.service.spec.resources.memory_mb} MiB cgroups` : (a.worker ? `${(a.worker.spec.do_classes||[]).length} DO classes` : 'no compute')}</div></div>
+          <div><div class="part-k">${a.service ? 'Web Service' : (a.internal ? 'Native Worker' : 'Wasm Worker')}</div><div class="part-v">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas} healthy` : (a.worker ? `gen ${a.worker.generation}` : (a.internal ? 'built-in' : '—'))}</div><div class="part-s">${a.service ? `${a.service.spec.resources.memory_mb} MiB cgroups` : (a.worker ? `${(a.worker.spec.do_classes||[]).length} DO classes` : (a.internal ? esc(a.nativeDesc || 'compiled into alakir') : 'no compute'))}</div></div>
           <div><div class="part-k">Workflows &amp; Crons</div><div class="part-v">${a.schedules.length} schedules · ${a.workflows.length} runs</div><div class="part-s">${a.taskQueues.length ? `queue: ${esc(a.name)}` : 'Temporal :7233 ready'}</div></div>
           <div><div class="part-k">Postgres Database</div><div class="part-v">${a.dbs.length ? `${esc(a.dbs[0].spec.name)} (${brCnt} br)` : '—'}</div><div class="part-s">${a.dbs.length ? `S3 copy-on-write` : 'none bound'}</div></div>
           <div><div class="part-k">Durable Objects</div><div class="part-v">${a.dos.length} objects</div><div class="part-s">${classes.length ? esc(classes.slice(0,3).join(', ')) : 'none yet'}</div></div>

@@ -279,8 +279,8 @@
             cargoTestBuildArgs = "-p alakir";
             suites = alakirTestSuites;
           };
-          deployAwsPkg = pkgs.writeShellApplication {
-            name = "alakir-deploy-aws";
+          deployClusterPkg = pkgs.writeShellApplication {
+            name = "alakir-deploy";
             runtimeInputs = [
               pkgs.openssh
               pkgs.curl
@@ -418,7 +418,7 @@ REMOTE_SELF
             doActorsWasm
             defaultPkg
             canaryPkg
-            deployAwsPkg
+            deployClusterPkg
             mkTestSuite
             coreTestSuites
             coreTestBins
@@ -437,7 +437,7 @@ REMOTE_SELF
           do-actors-wasm = b.doActorsWasm;
           default = b.defaultPkg;
           canary = b.canaryPkg;
-          deploy-aws = b.deployAwsPkg;
+          deploy = b.deployClusterPkg;
         });
 
       checks = forLinuxSystems (pkgs:
@@ -524,40 +524,11 @@ REMOTE_SELF
 
           build = b.defaultPkg;
           canary = b.canaryPkg;
-          deploy-aws = b.deployAwsPkg;
+          deploy = b.deployClusterPkg;
         });
 
       # First-class Alakir CI impure post-build CD effects (evaluated by `nix eval --json .#alakirCi.effects`).
       alakirCi.effects = [
-        {
-          name = "deploy-aws";
-          only_ref = "refs/heads/main";
-          needs = [
-            "checks.aarch64-linux.fmt"
-            "checks.aarch64-linux.ui-syntax"
-            "checks.aarch64-linux.clippy-core"
-            "checks.aarch64-linux.clippy-alakir"
-            "checks.aarch64-linux.tests-core-raft"
-            "checks.aarch64-linux.tests-core-storage"
-            "checks.aarch64-linux.tests-e2e-do"
-            "checks.aarch64-linux.tests-e2e-pg"
-            "checks.aarch64-linux.tests-e2e-cluster"
-            "checks.aarch64-linux.build"
-            "checks.aarch64-linux.canary"
-            "checks.aarch64-linux.deploy-aws"
-          ];
-          store_path = "checks.aarch64-linux.deploy-aws";
-          exec = [ "bin/alakir-deploy-aws" ];
-          env = {
-            AWS_NODES = "10.20.1.10 10.20.3.10 10.20.2.10";
-            INGRESS_HEALTH_URL = "https://alakir.cheapcharminghouses.com/";
-          };
-          secret_env = {
-            AWS_DEPLOY_SSH_KEY = "ci/aws_deploy_ssh_key";
-          };
-          placement = { };
-          system = "aarch64-linux";
-        }
         {
           name = "deploy-upcloud";
           only_ref = "refs/heads/main";
@@ -573,12 +544,13 @@ REMOTE_SELF
             "checks.x86_64-linux.tests-e2e-cluster"
             "checks.x86_64-linux.build"
             "checks.x86_64-linux.canary"
-            "checks.x86_64-linux.deploy-aws"
+            "checks.x86_64-linux.deploy"
           ];
-          store_path = "checks.x86_64-linux.deploy-aws";
-          exec = [ "bin/alakir-deploy-aws" ];
+          store_path = "checks.x86_64-linux.deploy";
+          exec = [ "bin/alakir-deploy" ];
           env = {
             AWS_NODES = "10.20.1.10 10.20.1.11 10.20.1.12";
+            INGRESS_HEALTH_URL = "https://alakir.dziban.net/ui";
           };
           secret_env = {
             AWS_DEPLOY_SSH_KEY = "ci/upcloud_deploy_ssh_key";
