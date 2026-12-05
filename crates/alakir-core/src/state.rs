@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::capabilities::KnownResources;
 use crate::pg::{parse_pg_holder, pg_lease_name};
+use crate::streams::{StreamMode, StreamSpec};
 use crate::types::{
     Alloc, AllocDesired, AllocId, AllocKind, AllocObserved, BranchName, CasDigest, CronJob,
     CronName, Database, DbName, DoShardSpec, Domain, JobDef, JobRun, JobRunId, JobSpec, JobStatus,
     JobTrigger, KvEntry, Lease, MAX_KV_VALUE_BYTES, MAX_SECRET_BYTES, Node, NodeId, NodeRole,
     NodeStatus, PgBranch, PgComputeState, PgSpec, Resources, SecretEntry, SecretName, Service,
-    ServiceName, ServiceRevision, ServiceSpec, ShardId, TlsCert, WgIp, Worker, WorkerName,
-    WorkerRevision, WorkerSpec,
+    ServiceName, ServiceRevision, ServiceSpec, ShardId, StreamName, TlsCert, WgIp, Worker,
+    WorkerName, WorkerRevision, WorkerSpec,
 };
 
 const MAX_SERVICE_HISTORY: usize = 16;
@@ -58,6 +59,9 @@ pub struct ClusterState {
     /// Managed Postgres databases (Mini-Neon separated storage: Safekeeper + PageServer + CoW branches).
     #[cfg_attr(feature = "serde", serde(default))]
     pub databases: BTreeMap<DbName, Database>,
+    /// Declarative Alakir Stream definitions (`Local` or `Durable`; offsets & segments live in S3).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub streams: BTreeMap<StreamName, StreamSpec>,
     /// Deployed Elm-Wasm Workers & Durable Object class definitions.
     #[cfg_attr(feature = "serde", serde(default))]
     pub workers: BTreeMap<WorkerName, Worker>,
@@ -316,6 +320,14 @@ pub enum Command {
     SetDoShard {
         shard: DoShardSpec,
     },
+    /// Create or update an Alakir Stream declaration (`Durable` partition count may only grow).
+    UpsertStream {
+        spec: StreamSpec,
+    },
+    /// Delete an Alakir Stream declaration and clean up its partition & consumer-group leases.
+    DeleteStream {
+        name: StreamName,
+    },
 }
 
 impl Command {
@@ -357,6 +369,7 @@ impl ClusterState {
             leases: BTreeMap::new(),
             lease_generations: BTreeMap::new(),
             databases: BTreeMap::new(),
+            streams: BTreeMap::new(),
             workers: BTreeMap::new(),
             do_shards: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -1266,6 +1279,28 @@ impl ClusterState {
                     return CommandOutcome::Conflict;
                 }
                 self.do_shards.insert(shard.id, shard.clone());
+            }
+            Command::UpsertStream { spec } => {
+                if !spec.is_valid() {
+                    return CommandOutcome::Conflict;
+                }
+                if let Some(existing) = self.streams.get(&spec.name) {
+                    if existing.mode != spec.mode {
+                        return CommandOutcome::Conflict;
+                    }
+                    if existing.mode == StreamMode::Durable && spec.partitions < existing.partitions
+                    {
+                        return CommandOutcome::Conflict;
+                    }
+                }
+                self.streams.insert(spec.name.clone(), spec.clone());
+            }
+            Command::DeleteStream { name } => {
+                self.streams.remove(name);
+                let writer_prefix = format!("stream/{}/", name.0);
+                let cg_prefix = format!("stream-cg/{}/", name.0);
+                self.leases
+                    .retain(|k, _| !k.starts_with(&writer_prefix) && !k.starts_with(&cg_prefix));
             }
         }
         CommandOutcome::Ok

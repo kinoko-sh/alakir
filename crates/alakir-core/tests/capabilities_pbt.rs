@@ -115,6 +115,7 @@ fn deny_by_default_enforces_every_primitive_and_url_rule() {
         cas: vec![CasOp::Read],
         leases: vec!["billing/*".into(), "singleton".into()],
         egress: vec!["api.openai.com".into(), "*.typesafe.ai".into()],
+        ..Default::default()
     };
 
     assert!(parsed.allows_secret(&SecretName("OPENAI_KEY".into())));
@@ -231,6 +232,7 @@ fn fail_closed_validation_and_live_capability_graph() {
             cas: vec![CasOp::Read, CasOp::Write],
             leases: vec![String::from("story/*")],
             egress: vec![String::from("api.clerk.com")],
+            ..Default::default()
         }),
     );
     let mut known = KnownResources::from_state(&state);

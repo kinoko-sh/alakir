@@ -50,6 +50,7 @@ struct GlobalS3Metrics {
     started_at: Instant,
     do_shards: AtomicOpBucket,
     postgres: AtomicOpBucket,
+    streams: AtomicOpBucket,
     cas: AtomicOpBucket,
     nix_cache: AtomicOpBucket,
     raft: AtomicOpBucket,
@@ -63,6 +64,7 @@ fn s3_metrics() -> &'static GlobalS3Metrics {
         started_at: Instant::now(),
         do_shards: AtomicOpBucket::default(),
         postgres: AtomicOpBucket::default(),
+        streams: AtomicOpBucket::default(),
         cas: AtomicOpBucket::default(),
         nix_cache: AtomicOpBucket::default(),
         raft: AtomicOpBucket::default(),
@@ -74,6 +76,8 @@ fn bucket_for_key(target: &ArchiveTarget, rel_key: &str) -> &'static AtomicOpBuc
     let m = s3_metrics();
     if rel_key == "manifest.json" || rel_key.starts_with("packs/") {
         &m.do_shards
+    } else if rel_key.starts_with("streams/") {
+        &m.streams
     } else if rel_key.starts_with("cas/") {
         &m.cas
     } else if rel_key.starts_with("nix-cache/") {
@@ -273,6 +277,7 @@ pub fn s3_cost_snapshot(storage_bytes: u64) -> S3CostSnapshot {
     let mut by_subsystem = BTreeMap::new();
     by_subsystem.insert("do_shards".to_string(), m.do_shards.snapshot());
     by_subsystem.insert("postgres".to_string(), m.postgres.snapshot());
+    by_subsystem.insert("streams".to_string(), m.streams.snapshot());
     by_subsystem.insert("cas".to_string(), m.cas.snapshot());
     by_subsystem.insert("nix_cache".to_string(), m.nix_cache.snapshot());
     by_subsystem.insert("raft".to_string(), m.raft.snapshot());
@@ -334,6 +339,121 @@ impl ArchiveTarget {
             creds: None,
         }
     }
+}
+
+/// Precondition attached to conditional S3 `PutObject` calls (AWS S3, UpCloud, R2, local FS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutCondition {
+    /// Unconditional overwrite.
+    Unconditional,
+    /// Succeed only if no object exists at the target key (`If-None-Match: *`).
+    IfNoneMatch,
+    /// Succeed only if the target object exists and its current ETag matches (`If-Match: <etag>`).
+    IfMatch(String),
+}
+
+/// Outcome of a conditional [`put_object_conditional`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutCondOutcome {
+    /// Object was durably written; carries the server's new ETag when returned.
+    Written(Option<String>),
+    /// Server rejected the write because the precondition failed (`HTTP 412` / `409`).
+    PreconditionFailed,
+}
+
+fn file_etag(bytes: &[u8]) -> String {
+    let d = digest(&SHA256, bytes);
+    let mut hex = String::with_capacity(64);
+    for b in d.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("\"{hex}\"")
+}
+
+fn file_cas_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Atomically store `data` at `rel_key` if `cond` holds, returning the new ETag or
+/// [`PutCondOutcome::PreconditionFailed`] on conflict.
+pub async fn put_object_conditional(
+    target: &ArchiveTarget,
+    rel_key: &str,
+    data: Vec<u8>,
+    cond: PutCondition,
+) -> io::Result<PutCondOutcome> {
+    let clean = sanitize_rel_key(rel_key)?;
+    let byte_len = data.len() as u64;
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        let _guard = file_cas_lock().lock().unwrap();
+        let cond_ok = match &cond {
+            PutCondition::Unconditional => true,
+            PutCondition::IfNoneMatch => !full.exists(),
+            PutCondition::IfMatch(expected) => fs::read(&full)
+                .ok()
+                .is_some_and(|cur| file_etag(&cur) == *expected),
+        };
+        if !cond_ok {
+            Ok(PutCondOutcome::PreconditionFailed)
+        } else {
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file_name = full
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "empty object filename")
+                })?;
+            let parent = full.parent().unwrap_or_else(|| Path::new(dir));
+            let etag = file_etag(&data);
+            crate::wal::atomic_write_file(parent, file_name, &data)?;
+            Ok(PutCondOutcome::Written(Some(etag)))
+        }
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_put_object_conditional(target, rest, &clean, data, &cond).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    let b = bucket_for_key(target, &clean);
+    b.puts.fetch_add(1, Ordering::Relaxed);
+    if matches!(res, Ok(PutCondOutcome::Written(_))) {
+        b.bytes_put.fetch_add(byte_len, Ordering::Relaxed);
+    }
+    res
+}
+
+/// Fetch an object together with its ETag (for subsequent `If-Match` conditional writes).
+pub async fn get_object_with_etag(
+    target: &ArchiveTarget,
+    rel_key: &str,
+) -> io::Result<(Vec<u8>, Option<String>)> {
+    let clean = sanitize_rel_key(rel_key)?;
+    let res = if let Some(dir) = target.uri.strip_prefix("file://") {
+        let full = Path::new(dir).join(&clean);
+        let data = fs::read(full)?;
+        let etag = file_etag(&data);
+        Ok((data, Some(etag)))
+    } else if let Some(rest) = target.uri.strip_prefix("s3://") {
+        s3_get_object_with_etag(target, rest, &clean).await
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported archive target URI: {}", target.uri),
+        ));
+    };
+    let b = bucket_for_key(target, &clean);
+    b.gets.fetch_add(1, Ordering::Relaxed);
+    if let Ok((ref data, _)) = res {
+        b.bytes_get.fetch_add(data.len() as u64, Ordering::Relaxed);
+    }
+    res
 }
 
 /// Store an arbitrary object at `rel_key` in a `file://` or `s3://` target (atomic on local FS).
@@ -582,6 +702,23 @@ async fn s3_put_object(
     rel_key: &str,
     body: Vec<u8>,
 ) -> io::Result<()> {
+    match s3_put_object_conditional(target, s3_rest, rel_key, body, &PutCondition::Unconditional)
+        .await?
+    {
+        PutCondOutcome::Written(_) => Ok(()),
+        PutCondOutcome::PreconditionFailed => Err(io::Error::other(
+            "unexpected precondition failure on unconditional S3 PUT",
+        )),
+    }
+}
+
+async fn s3_put_object_conditional(
+    target: &ArchiveTarget,
+    s3_rest: &str,
+    rel_key: &str,
+    body: Vec<u8>,
+    cond: &PutCondition,
+) -> io::Result<PutCondOutcome> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
     let creds = resolve_s3_creds(target).await;
@@ -591,23 +728,39 @@ async fn s3_put_object(
         url.as_str()
     };
     let put_timeout = s3_put_timeout_for_len(body.len());
-    let req = build_sigv4_request(
+    let extra_headers: Vec<(&str, &str)> = match cond {
+        PutCondition::Unconditional => Vec::new(),
+        PutCondition::IfNoneMatch => vec![("if-none-match", "*")],
+        PutCondition::IfMatch(etag) => vec![("if-match", etag.as_str())],
+    };
+    let req = build_sigv4_request_full(
         Method::PUT,
         req_uri,
         &host,
         &path,
+        "",
+        &extra_headers,
         &target.region,
         creds.as_ref(),
         body,
     )?;
     let resp = send_s3_request_with_timeout(&url, &host, req, "PUT", put_timeout).await?;
+    let status = resp.status().as_u16();
+    if !matches!(cond, PutCondition::Unconditional) && (status == 412 || status == 409) {
+        return Ok(PutCondOutcome::PreconditionFailed);
+    }
     if !resp.status().is_success() {
         return Err(io::Error::other(format!(
             "S3 PUT {url} returned HTTP {}",
             resp.status()
         )));
     }
-    Ok(())
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(PutCondOutcome::Written(etag))
 }
 
 async fn s3_get_object(
@@ -615,6 +768,15 @@ async fn s3_get_object(
     s3_rest: &str,
     rel_key: &str,
 ) -> io::Result<Vec<u8>> {
+    let (data, _) = s3_get_object_with_etag(target, s3_rest, rel_key).await?;
+    Ok(data)
+}
+
+async fn s3_get_object_with_etag(
+    target: &ArchiveTarget,
+    s3_rest: &str,
+    rel_key: &str,
+) -> io::Result<(Vec<u8>, Option<String>)> {
     let (bucket, key) = parse_s3_uri(s3_rest, rel_key)?;
     let (url, host, path) = s3_url(target, &bucket, &key);
     let creds = resolve_s3_creds(target).await;
@@ -645,6 +807,11 @@ async fn s3_get_object(
             resp.status()
         )));
     }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let collected = tokio::time::timeout(S3_OBJECT_TRANSFER_TIMEOUT, resp.into_body().collect())
         .await
         .map_err(|_| {
@@ -654,7 +821,7 @@ async fn s3_get_object(
             )
         })?
         .map_err(|e| io::Error::other(format!("S3 body read: {e}")))?;
-    Ok(collected.to_bytes().to_vec())
+    Ok((collected.to_bytes().to_vec(), etag))
 }
 
 async fn s3_get_object_range(

@@ -165,6 +165,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         cas: vec![CasOp::Read],
         leases: vec!["svc/*".into()],
         egress: Vec::new(),
+        ..Default::default()
     };
     let worker_caps = Capabilities {
         secrets: vec![SecretName("APP_TOKEN".into())],
@@ -174,6 +175,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         cas: vec![CasOp::Read],
         leases: vec!["wf/*".into()],
         egress: vec!["allowed.example".into()],
+        ..Default::default()
     };
     let job_caps = Capabilities {
         databases: vec![DbName("appdb".into())],

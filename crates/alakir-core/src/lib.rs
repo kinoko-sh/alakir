@@ -16,4 +16,5 @@ pub mod raft;
 pub mod safekeeper;
 pub mod schedule;
 pub mod state;
+pub mod streams;
 pub mod types;
