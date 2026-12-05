@@ -14,6 +14,7 @@ kinoko/durable-objects/alakir_do_actors.wasm
 kinoko/temporal/alakir
 kinoko/temporal/temporal_driver
 kinoko/ci/alakir
+kinoko/streams/alakir
 kinoko/global/alakir-prev
 kinoko/global/alakir-next
 node_modules/

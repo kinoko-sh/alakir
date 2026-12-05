@@ -11,6 +11,7 @@ Supports:
 - GET /stats -> JSON request & object counters for Kinoko DST observability
 """
 
+import hashlib
 import http.server
 import json
 import os
@@ -45,7 +46,14 @@ STATS = {
     "raft_backup_bytes": 0,
     "raft_backup_regression": 0,
     "raft_backup_plaintext_leak": 0,
+    "streams_segment_puts": 0,
+    "streams_manifest_puts": 0,
+    "streams_cond_conflicts": 0,
 }
+
+
+def compute_etag(data: bytes) -> str:
+    return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
 def safe_path(raw_path: str) -> pathlib.Path:
@@ -199,6 +207,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             data = p.read_bytes()
+            etag = compute_etag(data)
             range_hdr = self.headers.get("Range")
             if range_hdr:
                 parsed_range = parse_byte_range(range_hdr, len(data))
@@ -214,6 +223,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                     STATS["range_gets"] += 1
                 self.send_response(206)
                 self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", etag)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
                 self.send_header("Content-Length", str(len(chunk)))
                 self.end_headers()
@@ -223,6 +233,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                 STATS["gets"] += 1
             self.send_response(200)
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -236,6 +247,9 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
             p = safe_path(self.path)
             length = int(self.headers.get("Content-Length", "0"))
             data = self.rfile.read(length)
+            if_match = self.headers.get("If-Match")
+            if_none_match = self.headers.get("If-None-Match")
+            new_etag = compute_etag(data)
             p.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".tmp-")
             try:
@@ -245,9 +259,29 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                     os.fsync(f.fileno())
                 clean_path = self.path.split("?", 1)[0]
                 with STATS_LOCK:
+                    if if_none_match == "*" and p.is_file():
+                        STATS["streams_cond_conflicts"] += 1
+                        os.unlink(tmp)
+                        self.send_response(412)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if if_match is not None:
+                        cur_etag = compute_etag(p.read_bytes()) if p.is_file() else None
+                        if cur_etag != if_match:
+                            STATS["streams_cond_conflicts"] += 1
+                            os.unlink(tmp)
+                            self.send_response(412)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                     os.replace(tmp, p)
                     STATS["puts"] += 1
-                    if "/packs/" in clean_path and clean_path.endswith(".bin"):
+                    if "/streams/" in clean_path and clean_path.endswith(".alst"):
+                        STATS["streams_segment_puts"] += 1
+                    elif "/streams/" in clean_path and clean_path.endswith("/manifest.cbor"):
+                        STATS["streams_manifest_puts"] += 1
+                    elif "/packs/" in clean_path and clean_path.endswith(".bin"):
                         STATS["pack_puts"] += 1
                     elif clean_path.endswith("/manifest.json"):
                         STATS["manifest_puts"] += 1
@@ -273,6 +307,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                     pass
                 raise
             self.send_response(200)
+            self.send_header("ETag", new_etag)
             self.send_header("Content-Length", "0")
             self.end_headers()
         except Exception as e:
