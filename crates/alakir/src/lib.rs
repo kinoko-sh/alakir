@@ -32,6 +32,7 @@ pub mod raft_backup;
 pub mod runtime;
 pub mod sandbox;
 pub mod streams;
+pub mod tailscale;
 pub mod telemetry;
 pub mod temporal_grpc;
 pub mod tls;
