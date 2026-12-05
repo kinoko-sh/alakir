@@ -35,6 +35,9 @@ use tokio::task::JoinSet;
 use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 use crate::api::WorkerLogEntryView;
+use crate::telemetry::{
+    ACTIVE_TRACE, TelemetryHub, TelemetryLog, TelemetrySpan, TraceContext, current_trace, now_ns,
+};
 use crate::do_shard::diff_state_pages;
 use crate::js_worker::{JsHostCall, JsWorkerEngine};
 use crate::runtime::BoxFuture;
@@ -549,6 +552,10 @@ pub trait DoClusterBridge: Send + Sync {
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async { EffectOutput::StreamErr("streams not configured on bridge".into()) })
     }
+
+    fn telemetry(&self) -> Option<&Arc<TelemetryHub>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -719,7 +726,35 @@ impl DoRuntime {
         }
         let mut guard = self.worker_logs.lock().unwrap();
         let buf = guard.entry(worker.clone()).or_default();
+        let trace = current_trace();
+        let hub = self.bridge.telemetry().cloned();
         for entry in logs {
+            if let Some(ref h) = hub {
+                let mut attrs = BTreeMap::new();
+                if !class.is_empty() {
+                    attrs.insert("do_class".to_string(), serde_json::json!(class));
+                }
+                if let Some(oid) = object_id {
+                    attrs.insert("object_id".to_string(), serde_json::json!(oid));
+                }
+                let lvl = match entry.level {
+                    alakir_sdk::LogLevel::Debug => "debug",
+                    alakir_sdk::LogLevel::Info => "info",
+                    alakir_sdk::LogLevel::Warn => "warn",
+                    alakir_sdk::LogLevel::Error => "error",
+                };
+                h.emit_log(TelemetryLog {
+                    ts_ns: ts_ms.saturating_mul(1_000_000),
+                    level: lvl.to_string(),
+                    trace_id: trace.as_ref().map(|t| t.trace_id.clone()),
+                    span_id: trace.as_ref().map(|t| t.span_id.clone()),
+                    service: worker.0.clone(),
+                    node_id: h.node_id.0,
+                    source: if class.is_empty() { "worker" } else { "do" }.to_string(),
+                    body: entry.message.clone(),
+                    attrs,
+                });
+            }
             buf.push_back(WorkerLogEntryView {
                 ts_ms,
                 worker: worker.clone(),
@@ -1068,7 +1103,63 @@ impl DoRuntime {
     pub async fn handle_stateless_worker(
         self: &Arc<Self>,
         worker: &WorkerName,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, DoExecError> {
+        let span_start = now_ns();
+        let (worker_trace, parent_span_id) = match current_trace() {
+            Some(parent) => {
+                let ps = parent.span_id.clone();
+                (parent.child(), Some(ps))
+            }
+            None => TraceContext::from_headers_or_new(&req.headers),
+        };
+        let req_method = req.method.clone();
+        let req_path = req.path.clone();
+        let res = ACTIVE_TRACE
+            .scope(
+                worker_trace.clone(),
+                self.handle_stateless_worker_inner(worker, req, worker_trace.clone()),
+            )
+            .await;
+        if let Some(hub) = self.bridge.telemetry() {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("http.method".into(), serde_json::json!(req_method));
+            attrs.insert("http.path".into(), serde_json::json!(req_path));
+            let (status, error) = match &res {
+                Ok(r) => {
+                    attrs.insert("http.status".into(), serde_json::json!(r.status));
+                    if r.status >= 500 {
+                        ("error".to_string(), Some(format!("HTTP {}", r.status)))
+                    } else {
+                        ("ok".to_string(), None)
+                    }
+                }
+                Err(e) => ("error".to_string(), Some(e.to_string())),
+            };
+            hub.emit_span(TelemetrySpan {
+                trace_id: worker_trace.trace_id,
+                span_id: worker_trace.span_id,
+                parent_span_id,
+                links: Vec::new(),
+                service: worker.0.clone(),
+                node_id: hub.node_id.0,
+                kind: "worker".to_string(),
+                name: format!("worker:{}", worker.0),
+                start_ns: span_start,
+                end_ns: now_ns(),
+                status,
+                error,
+                attrs,
+            });
+        }
+        res
+    }
+
+    async fn handle_stateless_worker_inner(
+        self: &Arc<Self>,
+        worker: &WorkerName,
         mut req: HttpRequest,
+        worker_trace: TraceContext,
     ) -> Result<HttpResponse, DoExecError> {
         let (_, spec) = self
             .bridge
@@ -1162,25 +1253,26 @@ impl DoRuntime {
                     } => {
                         let rt = self.clone();
                         let w = worker.clone();
+                        let wt = worker_trace.clone();
                         if let Err(reason) = rt.check_http_cap(&w, &url) {
                             if !detached {
                                 inflight.spawn(async move { (id, EffectOutput::HttpErr(reason)) });
                             }
                         } else if detached {
-                            tokio::spawn(async move {
+                            tokio::spawn(ACTIVE_TRACE.scope(wt, async move {
                                 let _ = rt
                                     .bridge
                                     .exec_http_fetch(w, method, url, headers, body, timeout_ms)
                                     .await;
-                            });
+                            }));
                         } else {
-                            inflight.spawn(async move {
+                            inflight.spawn(ACTIVE_TRACE.scope(wt, async move {
                                 let out = rt
                                     .bridge
                                     .exec_http_fetch(w, method, url, headers, body, timeout_ms)
                                     .await;
                                 (id, out)
-                            });
+                            }));
                         }
                     }
                     Cmd::QueryDb {
@@ -1191,13 +1283,14 @@ impl DoRuntime {
                         params,
                     } => {
                         let rt = self.clone();
+                        let wt = worker_trace.clone();
                         if let Err(reason) = rt.check_db_cap(worker, &db) {
                             inflight.spawn(async move { (id, EffectOutput::DbErr(reason)) });
                         } else {
-                            inflight.spawn(async move {
+                            inflight.spawn(ACTIVE_TRACE.scope(wt, async move {
                                 let out = rt.bridge.exec_query_db(db, branch, sql, params).await;
                                 (id, out)
-                            });
+                            }));
                         }
                     }
                     Cmd::CallDo {

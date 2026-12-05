@@ -82,6 +82,10 @@ use crate::peer::{PeerFrame, PeerTransport};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::streams::{StreamClusterSnapshot, StreamEngine};
+use crate::telemetry::{
+    OTLP_ALLOC_HEADER, TelemetryHub, register_global_tracing_hub, spawn_journald_tailer,
+    spawn_otlp_listener,
+};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
 };
@@ -104,6 +108,7 @@ pub struct DaemonHandle {
     pub ingress_http_addr: Option<SocketAddr>,
     pub ingress_https_addr: Option<SocketAddr>,
     pub temporal_addr: Option<SocketAddr>,
+    pub otlp_addr: SocketAddr,
     pub discovery: DiscoveryHandle,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<io::Result<()>>,
@@ -410,6 +415,16 @@ pub async fn spawn_daemon_with_ci_backends(
         do_req_tx.clone(),
         shutdown_rx.clone(),
     );
+    let telemetry = TelemetryHub::new(
+        streams.clone(),
+        node_cfg.node_id,
+        secret_key.to_b64().as_bytes(),
+        node_cfg.api_token.clone(),
+    );
+    register_global_tracing_hub(telemetry.clone());
+    let otlp_addr = spawn_otlp_listener(telemetry.clone(), shutdown_rx.clone()).await?;
+    spawn_journald_tailer(telemetry.clone(), shutdown_rx.clone());
+    tracing::info!(node_id = node_cfg.node_id.0, otlp_addr = %otlp_addr, "alakir daemon starting");
     {
         let mut accept_shutdown = shutdown_rx.clone();
         let nc_accept = nix_cache.clone();
@@ -493,6 +508,7 @@ pub async fn spawn_daemon_with_ci_backends(
         neon_compute.clone(),
         cas.clone(),
         streams.clone(),
+        telemetry.clone(),
     )?;
     let ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>> = Arc::new(std::sync::RwLock::new(
         collect_ready_ci_workers(&engine.state.nodes),
@@ -709,6 +725,8 @@ pub async fn spawn_daemon_with_ci_backends(
         neon_shutdown_rx: shutdown_rx.clone(),
         cas,
         streams,
+        telemetry,
+        otlp_addr,
         stream_state_tx,
         nix_cache,
         disk_metrics: {
@@ -784,6 +802,7 @@ pub async fn spawn_daemon_with_ci_backends(
         ingress_http_addr: ingress_addrs.http_addr,
         ingress_https_addr: ingress_addrs.https_addr,
         temporal_addr,
+        otlp_addr,
         discovery,
         shutdown_tx,
         task,
@@ -893,6 +912,8 @@ struct DaemonCtx {
     neon_shutdown_rx: watch::Receiver<bool>,
     cas: Arc<CasStore>,
     streams: Arc<StreamEngine>,
+    telemetry: Arc<TelemetryHub>,
+    otlp_addr: SocketAddr,
     stream_state_tx: watch::Sender<Arc<StreamClusterSnapshot>>,
     nix_cache: Arc<NixBinaryCache>,
     disk_metrics: Arc<std::sync::RwLock<Option<NodeDiskMetrics>>>,
@@ -1430,6 +1451,7 @@ impl DaemonCtx {
                             secrets.clone(),
                             self.cas.clone(),
                             self.streams.clone(),
+                            self.telemetry.clone(),
                             self.neon_compute.clone(),
                             self.do_gateway.clone(),
                             self.do_req_tx.clone(),
@@ -1439,6 +1461,30 @@ impl DaemonCtx {
                                     "ALAKIR_SOCK".into(),
                                     sock_path.to_string_lossy().into_owned(),
                                 );
+                                // Auto-inject standard OTLP/HTTP env vars with an HMAC-authenticated
+                                // per-allocation header so any OTel SDK joins traces with zero config!
+                                let otlp_tok =
+                                    self.telemetry.alloc_otlp_token(alloc.id, &alloc.service);
+                                alloc
+                                    .spec
+                                    .env
+                                    .entry("OTEL_EXPORTER_OTLP_ENDPOINT".into())
+                                    .or_insert_with(|| format!("http://{}", self.otlp_addr));
+                                alloc
+                                    .spec
+                                    .env
+                                    .entry("OTEL_EXPORTER_OTLP_PROTOCOL".into())
+                                    .or_insert_with(|| "http/protobuf".into());
+                                alloc
+                                    .spec
+                                    .env
+                                    .entry("OTEL_EXPORTER_OTLP_HEADERS".into())
+                                    .or_insert_with(|| format!("{OTLP_ALLOC_HEADER}={otlp_tok}"));
+                                alloc
+                                    .spec
+                                    .env
+                                    .entry("OTEL_SERVICE_NAME".into())
+                                    .or_insert_with(|| alloc.service.0.clone());
                                 // Inject local node Nix cache & scoped CI tokens ephemerally for
                                 // verified internal CI `alakir _ci-exec` jobs (never stored in Core Raft!).
                                 // Sensitive tokens go into `secrets` + `secret_env` so `SystemdRuntime`
