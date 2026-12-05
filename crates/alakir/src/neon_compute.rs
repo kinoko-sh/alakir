@@ -936,19 +936,74 @@ impl NeonCompute {
         expected_lsn: Lsn,
         records: Vec<WalRecord>,
     ) -> Result<CommittedWalEntry, String> {
+        const WAL_PREPUBLISH_CHUNK_PAGES: usize = 256;
+
         let fence_token = self
             .backend
             .fence_token(db, branch)
             .await
             .map_err(|e| e.to_string())?;
-        let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
-        let entry = WalEntry {
-            fence_token,
-            tx_id,
-            expected_lsn: Some(expected_lsn),
-            records: records.clone(),
+
+        // When a DDL/bulk transaction publishes many pages for brand-new relations (e.g.,
+        // `CREATE INDEX` on 500k rows allocating a fresh `index_rel_id >= committed_cat.next_rel_id`),
+        // those pages are completely invisible to every reader until `CATALOG_PAGE_ID` is updated.
+        // Pre-publish them in bounded 256-page (~1 MiB) WAL chunks with strict `expected_lsn` CAS
+        // before committing `CATALOG_PAGE_ID` atomically in the final WAL entry. This keeps every
+        // Safekeeper Raft entry small (no heartbeat starvation or HTTP forwarding body limit hits)
+        // while preserving full crash/rollback atomicity and serializability.
+        let has_catalog_write = records
+            .iter()
+            .any(|r| matches!(r, WalRecord::PageImage { page_id, .. } if *page_id == CATALOG_PAGE));
+        let mut prepublish: Vec<WalRecord> = Vec::new();
+        let mut final_records: Vec<WalRecord> = Vec::new();
+        if records.len() > WAL_PREPUBLISH_CHUNK_PAGES
+            && has_catalog_write
+            && let Ok(committed_cat) = self
+                .load_catalog_overlay(db, branch, expected_lsn, None)
+                .await
+        {
+            let min_new_rel = committed_cat.next_rel_id;
+            for rec in &records {
+                match rec {
+                    WalRecord::PageImage { page_id, .. } if page_id.rel >= min_new_rel => {
+                        prepublish.push(rec.clone());
+                    }
+                    _ => final_records.push(rec.clone()),
+                }
+            }
+        }
+
+        let committed = if !prepublish.is_empty() {
+            let mut cur_lsn = expected_lsn;
+            for chunk in prepublish.chunks(WAL_PREPUBLISH_CHUNK_PAGES) {
+                let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                let entry = WalEntry {
+                    fence_token,
+                    tx_id,
+                    expected_lsn: Some(cur_lsn),
+                    records: chunk.to_vec(),
+                };
+                let c = self.backend.append_wal(db, branch, entry).await?;
+                cur_lsn = c.lsn;
+            }
+            let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+            let entry = WalEntry {
+                fence_token,
+                tx_id,
+                expected_lsn: Some(cur_lsn),
+                records: final_records,
+            };
+            self.backend.append_wal(db, branch, entry).await?
+        } else {
+            let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+            let entry = WalEntry {
+                fence_token,
+                tx_id,
+                expected_lsn: Some(expected_lsn),
+                records: records.clone(),
+            };
+            self.backend.append_wal(db, branch, entry).await?
         };
-        let committed = self.backend.append_wal(db, branch, entry).await?;
 
         // Strict `expected_lsn` CAS succeeded: no other transaction committed between
         // `expected_lsn` and `committed.lsn`. Apply write-through updates to our ephemeral
@@ -2188,6 +2243,7 @@ impl NeonCompute {
                 // persisted 4 KiB paged B+Tree (`PageId(index_rel_id, blkno)`).
                 let mut existing_blocks: Vec<HeapPage> =
                     Vec::with_capacity(meta_snapshot.nblocks as usize);
+                let mut was_synced = true;
                 for blkno in 0..meta_snapshot.nblocks {
                     let mut hp = self
                         .load_heap_page_overlay(
@@ -2200,6 +2256,7 @@ impl NeonCompute {
                         )
                         .await?;
                     if blkno + 1 == meta_snapshot.nblocks && !hp.btree_synced {
+                        was_synced = false;
                         hp.btree_synced = true;
                         stage_page(staged, PageId::new(meta_snapshot.rel_id, blkno), &hp)?;
                     }
@@ -2236,11 +2293,28 @@ impl NeonCompute {
                     index_rel_id: Some(index_rel_id),
                 });
                 if ci.unique && ci.predicate.is_none() && !meta.unique_constraints.contains(&cols) {
-                    meta.unique_constraints.push(cols);
+                    meta.unique_constraints.push(cols.clone());
                 }
                 let updated_meta = meta.clone();
-                // Bulk-build the new 4 KiB paged B+Tree (and resync any legacy indexes if table came from N-1).
-                rebuild_all_table_btrees(&updated_meta, &existing_blocks, staged)?;
+                // Bulk-build only the newly added 4 KiB paged B+Tree when existing indexes are
+                // already synced (avoiding O(K²) rebuilds on multi-index tables); rebuild all
+                // indexes only on first-time migration of an unsynced legacy N-1 table.
+                if was_synced {
+                    let new_def = PersistedBTreeDef {
+                        index_rel_id,
+                        cols,
+                        is_pk: false,
+                        predicate: pred_expr,
+                    };
+                    rebuild_single_btree_from_blocks(
+                        &updated_meta,
+                        &new_def,
+                        &existing_blocks,
+                        staged,
+                    )?;
+                } else {
+                    rebuild_all_table_btrees(&updated_meta, &existing_blocks, staged)?;
+                }
                 stage_catalog(staged, &catalog)?;
                 Ok(ok_tag("CREATE INDEX", base_lsn))
             }

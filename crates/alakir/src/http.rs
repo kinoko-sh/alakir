@@ -12,6 +12,9 @@ use tokio::net::{TcpStream, UnixStream};
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Larger body limit dedicated to Nix binary cache NAR uploads (`PUT /nix-cache/nar/...`).
 pub const MAX_NIX_NAR_BODY_BYTES: usize = 512 * 1024 * 1024;
+/// Larger body limit for internal Mini-Neon WAL forwarding (`POST /v1/databases/.../wal`),
+/// matching `peer::MAX_FRAME_BYTES` so large DML/DDL batches never trip the generic 16 MiB cap.
+pub const MAX_WAL_HTTP_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -207,6 +210,8 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let hdrs = read_headers(&mut reader).await?;
     let max_body = if path.starts_with("/nix-cache/nar/") {
         MAX_NIX_NAR_BODY_BYTES
+    } else if path.starts_with("/v1/databases/") && path.ends_with("/wal") {
+        MAX_WAL_HTTP_BODY_BYTES
     } else {
         MAX_HTTP_BODY_BYTES
     };

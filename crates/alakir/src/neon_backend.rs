@@ -346,8 +346,9 @@ impl NeonComputeBackend for DaemonNeonBackend {
         entry: WalEntry,
     ) -> BoxFuture<'a, Result<CommittedWalEntry, String>> {
         Box::pin(async move {
-            let extra_secs = (entry.records.len() as u64 / 256).min(14);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(6 + extra_secs);
+            let extra_secs = (entry.records.len() as u64 / 256).min(20);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10 + extra_secs);
+            let mut last_forward_err: Option<String> = None;
             loop {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if self
@@ -393,13 +394,16 @@ impl NeonComputeBackend for DaemonNeonBackend {
                                 .await
                             {
                                 Ok(committed) => return Ok(committed),
-                                Err(e)
-                                    if e.to_string().contains("fenced:")
-                                        || e.to_string().contains("lsn_conflict:") =>
-                                {
-                                    return Err(e.to_string());
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    if msg.contains("fenced:")
+                                        || msg.contains("lsn_conflict:")
+                                        || msg.contains("exceeds limit")
+                                    {
+                                        return Err(msg);
+                                    }
+                                    last_forward_err = Some(msg);
                                 }
-                                Err(_) => {}
                             }
                         }
                     }
@@ -421,13 +425,16 @@ impl NeonComputeBackend for DaemonNeonBackend {
                                         .await
                                     {
                                         Ok(committed) => return Ok(committed),
-                                        Err(fe)
-                                            if fe.to_string().contains("fenced:")
-                                                || fe.to_string().contains("lsn_conflict:") =>
-                                        {
-                                            return Err(fe.to_string());
+                                        Err(fe) => {
+                                            let msg = fe.to_string();
+                                            if msg.contains("fenced:")
+                                                || msg.contains("lsn_conflict:")
+                                                || msg.contains("exceeds limit")
+                                            {
+                                                return Err(msg);
+                                            }
+                                            last_forward_err = Some(msg);
                                         }
-                                        Err(_) => {}
                                     }
                                 }
                             }
@@ -439,7 +446,12 @@ impl NeonComputeBackend for DaemonNeonBackend {
                     Err(_) => return Err("safekeeper proposal canceled".into()),
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Err("timed out waiting for safekeeper quorum commit".into());
+                    return match last_forward_err {
+                        Some(err) => Err(format!(
+                            "timed out waiting for safekeeper quorum commit (last forward error: {err})"
+                        )),
+                        None => Err("timed out waiting for safekeeper quorum commit".into()),
+                    };
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

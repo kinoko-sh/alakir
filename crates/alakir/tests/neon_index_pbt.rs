@@ -2186,3 +2186,99 @@ async fn test_bulk_delete_above_threshold_and_bounded_lru_page_cache() {
     assert_eq!(compute.btree_cold_scans.load(Ordering::Relaxed), 2);
     assert!(compute.page_cache_usage().await.entries <= 8);
 }
+
+#[tokio::test]
+async fn test_chunked_create_index_prepublish_and_single_index_build() {
+    use std::sync::atomic::Ordering;
+
+    let backend = Arc::new(InMemBackend::new());
+    let compute = NeonCompute::new(backend.clone());
+    let db = DbName("chunked_idx".into());
+    let br = BranchName::main();
+
+    compute
+        .execute_sql(
+            &db,
+            &br,
+            "CREATE TABLE wide_t (id INT PRIMARY KEY, grp INT NOT NULL, wide_key TEXT NOT NULL);",
+        )
+        .await
+        .unwrap();
+
+    // Insert 4,000 rows with 260-byte keys (~1.1 MiB raw key data -> > 300 4 KiB B+Tree pages),
+    // comfortably exceeding WAL_PREPUBLISH_CHUNK_PAGES (256) so CREATE INDEX must stream its
+    // unpublished index pages in multiple bounded WAL entries before flipping CATALOG_PAGE_ID.
+    let pad = "k".repeat(250);
+    for chunk_start in (0..4000).step_by(500) {
+        let mut vals = Vec::with_capacity(500);
+        for i in chunk_start..(chunk_start + 500) {
+            vals.push(format!("({i}, {}, '{pad}-{i:06}')", i % 17));
+        }
+        compute
+            .execute_sql(
+                &db,
+                &br,
+                &format!("INSERT INTO wide_t VALUES {};", vals.join(",")),
+            )
+            .await
+            .unwrap();
+    }
+
+    let lsn_before = backend.committed_lsn(&db, &br).await.unwrap();
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_wide_key ON wide_t (wide_key);")
+        .await
+        .unwrap();
+    let lsn_after_wide = backend.committed_lsn(&db, &br).await.unwrap();
+    let wide_wal_pages = compute.last_commit_wal_pages.load(Ordering::Relaxed);
+    assert!(
+        wide_wal_pages > 256,
+        "expected wide index to span > 256 B+Tree pages, got {wide_wal_pages}"
+    );
+    assert!(
+        lsn_after_wide - lsn_before >= 2,
+        "expected chunked pre-publish (>= 2 WAL LSNs) for {wide_wal_pages}-page CREATE INDEX, got {} -> {}",
+        lsn_before,
+        lsn_after_wide
+    );
+
+    // Adding a second narrow index on `(grp)` MUST build ONLY `idx_grp` without rebuilding the
+    // already-synced 300+ page `idx_wide_key`!
+    compute
+        .execute_sql(&db, &br, "CREATE INDEX idx_grp ON wide_t (grp);")
+        .await
+        .unwrap();
+    let grp_wal_pages = compute.last_commit_wal_pages.load(Ordering::Relaxed);
+    assert!(
+        grp_wal_pages < wide_wal_pages / 2,
+        "second CREATE INDEX unexpectedly rebuilt existing wide index: grp_pages={grp_wal_pages}, wide_pages={wide_wal_pages}"
+    );
+
+    // Cold-cache lookups via both indexes must return exact matching rows!
+    compute.wipe_buffer_pool().await;
+    compute.btree_cold_scans.store(0, Ordering::Relaxed);
+    let target = format!("{pad}-002345");
+    let res_wide = compute
+        .execute_sql(
+            &db,
+            &br,
+            &format!("SELECT id, grp FROM wide_t WHERE wide_key = '{target}'"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res_wide.rows,
+        vec![vec![Some("2345".into()), Some((2345 % 17).to_string())]]
+    );
+
+    let res_grp = compute
+        .execute_sql(&db, &br, "SELECT COUNT(*) FROM wide_t WHERE grp = 9")
+        .await
+        .unwrap();
+    let expected_grp_count = (0..4000).filter(|i| i % 17 == 9).count();
+    assert_eq!(
+        res_grp.rows,
+        vec![vec![Some(expected_grp_count.to_string())]]
+    );
+    assert!(compute.btree_cold_scans.load(Ordering::Relaxed) >= 2);
+}

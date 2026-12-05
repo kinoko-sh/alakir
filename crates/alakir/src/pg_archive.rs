@@ -281,9 +281,18 @@ pub fn s3_cost_snapshot(storage_bytes: u64) -> S3CostSnapshot {
     S3CostSnapshot::from_buckets(by_subsystem, storage_bytes, uptime_secs)
 }
 
-const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Body read timeout for full S3 object downloads (e.g. multi-megabyte compacted image layers).
+const S3_OBJECT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const IMDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const IMDS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn s3_put_timeout_for_len(body_len: usize) -> Duration {
+    // 15s baseline + 1s per MiB, capped at 120s so large compacted Pageserver image uploads
+    // succeed reliably over object storage while small PUTs still fail fast.
+    let extra_secs = (body_len as u64 / (1024 * 1024)).min(105);
+    Duration::from_secs(15 + extra_secs)
+}
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -581,6 +590,7 @@ async fn s3_put_object(
     } else {
         url.as_str()
     };
+    let put_timeout = s3_put_timeout_for_len(body.len());
     let req = build_sigv4_request(
         Method::PUT,
         req_uri,
@@ -590,7 +600,7 @@ async fn s3_put_object(
         creds.as_ref(),
         body,
     )?;
-    let resp = send_s3_request(&url, &host, req, "PUT").await?;
+    let resp = send_s3_request_with_timeout(&url, &host, req, "PUT", put_timeout).await?;
     if !resp.status().is_success() {
         return Err(io::Error::other(format!(
             "S3 PUT {url} returned HTTP {}",
@@ -635,7 +645,7 @@ async fn s3_get_object(
             resp.status()
         )));
     }
-    let collected = tokio::time::timeout(S3_REQUEST_TIMEOUT, resp.into_body().collect())
+    let collected = tokio::time::timeout(S3_OBJECT_TRANSFER_TIMEOUT, resp.into_body().collect())
         .await
         .map_err(|_| {
             io::Error::new(
@@ -980,6 +990,16 @@ async fn send_s3_request(
     req: Request<Full<Bytes>>,
     op: &str,
 ) -> io::Result<Response<Incoming>> {
+    send_s3_request_with_timeout(url, host, req, op, S3_REQUEST_TIMEOUT).await
+}
+
+async fn send_s3_request_with_timeout(
+    url: &str,
+    host: &str,
+    req: Request<Full<Bytes>>,
+    op: &str,
+    timeout: Duration,
+) -> io::Result<Response<Incoming>> {
     if url.starts_with("https://") {
         let (domain, port) = match host.rsplit_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
@@ -1009,18 +1029,16 @@ async fn send_s3_request(
                 .await
                 .map_err(|e| io::Error::other(format!("S3 {op} failed: {e}")))
         };
-        tokio::time::timeout(S3_REQUEST_TIMEOUT, fut)
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
-            })?
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
+        })?
     } else {
         static HTTP_CLIENT: OnceLock<
             Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>,
         > = OnceLock::new();
         let client = HTTP_CLIENT
             .get_or_init(|| Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>());
-        tokio::time::timeout(S3_REQUEST_TIMEOUT, client.request(req))
+        tokio::time::timeout(timeout, client.request(req))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, format!("S3 {op} timed out: {url}"))
