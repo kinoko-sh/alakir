@@ -5,10 +5,11 @@ use alakir_core::capabilities::Capabilities;
 use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::do_shard::{ObjectKey, StepCommit};
 use alakir_core::state::ClusterState;
+use alakir_core::streams::{StreamMode, StreamSpec};
 use alakir_core::types::{
     AllocId, CasDigest, ConcurrencyPolicy, Database, DbName, DoClassSpec, DoShardSpec, Domain,
     JobSpec, NodeId, NodeRole, PgSpec, Resources, SecretName, ServiceName, ServiceSpec, ShardId,
-    WgIp, WorkerName, WorkerRoute, WorkerRuntime, WorkerSpec,
+    StreamName, WgIp, WorkerName, WorkerRoute, WorkerRuntime, WorkerSpec,
 };
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use serde::de::DeserializeOwned;
@@ -630,6 +631,8 @@ pub struct AppDeployRequest {
     #[serde(default)]
     pub databases: Vec<PgSpec>,
     #[serde(default)]
+    pub streams: Vec<StreamSpec>,
+    #[serde(default)]
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
     pub workers: Vec<WorkerSpec>,
@@ -643,6 +646,8 @@ pub struct AppDeployRequest {
 pub struct AppDeployResponse {
     pub ok: bool,
     pub databases: usize,
+    #[serde(default)]
+    pub streams: usize,
     pub services: usize,
     pub workers: usize,
     pub jobs: usize,
@@ -712,4 +717,133 @@ pub struct RunWorkloadResponse {
     pub output_utf8: Option<String>,
     #[serde(default)]
     pub output_b64: Option<String>,
+}
+
+// ── Alakir Streams API DTOs ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamsListResponse {
+    pub streams: Vec<StreamSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamAppendItem {
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub key_b64: Option<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub payload_utf8: Option<String>,
+    #[serde(default)]
+    pub payload_b64: Option<String>,
+    #[serde(default)]
+    pub ts_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamAppendRequest {
+    #[serde(default)]
+    pub partition: Option<u32>,
+    #[serde(default)]
+    pub records: Vec<StreamAppendItem>,
+    /// Single-record shorthand fields (used when `records` is empty).
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub key_b64: Option<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub payload_utf8: Option<String>,
+    #[serde(default)]
+    pub payload_b64: Option<String>,
+    #[serde(default)]
+    pub ts_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamAppendResponse {
+    pub stream: StreamName,
+    pub partition: u32,
+    pub offsets: Vec<u64>,
+    #[serde(default)]
+    pub dropped: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamRecordJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u64>,
+    pub partition: u32,
+    pub offset: u64,
+    pub ts_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_b64: Option<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_utf8: Option<String>,
+    pub payload_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamReadResponse {
+    pub stream: StreamName,
+    pub mode: StreamMode,
+    #[serde(default)]
+    pub partition: Option<u32>,
+    #[serde(default)]
+    pub next_offset: Option<u64>,
+    pub records: Vec<StreamRecordJson>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamGroupPollRequest {
+    pub consumer_id: String,
+    #[serde(default)]
+    pub partition: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub lease_ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamGroupPollResponse {
+    pub stream: StreamName,
+    pub group: String,
+    pub partition: u32,
+    pub committed_offset: u64,
+    pub next_offset: u64,
+    pub records: Vec<StreamRecordJson>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamGroupCommitRequest {
+    pub partition: u32,
+    pub next_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamGroupCommitResponse {
+    pub stream: StreamName,
+    pub group: String,
+    pub partition: u32,
+    pub committed_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamStatsResponse {
+    pub stream: StreamName,
+    pub mode: StreamMode,
+    pub partitions: u32,
+    pub local_ring_len: usize,
+    pub local_next_offset: u64,
+    pub dropped_records: u64,
 }

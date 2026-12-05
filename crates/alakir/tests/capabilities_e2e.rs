@@ -107,6 +107,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     // 1. Fail-closed deploy validation: missing secret + missing database MUST fail with 400 and mutate NOTHING!
     let bad_bundle = AppDeployRequest {
         databases: Vec::new(),
+        streams: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("bad-svc".into()),
             store_path: StorePath("/nix/store/bad".into()),
@@ -185,6 +186,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
 
     let bundle = AppDeployRequest {
         databases: vec![PgSpec::new("appdb", 1)],
+        streams: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("backend".into()),
             store_path: StorePath("/nix/store/backend".into()),

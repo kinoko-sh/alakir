@@ -4,14 +4,15 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome, StepCommit, shard_for_key};
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
+use alakir_core::streams::NewStreamRecord;
 use alakir_core::types::{
-    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, SecretName, ShardId, WorkerName,
-    WorkerSpec,
+    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, SecretName, ShardId, StreamName,
+    WorkerName, WorkerSpec,
 };
 use alakir_sdk::{EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use base64::Engine as _;
@@ -37,6 +38,7 @@ use crate::do_runtime::{
 };
 use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pages};
 use crate::neon_compute::NeonCompute;
+use crate::streams::StreamEngine;
 use crate::pg_archive::system_tls_client_config;
 use crate::runtime::BoxFuture;
 
@@ -268,6 +270,7 @@ pub struct DaemonDoBridge {
     req_tx: mpsc::Sender<DoDaemonReq>,
     neon_compute: Arc<NeonCompute>,
     cas: Arc<CasStore>,
+    streams: Arc<StreamEngine>,
     http_client: OutboundHttpClient,
     wakeups: DoWakeupMap,
 }
@@ -279,6 +282,7 @@ impl DaemonDoBridge {
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
         cas: Arc<CasStore>,
+        streams: Arc<StreamEngine>,
         wakeups: DoWakeupMap,
     ) -> Self {
         Self {
@@ -287,6 +291,7 @@ impl DaemonDoBridge {
             req_tx,
             neon_compute,
             cas,
+            streams,
             http_client: OutboundHttpClient::build(),
             wakeups,
         }
@@ -942,6 +947,37 @@ impl DoClusterBridge for DaemonDoBridge {
             }
         })
     }
+
+    fn exec_stream_append<'a>(
+        &'a self,
+        stream: StreamName,
+        key: Vec<u8>,
+        tags: BTreeMap<String, String>,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            let ts_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let rec = NewStreamRecord {
+                ts_ns,
+                key,
+                tags,
+                payload,
+            };
+            match self.streams.append(&stream, None, vec![rec], false).await {
+                Ok(resp) => match resp.offsets.first().copied() {
+                    Some(offset) => EffectOutput::StreamOffset {
+                        partition: resp.partition,
+                        offset,
+                    },
+                    None => EffectOutput::StreamErr("stream record dropped under backpressure".into()),
+                },
+                Err((code, msg)) => EffectOutput::StreamErr(format!("stream HTTP {code}: {msg}")),
+            }
+        })
+    }
 }
 
 /// High-level cluster-aware DO/Worker gateway shared by Edge Ingress and the Control API.
@@ -966,6 +1002,7 @@ impl DoGateway {
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
         cas: Arc<CasStore>,
+        streams: Arc<StreamEngine>,
     ) -> io::Result<Arc<Self>> {
         let wasm = Arc::new(WasmActorEngine::new().map_err(io::Error::other)?);
         let wakeups: DoWakeupMap = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
@@ -975,6 +1012,7 @@ impl DoGateway {
             req_tx.clone(),
             neon_compute,
             cas.clone(),
+            streams,
             wakeups.clone(),
         ));
         let runtime = Arc::new(DoRuntime::new(wasm, bridge.clone()));

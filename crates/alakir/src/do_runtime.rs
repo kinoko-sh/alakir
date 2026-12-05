@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alakir_core::capabilities::{Capabilities, CasOp, DoOp};
+use alakir_core::capabilities::{Capabilities, CasOp, DoOp, StreamOp};
 use alakir_core::do_shard::{
     EffectKind, ObjectKey, PendingEffect, ShardCmd, ShardOutcome, ShardState, StepCommit,
 };
 use alakir_core::safekeeper::Lsn;
 use alakir_core::types::{
     BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DbName, DoClassSpec, NodeId, ShardId,
-    WorkerName, WorkerRuntime, WorkerSpec,
+    StreamName, WorkerName, WorkerRuntime, WorkerSpec,
 };
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
@@ -341,7 +341,8 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
             | Cmd::ReadAsset { .. }
             | Cmd::AcquireLease { .. }
             | Cmd::RenewLease { .. }
-            | Cmd::ReleaseLease { .. }) => {
+            | Cmd::ReleaseLease { .. }
+            | Cmd::StreamAppend { .. }) => {
                 if let Ok(payload) = encode_cbor(&ext) {
                     out.new_effects.push(EffectKind::External {
                         payload: BlobRef::Inline(payload),
@@ -537,6 +538,16 @@ pub trait DoClusterBridge: Send + Sync {
         _fence_token: u64,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async { EffectOutput::LeaseErr("leases not configured on bridge".into()) })
+    }
+
+    fn exec_stream_append<'a>(
+        &'a self,
+        _stream: StreamName,
+        _key: Vec<u8>,
+        _tags: BTreeMap<String, String>,
+        _payload: Vec<u8>,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async { EffectOutput::StreamErr("streams not configured on bridge".into()) })
     }
 }
 
@@ -1336,6 +1347,28 @@ impl DoRuntime {
                             });
                         }
                     }
+                    Cmd::StreamAppend {
+                        id,
+                        stream,
+                        key,
+                        tags,
+                        payload,
+                    } => {
+                        let rt = self.clone();
+                        let sname = StreamName(stream);
+                        if let Err(reason) = rt.check_stream_cap(worker, &sname, StreamOp::Produce)
+                        {
+                            inflight.spawn(async move { (id, EffectOutput::StreamErr(reason)) });
+                        } else {
+                            inflight.spawn(async move {
+                                let out = rt
+                                    .bridge
+                                    .exec_stream_append(sname, key, tags, payload)
+                                    .await;
+                                (id, out)
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1417,6 +1450,21 @@ impl DoRuntime {
         match self.worker_capabilities(worker) {
             Some(caps) if !caps.allows_lease(lease_name) => Err(format!(
                 "capability denied: lease '{lease_name}' not declared in capabilities.leases"
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_stream_cap(
+        &self,
+        worker: &WorkerName,
+        stream: &StreamName,
+        op: StreamOp,
+    ) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_stream(stream, op) => Err(format!(
+                "capability denied: stream '{}' ({op:?}) not declared in capabilities.streams",
+                stream.0
             )),
             _ => Ok(()),
         }
@@ -2423,6 +2471,28 @@ impl DoRuntime {
                             Ok(()) => {
                                 self.bridge
                                     .exec_release_lease(name, holder, fence_token)
+                                    .await
+                            }
+                        };
+                        (id, false, res)
+                    }
+                    Cmd::StreamAppend {
+                        id,
+                        stream,
+                        key,
+                        tags,
+                        payload,
+                    } => {
+                        let sname = StreamName(stream);
+                        let res = match self.check_stream_cap(
+                            &src_key.worker,
+                            &sname,
+                            StreamOp::Produce,
+                        ) {
+                            Err(reason) => EffectOutput::StreamErr(reason),
+                            Ok(()) => {
+                                self.bridge
+                                    .exec_stream_append(sname, key, tags, payload)
                                     .await
                             }
                         };

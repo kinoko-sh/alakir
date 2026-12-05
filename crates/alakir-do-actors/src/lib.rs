@@ -542,6 +542,10 @@ impl Actor for WorkflowActor {
                         format!("lease:stale:{high_water_mark}")
                     }
                     EffectOutput::LeaseErr(e) => format!("leaseerr:{e}"),
+                    EffectOutput::StreamOffset { partition, offset } => {
+                        format!("stream:{partition}@{offset}")
+                    }
+                    EffectOutput::StreamErr(e) => format!("streamerr:{e}"),
                 });
                 let mut cmds = Vec::new();
                 if let Some(req_id) = state.pending_reply_req.take() {

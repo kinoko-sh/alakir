@@ -569,6 +569,7 @@ REMOTE_SELF
           defaultCaps = {
             secrets = [ ];
             databases = [ ];
+            streams = [ ];
             dos = [ ];
             services = [ ];
             cas = [ ];
@@ -578,6 +579,22 @@ REMOTE_SELF
           mkCaps = caps: defaultCaps // caps;
         in
         {
+          mkStream =
+            {
+              name ? null,
+              mode ? "durable",
+              partitions ? 1,
+              retention_ms ? 604800000,
+            }:
+            (if name != null then { inherit name; } else { })
+            // {
+              inherit
+                mode
+                partitions
+                retention_ms
+                ;
+            };
+
           mkDatabase =
             {
               name ? null,
@@ -745,6 +762,7 @@ REMOTE_SELF
           mkApp =
             {
               databases ? { },
+              streams ? { },
               services ? { },
               workers ? { },
               jobs ? { },
@@ -754,6 +772,7 @@ REMOTE_SELF
               kind = "app";
               inherit
                 databases
+                streams
                 services
                 workers
                 jobs

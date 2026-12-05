@@ -20,11 +20,13 @@ use alakir_core::pg::{active_primary, parse_pg_holder, pg_holder_id, pg_service_
 use alakir_core::raft::{ConfigChange, LogPayload, MembershipConfig, RaftMsg};
 use alakir_core::safekeeper::{PageId, WalEntry};
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
+use alakir_core::streams::StreamSpec;
 use alakir_core::types::{
     AllocDesired, AllocId, AllocKind, AllocObserved, BlobRef, BranchName, CasDigest, CronJob,
     CronName, Database, DbName, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, NodeId,
     NodeReport, NodeRole, NodeStatus, PgComputeState, PgSpec, SecretName, ServiceName, ServiceSpec,
-    ShardId, TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name, db_url_secret_name,
+    ShardId, StreamName, TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name,
+    db_url_secret_name,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
@@ -79,6 +81,7 @@ use crate::nix_cache::{
 use crate::peer::{PeerFrame, PeerTransport};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
+use crate::streams::{StreamClusterSnapshot, StreamEngine};
 use crate::tls::{
     ClusterCa, NodeCert, build_mtls_client_config, build_mtls_server_config, load_ca_cert,
 };
@@ -393,9 +396,25 @@ pub async fn spawn_daemon_with_ci_backends(
         NixBinaryCache::default_max_cache_bytes(),
         &secret_key,
     )?);
+    let initial_stream_snap = Arc::new(StreamClusterSnapshot::from_cluster_state(
+        node_cfg.node_id,
+        node_cfg.api_token.clone(),
+        &engine.state,
+    ));
+    let (stream_state_tx, stream_state_rx) = watch::channel(initial_stream_snap);
+    let streams = StreamEngine::new(
+        StreamEngine::default_target(&data_dir),
+        data_dir.join("streams-cache"),
+        StreamEngine::default_max_cache_bytes(),
+        stream_state_rx,
+        do_req_tx.clone(),
+        shutdown_rx.clone(),
+    );
     {
         let mut accept_shutdown = shutdown_rx.clone();
         let nc_accept = nix_cache.clone();
+        let streams_accept = streams.clone();
+        let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
         tokio::spawn(async move {
             loop {
@@ -408,6 +427,8 @@ pub async fn spawn_daemon_with_ci_backends(
                         };
                         let tx = api_tx.clone();
                         let nc = nc_accept.clone();
+                        let st_eng = streams_accept.clone();
+                        let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
                         tokio::spawn(async move {
                             let mut io_timeout = Duration::from_secs(10);
@@ -418,11 +439,30 @@ pub async fn spawn_daemon_with_ci_backends(
                             .await
                             {
                                 Ok(Ok(req)) => {
-                                    let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+                                    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
                                     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
                                     if segs.first() == Some(&"nix-cache") {
                                         io_timeout = Duration::from_secs(120);
                                         handle_nix_cache_http(&nc, expected_tok.as_deref(), &req, &segs).await
+                                    } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "streams" {
+                                        if let Some(expected) = expected_tok.as_deref()
+                                            && req.auth_token.as_deref() != Some(expected)
+                                        {
+                                            HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
+                                        } else if req.method == "GET" && segs.len() == 4 && segs[3] == "tail" {
+                                            let sname = StreamName(percent_decode_segment(segs[2]));
+                                            st_eng.serve_sse_tail(&sname, query, &mut stream, sse_sd).await;
+                                            return;
+                                        } else if let Some(resp) = st_eng.handle_http_data(&req, &segs, query).await {
+                                            resp
+                                        } else {
+                                            let (reply_tx, reply_rx) = oneshot::channel();
+                                            if tx.send(ApiCall { req, reply: reply_tx }).await.is_ok() {
+                                                reply_rx.await.unwrap_or_else(|_| HttpResponse::error(503, "daemon shutting down"))
+                                            } else {
+                                                HttpResponse::error(503, "daemon shutting down")
+                                            }
+                                        }
                                     } else {
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         if tx.send(ApiCall { req, reply: reply_tx }).await.is_ok() {
@@ -452,6 +492,7 @@ pub async fn spawn_daemon_with_ci_backends(
         do_req_tx.clone(),
         neon_compute.clone(),
         cas.clone(),
+        streams.clone(),
     )?;
     let ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>> = Arc::new(std::sync::RwLock::new(
         collect_ready_ci_workers(&engine.state.nodes),
@@ -667,6 +708,8 @@ pub async fn spawn_daemon_with_ci_backends(
         neon_last_reported: BTreeMap::new(),
         neon_shutdown_rx: shutdown_rx.clone(),
         cas,
+        streams,
+        stream_state_tx,
         nix_cache,
         disk_metrics: {
             let slot: Arc<std::sync::RwLock<Option<NodeDiskMetrics>>> =
@@ -849,6 +892,8 @@ struct DaemonCtx {
     neon_last_reported: BTreeMap<(DbName, BranchName), (u64, u64, u64)>,
     neon_shutdown_rx: watch::Receiver<bool>,
     cas: Arc<CasStore>,
+    streams: Arc<StreamEngine>,
+    stream_state_tx: watch::Sender<Arc<StreamClusterSnapshot>>,
     nix_cache: Arc<NixBinaryCache>,
     disk_metrics: Arc<std::sync::RwLock<Option<NodeDiskMetrics>>>,
     ci: Arc<CiController>,
@@ -980,6 +1025,13 @@ impl DaemonCtx {
                     self.internal_loopback_secret.clone(),
                     &self.engine.state,
                     &self.secret_key,
+                )));
+            let _ = self
+                .stream_state_tx
+                .send(Arc::new(StreamClusterSnapshot::from_cluster_state(
+                    self.node_cfg.node_id,
+                    self.node_cfg.api_token.clone(),
+                    &self.engine.state,
                 )));
             self.do_gateway.prewarm_workers();
             *self.ci_workers.write().unwrap() = collect_ready_ci_workers(&self.engine.state.nodes);
@@ -1377,6 +1429,7 @@ impl DaemonCtx {
                             &alloc,
                             secrets.clone(),
                             self.cas.clone(),
+                            self.streams.clone(),
                             self.neon_compute.clone(),
                             self.do_gateway.clone(),
                             self.do_req_tx.clone(),
@@ -4296,6 +4349,9 @@ impl DaemonCtx {
                         for db in &bundle.databases {
                             known.add_database(db.name.clone());
                         }
+                        for st in &bundle.streams {
+                            known.add_stream(st.name.clone());
+                        }
                         for svc in &bundle.services {
                             known.add_service(svc.name.clone());
                         }
@@ -4342,6 +4398,17 @@ impl DaemonCtx {
                             for db in &bundle.databases {
                                 if !self.engine.state.databases.contains_key(&db.name) {
                                     let r = self.handle_create_database(db.clone());
+                                    if r.status >= 400 {
+                                        err_resp = Some(r);
+                                        break;
+                                    }
+                                }
+                            }
+                            if err_resp.is_none() {
+                                for st in &bundle.streams {
+                                    let r = self.propose_or_forward(Command::UpsertStream {
+                                        spec: st.clone(),
+                                    });
                                     if r.status >= 400 {
                                         err_resp = Some(r);
                                         break;
@@ -4418,6 +4485,7 @@ impl DaemonCtx {
                                     &AppDeployResponse {
                                         ok: true,
                                         databases: bundle.databases.len(),
+                                        streams: bundle.streams.len(),
                                         services: bundle.services.len(),
                                         workers: bundle.workers.len(),
                                         jobs: bundle.jobs.len(),
@@ -4815,6 +4883,22 @@ impl DaemonCtx {
                         })
                     }
                 }
+            }
+            ("POST", ["v1", "streams"]) => {
+                match parse_json::<StreamSpec>(&req.body, "StreamSpec") {
+                    Ok(spec) => {
+                        if !spec.is_valid() {
+                            HttpResponse::error(400, "invalid stream spec")
+                        } else {
+                            self.propose_or_forward(Command::UpsertStream { spec })
+                        }
+                    }
+                    Err(resp) => resp,
+                }
+            }
+            ("DELETE", ["v1", "streams", raw_name]) => {
+                let name = StreamName(percent_decode_segment(raw_name));
+                self.propose_or_forward(Command::DeleteStream { name })
             }
             ("DELETE", ["v1", "nodes", raw_id]) => match raw_id.parse::<u64>() {
                 Err(_) => HttpResponse::error(400, "invalid node id"),

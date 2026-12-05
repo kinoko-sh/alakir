@@ -7,10 +7,11 @@ use alakir_core::capabilities::CapabilityGraph;
 use alakir_core::engine::EngineConfig;
 use alakir_core::pg::pg_branch_lease_name;
 use alakir_core::schedule::ReconcileConfig;
+use alakir_core::streams::{DEFAULT_STREAM_RETENTION_MS, StreamMode, StreamSpec};
 use alakir_core::types::{
     AllocDesired, AllocObserved, BranchName, CasDigest, ConcurrencyPolicy, DoClassSpec, Domain,
     JobSpec, JobStatus, JobTrigger, KvEntry, Lease, NodeRole, PgArchiveConfig, PgSpec, ServiceName,
-    ServiceSpec, WorkerName, WorkerRoute, WorkerSpec,
+    ServiceSpec, StreamName, WorkerName, WorkerRoute, WorkerSpec,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -23,7 +24,8 @@ use crate::api::{
     DoHttpCallResponse, DoViewResponse, GcRequest, GcResponse, JoinRequest, JoinResponse,
     KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
     RollbackRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest, SqlQueryRequest,
-    StateResponse, UpsertCronRequest, WorkersListResponse,
+    StateResponse, StreamAppendRequest, StreamAppendResponse, StreamReadResponse,
+    StreamsListResponse, UpsertCronRequest, WorkersListResponse,
 };
 use crate::config::{CacheConfig, NodeConfig};
 use crate::daemon::spawn_daemon_with_caches;
@@ -395,6 +397,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: DbAction,
     },
+    /// Manage Alakir Streams (append-only S3-backed event logs & consumer groups).
+    Streams {
+        #[command(subcommand)]
+        action: StreamAction,
+    },
     /// Deploy and manage Elm-Wasm Workers & Durable Object classes.
     Worker {
         #[command(subcommand)]
@@ -408,6 +415,71 @@ pub enum Commands {
     /// Internal entrypoint invoked by isolated CI `JobSpec` systemd units.
     #[command(name = "_ci-exec", hide = true)]
     CiExec { input_digest: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StreamAction {
+    /// List declared streams (including built-in `_telemetry`).
+    List {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Create or update a stream declaration (`durable` or `local`).
+    Create {
+        name: String,
+        #[arg(long, default_value = "durable")]
+        mode: String,
+        #[arg(long, default_value_t = 1)]
+        partitions: u32,
+        #[arg(long, default_value_t = DEFAULT_STREAM_RETENTION_MS)]
+        retention_ms: u64,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete a stream declaration.
+    Delete {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Append a record to a stream.
+    Produce {
+        name: String,
+        payload: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        partition: Option<u32>,
+        /// Repeatable `k=v` tag.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Read records from a stream.
+    Read {
+        name: String,
+        #[arg(long)]
+        partition: Option<u32>,
+        #[arg(long, default_value_t = 0)]
+        from_offset: u64,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Tail live records over SSE.
+    Tail {
+        name: String,
+        #[arg(long)]
+        partition: Option<u32>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1635,6 +1707,140 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
         },
+        Commands::Streams { action } => match action {
+            StreamAction::List { api } => {
+                let resp: StreamsListResponse = client_for(api).get("/v1/streams").await?;
+                for s in resp.streams {
+                    println!(
+                        "{:<24} mode={:?} partitions={} retention_ms={}",
+                        s.name.0, s.mode, s.partitions, s.retention_ms
+                    );
+                }
+                Ok(())
+            }
+            StreamAction::Create {
+                name,
+                mode,
+                partitions,
+                retention_ms,
+                api,
+            } => {
+                let parsed_mode = match mode.to_ascii_lowercase().as_str() {
+                    "local" => StreamMode::Local,
+                    "durable" => StreamMode::Durable,
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid stream mode '{other}' (expected 'durable' or 'local')"),
+                        ));
+                    }
+                };
+                let spec = StreamSpec {
+                    name: StreamName(name.clone()),
+                    mode: parsed_mode,
+                    partitions: if parsed_mode == StreamMode::Local {
+                        0
+                    } else {
+                        partitions
+                    },
+                    retention_ms,
+                };
+                let _: serde_json::Value = client_for(api).post("/v1/streams", &spec).await?;
+                println!(
+                    "Upserted stream '{name}' (mode={:?}, partitions={}, retention_ms={retention_ms})",
+                    spec.mode, spec.partitions
+                );
+                Ok(())
+            }
+            StreamAction::Delete { name, api } => {
+                client_for(api)
+                    .delete(&format!("/v1/streams/{name}"))
+                    .await?;
+                println!("Deleted stream '{name}'");
+                Ok(())
+            }
+            StreamAction::Produce {
+                name,
+                payload,
+                key,
+                partition,
+                tags,
+                api,
+            } => {
+                let mut tag_map = BTreeMap::new();
+                for kv in tags {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        tag_map.insert(k.to_string(), v.to_string());
+                    }
+                }
+                let req = StreamAppendRequest {
+                    partition,
+                    key,
+                    tags: tag_map,
+                    payload_utf8: Some(payload),
+                    ..Default::default()
+                };
+                let resp: StreamAppendResponse = client_for(api)
+                    .post(&format!("/v1/streams/{name}/append"), &req)
+                    .await?;
+                println!(
+                    "Appended to {} partition={} offsets={:?}",
+                    resp.stream.0, resp.partition, resp.offsets
+                );
+                Ok(())
+            }
+            StreamAction::Read {
+                name,
+                partition,
+                from_offset,
+                key,
+                limit,
+                api,
+            } => {
+                let mut qs = format!("from_offset={from_offset}&limit={limit}");
+                if let Some(p) = partition {
+                    qs.push_str(&format!("&partition={p}"));
+                }
+                if let Some(k) = key {
+                    qs.push_str(&format!("&key={k}"));
+                }
+                let resp: StreamReadResponse = client_for(api)
+                    .get(&format!("/v1/streams/{name}/read?{qs}"))
+                    .await?;
+                for r in resp.records {
+                    let body = r.payload_utf8.as_deref().unwrap_or(&r.payload_b64);
+                    println!(
+                        "[p={} off={} ts={}] key={} {}",
+                        r.partition,
+                        r.offset,
+                        r.ts_ns,
+                        r.key.as_deref().unwrap_or("-"),
+                        body
+                    );
+                }
+                Ok(())
+            }
+            StreamAction::Tail {
+                name,
+                partition,
+                key,
+                api,
+            } => {
+                let mut qs = String::from("replay=1");
+                if let Some(p) = partition {
+                    qs.push_str(&format!("&partition={p}"));
+                }
+                if let Some(k) = key {
+                    qs.push_str(&format!("&key={k}"));
+                }
+                stream_sse_to_stdout(
+                    &api,
+                    api_token.as_deref(),
+                    &format!("/v1/streams/{name}/tail?{qs}"),
+                )
+                .await
+            }
+        },
         Commands::Db { action } => match action {
             DbAction::Create {
                 name,
@@ -2403,6 +2609,7 @@ async fn deploy_unified_target(
         || obj.contains_key("services")
         || obj.contains_key("workers")
         || obj.contains_key("jobs")
+        || obj.contains_key("streams")
         || obj.contains_key("crons");
 
     if is_app_bundle {
@@ -2411,6 +2618,13 @@ async fn deploy_unified_target(
             let db: PgSpec = serde_json::from_value(serde_json::Value::Object(db_obj))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PgSpec: {e}")))?;
             bundle.databases.push(db);
+        }
+        for st_obj in collect_named_list(obj.get("streams").cloned())? {
+            let st: StreamSpec = serde_json::from_value(serde_json::Value::Object(st_obj))
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("StreamSpec: {e}"))
+                })?;
+            bundle.streams.push(st);
         }
         for svc_obj in collect_named_list(obj.get("services").cloned())? {
             let svc: ServiceSpec = serde_json::from_value(serde_json::Value::Object(svc_obj))
@@ -2965,6 +3179,57 @@ fn read_secret_values_interactive(names: &[String]) -> io::Result<Vec<(String, S
         out.push((name.clone(), val));
     }
     Ok(out)
+}
+
+async fn stream_sse_to_stdout(
+    api_addr: &str,
+    api_token: Option<&str>,
+    path: &str,
+) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let host_port = api_addr
+        .strip_prefix("http://")
+        .or_else(|| api_addr.strip_prefix("https://"))
+        .unwrap_or(api_addr)
+        .trim_end_matches('/');
+    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    if let Some(tok) = api_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            break;
+        }
+        if let Some(json_str) = line.strip_prefix("data: ") {
+            if let Ok(r) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str.trim()) {
+                let body = r.payload_utf8.as_deref().unwrap_or(&r.payload_b64);
+                println!(
+                    "[p={} off={} ts={}] key={} {}",
+                    r.partition,
+                    r.offset,
+                    r.ts_ns,
+                    r.key.as_deref().unwrap_or("-"),
+                    body
+                );
+            } else {
+                println!("{}", json_str.trim());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
