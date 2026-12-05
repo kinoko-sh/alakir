@@ -28,6 +28,9 @@ use super::router::{IngressSnapshot, MatchedWorkerRoute};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
 use crate::do_backend::DoGateway;
 use crate::do_runtime::DoExecError;
+use crate::telemetry::{
+    ACTIVE_TRACE, ALAKIR_TRACE_ID_HEADER, TRACEPARENT_HEADER, TelemetrySpan, TraceContext, now_ns,
+};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpConnector, Incoming>;
@@ -190,62 +193,128 @@ async fn handle_http(
         return resp;
     }
 
+    // Mint or continue W3C trace context at the edge ingress boundary.
+    let start_ns = now_ns();
+    let req_method = req.method().as_str().to_string();
+    let (trace_ctx, parent_span_id) = match req
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(TraceContext::parse_traceparent)
+    {
+        Some(parent) => {
+            let ps = parent.span_id.clone();
+            (parent.child(), Some(ps))
+        }
+        None => (TraceContext::new_root(), None),
+    };
+    let traceparent_val = trace_ctx.to_traceparent();
+    if let Ok(hv) = HeaderValue::from_str(&traceparent_val) {
+        req.headers_mut()
+            .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
+    }
+
     // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
-    if let Some(worker_match) = snap.match_worker(&host, &path)
+    let (mut resp, target_service) = if let Some(worker_match) = snap.match_worker(&host, &path)
         && let Some(gw) = &state.do_gateway
     {
-        return handle_worker_http(req, worker_match, gw).await;
-    }
+        let svc_label = match &worker_match {
+            MatchedWorkerRoute::Stateless { worker } => worker.0.clone(),
+            MatchedWorkerRoute::Do { worker, class, .. } => format!("{}/{class}", worker.0),
+        };
+        let r = ACTIVE_TRACE
+            .scope(trace_ctx.clone(), handle_worker_http(req, worker_match, gw))
+            .await;
+        (r, svc_label)
+    } else if let Some(backend) = snap.match_backend(&host, &path) {
+        let svc_label = format!("alloc-{}", backend.alloc_id.0);
+        let target_host = state
+            .backend_host_override
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| backend.wg_ip.to_string());
+        let pq = req
+            .uri()
+            .path_and_query()
+            .map(|x| x.as_str())
+            .unwrap_or("/");
+        let upstream_uri = format!("http://{target_host}:{}{pq}", backend.port);
+        let r = match upstream_uri.parse::<Uri>() {
+            Ok(uri) => {
+                *req.uri_mut() = uri;
+                *req.version_mut() = hyper::Version::HTTP_11;
+                strip_hop_by_hop(req.headers_mut());
 
-    // 4. Match Nix service route -> healthy backend.
-    let Some(backend) = snap.match_backend(&host, &path) else {
-        return text_response(StatusCode::NOT_FOUND, "alakir: no matching route\n".into());
+                if !host.is_empty()
+                    && let Ok(val) = HeaderValue::from_str(&host)
+                {
+                    req.headers_mut().insert(HOST, val);
+                }
+                if let Ok(val) = HeaderValue::from_str(&remote.ip().to_string()) {
+                    req.headers_mut()
+                        .insert(HeaderName::from_static("x-forwarded-for"), val);
+                }
+                req.headers_mut().insert(
+                    HeaderName::from_static("x-forwarded-proto"),
+                    HeaderValue::from_static(if is_https { "https" } else { "http" }),
+                );
+
+                match state.client.request(req).await {
+                    Ok(mut resp) => {
+                        strip_hop_by_hop(resp.headers_mut());
+                        resp.map(|b| b.boxed())
+                    }
+                    Err(e) => text_response(
+                        StatusCode::BAD_GATEWAY,
+                        format!("alakir: upstream error: {e}\n"),
+                    ),
+                }
+            }
+            Err(_) => text_response(StatusCode::BAD_GATEWAY, "alakir: bad upstream uri\n".into()),
+        };
+        (r, svc_label)
+    } else {
+        (
+            text_response(StatusCode::NOT_FOUND, "alakir: no matching route\n".into()),
+            "ingress".to_string(),
+        )
     };
 
-    let target_host = state
-        .backend_host_override
-        .as_deref()
-        .map(str::to_string)
-        .unwrap_or_else(|| backend.wg_ip.to_string());
-    let pq = req
-        .uri()
-        .path_and_query()
-        .map(|x| x.as_str())
-        .unwrap_or("/");
-    let upstream_uri = format!("http://{target_host}:{}{pq}", backend.port);
-    let Ok(uri) = upstream_uri.parse::<Uri>() else {
-        return text_response(StatusCode::BAD_GATEWAY, "alakir: bad upstream uri\n".into());
-    };
-
-    *req.uri_mut() = uri;
-    *req.version_mut() = hyper::Version::HTTP_11;
-    strip_hop_by_hop(req.headers_mut());
-
-    // Preserve original Host and set standard forwarding headers.
-    if !host.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&host)
-    {
-        req.headers_mut().insert(HOST, val);
+    if let Ok(hv) = HeaderValue::from_str(&trace_ctx.trace_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(ALAKIR_TRACE_ID_HEADER), hv);
     }
-    if let Ok(val) = HeaderValue::from_str(&remote.ip().to_string()) {
-        req.headers_mut()
-            .insert(HeaderName::from_static("x-forwarded-for"), val);
-    }
-    req.headers_mut().insert(
-        HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static(if is_https { "https" } else { "http" }),
-    );
 
-    match state.client.request(req).await {
-        Ok(mut resp) => {
-            strip_hop_by_hop(resp.headers_mut());
-            resp.map(|b| b.boxed())
-        }
-        Err(e) => text_response(
-            StatusCode::BAD_GATEWAY,
-            format!("alakir: upstream error: {e}\n"),
-        ),
+    if let Some(gw) = &state.do_gateway {
+        let code = resp.status().as_u16();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("http.method".into(), serde_json::json!(req_method));
+        attrs.insert("http.host".into(), serde_json::json!(host));
+        attrs.insert("http.path".into(), serde_json::json!(path));
+        attrs.insert("http.status".into(), serde_json::json!(code));
+        attrs.insert("target".into(), serde_json::json!(target_service));
+        gw.telemetry.emit_span(TelemetrySpan {
+            trace_id: trace_ctx.trace_id,
+            span_id: trace_ctx.span_id,
+            parent_span_id,
+            links: Vec::new(),
+            service: "ingress".to_string(),
+            node_id: gw.telemetry.node_id.0,
+            kind: "http".to_string(),
+            name: format!("{req_method} {path}"),
+            start_ns,
+            end_ns: now_ns(),
+            status: if code >= 500 {
+                "error".into()
+            } else {
+                "ok".into()
+            },
+            error: (code >= 500).then(|| format!("HTTP {code}")),
+            attrs,
+        });
     }
+
+    resp
 }
 
 fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {

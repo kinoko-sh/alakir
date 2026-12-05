@@ -9,7 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::ClusterState;
-use crate::types::{DbName, JobSpec, SecretName, ServiceName, ServiceSpec, WorkerName, WorkerSpec};
+use crate::streams::TELEMETRY_STREAM;
+use crate::types::{
+    DbName, JobSpec, SecretName, ServiceName, ServiceSpec, StreamName, WorkerName, WorkerSpec,
+};
 
 /// Allowed Content-Addressable Store operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,6 +30,122 @@ pub enum CasOp {
 pub enum DoOp {
     Call,
     Cast,
+}
+
+/// Allowed Alakir Stream operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum StreamOp {
+    Produce,
+    Consume,
+}
+
+/// Declaration granting access to an Alakir Stream.
+///
+/// Accepts both structured form `{ stream = "events", ops = ["produce"] }` and shorthand string
+/// `"events"` (which defaults `ops` to `["produce", "consume"]`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamCapability {
+    pub stream: StreamName,
+    pub ops: Vec<StreamOp>,
+}
+
+impl StreamCapability {
+    pub fn all(stream: impl Into<String>) -> Self {
+        Self {
+            stream: StreamName(stream.into()),
+            ops: vec![StreamOp::Produce, StreamOp::Consume],
+        }
+    }
+
+    pub fn new(stream: impl Into<String>, ops: Vec<StreamOp>) -> Self {
+        Self {
+            stream: StreamName(stream.into()),
+            ops: if ops.is_empty() {
+                vec![StreamOp::Produce, StreamOp::Consume]
+            } else {
+                ops
+            },
+        }
+    }
+
+    pub fn effective_ops(&self) -> &[StreamOp] {
+        if self.ops.is_empty() {
+            &[StreamOp::Produce, StreamOp::Consume]
+        } else {
+            &self.ops
+        }
+    }
+
+    pub fn matches(&self, target: &StreamName, op: StreamOp) -> bool {
+        self.effective_ops().contains(&op) && (self.stream.0 == "*" || &self.stream == target)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for StreamCapability {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(serde::Serialize)]
+        struct Helper<'a> {
+            stream: &'a StreamName,
+            ops: &'a [StreamOp],
+        }
+        Helper {
+            stream: &self.stream,
+            ops: self.effective_ops(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for StreamCapability {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, Visitor};
+        use std::fmt;
+
+        struct StreamCapVisitor;
+
+        impl<'de> Visitor<'de> for StreamCapVisitor {
+            type Value = StreamCapability;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a stream name string or object { stream, ops? }")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StreamCapability::all(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut stream: Option<StreamName> = None;
+                let mut ops: Option<Vec<StreamOp>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "stream" | "name" => stream = Some(map.next_value()?),
+                        "ops" => ops = Some(map.next_value()?),
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let stream = stream.ok_or_else(|| de::Error::missing_field("stream"))?;
+                Ok(StreamCapability::new(
+                    stream.0,
+                    ops.unwrap_or_else(|| vec![StreamOp::Produce, StreamOp::Consume]),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(StreamCapVisitor)
+    }
 }
 
 /// Declaration granting access to a Durable Object or Workflow class.
@@ -200,6 +319,9 @@ pub struct Capabilities {
     /// Outbound HTTP/HTTPS host patterns (`"api.example.com"`, `"*.example.com"`, or `"*"`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub egress: Vec<String>,
+    /// Allowed Alakir Streams (`"events"` or `{ stream = "events", ops = ["produce"] }`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub streams: Vec<StreamCapability>,
 }
 
 impl Capabilities {
@@ -229,6 +351,10 @@ impl Capabilities {
 
     pub fn allows_cas(&self, op: CasOp) -> bool {
         self.cas.contains(&op)
+    }
+
+    pub fn allows_stream(&self, stream: &StreamName, op: StreamOp) -> bool {
+        self.streams.iter().any(|cap| cap.matches(stream, op))
     }
 
     pub fn allows_lease(&self, lease_name: &str) -> bool {
@@ -318,6 +444,7 @@ pub struct KnownResources {
     pub secrets: BTreeSet<SecretName>,
     pub databases: BTreeSet<DbName>,
     pub services: BTreeSet<ServiceName>,
+    pub streams: BTreeSet<StreamName>,
     /// Map of `worker_name -> exported DO/Workflow class names`.
     pub worker_classes: BTreeMap<WorkerName, BTreeSet<String>>,
 }
@@ -328,6 +455,8 @@ impl KnownResources {
         kr.secrets.extend(state.secrets.keys().cloned());
         kr.databases.extend(state.databases.keys().cloned());
         kr.services.extend(state.services.keys().cloned());
+        kr.streams.extend(state.streams.keys().cloned());
+        kr.streams.insert(StreamName(TELEMETRY_STREAM.to_string()));
         for (wname, w) in &state.workers {
             let classes = w
                 .spec
@@ -361,6 +490,10 @@ impl KnownResources {
 
     pub fn add_service(&mut self, svc: ServiceName) {
         self.services.insert(svc);
+    }
+
+    pub fn add_stream(&mut self, stream: StreamName) {
+        self.streams.insert(stream);
     }
 
     pub fn add_worker(&mut self, spec: &WorkerSpec) {
@@ -447,6 +580,14 @@ pub fn validate_capabilities(
             };
             errs.push(format!(
                 "{workload_label}: capability references missing DO/Workflow class '{target}'"
+            ));
+        }
+    }
+    for st_cap in &caps.streams {
+        if st_cap.stream.0 != "*" && !known.streams.contains(&st_cap.stream) {
+            errs.push(format!(
+                "{workload_label}: capability references missing stream '{}'",
+                st_cap.stream.0
             ));
         }
     }
@@ -541,6 +682,7 @@ pub enum GraphNodeKind {
     DoClass,
     Workflow,
     Database,
+    Stream,
     Secret,
     Cas,
     LeasePrefix,
@@ -582,6 +724,14 @@ impl CapabilityGraph {
                 id,
                 kind: GraphNodeKind::Database,
                 label: db.0.clone(),
+            });
+        }
+        for stream in state.streams.keys() {
+            let id = format!("stream:{}", stream.0);
+            nodes.entry(id.clone()).or_insert(GraphNode {
+                id,
+                kind: GraphNodeKind::Stream,
+                label: stream.0.clone(),
             });
         }
         for sec in state.secrets.keys() {
@@ -815,6 +965,21 @@ fn record_workload_edges(
                 to,
                 capability: "egress".to_string(),
             });
+        }
+        for st in &c.streams {
+            let to = format!("stream:{}", st.stream.0);
+            ensure_node(to.clone(), GraphNodeKind::Stream, st.stream.0.clone());
+            for op in st.effective_ops() {
+                let cap_label = match op {
+                    StreamOp::Produce => "stream:produce",
+                    StreamOp::Consume => "stream:consume",
+                };
+                edges.insert(GraphEdge {
+                    from: from.to_string(),
+                    to: to.clone(),
+                    capability: cap_label.to_string(),
+                });
+            }
         }
     } else {
         for sec in fallback_secrets {

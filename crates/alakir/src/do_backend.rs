@@ -4,14 +4,15 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::do_shard::{ObjectKey, ShardCmd, ShardOutcome, StepCommit, shard_for_key};
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
+use alakir_core::streams::NewStreamRecord;
 use alakir_core::types::{
-    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, SecretName, ShardId, WorkerName,
-    WorkerSpec,
+    BlobRef, BranchName, CasDigest, DbName, DoShardSpec, NodeId, SecretName, ShardId, StreamName,
+    WorkerName, WorkerSpec,
 };
 use alakir_sdk::{EffectOutput, HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use base64::Engine as _;
@@ -39,6 +40,10 @@ use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pa
 use crate::neon_compute::NeonCompute;
 use crate::pg_archive::system_tls_client_config;
 use crate::runtime::BoxFuture;
+use crate::streams::StreamEngine;
+use crate::telemetry::{
+    TRACEPARENT_HEADER, TelemetryHub, TelemetrySpan, TraceContext, current_trace, now_ns,
+};
 
 /// Lock-free snapshot of `ClusterState` fields needed by `DoRuntime` & `DoGateway`.
 #[derive(Debug, Clone)]
@@ -268,17 +273,22 @@ pub struct DaemonDoBridge {
     req_tx: mpsc::Sender<DoDaemonReq>,
     neon_compute: Arc<NeonCompute>,
     cas: Arc<CasStore>,
+    streams: Arc<StreamEngine>,
+    telemetry: Arc<TelemetryHub>,
     http_client: OutboundHttpClient,
     wakeups: DoWakeupMap,
 }
 
 impl DaemonDoBridge {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shards: SharedDoShardManager,
         snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
         cas: Arc<CasStore>,
+        streams: Arc<StreamEngine>,
+        telemetry: Arc<TelemetryHub>,
         wakeups: DoWakeupMap,
     ) -> Self {
         Self {
@@ -287,6 +297,8 @@ impl DaemonDoBridge {
             req_tx,
             neon_compute,
             cas,
+            streams,
+            telemetry,
             http_client: OutboundHttpClient::build(),
             wakeups,
         }
@@ -700,6 +712,7 @@ impl DoClusterBridge for DaemonDoBridge {
             let mut builder = Request::builder().method(m).uri(&resolved_url);
             let mut has_host = false;
             let mut has_auth = false;
+            let mut has_traceparent = false;
             for (k, v) in &headers {
                 if k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER) {
                     continue;
@@ -710,12 +723,26 @@ impl DoClusterBridge for DaemonDoBridge {
                 if k.eq_ignore_ascii_case("authorization") {
                     has_auth = true;
                 }
+                if k.eq_ignore_ascii_case(TRACEPARENT_HEADER) {
+                    has_traceparent = true;
+                }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
                 ) {
                     builder = builder.header(hn, hv);
                 }
+            }
+            let fetch_start = now_ns();
+            let fetch_span = current_trace().map(|p| {
+                let ps = p.span_id.clone();
+                (p.child(), ps)
+            });
+            if !has_traceparent
+                && let Some((ref child, _)) = fetch_span
+                && let Ok(hv) = HeaderValue::from_str(&child.to_traceparent())
+            {
+                builder = builder.header(TRACEPARENT_HEADER, hv);
             }
             if !has_auth
                 && let Some(tok) = internal_bearer
@@ -738,7 +765,7 @@ impl DoClusterBridge for DaemonDoBridge {
                 return EffectOutput::HttpErr(format!("invalid request url: {url}"));
             };
             let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(50, 300_000));
-            match tokio::time::timeout(timeout, self.http_client.request(req)).await {
+            let out = match tokio::time::timeout(timeout, self.http_client.request(req)).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
                     let mut resp_headers = BTreeMap::new();
@@ -764,7 +791,40 @@ impl DoClusterBridge for DaemonDoBridge {
                     "http fetch timed out after {}ms",
                     timeout.as_millis()
                 )),
+            };
+            if let Some((child, parent_sid)) = fetch_span {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("http.method".into(), serde_json::json!(method));
+                attrs.insert("http.url".into(), serde_json::json!(url));
+                let (status, error) = match &out {
+                    EffectOutput::Http { status, .. } => {
+                        attrs.insert("http.status".into(), serde_json::json!(status));
+                        if *status >= 500 {
+                            ("error".into(), Some(format!("HTTP {status}")))
+                        } else {
+                            ("ok".into(), None)
+                        }
+                    }
+                    EffectOutput::HttpErr(e) => ("error".into(), Some(e.clone())),
+                    _ => ("ok".into(), None),
+                };
+                self.telemetry.emit_span(TelemetrySpan {
+                    trace_id: child.trace_id,
+                    span_id: child.span_id,
+                    parent_span_id: Some(parent_sid),
+                    links: Vec::new(),
+                    service: worker.0.clone(),
+                    node_id: self.telemetry.node_id.0,
+                    kind: "http_fetch".into(),
+                    name: format!("{} {}", method, url),
+                    start_ns: fetch_start,
+                    end_ns: now_ns(),
+                    status,
+                    error,
+                    attrs,
+                });
             }
+            out
         })
     }
 
@@ -776,9 +836,10 @@ impl DoClusterBridge for DaemonDoBridge {
         params: Vec<alakir_sdk::SqlParam>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
-            let db_name = DbName(db);
+            let start = now_ns();
+            let db_name = DbName(db.clone());
             let branch = branch.map(BranchName).unwrap_or_else(BranchName::main);
-            match self
+            let out = match self
                 .neon_compute
                 .execute_sql_with_params(&db_name, &branch, &sql, &params)
                 .await
@@ -788,7 +849,43 @@ impl DoClusterBridge for DaemonDoBridge {
                     rows: res.rows,
                 },
                 Err(e) => EffectOutput::DbErr(e),
-            }
+            };
+            let (trace_ctx, parent_sid) = match current_trace() {
+                Some(p) => {
+                    let ps = p.span_id.clone();
+                    (p.child(), Some(ps))
+                }
+                None => (TraceContext::new_root(), None),
+            };
+            let mut attrs = BTreeMap::new();
+            attrs.insert("db.name".into(), serde_json::json!(db));
+            attrs.insert("db.branch".into(), serde_json::json!(branch.0));
+            let sql_preview: String = sql.chars().take(256).collect();
+            attrs.insert("db.statement".into(), serde_json::json!(sql_preview));
+            let (status, error) = match &out {
+                EffectOutput::DbRows { rows, .. } => {
+                    attrs.insert("db.rows".into(), serde_json::json!(rows.len()));
+                    ("ok".into(), None)
+                }
+                EffectOutput::DbErr(e) => ("error".into(), Some(e.clone())),
+                _ => ("ok".into(), None),
+            };
+            self.telemetry.emit_span(TelemetrySpan {
+                trace_id: trace_ctx.trace_id,
+                span_id: trace_ctx.span_id,
+                parent_span_id: parent_sid,
+                links: Vec::new(),
+                service: format!("db:{db}"),
+                node_id: self.telemetry.node_id.0,
+                kind: "db_query".into(),
+                name: format!("SQL {db}"),
+                start_ns: start,
+                end_ns: now_ns(),
+                status,
+                error,
+                attrs,
+            });
+            out
         })
     }
 
@@ -942,6 +1039,43 @@ impl DoClusterBridge for DaemonDoBridge {
             }
         })
     }
+
+    fn exec_stream_append<'a>(
+        &'a self,
+        stream: StreamName,
+        key: Vec<u8>,
+        tags: BTreeMap<String, String>,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            let ts_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let rec = NewStreamRecord {
+                ts_ns,
+                key,
+                tags,
+                payload,
+            };
+            match self.streams.append(&stream, None, vec![rec], false).await {
+                Ok(resp) => match resp.offsets.first().copied() {
+                    Some(offset) => EffectOutput::StreamOffset {
+                        partition: resp.partition,
+                        offset,
+                    },
+                    None => {
+                        EffectOutput::StreamErr("stream record dropped under backpressure".into())
+                    }
+                },
+                Err((code, msg)) => EffectOutput::StreamErr(format!("stream HTTP {code}: {msg}")),
+            }
+        })
+    }
+
+    fn telemetry(&self) -> Option<&Arc<TelemetryHub>> {
+        Some(&self.telemetry)
+    }
 }
 
 /// High-level cluster-aware DO/Worker gateway shared by Edge Ingress and the Control API.
@@ -953,6 +1087,7 @@ pub struct DoGateway {
     pub bridge: Arc<DaemonDoBridge>,
     pub shards: SharedDoShardManager,
     pub cas: Arc<CasStore>,
+    pub telemetry: Arc<TelemetryHub>,
     pub snap_rx: watch::Receiver<Arc<DoClusterSnapshot>>,
     pub wakeups: DoWakeupMap,
     prewarming: Arc<std::sync::Mutex<std::collections::BTreeSet<CasDigest>>>,
@@ -966,6 +1101,8 @@ impl DoGateway {
         req_tx: mpsc::Sender<DoDaemonReq>,
         neon_compute: Arc<NeonCompute>,
         cas: Arc<CasStore>,
+        streams: Arc<StreamEngine>,
+        telemetry: Arc<TelemetryHub>,
     ) -> io::Result<Arc<Self>> {
         let wasm = Arc::new(WasmActorEngine::new().map_err(io::Error::other)?);
         let wakeups: DoWakeupMap = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
@@ -975,6 +1112,8 @@ impl DoGateway {
             req_tx.clone(),
             neon_compute,
             cas.clone(),
+            streams,
+            telemetry.clone(),
             wakeups.clone(),
         ));
         let runtime = Arc::new(DoRuntime::new(wasm, bridge.clone()));
@@ -983,6 +1122,7 @@ impl DoGateway {
             bridge,
             shards,
             cas,
+            telemetry,
             snap_rx,
             wakeups,
             prewarming: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),

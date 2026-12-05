@@ -455,6 +455,11 @@ pub enum EffectOutput {
         high_water_mark: u64,
     },
     LeaseErr(String),
+    StreamOffset {
+        partition: u32,
+        offset: u64,
+    },
+    StreamErr(String),
 }
 
 /// Inbound message delivered to `Actor::update`.
@@ -590,6 +595,17 @@ pub enum Cmd {
         name: String,
         holder: String,
         fence_token: u64,
+    },
+    /// Append a record to a declared Alakir Stream (`EffectOutput::StreamOffset` / `StreamErr`).
+    StreamAppend {
+        id: u64,
+        stream: String,
+        #[serde(default, with = "bytes_serde")]
+        key: Vec<u8>,
+        #[serde(default)]
+        tags: BTreeMap<String, String>,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
     },
     SetAlarm {
         fire_at_ms: u64,

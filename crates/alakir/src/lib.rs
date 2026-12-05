@@ -27,6 +27,8 @@ pub mod peer;
 pub mod pg_archive;
 pub mod raft_backup;
 pub mod runtime;
+pub mod streams;
+pub mod telemetry;
 pub mod temporal_grpc;
 pub mod tls;
 pub mod wal;

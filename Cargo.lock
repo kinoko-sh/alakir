@@ -49,6 +49,7 @@ dependencies = [
  "sqlparser",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "wasmtime",
  "wireguard-uapi",
  "x25519-dalek",

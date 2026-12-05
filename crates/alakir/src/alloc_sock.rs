@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alakir_core::capabilities::{Capabilities, CasOp, DoOp};
+use alakir_core::capabilities::{Capabilities, CasOp, DoOp, StreamOp};
 use alakir_core::do_shard::ObjectKey;
 use alakir_core::state::Command;
 use alakir_core::types::{
-    Alloc, AllocId, BranchName, CasDigest, DbName, SecretName, ServiceName, WorkerName,
+    Alloc, AllocId, BranchName, CasDigest, DbName, SecretName, ServiceName, StreamName, WorkerName,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
@@ -33,6 +33,8 @@ use crate::http::{
     HttpRequest, HttpResponse, read_http_request_stream, write_http_response_stream,
 };
 use crate::neon_compute::NeonCompute;
+use crate::streams::StreamEngine;
+use crate::telemetry::{ACTIVE_TRACE, TelemetryHub, TelemetrySpan, TraceContext, now_ns};
 
 /// Identity-bound context captured once when spawning an allocation's Unix socket.
 #[derive(Clone)]
@@ -42,6 +44,8 @@ pub struct AllocSockContext {
     pub capabilities: Option<Capabilities>,
     pub secrets: Arc<BTreeMap<SecretName, Vec<u8>>>,
     pub cas: Arc<CasStore>,
+    pub streams: Arc<StreamEngine>,
+    pub telemetry: Arc<TelemetryHub>,
     pub neon_compute: Arc<NeonCompute>,
     pub do_gateway: Arc<DoGateway>,
     pub do_req_tx: mpsc::Sender<DoDaemonReq>,
@@ -81,11 +85,14 @@ impl AllocSockManager {
     }
 
     /// Ensure a dedicated identity-bound Unix socket exists for `alloc` and return its path.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_socket(
         &mut self,
         alloc: &Alloc,
         secrets: BTreeMap<SecretName, Vec<u8>>,
         cas: Arc<CasStore>,
+        streams: Arc<StreamEngine>,
+        telemetry: Arc<TelemetryHub>,
         neon_compute: Arc<NeonCompute>,
         do_gateway: Arc<DoGateway>,
         do_req_tx: mpsc::Sender<DoDaemonReq>,
@@ -105,6 +112,8 @@ impl AllocSockManager {
             capabilities: alloc.spec.capabilities.clone(),
             secrets: Arc::new(secrets),
             cas,
+            streams,
+            telemetry,
             neon_compute,
             do_gateway,
             do_req_tx,
@@ -115,7 +124,43 @@ impl AllocSockManager {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
                     let resp = match read_http_request_stream(&mut stream).await {
-                        Ok(req) => handle_alloc_sock_request(&ctx, req).await,
+                        Ok(req) => {
+                            let start = now_ns();
+                            let method = req.method.clone();
+                            let path_only =
+                                req.path.split('?').next().unwrap_or(&req.path).to_string();
+                            let (tctx, parent_sid) =
+                                TraceContext::from_headers_or_new(&req.headers);
+                            let resp = ACTIVE_TRACE
+                                .scope(tctx.clone(), handle_alloc_sock_request(&ctx, req))
+                                .await;
+                            let mut attrs = BTreeMap::new();
+                            attrs.insert("alloc_id".into(), serde_json::json!(ctx.alloc_id.0));
+                            attrs.insert("http.method".into(), serde_json::json!(method));
+                            attrs.insert("http.path".into(), serde_json::json!(path_only));
+                            attrs.insert("http.status".into(), serde_json::json!(resp.status));
+                            ctx.telemetry.emit_span(TelemetrySpan {
+                                trace_id: tctx.trace_id,
+                                span_id: tctx.span_id,
+                                parent_span_id: parent_sid,
+                                links: Vec::new(),
+                                service: ctx.service.0.clone(),
+                                node_id: ctx.telemetry.node_id.0,
+                                kind: "alloc_sock".into(),
+                                name: format!("{method} {path_only}"),
+                                start_ns: start,
+                                end_ns: now_ns(),
+                                status: if resp.status >= 400 {
+                                    "error".into()
+                                } else {
+                                    "ok".into()
+                                },
+                                error: (resp.status >= 400)
+                                    .then(|| format!("HTTP {}", resp.status)),
+                                attrs,
+                            });
+                            resp
+                        }
                         Err(e) => HttpResponse::error(400, format!("bad request: {e}")),
                     };
                     let _ = write_http_response_stream(&mut stream, &resp).await;
@@ -244,6 +289,25 @@ fn check_secret(ctx: &AllocSockContext, name: &SecretName) -> Result<(), HttpRes
     Ok(())
 }
 
+fn check_stream(
+    ctx: &AllocSockContext,
+    stream: &StreamName,
+    op: StreamOp,
+) -> Result<(), HttpResponse> {
+    if let Some(caps) = &ctx.capabilities
+        && !caps.allows_stream(stream, op)
+    {
+        return Err(HttpResponse::error(
+            403,
+            format!(
+                "capability denied: stream '{}' ({op:?}) not declared in capabilities.streams",
+                stream.0
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -330,6 +394,30 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
             } else {
                 HttpResponse::error(404, "blob not found")
             }
+        }
+
+        // ── Alakir Streams ──
+        ("POST", ["v1", "streams", raw_name, "append"]) => {
+            let stream = StreamName(percent_decode_segment(raw_name));
+            if let Err(resp) = check_stream(ctx, &stream, StreamOp::Produce) {
+                return resp;
+            }
+            ctx.streams
+                .handle_http_data(&req, &segs, query_str)
+                .await
+                .unwrap_or_else(|| HttpResponse::error(404, "unknown stream route"))
+        }
+        ("GET", ["v1", "streams", raw_name, "read"])
+        | ("POST", ["v1", "streams", raw_name, "groups", _, "poll"])
+        | ("POST", ["v1", "streams", raw_name, "groups", _, "commit"]) => {
+            let stream = StreamName(percent_decode_segment(raw_name));
+            if let Err(resp) = check_stream(ctx, &stream, StreamOp::Consume) {
+                return resp;
+            }
+            ctx.streams
+                .handle_http_data(&req, &segs, query_str)
+                .await
+                .unwrap_or_else(|| HttpResponse::error(404, "unknown stream route"))
         }
 
         // ── Distributed Leases ──

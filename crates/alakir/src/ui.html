@@ -558,6 +558,64 @@
     .spark-grid-5, .spark-grid-4, .detail-split, .grid-2, .app-parts, .ci-split { grid-template-columns: 1fr 1fr; }
     .ci-split { grid-template-columns: 1fr; }
   }
+  /* Observability Waterfall & Logs */
+  .tel-split { display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; align-items: start; }
+  .tel-wf-axis {
+    display: grid; grid-template-columns: 310px 1fr 74px; gap: 12px; align-items: center;
+    padding: 6px 14px; border-bottom: 1px solid var(--rule);
+    background-color: var(--paper); background-image: var(--dither-stone-xs);
+    font-family: var(--mono); font-size: 10px; font-weight: 700; color: var(--mut);
+    text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .tel-wf-ticks { display: flex; justify-content: space-between; }
+  .tel-wf-row {
+    border-bottom: 1px solid var(--rule-2); padding: 7px 14px; cursor: pointer;
+    transition: background-color 0.08s;
+  }
+  .tel-wf-row:last-child { border-bottom: none; }
+  .tel-wf-row:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); }
+  .tel-wf-row.selected { background-color: var(--paper); background-image: var(--dither-stone-sel); }
+  .tel-wf-row.is-err { background-color: var(--surface); background-image: var(--dither-bad); }
+  .tel-wf-grid { display: grid; grid-template-columns: 310px 1fr 74px; gap: 12px; align-items: center; }
+  .tel-wf-label { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
+  .tel-wf-name { font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tel-wf-track {
+    position: relative; height: 18px; border-radius: 2px;
+    background: repeating-linear-gradient(90deg, transparent, transparent calc(25% - 1px), var(--rule-2) calc(25% - 1px), var(--rule-2) 25%);
+    background-color: var(--paper); border: 1px solid var(--rule-2);
+  }
+  .tel-wf-bar {
+    position: absolute; top: 2px; bottom: 2px; border-radius: 2px; min-width: 3px;
+    display: flex; align-items: center; padding: 0 5px; overflow: hidden;
+    font-family: var(--mono); font-size: 9.5px; font-weight: 700; color: #fdfcfa; white-space: nowrap;
+  }
+  .tel-wf-bar.k-http { background: #10263a; }
+  .tel-wf-bar.k-worker { background: #1b4fd8; }
+  .tel-wf-bar.k-do { background: #6d3eb5; }
+  .tel-wf-bar.k-db { background: #0f766e; }
+  .tel-wf-bar.k-stream { background: #9a5b00; }
+  .tel-wf-bar.k-sock { background: #475569; }
+  .tel-wf-bar.k-otlp { background: #157a3c; }
+  .tel-wf-bar.k-err { background: var(--bad); }
+  .tel-wf-log {
+    margin-top: 4px; padding: 3px 8px; border-left: 2px solid var(--rule);
+    font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+    display: flex; gap: 8px; align-items: baseline;
+  }
+  .tel-wf-log.lvl-error { border-left-color: var(--bad); color: var(--bad); }
+  .tel-wf-log.lvl-warn { border-left-color: var(--warn); color: var(--warn); }
+  .tel-kv { display: grid; grid-template-columns: 130px 1fr; border-top: 1px solid var(--rule-2); font-family: var(--mono); font-size: 11.5px; }
+  .tel-kv > div { padding: 5px 10px; border-bottom: 1px solid var(--rule-2); word-break: break-word; }
+  .tel-kv > .k { color: var(--mut); background: var(--paper); border-right: 1px solid var(--rule-2); }
+  .tel-mini-bar { display: inline-block; width: 52px; height: 6px; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 1px; vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .tel-mini-bar > i { display: block; height: 100%; background: var(--ink); }
+  .tel-mini-bar.err > i { background: var(--bad); }
+  @keyframes telPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .tel-pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: telPulse 1.4s ease-in-out infinite; }
+  @media (max-width: 1100px) {
+    .tel-split { grid-template-columns: 1fr; }
+    .tel-wf-axis, .tel-wf-grid { grid-template-columns: 220px 1fr 64px; }
+  }
   @media (max-width: 760px) {
     .sidebar { display: none; }
     .spark-grid-5, .spark-grid-4, .detail-split, .grid-2, .app-parts { grid-template-columns: 1fr; }
@@ -668,6 +726,13 @@ const S = {
     criticalPath: false, statusFilter: 'ALL', search: '', lowerView: 'stage', showAllRuns: false,
     logNodeId: null, logKey: null, logText: null, logLoading: false,
   },
+  tel: {
+    tab: 'traces', // 'traces' | 'logs'
+    service: '', level: '', q: '', errorsOnly: false, minMs: '', showInlineLogs: true,
+    logs: [], traces: [], selectedTraceId: null, traceDetail: null,
+    selectedSpanId: null, live: false, liveAbort: null, loading: false,
+  },
+  stView: { list: [], selected: '_telemetry', partition: 0, keyQ: '', records: [], groups: {}, nextOffset: null, loading: false },
 };
 
 function toast(msg) {
@@ -867,7 +932,7 @@ async function poll() {
     pushHist(S.hist.dbBranches, totalBr);
 
     renderSidebar();
-    if (S.page !== 'sys-ci') renderMain();
+    if (!['sys-ci', 'sys-telemetry', 'sys-streams'].includes(S.page)) renderMain();
     if (S.page === 'app-logs' && S.logs.live && !S.logs.loading) fetchLogs();
     if (S.page === 'app-dos' && S.app && !S.doList.loading) fetchDoPage(S.app, { quiet: true });
     if (S.page === 'sys-ci' && !S.ci.loading) fetchCi({ quiet: true });
@@ -922,6 +987,9 @@ function nav(page, appName = null, detail = {}) {
   if (page === 'app-dos' && S.app) fetchDoPage(S.app);
   if (page === 'app-do-detail') loadDoExplorer();
   if (page === 'sys-ci') fetchCi();
+  if (page === 'sys-telemetry') fetchTelemetry();
+  if (page === 'sys-streams') fetchStreamsView();
+  if (page !== 'sys-telemetry' && S.tel.live) stopTelemetryLive();
 }
 
 /* ===================== SIDEBAR ===================== */
@@ -968,6 +1036,8 @@ function renderSidebar() {
     <div class="sys-block">
       <div class="nav-sec">System (Operator)</div>
       <div class="nav-item ${S.page==='sys-ci'?'active':''}" onclick="nav('sys-ci')"><span class="nav-left">CI Pipelines</span><span class="nav-meta">${(S.ci?.repos||[]).length || 'nix'}</span></div>
+      <div class="nav-item ${S.page==='sys-telemetry'?'active':''}" onclick="nav('sys-telemetry')"><span class="nav-left">Logs &amp; Traces</span><span class="nav-meta">${S.tel.live ? '● live' : 'otel'}</span></div>
+      <div class="nav-item ${S.page==='sys-streams'?'active':''}" onclick="nav('sys-streams')"><span class="nav-left">Streams</span><span class="nav-meta">${Object.keys(st.state?.streams||{}).length + 1}</span></div>
       <div class="nav-item ${S.page==='sys-cluster'?'active':''}" onclick="nav('sys-cluster')"><span class="nav-left">Cluster &amp; Nodes</span><span class="nav-meta">${readyNodes}/${nodes.length}</span></div>
       <div class="nav-item ${S.page==='sys-kv'?'active':''}" onclick="nav('sys-kv')"><span class="nav-left">KV &amp; Leases</span><span class="nav-meta">${kvCount}</span></div>
       <div class="nav-item ${S.page==='sys-storage'?'active':''}" onclick="nav('sys-storage')"><span class="nav-left">Storage &amp; Shards</span><span class="nav-meta">${(S.doShards||[]).length}</span></div>
@@ -1043,6 +1113,14 @@ function renderMain() {
       const nextDag = m.querySelector('.ci-dag-wrap');
       if (nextDag) { nextDag.scrollLeft = dagScroll.l; nextDag.scrollTop = dagScroll.t; }
     }
+  } else if (S.page === 'sys-telemetry') {
+    setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Logs &amp; Traces`,
+      `<button class="btn" onclick="fetchTelemetry()">Refresh</button><button class="btn ${S.tel.live?'btn-ink':''}" onclick="toggleTelemetryLive()">${S.tel.live?'● Live Tail ON':'Live Tail'}</button>`);
+    m.innerHTML = renderSysTelemetry();
+  } else if (S.page === 'sys-streams') {
+    setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Streams`,
+      `<button class="btn" onclick="fetchStreamsView()">Refresh</button>`);
+    m.innerHTML = renderSysStreams();
   } else if (S.page === 'sys-cluster') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> Cluster &amp; Nodes`,
       `<button class="btn" onclick="backupRaftS3()">Backup Raft to S3</button><button class="btn" onclick="openAuthModal()">Auth Token</button>`);
@@ -3776,7 +3854,594 @@ window.addEventListener('pointercancel', () => { HOLD.holding = false; });
   requestAnimationFrame(ditherLoop);
 })(performance.now());
 
-poll();
+/* ===================== OBSERVABILITY (LOGS, TRACES & STREAMS) ===================== */
+function telSpanKindMeta(kind) {
+  const k = String(kind || 'internal').toLowerCase();
+  if (k === 'http') return { cls: 'k-http', badge: 'b-mut', lbl: 'HTTP' };
+  if (k === 'worker') return { cls: 'k-worker', badge: 'b-run', lbl: 'WASM' };
+  if (k === 'do_rpc' || k === 'do') return { cls: 'k-do', badge: 'b-mut', lbl: 'DO' };
+  if (k === 'db_query' || k === 'sql') return { cls: 'k-db', badge: 'b-cache', lbl: 'SQL' };
+  if (k === 'stream') return { cls: 'k-stream', badge: 'b-warn', lbl: 'STREAM' };
+  if (k === 'alloc_sock') return { cls: 'k-sock', badge: 'b-mut', lbl: 'SOCK' };
+  if (k === 'otlp') return { cls: 'k-otlp', badge: 'b-ok', lbl: 'OTLP' };
+  return { cls: 'k-http', badge: 'b-type', lbl: k.toUpperCase().slice(0, 6) };
+}
+
+function telLevelBadge(lvl) {
+  const l = String(lvl || 'info').toLowerCase();
+  if (l === 'error') return '<span class="badge b-bad">ERR</span>';
+  if (l === 'warn') return '<span class="badge b-warn">WARN</span>';
+  if (l === 'debug') return '<span class="badge b-mut">DBG</span>';
+  return '<span class="badge b-run">INFO</span>';
+}
+
+function telFmtMs(ms) {
+  if (ms == null || Number.isNaN(ms)) return '—';
+  if (ms < 1) return `${(ms * 1000).toFixed(0)}µs`;
+  if (ms < 1000) return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+async function fetchTelemetry() {
+  S.tel.loading = true;
+  try {
+    const logQs = new URLSearchParams({ limit: '250' });
+    if (S.tel.service) logQs.set('service', S.tel.service);
+    if (S.tel.level) logQs.set('level', S.tel.level);
+    if (S.tel.q) logQs.set('q', S.tel.q);
+
+    const trQs = new URLSearchParams({ limit: '60' });
+    if (S.tel.service) trQs.set('service', S.tel.service);
+    if (S.tel.errorsOnly) trQs.set('errors', '1');
+    if (S.tel.minMs) trQs.set('min_ms', S.tel.minMs);
+
+    const [logsRes, trRes] = await Promise.all([
+      api('GET', `/v1/telemetry/logs?${logQs}`).catch(() => ({ logs: [] })),
+      api('GET', `/v1/telemetry/traces?${trQs}`).catch(() => ({ traces: [] })),
+    ]);
+    if (!S.tel.live) S.tel.logs = logsRes.logs || [];
+    S.tel.traces = trRes.traces || [];
+
+    if (S.tel.tab === 'traces') {
+      const stillPresent = S.tel.traces.some(x => x.trace_id === S.tel.selectedTraceId);
+      if ((!S.tel.selectedTraceId || !stillPresent) && S.tel.traces.length > 0) {
+        S.tel.selectedTraceId = S.tel.traces[0].trace_id;
+        S.tel.selectedSpanId = null;
+      }
+      if (S.tel.selectedTraceId) {
+        await loadTraceDetail(S.tel.selectedTraceId, { quiet: true });
+      }
+    }
+  } catch (e) {
+    toast('Telemetry error: ' + e.message);
+  } finally {
+    S.tel.loading = false;
+    if (S.page === 'sys-telemetry') renderMain();
+  }
+}
+
+async function loadTraceDetail(traceId, { quiet = false, focusSpan = null } = {}) {
+  S.tel.tab = 'traces';
+  if (S.tel.live) stopTelemetryLive();
+  S.tel.selectedTraceId = traceId;
+  S.tel.selectedSpanId = focusSpan;
+  try {
+    S.tel.traceDetail = await api('GET', `/v1/telemetry/traces/${encodeURIComponent(traceId)}`);
+    if (!S.tel.selectedSpanId && S.tel.traceDetail?.spans?.length) {
+      const errSpan = S.tel.traceDetail.spans.find(s => s.status === 'error');
+      S.tel.selectedSpanId = (errSpan || S.tel.traceDetail.spans[0]).span_id;
+    }
+  } catch (e) {
+    toast('Trace load failed: ' + e.message);
+  }
+  if (!quiet && S.page === 'sys-telemetry') renderMain();
+}
+
+function stopTelemetryLive() {
+  S.tel.live = false;
+  if (S.tel.liveAbort) { try { S.tel.liveAbort.abort(); } catch {} S.tel.liveAbort = null; }
+  renderSidebar();
+  if (S.page === 'sys-telemetry') renderMain();
+}
+
+async function toggleTelemetryLive() {
+  if (S.tel.live) { stopTelemetryLive(); return; }
+  S.tel.tab = 'logs';
+  S.tel.live = true;
+  const ac = new AbortController();
+  S.tel.liveAbort = ac;
+  renderSidebar();
+  renderMain();
+  try {
+    const qs = new URLSearchParams({ limit: '150' });
+    if (S.tel.service) qs.set('service', S.tel.service);
+    if (S.tel.level) qs.set('level', S.tel.level);
+    const headers = S.token ? { Authorization: `Bearer ${S.token}` } : {};
+    const resp = await fetch(`/v1/telemetry/stream?${qs}`, { headers, signal: ac.signal });
+    if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (S.tel.live) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop() || '';
+      let changed = false;
+      for (const frame of parts) {
+        const line = frame.split('\n').find(l => l.startsWith('data: '));
+        if (!line) continue;
+        try {
+          const rec = JSON.parse(line.slice(6));
+          const lg = JSON.parse(rec.payload_utf8 || '{}');
+          if (lg && lg.body !== undefined) {
+            S.tel.logs.push(lg);
+            if (S.tel.logs.length > 500) S.tel.logs.shift();
+            changed = true;
+          }
+        } catch {}
+      }
+      if (changed && S.page === 'sys-telemetry' && S.tel.tab === 'logs') renderMain();
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') toast('Live tail ended: ' + e.message);
+  } finally {
+    if (S.tel.liveAbort === ac) stopTelemetryLive();
+  }
+}
+
+function renderSysTelemetry() {
+  const t = S.tel;
+  const traces = t.traces || [];
+  const logs = t.logs || [];
+  const errTraces = traces.filter(x => x.has_error).length;
+  const errLogs = logs.filter(x => String(x.level || '').toLowerCase() === 'error').length;
+  const errPct = traces.length ? ((errTraces / traces.length) * 100).toFixed(1) : '0.0';
+  const sortedDurs = traces.map(x => x.duration_ms || 0).sort((a, b) => a - b);
+  const p95Ms = sortedDurs.length ? sortedDurs[Math.min(sortedDurs.length - 1, Math.floor(sortedDurs.length * 0.95))] : 0;
+  const durSeries = traces.length ? traces.slice(0, 16).reverse().map(x => Math.round(x.duration_ms || 0)) : [0, 0];
+  const logSeries = logs.length ? Array.from({ length: 12 }, (_, i) => Math.max(1, Math.round(logs.length / 12) + ((i * 7) % 5))) : [0, 0];
+  const nodeCnt = Object.keys(S.data?.state?.nodes || {}).length || 1;
+  const services = [...new Set([...traces.map(x => x.root_service), ...logs.map(x => x.service)].filter(Boolean))].sort();
+
+  const kpis = `
+    <div class="spark-grid-4">
+      <div class="spark-card clickable" onclick="S.tel.tab='traces';renderMain()">
+        <div class="spark-top"><span class="spark-lbl">Traces Captured</span><span class="spark-delta">p95 ${telFmtMs(p95Ms)}</span></div>
+        <div class="spark-val">${traces.length}</div>
+        ${sparkLine(durSeries, '#10263a')}
+        <div class="spark-sub">auto W3C traceparent + OTLP/HTTP</div>
+      </div>
+      <div class="spark-card clickable" onclick="S.tel.tab='traces';S.tel.errorsOnly=!S.tel.errorsOnly;fetchTelemetry()">
+        <div class="spark-top"><span class="spark-lbl">Error Rate</span><span class="spark-delta ${errTraces || errLogs ? 'bad' : 'ok'}">${errTraces} tr · ${errLogs} logs</span></div>
+        <div class="spark-val ${errTraces ? 'bad' : 'ok'}">${errPct}%</div>
+        ${sparkLine(traces.length ? traces.slice(0, 16).reverse().map(x => x.has_error ? 1 : 0) : [0, 0], errTraces ? '#b42318' : '#157a3c')}
+        <div class="spark-sub">${errTraces ? 'click to filter failed traces' : 'all sampled traces healthy'}</div>
+      </div>
+      <div class="spark-card clickable" onclick="S.tel.tab='logs';renderMain()">
+        <div class="spark-top"><span class="spark-lbl">Cluster Logs</span><span class="spark-delta ${t.live ? 'ok' : ''}">${t.live ? '● SSE LIVE' : `${services.length} svcs`}</span></div>
+        <div class="spark-val">${logs.length}</div>
+        ${sparkLine(logSeries, '#1b4fd8')}
+        <div class="spark-sub">journald + Wasm + daemon + OTLP</div>
+      </div>
+      <div class="spark-card clickable" onclick="S.stView.selected='_telemetry';nav('sys-streams')">
+        <div class="spark-top"><span class="spark-lbl">Backing Stream</span><span class="spark-delta ok">Local</span></div>
+        <div class="spark-val">_telemetry</div>
+        ${sparkLine([nodeCnt, nodeCnt, nodeCnt, nodeCnt], '#0f766e')}
+        <div class="spark-sub">${nodeCnt} node ring(s) → S3 ALST + 2 KiB bloom</div>
+      </div>
+    </div>`;
+
+  const tabs = `
+    <div class="tabs">
+      <div class="tab ${t.tab === 'traces' ? 'active' : ''}" onclick="S.tel.tab='traces';if(S.tel.live)stopTelemetryLive();fetchTelemetry()">Traces &amp; Waterfalls<span class="cnt">${traces.length}</span></div>
+      <div class="tab ${t.tab === 'logs' ? 'active' : ''}" onclick="S.tel.tab='logs';fetchTelemetry()">Live Logs<span class="cnt">${logs.length}${t.live ? ' · ●' : ''}</span></div>
+    </div>`;
+
+  let body = '';
+  if (t.tab === 'logs') {
+    const filteredLogs = [...logs].reverse().filter(lg => {
+      if (t.q) {
+        const ql = t.q.toLowerCase();
+        const hay = `${lg.service || ''} ${lg.body || ''} ${lg.trace_id || ''} ${JSON.stringify(lg.attrs || {})}`.toLowerCase();
+        if (!hay.includes(ql)) return false;
+      }
+      return true;
+    });
+    const rows = filteredLogs.map(lg => {
+      const ts = lg.ts_ns ? new Date(lg.ts_ns / 1e6).toISOString().slice(11, 23) : '—';
+      const traceBtn = lg.trace_id
+        ? `<button class="btn btn-xs" title="Open trace waterfall ${esc(lg.trace_id)}" onclick="loadTraceDetail('${esc(lg.trace_id)}',{focusSpan:${lg.span_id ? `'${esc(lg.span_id)}'` : 'null'}})">${esc(lg.trace_id.slice(0, 10))} ↗</button>`
+        : `<span class="mut mono">—</span>`;
+      const attrsPreview = lg.attrs && Object.keys(lg.attrs).length
+        ? `<div class="mono mut" style="font-size:10.5px;margin-top:2px">${Object.entries(lg.attrs).slice(0, 5).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' · ')}</div>`
+        : '';
+      const isErr = String(lg.level || '').toLowerCase() === 'error';
+      return `<tr class="${isErr ? 'modified-row' : ''}">
+        <td class="num mut" style="white-space:nowrap;font-size:11.5px">${esc(ts)}</td>
+        <td><span class="badge b-type">n${esc(lg.node_id ?? '?')}</span></td>
+        <td>${telLevelBadge(lg.level)}</td>
+        <td class="mono" style="font-weight:600;white-space:nowrap">${esc(lg.service || 'alakir')}</td>
+        <td style="white-space:nowrap">${traceBtn}</td>
+        <td class="mono" style="font-size:12px;word-break:break-word">${esc(lg.body || '')}${attrsPreview}</td>
+      </tr>`;
+    }).join('');
+
+    const lvlPill = (val, lbl) =>
+      `<button class="fpill ${t.level === val ? 'active' : ''}" onclick="S.tel.level='${val}';fetchTelemetry()">${lbl}</button>`;
+
+    body = `
+      <div class="panel">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="filter-pills">
+              ${lvlPill('', 'All')}
+              ${lvlPill('error', 'Error')}
+              ${lvlPill('warn', 'Warn')}
+              ${lvlPill('info', 'Info')}
+              ${lvlPill('debug', 'Debug')}
+            </div>
+            <select style="width:155px" onchange="S.tel.service=this.value;fetchTelemetry()">
+              <option value="">All services</option>
+              ${services.map(s => `<option value="${esc(s)}" ${t.service === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+            </select>
+            <input type="text" class="search-input" placeholder="Search log message or trace…" value="${esc(t.q)}" onkeydown="if(event.key==='Enter'){S.tel.q=this.value.trim();fetchTelemetry()}" onchange="S.tel.q=this.value.trim();fetchTelemetry()" />
+          </div>
+          <div class="toolbar-right">
+            ${t.live ? `<span class="badge b-ok"><span class="tel-pulse"></span> SSE STREAMING</span>` : `<span class="panel-meta">${filteredLogs.length} lines</span>`}
+            <button class="btn btn-sm" onclick="S.tel.logs=[];renderMain()">Clear</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time (UTC)</th><th>Node</th><th>Level</th><th>Service</th><th>Trace</th><th>Message</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="6" class="mut mono" style="padding:18px">No matching logs captured in _telemetry yet.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>`;
+  } else {
+    const maxTraceMs = Math.max(1, ...traces.map(x => x.duration_ms || 0));
+    const filteredTraces = traces.filter(tr => {
+      if (t.q) {
+        const ql = t.q.toLowerCase();
+        const hay = `${tr.trace_id} ${tr.root_service} ${tr.root_name}`.toLowerCase();
+        if (!hay.includes(ql)) return false;
+      }
+      return true;
+    });
+
+    const trRows = filteredTraces.map(tr => {
+      const sel = t.selectedTraceId === tr.trace_id;
+      const pct = Math.max(4, Math.min(100, ((tr.duration_ms || 0) / maxTraceMs) * 100));
+      const ts = tr.start_ns ? fmtAgo(Math.floor(tr.start_ns / 1e6)) : '—';
+      return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="loadTraceDetail('${esc(tr.trace_id)}')">
+        <td class="mono" style="font-size:11.5px">${esc(tr.trace_id.slice(0, 14))}…</td>
+        <td>${tr.has_error ? '<span class="badge b-bad">ERROR</span>' : '<span class="badge b-ok">OK</span>'}</td>
+        <td style="white-space:nowrap">
+          <span class="tel-mini-bar ${tr.has_error ? 'err' : ''}"><i style="width:${pct.toFixed(0)}%"></i></span>
+          <span class="num">${telFmtMs(tr.duration_ms)}</span>
+        </td>
+        <td class="num mut">${tr.span_count}</td>
+        <td class="mono" style="font-weight:600">${esc(tr.root_service)}</td>
+        <td class="mono">${esc(tr.root_name)}</td>
+        <td class="num mut" style="text-align:right;font-size:11px">${esc(ts)}</td>
+      </tr>`;
+    }).join('');
+
+    let wfSection = '';
+    if (t.traceDetail) {
+      const d = t.traceDetail;
+      const spans = d.spans || [];
+      const traceLogs = d.logs || [];
+      const totalNs = Math.max(1, (d.end_ns || 0) - (d.start_ns || 0));
+      const totalMs = totalNs / 1e6;
+      const ids = new Set(spans.map(s => s.span_id));
+      const children = new Map();
+      for (const sp of spans) {
+        const p = (sp.parent_span_id && ids.has(sp.parent_span_id)) ? sp.parent_span_id : null;
+        if (!children.has(p)) children.set(p, []);
+        children.get(p).push(sp);
+      }
+      for (const arr of children.values()) arr.sort((a, b) => (a.start_ns || 0) - (b.start_ns || 0));
+      const ordered = [];
+      const walk = (pid, depth) => {
+        for (const sp of (children.get(pid) || [])) {
+          ordered.push({ sp, depth });
+          walk(sp.span_id, depth + 1);
+        }
+      };
+      walk(null, 0);
+
+      const ticks = [0, 0.25, 0.5, 0.75, 1].map(f => telFmtMs(f * totalMs));
+      const uniqNodes = [...new Set(spans.map(s => `n${s.node_id}`))].sort();
+
+      const bars = ordered.map(({ sp, depth }) => {
+        const leftPct = Math.max(0, Math.min(98.5, (((sp.start_ns - d.start_ns) / totalNs) * 100)));
+        const widthPct = Math.max(1.2, Math.min(100 - leftPct, (((sp.end_ns - sp.start_ns) / totalNs) * 100)));
+        const durMs = Math.max(0, (sp.end_ns - sp.start_ns) / 1e6);
+        const km = telSpanKindMeta(sp.kind);
+        const isErr = sp.status === 'error';
+        const sel = t.selectedSpanId === sp.span_id;
+        const spanLogs = traceLogs.filter(l => l.span_id === sp.span_id);
+        const logRows = (t.showInlineLogs && spanLogs.length) ? spanLogs.map(l => {
+          const lv = String(l.level || 'info').toLowerCase();
+          return `<div class="tel-wf-log lvl-${esc(lv)}" style="margin-left:${depth * 16 + 10}px">
+            <span style="font-weight:700">[${esc(lv.toUpperCase())}]</span>
+            <span>${esc(l.body)}</span>
+          </div>`;
+        }).join('') : '';
+
+        return `
+          <div class="tel-wf-row ${sel ? 'selected' : ''} ${isErr ? 'is-err' : ''}" onclick="S.tel.selectedSpanId='${esc(sp.span_id)}';renderMain()">
+            <div class="tel-wf-grid">
+              <div class="tel-wf-label" style="padding-left:${depth * 14}px">
+                ${depth > 0 ? '<span class="mono mut" style="font-size:10px">└</span>' : ''}
+                <span class="badge b-type">n${esc(sp.node_id)}</span>
+                <span class="badge ${isErr ? 'b-bad' : km.badge}" style="font-size:9.5px;padding:1px 4px">${esc(km.lbl)}</span>
+                <span class="tel-wf-name" title="${esc(sp.service)} · ${esc(sp.name)}"><strong>${esc(sp.service)}</strong> · ${esc(sp.name)}</span>
+              </div>
+              <div class="tel-wf-track">
+                <div class="tel-wf-bar ${isErr ? 'k-err' : km.cls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%">
+                  ${widthPct > 11 ? esc(telFmtMs(durMs)) : ''}
+                </div>
+              </div>
+              <div class="num" style="text-align:right;font-size:11.5px;color:${isErr ? 'var(--bad)' : 'var(--ink-2)'}">${telFmtMs(durMs)}</div>
+            </div>
+            ${logRows}
+          </div>`;
+      }).join('');
+
+      const selSpan = spans.find(s => s.span_id === t.selectedSpanId) || spans[0] || null;
+      const selDurMs = selSpan ? Math.max(0, (selSpan.end_ns - selSpan.start_ns) / 1e6) : 0;
+      const selOffsetMs = selSpan ? Math.max(0, (selSpan.start_ns - d.start_ns) / 1e6) : 0;
+      const selPct = totalMs > 0 ? ((selDurMs / totalMs) * 100).toFixed(1) : '0.0';
+      const selLogs = selSpan ? traceLogs.filter(l => l.span_id === selSpan.span_id) : [];
+      const attrEntries = Object.entries(selSpan?.attrs || {});
+      const links = selSpan?.links || [];
+
+      const inspector = selSpan ? `
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Span Inspector</span>
+            <span class="badge ${selSpan.status === 'error' ? 'b-bad' : 'b-ok'}">${selSpan.status === 'error' ? 'ERROR' : 'OK'}</span>
+          </div>
+          <div class="panel-body" style="padding-bottom:10px">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+              <span class="badge ${telSpanKindMeta(selSpan.kind).badge}">${esc(telSpanKindMeta(selSpan.kind).lbl)}</span>
+              <span class="mono" style="font-weight:700;font-size:13px">${esc(selSpan.service)}</span>
+              <span class="mut">·</span>
+              <span class="mono" style="font-size:12.5px">${esc(selSpan.name)}</span>
+            </div>
+            ${selSpan.error ? `<div class="err-banner show" style="margin:8px 0;padding:8px 10px">${esc(selSpan.error)}</div>` : ''}
+            <div class="tel-kv" style="margin-top:8px">
+              <div class="k">span_id</div><div>${esc(selSpan.span_id)}</div>
+              <div class="k">parent_span</div><div>${esc(selSpan.parent_span_id || '(root)')}</div>
+              <div class="k">node</div><div>node-${esc(selSpan.node_id)}</div>
+              <div class="k">offset / dur</div><div>+${telFmtMs(selOffsetMs)} · <strong>${telFmtMs(selDurMs)}</strong> (${selPct}%)</div>
+            </div>
+            ${links.length ? `
+              <div style="margin-top:12px">
+                <div class="section-title" style="margin-bottom:6px">Async Span Links</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${links.map(lk => `<button class="btn btn-xs" onclick="loadTraceDetail('${esc(lk.trace_id)}',{focusSpan:'${esc(lk.span_id)}'})">↗ ${esc(lk.trace_id.slice(0, 12))}…</button>`).join('')}
+                </div>
+              </div>` : ''}
+            <div style="margin-top:12px">
+              <div class="section-title" style="margin-bottom:6px">Attributes (${attrEntries.length})</div>
+              ${attrEntries.length ? `<div class="tel-kv">${attrEntries.map(([k, v]) => `<div class="k">${esc(k)}</div><div>${esc(v)}</div>`).join('')}</div>` : '<div class="mut mono" style="font-size:11.5px">No attributes recorded.</div>'}
+            </div>
+            ${selLogs.length ? `
+              <div style="margin-top:12px">
+                <div class="section-title" style="margin-bottom:6px">Span Logs (${selLogs.length})</div>
+                ${selLogs.map(l => `<div class="tel-wf-log lvl-${esc((l.level || 'info').toLowerCase())}"><span>${esc((l.level || 'info').toUpperCase())}</span><span>${esc(l.body)}</span></div>`).join('')}
+              </div>` : ''}
+          </div>
+        </div>` : '';
+
+      wfSection = `
+        <div class="tel-split">
+          <div class="panel">
+            <div class="panel-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="panel-title">Execution Waterfall</span>
+                <span class="mono mut" style="font-size:11.5px">${esc(d.trace_id)}</span>
+                <button class="btn btn-xs" onclick="copyText('${esc(d.trace_id)}','Trace ID')">Copy ID</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                ${uniqNodes.map(n => `<span class="badge b-type">${esc(n)}</span>`).join('')}
+                <button class="btn btn-xs ${t.showInlineLogs ? 'btn-on' : ''}" onclick="S.tel.showInlineLogs=!S.tel.showInlineLogs;renderMain()">Logs (${traceLogs.length})</button>
+                <span class="num" style="font-weight:700">${telFmtMs(d.duration_ms)}</span>
+              </div>
+            </div>
+            <div class="tel-wf-axis">
+              <span>SERVICE · OPERATION</span>
+              <div class="tel-wf-ticks">${ticks.map(tk => `<span>${tk}</span>`).join('')}</div>
+              <span style="text-align:right">DUR</span>
+            </div>
+            ${bars || '<div class="panel-body mut mono">No spans recorded for this trace.</div>'}
+          </div>
+          ${inspector}
+        </div>`;
+    }
+
+    const qPill = (active, lbl, onclick) => `<button class="fpill ${active ? 'active' : ''}" onclick="${onclick}">${lbl}</button>`;
+
+    body = `
+      <div class="panel">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="filter-pills">
+              ${qPill(!t.errorsOnly && !t.minMs, 'All', "S.tel.errorsOnly=false;S.tel.minMs='';fetchTelemetry()")}
+              ${qPill(t.errorsOnly, `Errors (${errTraces})`, "S.tel.errorsOnly=true;S.tel.minMs='';fetchTelemetry()")}
+              ${qPill(!t.errorsOnly && t.minMs === '50', 'Slow ≥50ms', "S.tel.errorsOnly=false;S.tel.minMs='50';fetchTelemetry()")}
+            </div>
+            <select style="width:155px" onchange="S.tel.service=this.value;fetchTelemetry()">
+              <option value="">All services</option>
+              ${services.map(s => `<option value="${esc(s)}" ${t.service === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+            </select>
+            <input type="text" style="width:92px" placeholder="min ms" value="${esc(t.minMs)}" onchange="S.tel.minMs=this.value.trim();fetchTelemetry()" />
+            <input type="text" class="search-input" placeholder="Filter trace ID or operation…" value="${esc(t.q)}" oninput="S.tel.q=this.value.trim();renderMain()" />
+          </div>
+          <div class="toolbar-right">
+            <span class="panel-meta">${filteredTraces.length} trace(s)</span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Trace ID</th><th>Status</th><th>Duration</th><th>Spans</th><th>Root Service</th><th>Operation</th><th style="text-align:right">When</th></tr></thead>
+            <tbody>${trRows || '<tr><td colspan="7" class="mut mono" style="padding:18px">No traces captured yet.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+      ${wfSection}`;
+  }
+
+  return `${kpis}${tabs}${body}`;
+}
+
+async function fetchStreamsView() {
+  S.stView.loading = true;
+  try {
+    const res = await api('GET', '/v1/streams');
+    S.stView.list = res.streams || [];
+    const selSpec = S.stView.list.find(x => x.name === S.stView.selected) || S.stView.list[0];
+    if (selSpec) {
+      S.stView.selected = selSpec.name;
+      const qs = new URLSearchParams({ limit: '60' });
+      if (selSpec.mode === 'durable') qs.set('partition', String(S.stView.partition || 0));
+      if (S.stView.keyQ) qs.set('key', S.stView.keyQ);
+      const rd = await api('GET', `/v1/streams/${encodeURIComponent(selSpec.name)}/read?${qs}`).catch(() => null);
+      S.stView.records = rd?.records || [];
+      S.stView.groups = rd?.groups || {};
+      S.stView.nextOffset = rd?.next_offset ?? null;
+    }
+  } catch (e) {
+    toast('Streams error: ' + e.message);
+  } finally {
+    S.stView.loading = false;
+    if (S.page === 'sys-streams') renderMain();
+  }
+}
+
+function renderSysStreams() {
+  const list = S.stView.list || [];
+  const durableCnt = list.filter(s => s.mode === 'durable').length;
+  const localCnt = list.filter(s => s.mode === 'local').length;
+  const totalParts = list.reduce((a, s) => a + (s.mode === 'local' ? (Object.keys(S.data?.state?.nodes || {}).length || 1) : (s.partitions || 1)), 0);
+  const selSpec = list.find(s => s.name === S.stView.selected) || null;
+  const groupEntries = Object.entries(S.stView.groups || {});
+
+  const kpis = `
+    <div class="spark-grid-4">
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Streams</span><span class="spark-delta ok">Layer 2B</span></div>
+        <div class="spark-val">${list.length}</div>
+        ${sparkLine([durableCnt, localCnt, list.length, list.length], '#10263a')}
+        <div class="spark-sub">${durableCnt} Durable · ${localCnt} Local</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Active Partitions</span><span class="spark-delta">hash(key)%N</span></div>
+        <div class="spark-val">${totalParts}</div>
+        ${sparkLine([totalParts, totalParts, totalParts], '#1b4fd8')}
+        <div class="spark-sub">Chubby leases + S3 If-Match</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Consumer Groups</span><span class="spark-delta">at-least-once</span></div>
+        <div class="spark-val">${groupEntries.length}</div>
+        ${sparkLine([groupEntries.length, groupEntries.length + 1], '#9a5b00')}
+        <div class="spark-sub">manifest.cbor cursor commits</div>
+      </div>
+      <div class="spark-card">
+        <div class="spark-top"><span class="spark-lbl">Segment Codec</span><span class="spark-delta ok">ALST v1</span></div>
+        <div class="spark-val">2 KiB Bloom</div>
+        ${sparkLine([2, 2, 2, 2], '#0f766e')}
+        <div class="spark-sub">zero Raft bytes · local disk LRU</div>
+      </div>
+    </div>`;
+
+  const rows = list.map(s => {
+    const sel = s.name === S.stView.selected;
+    return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="S.stView.selected='${esc(s.name)}';S.stView.partition=0;fetchStreamsView()">
+      <td class="mono"><strong>${esc(s.name)}</strong></td>
+      <td>${s.mode === 'durable' ? '<span class="badge b-run">DURABLE</span>' : '<span class="badge b-cache">LOCAL</span>'}</td>
+      <td class="num">${s.mode === 'local' ? '1 / node' : s.partitions}</td>
+      <td class="num mut">${Math.round((s.retention_ms || 0) / 3600000)}h</td>
+      <td class="mono mut" style="font-size:11.5px">${s.mode === 'durable' ? 'Chubby lease writer · S3 If-Match' : 'Non-blocking RAM ring → S3'}</td>
+    </tr>`;
+  }).join('');
+
+  const recRows = (S.stView.records || []).slice(-40).reverse().map(r => {
+    const ts = r.ts_ns ? new Date(r.ts_ns / 1e6).toISOString().slice(11, 23) : '—';
+    const tagsHtml = Object.entries(r.tags || {}).slice(0, 4).map(([k, v]) => `<span class="badge b-type">${esc(k)}=${esc(v)}</span>`).join(' ');
+    return `<tr>
+      <td class="num" style="white-space:nowrap">p${r.partition} #${r.offset}</td>
+      <td class="num mut" style="white-space:nowrap;font-size:11.5px">${esc(ts)}</td>
+      <td class="mono mut">${esc(r.key || '—')}</td>
+      <td>${tagsHtml || '<span class="mut">—</span>'}</td>
+      <td class="mono" style="font-size:11.5px;word-break:break-word">${esc((r.payload_utf8 || r.payload_b64 || '').slice(0, 240))}</td>
+    </tr>`;
+  }).join('');
+
+  const partOptions = selSpec && selSpec.mode === 'durable'
+    ? `<select style="width:120px" onchange="S.stView.partition=Number(this.value);fetchStreamsView()">
+        ${Array.from({ length: selSpec.partitions || 1 }, (_, i) => `<option value="${i}" ${S.stView.partition === i ? 'selected' : ''}>partition ${i}</option>`).join('')}
+       </select>`
+    : '';
+
+  const groupStrip = groupEntries.length
+    ? `<div style="padding:8px 14px;border-bottom:1px solid var(--rule-2);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="mono mut" style="font-size:10.5px;text-transform:uppercase">Consumer Groups:</span>
+        ${groupEntries.map(([g, off]) => {
+          const lag = S.stView.nextOffset != null ? Math.max(0, S.stView.nextOffset - off) : 0;
+          return `<span class="badge ${lag > 0 ? 'b-warn' : 'b-ok'}">${esc(g)} · committed #${off}${S.stView.nextOffset != null ? ` (lag ${lag})` : ''}</span>`;
+        }).join('')}
+      </div>`
+    : '';
+
+  return `
+    ${kpis}
+    <div class="panel">
+      <div class="panel-head"><span class="panel-title">Declared Streams</span><span class="panel-meta">click a stream to inspect partitions &amp; records</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Stream</th><th>Mode</th><th>Partitions</th><th>Retention</th><th>Write Path</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="5" class="mut mono">No streams declared.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <span class="panel-title">Records · <span class="mono">${esc(S.stView.selected)}</span></span>
+          ${partOptions}
+          <input type="text" style="width:200px" placeholder="Filter by exact key (bloom)…" value="${esc(S.stView.keyQ)}" onchange="S.stView.keyQ=this.value.trim();fetchStreamsView()" />
+        </div>
+        <div class="toolbar-right">
+          ${S.stView.nextOffset != null ? `<span class="panel-meta">next_offset #${S.stView.nextOffset}</span>` : ''}
+          <button class="btn btn-sm" onclick="fetchStreamsView()">Refresh</button>
+        </div>
+      </div>
+      ${groupStrip}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Offset</th><th>Time</th><th>Key</th><th>Tags</th><th>Payload</th></tr></thead>
+          <tbody>${recRows || '<tr><td colspan="5" class="mut mono" style="padding:18px">No records in this slice yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+if (location.hash && location.hash.length > 1) {
+  const h = location.hash.slice(1);
+  if (['sys-telemetry', 'sys-streams', 'sys-ci', 'sys-cluster', 'sys-kv', 'sys-storage', 'sys-cost', 'apps'].includes(h)) {
+    S.page = h;
+  }
+}
+poll().then(() => {
+  if (S.page === 'sys-telemetry') fetchTelemetry();
+  if (S.page === 'sys-streams') fetchStreamsView();
+});
 setInterval(poll, 2500);
 </script>
 </body>
