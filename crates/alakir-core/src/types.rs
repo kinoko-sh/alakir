@@ -439,6 +439,9 @@ pub struct ServiceSpec {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub internal_ci: bool,
+    /// Optional immutable S3 CAS code bundle materialized at `$ALAKIR_BUNDLE` before exec.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bundle_digest: Option<CasDigest>,
 }
 
 impl ServiceSpec {
@@ -504,6 +507,9 @@ pub struct JobSpec {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub internal_ci: bool,
+    /// Optional immutable S3 CAS code bundle materialized at `$ALAKIR_BUNDLE` before exec.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bundle_digest: Option<CasDigest>,
 }
 
 /// Registered immutable one-shot Job definition (separated from individual `JobRun` executions).
@@ -538,6 +544,7 @@ impl JobSpec {
             pre_deploy: None,
             capabilities: self.capabilities.clone(),
             internal_ci: self.internal_ci,
+            bundle_digest: self.bundle_digest.clone(),
         }
     }
 }
@@ -952,14 +959,27 @@ pub struct WorkerRoute {
     pub do_class: Option<String>,
 }
 
-/// Specification for a deployed Elm-Wasm Worker (stateless edge handler + optional DO classes).
+/// Execution runtime flavour for a deployed Worker / Durable Object module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum WorkerRuntime {
+    #[default]
+    Wasm,
+    Js,
+}
+
+/// Specification for a deployed Worker (stateless edge handler + optional DO classes).
 ///
-/// Binary artifacts (`wasm` and optional static `assets` manifest) live in the S3 CAS;
+/// Binary artifacts (`wasm`/JS bundle and optional static `assets` manifest) live in the S3 CAS;
 /// Raft stores ONLY their immutable `CasDigest` pointers so `ClusterState` stays tiny.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorkerSpec {
     pub name: WorkerName,
+    /// Execution flavour (`wasm` = zero-import Elm-Wasm; `js` = bundled JS/TS `ObjectHost` worker).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub runtime: WorkerRuntime,
     /// SHA-256 CAS digest of the compiled `wasm32-unknown-unknown` module.
     /// Defaults to empty when deserializing pre-CAS legacy snapshots that embedded `wasm_bytes`.
     #[cfg_attr(feature = "serde", serde(default))]

@@ -1,0 +1,5 @@
+{
+  "name": "alakir-workspace",
+  "private": true,
+  "workspaces": ["sdks/*", "examples/alchemy-effect"]
+}

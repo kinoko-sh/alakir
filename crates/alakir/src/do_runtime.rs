@@ -22,7 +22,7 @@ use alakir_core::do_shard::{
 use alakir_core::safekeeper::Lsn;
 use alakir_core::types::{
     BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DbName, DoClassSpec, NodeId, ShardId,
-    WorkerName, WorkerSpec,
+    WorkerName, WorkerRuntime, WorkerSpec,
 };
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
@@ -36,6 +36,7 @@ use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimits, StoreLimits
 
 use crate::api::WorkerLogEntryView;
 use crate::do_shard::diff_state_pages;
+use crate::js_worker::{JsHostCall, JsWorkerEngine};
 use crate::runtime::BoxFuture;
 
 pub const DEFAULT_DO_LEASE_TTL_MS: u64 = 4_000;
@@ -597,6 +598,7 @@ impl NativeWorker for TemporalWorkerAdapter {
 /// `DestroySelf` GC, structured worker logs, and idle hibernation).
 pub struct DoRuntime {
     wasm: Arc<WasmActorEngine>,
+    js: Arc<JsWorkerEngine>,
     native_workers: RwLock<BTreeMap<WorkerName, Arc<dyn NativeWorker>>>,
     bridge: Arc<dyn DoClusterBridge>,
     next_req_id: AtomicU64,
@@ -633,6 +635,7 @@ impl DoRuntime {
         );
         Self {
             wasm,
+            js: Arc::new(JsWorkerEngine::new()),
             native_workers: RwLock::new(natives),
             bridge,
             next_req_id: AtomicU64::new(1),
@@ -903,6 +906,154 @@ impl DoRuntime {
     /// Starts with empty in-memory `state`, runs `alakir_step`, fans out any emitted effects
     /// (`HttpFetch`, `QueryDb`, `CallDo`, `CasPut`, `CasGet`, `ReadAsset`) concurrently, and
     /// feeds `Msg::EffectResult`s back into `alakir_step` until `Cmd::ReplyHttp` (or max turns).
+    async fn load_js_worker_bytes(
+        &self,
+        spec: &WorkerSpec,
+    ) -> Result<Option<Vec<u8>>, DoExecError> {
+        if self.js.has_cached(&spec.wasm_digest).await {
+            return Ok(None);
+        }
+        let _guard = self.module_load_lock.lock().await;
+        if self.js.has_cached(&spec.wasm_digest).await {
+            return Ok(None);
+        }
+        let bytes = self
+            .bridge
+            .cas_get(&spec.wasm_digest)
+            .await
+            .map_err(|e| DoExecError::Unavailable(format!("fetch js worker from CAS: {e}")))?;
+        Ok(Some(bytes))
+    }
+
+    fn exec_worker_step<'a>(
+        &'a self,
+        spec: &'a WorkerSpec,
+        class: &'a str,
+        input: StepInput,
+    ) -> BoxFuture<'a, Result<StepOutput, DoExecError>> {
+        Box::pin(async move {
+            match spec.runtime {
+                WorkerRuntime::Wasm => {
+                    let (max_fuel, max_mem, _) = Self::class_limits(spec, class);
+                    let compiled = self.load_worker_module(spec).await?;
+                    let wasm = self.wasm.clone();
+                    tokio::task::spawn_blocking(move || {
+                        wasm.run_step(&compiled, &input, max_fuel, max_mem)
+                    })
+                    .await
+                    .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+                    .map_err(DoExecError::Wasm)
+                }
+                WorkerRuntime::Js => {
+                    let cold = self.load_js_worker_bytes(spec).await?;
+                    let timeout = spec.reply_timeout_ms.map(Duration::from_millis);
+                    let from_key = input.ctx.self_key.as_ref().map(|k| ObjectKey {
+                        worker: WorkerName(k.worker.clone()),
+                        class: k.class.clone(),
+                        id: k.id.clone(),
+                    });
+                    let (host_tx, mut host_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<JsHostCall>();
+                    let mut step_fut = std::pin::pin!(self.js.run_step(
+                        &spec.wasm_digest,
+                        cold.as_deref(),
+                        &input,
+                        Some(host_tx),
+                        timeout,
+                    ));
+                    let mut active_calls: Vec<BoxFuture<'_, ()>> = Vec::new();
+
+                    loop {
+                        let has_active = !active_calls.is_empty();
+                        let poll_active = std::future::poll_fn(|cx| {
+                            let mut i = 0;
+                            let mut finished_any = false;
+                            while i < active_calls.len() {
+                                if active_calls[i].as_mut().poll(cx).is_ready() {
+                                    drop(active_calls.swap_remove(i));
+                                    finished_any = true;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if finished_any {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        });
+                        tokio::select! {
+                            res = &mut step_fut => {
+                                return res.map_err(DoExecError::Wasm);
+                            }
+                            Some(call) = host_rx.recv() => {
+                                let from_opt = from_key.clone();
+                                let caller_worker = spec.name.clone();
+                                active_calls.push(Box::pin(async move {
+                                    let same_worker = call.target.worker == caller_worker;
+                                    if !same_worker
+                                        && let Err(reason) = self.check_do_cap(
+                                            &caller_worker,
+                                            &call.target,
+                                            DoOp::Call,
+                                        )
+                                    {
+                                        let _ = call.reply.send(Err(reason));
+                                        return;
+                                    }
+                                    let out = self
+                                        .exec_call_do_effect(
+                                            from_opt,
+                                            call.target,
+                                            call.payload,
+                                            call.timeout_ms,
+                                        )
+                                        .await;
+                                    let resp = match out {
+                                        EffectOutput::DoReply { payload } => Ok(payload),
+                                        EffectOutput::DoErr(msg) => Err(msg),
+                                        other => Err(format!("unexpected DoCall result: {other:?}")),
+                                    };
+                                    let _ = call.reply.send(resp);
+                                }));
+                            }
+                            () = poll_active, if has_active => {}
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    async fn exec_worker_view(
+        &self,
+        spec: &WorkerSpec,
+        class: &str,
+        input: ViewInput,
+    ) -> Result<ViewOutput, DoExecError> {
+        match spec.runtime {
+            WorkerRuntime::Wasm => {
+                let (max_fuel, max_mem, _) = Self::class_limits(spec, class);
+                let compiled = self.load_worker_module(spec).await?;
+                let wasm = self.wasm.clone();
+                tokio::task::spawn_blocking(move || {
+                    wasm.run_view(&compiled, &input, max_fuel, max_mem)
+                })
+                .await
+                .map_err(|e| DoExecError::Unavailable(e.to_string()))?
+                .map_err(DoExecError::Wasm)
+            }
+            WorkerRuntime::Js => {
+                let cold = self.load_js_worker_bytes(spec).await?;
+                let timeout = spec.reply_timeout_ms.map(Duration::from_millis);
+                self.js
+                    .run_view(&spec.wasm_digest, cold.as_deref(), &input, timeout)
+                    .await
+                    .map_err(DoExecError::Wasm)
+            }
+        }
+    }
+
     pub async fn handle_stateless_worker(
         self: &Arc<Self>,
         worker: &WorkerName,
@@ -915,10 +1066,7 @@ impl DoRuntime {
         if req.id == 0 {
             req.id = self.next_request_id();
         }
-        let compiled = self.load_worker_module(&spec).await?;
         let req_id = req.id;
-        let max_fuel = spec.max_fuel.unwrap_or(DEFAULT_MAX_FUEL);
-        let max_memory_mb = spec.max_memory_mb.unwrap_or(DEFAULT_MAX_MEMORY_MB);
         let env = self.bridge.resolve_worker_env(worker);
         let overall_timeout = Duration::from_millis(
             spec.reply_timeout_ms
@@ -978,14 +1126,7 @@ impl DoRuntime {
                     self_key: None,
                 },
             };
-            let wasm = self.wasm.clone();
-            let mod_clone = compiled.clone();
-            let step_out = tokio::task::spawn_blocking(move || {
-                wasm.run_step(&mod_clone, &input, max_fuel, max_memory_mb)
-            })
-            .await
-            .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-            .map_err(DoExecError::Wasm)?;
+            let step_out = self.exec_worker_step(&spec, "", input).await?;
 
             self.record_logs(worker, "", None, now_ms, step_out.logs);
             state = step_out.state;
@@ -1510,13 +1651,7 @@ impl DoRuntime {
                 .map_err(|e| DoExecError::Wasm(WasmExecError::InvalidOutput(e)))?
         } else {
             let (_, spec) = wasm_spec.unwrap();
-            let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-            let compiled = self.load_worker_module(&spec).await?;
-            let wasm = self.wasm.clone();
-            tokio::task::spawn_blocking(move || wasm.run_view(&compiled, &input, max_fuel, max_mem))
-                .await
-                .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-                .map_err(DoExecError::Wasm)?
+            self.exec_worker_view(&spec, &key.class, input).await?
         };
         self.record_logs(&key.worker, &key.class, Some(&key.id), now_ms, out.logs);
         Ok((resolved_lsn, out.response))
@@ -1695,14 +1830,12 @@ impl DoRuntime {
             .shard_for(key)
             .ok_or_else(|| DoExecError::Unavailable("no DO shards initialized".into()))?;
         let native = self.native_worker(&key.worker);
-        let wasm_compiled = if native.is_none() {
+        let worker_spec = if native.is_none() {
             let (_, spec) = self
                 .bridge
                 .get_worker(&key.worker)
                 .ok_or_else(|| DoExecError::NotFound(format!("worker {}", key.worker.0)))?;
-            let (max_fuel, max_mem, _) = Self::class_limits(&spec, &key.class);
-            let compiled = self.load_worker_module(&spec).await?;
-            Some((compiled, max_fuel, max_mem))
+            Some(spec)
         } else {
             None
         };
@@ -1745,17 +1878,8 @@ impl DoRuntime {
                     .step(&input)
                     .map_err(|e| DoExecError::Wasm(WasmExecError::InvalidOutput(e)))?
             } else {
-                let (compiled, max_fuel, max_mem) = wasm_compiled.as_ref().unwrap();
-                let wasm = self.wasm.clone();
-                let mod_clone = compiled.clone();
-                let max_fuel = *max_fuel;
-                let max_mem = *max_mem;
-                tokio::task::spawn_blocking(move || {
-                    wasm.run_step(&mod_clone, &input, max_fuel, max_mem)
-                })
-                .await
-                .map_err(|e| DoExecError::Unavailable(e.to_string()))?
-                .map_err(DoExecError::Wasm)?
+                let spec = worker_spec.as_ref().unwrap();
+                self.exec_worker_step(spec, &key.class, input).await?
             };
 
             self.record_logs(
@@ -1938,9 +2062,14 @@ impl DoRuntime {
                 let rt = self.clone();
                 let k = key.clone();
                 tokio::spawn(async move {
-                    if let Ok(exec) = rt.execute_step(&k, msg, pop_seq, fired_alarm, now_ms).await {
-                        rt.deliver_deferred_replies(exec.http_replies, exec.call_replies)
-                            .await;
+                    match rt.execute_step(&k, msg, pop_seq, fired_alarm, now_ms).await {
+                        Ok(exec) => {
+                            rt.deliver_deferred_replies(exec.http_replies, exec.call_replies)
+                                .await;
+                        }
+                        Err(e) => {
+                            eprintln!("alakir do_runtime: pump_shard step failed for {k:?}: {e}");
+                        }
                     }
                     rt.pumping_objects.lock().await.remove(&k);
                 });

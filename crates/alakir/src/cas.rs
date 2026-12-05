@@ -230,6 +230,33 @@ impl CasStore {
         Ok(out)
     }
 
+    /// Fetch `digest` (verifying SHA-256) and materialize an immutable local file `<bundles>/<hex>.<ext>`
+    /// readable by `DynamicUser` service units (`0o644`).
+    pub async fn materialize_file(&self, digest: &CasDigest, ext: &str) -> io::Result<PathBuf> {
+        let hex = digest
+            .hex()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid CAS digest"))?;
+        let bundles_dir = self
+            .cache_dir
+            .parent()
+            .unwrap_or(&self.cache_dir)
+            .join("bundles");
+        fs::create_dir_all(&bundles_dir)?;
+        let filename = format!("{hex}.{ext}");
+        let dst = bundles_dir.join(&filename);
+        if dst.is_file() {
+            return Ok(dst);
+        }
+        let bytes = self.get(digest).await?;
+        atomic_write_file(&bundles_dir, &filename, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o644));
+        }
+        Ok(dst)
+    }
+
     /// Safe mark-and-sweep CAS garbage collection.
     ///
     /// Never deletes any object in `roots` OR any object whose `last_modified_ms` is within

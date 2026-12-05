@@ -33,6 +33,7 @@ use crate::ingress::IngressConfig;
 use crate::ingress::tls::{AcmeHttp01Issuer, CertIssuer, SelfSignedIssuer};
 use crate::neon_compute::QueryResult;
 use crate::runtime::mock::MockRuntime;
+use crate::runtime::process::LocalProcessRuntime;
 use crate::runtime::{UnitRuntime, detect_host_capacity};
 use crate::wg::mock::MockWgRuntime;
 use crate::wg::{DEFAULT_WG_PORT, WgKeypair, WgRuntime};
@@ -188,6 +189,9 @@ pub enum Commands {
         /// Use in-memory mock systemd + WireGuard runtimes (for local dev / macOS).
         #[arg(long)]
         mock_runtime: bool,
+        /// Spawn real local child processes with mock WireGuard (for local Bun/Node/native dev on macOS/Linux).
+        #[arg(long)]
+        local_exec: bool,
         /// Enable in-process HTTP edge ingress (e.g. `0.0.0.0:80`).
         #[arg(long)]
         ingress_http: Option<String>,
@@ -880,6 +884,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         Commands::Daemon {
             data_dir,
             mock_runtime,
+            local_exec,
             ingress_http,
             ingress_https,
             redirect_https,
@@ -909,7 +914,8 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             if let Some(n) = do_max_cached_layers {
                 cache_cfg.do_max_cached_layers = n.max(1);
             }
-            let (runtime, wg_runtime) = build_runtimes(&data_dir, &cfg, mock_runtime).await?;
+            let (runtime, wg_runtime) =
+                build_runtimes(&data_dir, &cfg, mock_runtime, local_exec).await?;
             let cert_issuer: Option<Arc<dyn CertIssuer>> = if let Some(email) = acme_email {
                 Some(Arc::new(AcmeHttp01Issuer::lets_encrypt(
                     email,
@@ -924,7 +930,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 http_addr: ingress_http,
                 https_addr: ingress_https,
                 redirect_https,
-                backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
+                backend_host_override: (mock_runtime || local_exec).then(|| "127.0.0.1".into()),
                 cert_issuer,
                 temporal_addr: (!no_temporal).then_some(temporal_addr),
             };
@@ -932,6 +938,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 dns_addr,
                 enable_vip_forwarder: cfg!(target_os = "linux")
                     && !mock_runtime
+                    && !local_exec
                     && !no_vip_forwarder,
                 vip_bind_override: None,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
@@ -1838,6 +1845,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 }
                 let req = DeployWorkerRequest {
                     name: WorkerName(name.clone()),
+                    runtime: Default::default(),
                     wasm_digest: Some(digest.clone()),
                     wasm_len: Some(wasm_bytes.len() as u64),
                     wasm_b64: None,
@@ -2050,7 +2058,14 @@ async fn build_runtimes(
     data_dir: &Path,
     cfg: &NodeConfig,
     mock_runtime: bool,
+    local_exec: bool,
 ) -> io::Result<(Arc<dyn UnitRuntime>, Arc<dyn WgRuntime>)> {
+    if local_exec {
+        return Ok((
+            Arc::new(LocalProcessRuntime::new()),
+            Arc::new(MockWgRuntime::new()),
+        ));
+    }
     if mock_runtime {
         return Ok((Arc::new(MockRuntime::new()), Arc::new(MockWgRuntime::new())));
     }
@@ -2470,6 +2485,7 @@ async fn deploy_unified_target(
         let w = materialize_worker_spec(client, obj.clone()).await?;
         let req = DeployWorkerRequest {
             name: w.name.clone(),
+            runtime: w.runtime,
             wasm_digest: Some(w.wasm_digest.clone()),
             wasm_len: Some(w.wasm_len),
             wasm_b64: None,

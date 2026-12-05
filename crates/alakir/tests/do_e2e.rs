@@ -298,6 +298,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
     // Deploy `demo` Worker referencing ONLY `wasm_digest` (0 Wasm bytes enter Core Raft!).
     let deploy = DeployWorkerRequest {
         name: WorkerName("demo".into()),
+        runtime: Default::default(),
         wasm_digest: Some(wasm_digest.clone()),
         wasm_len: Some(wasm_bytes.len() as u64),
         wasm_b64: None,

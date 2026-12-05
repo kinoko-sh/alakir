@@ -1,6 +1,7 @@
 pub mod health;
 pub mod mock;
 pub mod nix;
+pub mod process;
 #[cfg(target_os = "linux")]
 pub mod systemd;
 
@@ -113,6 +114,39 @@ pub fn resolve_bin(name: &str) -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(name)
+}
+
+/// Resolve the executable path and expanded argv for `alloc`, supporting both Nix store paths
+/// (`store_path != ""`) and CAS-bundled host runtimes (`store_path == ""`, `$ALAKIR_BUNDLE`).
+pub fn resolve_exec_argv(alloc: &Alloc) -> io::Result<(String, Vec<String>)> {
+    let Some(rel_bin) = alloc.spec.exec.first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "service spec has empty exec",
+        ));
+    };
+    let bin_path = if std::path::Path::new(rel_bin).is_absolute() {
+        rel_bin.clone()
+    } else if alloc.spec.store_path.0.is_empty() {
+        resolve_bin(rel_bin).to_string_lossy().into_owned()
+    } else {
+        std::path::Path::new(&alloc.spec.store_path.0)
+            .join(rel_bin)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let bundle_path = alloc.spec.env.get("ALAKIR_BUNDLE").map(String::as_str);
+    let mut argv = vec![bin_path.clone()];
+    for arg in alloc.spec.exec.iter().skip(1) {
+        if arg == "$ALAKIR_BUNDLE"
+            && let Some(p) = bundle_path
+        {
+            argv.push(p.to_string());
+        } else {
+            argv.push(arg.clone());
+        }
+    }
+    Ok((bin_path, argv))
 }
 
 /// Detect host allocatable CPU & memory (90% of RAM on Linux `/proc/meminfo`).

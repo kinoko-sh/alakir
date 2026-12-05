@@ -324,6 +324,7 @@ fn wf_build_ci_exec_job_spec(
         max_retries: 2,
         capabilities: Some(ci_job_capabilities()),
         internal_ci: true,
+        bundle_digest: None,
     }
 }
 
@@ -384,6 +385,7 @@ fn wf_build_impure_effect_job_spec(
         max_retries: 0,
         capabilities: None,
         internal_ci: false,
+        bundle_digest: None,
     };
     Ok((spec, log_header))
 }

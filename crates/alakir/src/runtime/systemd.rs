@@ -12,7 +12,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use super::health::probe_health;
 use super::nix::NixCache;
 use super::{
-    BoxFuture, UnitMetrics, UnitRuntime, UnitState, parse_unit_name, resolve_bin, unit_name,
+    BoxFuture, UnitMetrics, UnitRuntime, UnitState, parse_unit_name, resolve_bin,
+    resolve_exec_argv, unit_name,
 };
 
 type UnitTuple = (
@@ -155,49 +156,70 @@ impl UnitRuntime for SystemdRuntime {
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             // 1. Pull Nix closure from binary cache (if specified) and pin a gcroot.
-            //    Only daemon-internal CI `alakir _ci-exec` jobs may omit `store_path`;
-            //    all user services/jobs MUST specify a Nix store path and relative `exec[0]`.
+            //    Only daemon-internal CI `alakir _ci-exec` jobs and CAS-bundled workloads
+            //    (`bundle_digest: Some(_)`) may omit `store_path`.
             let is_internal_ci = alloc.is_internal_ci();
-            if !is_internal_ci && alloc.spec.store_path.0.is_empty() {
+            let is_bundled = alloc.spec.bundle_digest.is_some();
+            let has_store_path = !alloc.spec.store_path.0.is_empty();
+            if !is_internal_ci && !is_bundled && !has_store_path {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "service/job spec has empty store_path",
                 ));
             }
-            if !alloc.spec.store_path.0.is_empty() {
+            if has_store_path {
                 self.nix
                     .realise_and_pin(alloc.id, &alloc.spec.store_path)
                     .await?;
             }
 
-            // 2. Resolve ExecStart binary.
+            // 2. Resolve ExecStart binary and expand `$ALAKIR_BUNDLE` if present.
             //    For internal CI jobs, always execute THIS worker's own `current_exe()` so
             //    mixed-version rolling upgrades across Nix store hashes never fail with ENOENT.
-            let Some(rel_bin) = alloc.spec.exec.first() else {
-                let _ = self.nix.unpin_gcroot(alloc.id);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "service spec has empty exec",
-                ));
-            };
-            let bin_path = if is_internal_ci {
-                std::env::current_exe()
+            let (bin_path, argv) = if is_internal_ci {
+                let Some(rel_bin) = alloc.spec.exec.first() else {
+                    if has_store_path {
+                        let _ = self.nix.unpin_gcroot(alloc.id);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "service spec has empty exec",
+                    ));
+                };
+                let bin_path = std::env::current_exe()
                     .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| rel_bin.clone())
-            } else if Path::new(rel_bin).is_absolute() {
-                let _ = self.nix.unpin_gcroot(alloc.id);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("absolute exec path '{rel_bin}' is not allowed for user workloads"),
-                ));
+                    .unwrap_or_else(|_| rel_bin.clone());
+                let mut argv = vec![bin_path.clone()];
+                argv.extend(alloc.spec.exec.iter().skip(1).cloned());
+                (bin_path, argv)
             } else {
-                Path::new(&alloc.spec.store_path.0)
-                    .join(rel_bin)
-                    .to_string_lossy()
-                    .into_owned()
+                if alloc
+                    .spec
+                    .exec
+                    .first()
+                    .is_some_and(|b| Path::new(b).is_absolute())
+                {
+                    if has_store_path {
+                        let _ = self.nix.unpin_gcroot(alloc.id);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "absolute exec path '{}' is not allowed for user workloads",
+                            alloc.spec.exec[0]
+                        ),
+                    ));
+                }
+                match resolve_exec_argv(alloc) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if has_store_path {
+                            let _ = self.nix.unpin_gcroot(alloc.id);
+                        }
+                        return Err(e);
+                    }
+                }
             };
-            let mut argv = vec![bin_path.clone()];
-            argv.extend(alloc.spec.exec.iter().skip(1).cloned());
 
             let is_oneshot = matches!(alloc.kind, AllocKind::OneShot { .. });
 

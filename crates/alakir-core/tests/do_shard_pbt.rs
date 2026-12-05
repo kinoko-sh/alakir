@@ -845,7 +845,7 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                     data: b"state-v2".to_vec(),
                 }],
                 new_effects: Vec::new(),
-                set_alarms: vec![(5_000, "tick".into())],
+                set_alarms: vec![(5_000, "tick".into()), (5_000, "drain".into())],
                 cancel_alarms: Vec::new(),
                 destroy_self: false,
                 now_ms: 2_000,
@@ -854,8 +854,9 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
         )
         .unwrap();
     let alarms = &sim.nodes[&lid].state.objects[&dst].alarms;
-    assert_eq!(alarms.len(), 1);
-    assert_eq!(alarms.get(&5_000).map(String::as_str), Some("tick"));
+    assert_eq!(alarms.len(), 2);
+    assert!(alarms.contains(&(5_000, "tick".into())));
+    assert!(alarms.contains(&(5_000, "drain".into())));
 }
 
 #[test]
@@ -901,6 +902,7 @@ fn pbt_do_shard_range_reconcile_and_placement() {
     let outcome = rejected_st.apply_mut(&Command::DeployWorker {
         spec: WorkerSpec {
             name: WorkerName("app".into()),
+            runtime: Default::default(),
             wasm_digest: wasm_digest.clone(),
             wasm_len: 1024,
             assets_digest: Some(assets_digest.clone()),
@@ -946,6 +948,7 @@ fn pbt_do_shard_range_reconcile_and_placement() {
     st = st.apply(&Command::DeployWorker {
         spec: WorkerSpec {
             name: WorkerName("app".into()),
+            runtime: Default::default(),
             wasm_digest: wasm_digest.clone(),
             wasm_len: 1024,
             assets_digest: Some(assets_digest.clone()),

@@ -14,6 +14,7 @@ pub mod do_runtime;
 pub mod do_shard;
 pub mod http;
 pub mod ingress;
+pub mod js_worker;
 pub mod neon;
 pub mod neon_backend;
 pub mod neon_btree;

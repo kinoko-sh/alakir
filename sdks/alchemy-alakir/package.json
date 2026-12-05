@@ -1,0 +1,31 @@
+{
+  "name": "@alchemy.run/alakir",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "bun": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./Bootstrap": {
+      "bun": "./src/Bootstrap.ts",
+      "default": "./src/Bootstrap.ts"
+    },
+    "./WorkerBootstrap": {
+      "bun": "./src/WorkerBootstrap.ts",
+      "default": "./src/WorkerBootstrap.ts"
+    },
+    "./Domain": {
+      "bun": "./src/Domain.ts",
+      "default": "./src/Domain.ts"
+    }
+  },
+  "peerDependencies": {
+    "@alchemy.run/domain": "2.0.0-beta.88",
+    "@effect/platform-bun": "~4.2.0",
+    "@effect/platform-node": "~4.2.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "~4.2.0"
+  }
+}
