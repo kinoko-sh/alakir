@@ -209,6 +209,33 @@ pub struct NodeCacheMetrics {
     pub do_layer_cache: CacheUsage,
 }
 
+/// Single category in a node's disk breakdown (e.g., `nix-store`, `nix-cache`, `cas`, `do-shards`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskCategory {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Cached per-node filesystem usage and per-subsystem disk breakdown (sampled off the hot path).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeDiskMetrics {
+    pub mount: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+    pub usage_pct: f64,
+    #[serde(default)]
+    pub sampled_at_ms: u64,
+    #[serde(default)]
+    pub breakdown: Vec<DiskCategory>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsResponse {
     pub node_id: NodeId,
@@ -219,6 +246,8 @@ pub struct MetricsResponse {
     pub caches: NodeCacheMetrics,
     #[serde(default)]
     pub s3_cost: S3CostSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<NodeDiskMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +255,8 @@ pub struct ClusterS3CostResponse {
     pub timestamp_ms: u64,
     pub cluster_total: S3CostSnapshot,
     pub nodes: BTreeMap<NodeId, S3CostSnapshot>,
+    #[serde(default)]
+    pub node_disks: BTreeMap<NodeId, NodeDiskMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

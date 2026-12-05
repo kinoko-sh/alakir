@@ -42,8 +42,8 @@ pub use crate::api::{
     DoStateResponse, DoViewResponse, GcRequest, GcResponse, JobStatusBatchRequest,
     JobStatusBatchResponse, JobStatusEntry, JoinRequest, JoinResponse, KvCasRequest,
     LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
-    NodeCacheMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest, RouteView,
-    RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
+    NodeCacheMetrics, NodeDiskMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
+    RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
     SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerLogsResponse, WorkerView,
     WorkersListResponse,
 };
@@ -668,6 +668,38 @@ pub async fn spawn_daemon_with_ci_backends(
         neon_shutdown_rx: shutdown_rx.clone(),
         cas,
         nix_cache,
+        disk_metrics: {
+            let slot: Arc<std::sync::RwLock<Option<NodeDiskMetrics>>> =
+                Arc::new(std::sync::RwLock::new(None));
+            let slot_bg = slot.clone();
+            let dir_bg = data_dir.to_path_buf();
+            let cas_cap = cache_cfg.cas_disk_bytes;
+            let nix_cap = crate::nix_cache::NixBinaryCache::default_max_cache_bytes();
+            let mut sd_bg = shutdown_rx.clone();
+            // Skip walking `/nix/store` and `/var/log/journal` for ephemeral test temp dirs.
+            let include_sys = !dir_bg.starts_with(std::env::temp_dir());
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = sd_bg.changed() => break,
+                        _ = interval.tick() => {
+                            let d = dir_bg.clone();
+                            if let Ok(m) = tokio::task::spawn_blocking(move || {
+                                crate::runtime::collect_disk_metrics(&d, cas_cap, nix_cap, include_sys)
+                            })
+                            .await
+                                && let Ok(mut w) = slot_bg.write()
+                            {
+                                *w = Some(m);
+                            }
+                        }
+                    }
+                }
+            });
+            slot
+        },
         ci,
         ci_workers,
         ci_gh_creds,
@@ -817,6 +849,7 @@ struct DaemonCtx {
     neon_shutdown_rx: watch::Receiver<bool>,
     cas: Arc<CasStore>,
     nix_cache: Arc<NixBinaryCache>,
+    disk_metrics: Arc<std::sync::RwLock<Option<NodeDiskMetrics>>>,
     ci: Arc<CiController>,
     ci_workers: Arc<std::sync::RwLock<Vec<CiWorkerTarget>>>,
     ci_gh_creds: Arc<std::sync::RwLock<GitHubCreds>>,
@@ -4086,6 +4119,7 @@ impl DaemonCtx {
             let token = self.node_cfg.api_token.clone();
             let do_shards = self.do_shards.clone();
             let cas = self.cas.clone();
+            let disk_metrics = self.disk_metrics.clone();
             let peer_addrs: Vec<(NodeId, String)> = self
                 .engine
                 .state
@@ -4103,6 +4137,12 @@ impl DaemonCtx {
                 let local_cost = crate::pg_archive::s3_cost_snapshot(local_storage);
                 let mut nodes = BTreeMap::new();
                 nodes.insert(my_id, local_cost);
+                let mut node_disks = BTreeMap::new();
+                if let Ok(guard) = disk_metrics.read()
+                    && let Some(d) = guard.clone()
+                {
+                    node_disks.insert(my_id, d);
+                }
 
                 let mut handles = Vec::with_capacity(peer_addrs.len());
                 for (pid, addr) in peer_addrs {
@@ -4123,15 +4163,18 @@ impl DaemonCtx {
                             Ok(Ok(resp)) if resp.status == 200 => {
                                 serde_json::from_slice::<MetricsResponse>(&resp.body)
                                     .ok()
-                                    .map(|m| (pid, m.s3_cost))
+                                    .map(|m| (pid, m.s3_cost, m.disk))
                             }
                             _ => None,
                         }
                     }));
                 }
                 for h in handles {
-                    if let Ok(Some((pid, cost))) = h.await {
+                    if let Ok(Some((pid, cost, disk))) = h.await {
                         nodes.insert(pid, cost);
+                        if let Some(d) = disk {
+                            node_disks.insert(pid, d);
+                        }
                     }
                 }
                 let cluster_total =
@@ -4142,6 +4185,7 @@ impl DaemonCtx {
                         timestamp_ms: now_ms(),
                         cluster_total,
                         nodes,
+                        node_disks,
                     },
                 ));
             });
@@ -4188,6 +4232,7 @@ impl DaemonCtx {
                         allocs,
                         caches,
                         s3_cost: crate::pg_archive::s3_cost_snapshot(storage_bytes),
+                        disk: self.disk_metrics.read().ok().and_then(|g| g.clone()),
                     },
                 )
             }

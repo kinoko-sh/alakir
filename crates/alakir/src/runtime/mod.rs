@@ -211,3 +211,240 @@ fn read_meminfo_bytes() -> Option<(u64, u64)> {
     let used = total.saturating_sub(avail_kb.unwrap_or(0) * 1024);
     Some((total, used))
 }
+
+/// Parse POSIX `df -Pk <path>` output into `(total_bytes, used_bytes, avail_bytes, mount)`.
+pub fn parse_df_pk(output: &str) -> Option<(u64, u64, u64, String)> {
+    let line = output.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 6 {
+        return None;
+    }
+    let total_kb: u64 = cols[1].parse().ok()?;
+    let used_kb: u64 = cols[2].parse().ok()?;
+    let avail_kb: u64 = cols[3].parse().ok()?;
+    let mount = cols[5..].join(" ");
+    Some((
+        total_kb.saturating_mul(1024),
+        used_kb.saturating_mul(1024),
+        avail_kb.saturating_mul(1024),
+        mount,
+    ))
+}
+
+/// Parse POSIX `du -sk <path>` output into exact allocated bytes (hardlinks deduplicated).
+pub fn parse_du_sk(output: &str) -> Option<u64> {
+    let kb: u64 = output.split_whitespace().next()?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+fn dir_disk_bytes(path: &std::path::Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    std::process::Command::new(resolve_bin("du"))
+        .arg("-sk")
+        .arg(path)
+        .output()
+        .ok()
+        .and_then(|o| {
+            // `du` may exit 1 if a transient temp file vanishes mid-scan while still printing the total.
+            let text = String::from_utf8_lossy(&o.stdout);
+            parse_du_sk(&text)
+        })
+        .unwrap_or(0)
+}
+
+/// Collect filesystem capacity and a per-subsystem disk usage breakdown.
+///
+/// Runs blocking `df`/`du` subprocesses so callers must execute this off the async runtime
+/// (e.g., via `tokio::task::spawn_blocking` on a periodic background timer).
+pub fn collect_disk_metrics(
+    data_dir: &std::path::Path,
+    cas_cap_bytes: u64,
+    nix_cache_cap_bytes: u64,
+    include_system_paths: bool,
+) -> crate::api::NodeDiskMetrics {
+    let sampled_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let (total_bytes, used_bytes, avail_bytes, mount) =
+        std::process::Command::new(resolve_bin("df"))
+            .arg("-Pk")
+            .arg(data_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_df_pk(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or((0, 0, 0, "/".to_string()));
+
+    let usage_pct = if total_bytes == 0 {
+        0.0
+    } else {
+        ((used_bytes as f64 / total_bytes as f64) * 100.0 * 10.0).round() / 10.0
+    };
+
+    let mut breakdown = Vec::new();
+    let mut accounted: u64 = 0;
+
+    if include_system_paths {
+        let nix_store = std::path::Path::new("/nix/store");
+        if nix_store.exists() {
+            let bytes = dir_disk_bytes(nix_store);
+            accounted = accounted.saturating_add(bytes);
+            breakdown.push(crate::api::DiskCategory {
+                id: "nix-store".into(),
+                label: "Nix Store".into(),
+                path: "/nix/store".into(),
+                bytes,
+                cap_bytes: None,
+                note: Some("packages, CI builds, NixOS profiles (auto GC)".into()),
+            });
+        }
+    }
+
+    let data_total = dir_disk_bytes(data_dir);
+    let nix_cache_dir = data_dir.join("nix-cache-nar");
+    let cas_dir = data_dir.join("cas");
+    let do_dir = data_dir.join("do-shards");
+    let neon_dir = data_dir.join("neon");
+
+    let nix_cache_bytes = dir_disk_bytes(&nix_cache_dir);
+    let cas_bytes = dir_disk_bytes(&cas_dir);
+    let do_bytes = dir_disk_bytes(&do_dir);
+    let neon_bytes = dir_disk_bytes(&neon_dir);
+    let sub_sum = nix_cache_bytes
+        .saturating_add(cas_bytes)
+        .saturating_add(do_bytes)
+        .saturating_add(neon_bytes);
+    let raft_and_meta_bytes = data_total.saturating_sub(sub_sum);
+
+    breakdown.push(crate::api::DiskCategory {
+        id: "nix-cache".into(),
+        label: "Nix Binary Cache".into(),
+        path: nix_cache_dir.display().to_string(),
+        bytes: nix_cache_bytes,
+        cap_bytes: (nix_cache_cap_bytes > 0).then_some(nix_cache_cap_bytes),
+        note: Some("local NAR LRU cache".into()),
+    });
+    breakdown.push(crate::api::DiskCategory {
+        id: "cas".into(),
+        label: "CAS Blob Cache".into(),
+        path: cas_dir.display().to_string(),
+        bytes: cas_bytes,
+        cap_bytes: (cas_cap_bytes > 0).then_some(cas_cap_bytes),
+        note: Some("local S3 CAS LRU cache".into()),
+    });
+    breakdown.push(crate::api::DiskCategory {
+        id: "do-shards".into(),
+        label: "DO Shards".into(),
+        path: do_dir.display().to_string(),
+        bytes: do_bytes,
+        cap_bytes: None,
+        note: Some("Multi-Raft DO WAL & snapshots".into()),
+    });
+    breakdown.push(crate::api::DiskCategory {
+        id: "neon-pg".into(),
+        label: "Mini-Neon PG".into(),
+        path: neon_dir.display().to_string(),
+        bytes: neon_bytes,
+        cap_bytes: None,
+        note: Some("Postgres WAL & PageServer cache".into()),
+    });
+    breakdown.push(crate::api::DiskCategory {
+        id: "raft-wal".into(),
+        label: "Core Raft & State".into(),
+        path: data_dir.display().to_string(),
+        bytes: raft_and_meta_bytes,
+        cap_bytes: None,
+        note: Some("Core Raft WAL, snapshots, certs, config".into()),
+    });
+    accounted = accounted.saturating_add(data_total.max(sub_sum));
+
+    if include_system_paths {
+        let journal_dir = std::path::Path::new("/var/log/journal");
+        if journal_dir.exists() {
+            let bytes = dir_disk_bytes(journal_dir);
+            accounted = accounted.saturating_add(bytes);
+            breakdown.push(crate::api::DiskCategory {
+                id: "journald".into(),
+                label: "Systemd Journal".into(),
+                path: "/var/log/journal".into(),
+                bytes,
+                cap_bytes: Some(500 * 1024 * 1024),
+                note: Some("service & CI logs (SystemMaxUse)".into()),
+            });
+        }
+    }
+
+    let other_bytes = used_bytes.saturating_sub(accounted);
+    breakdown.push(crate::api::DiskCategory {
+        id: "os-other".into(),
+        label: "OS & Other".into(),
+        path: mount.clone(),
+        bytes: other_bytes,
+        cap_bytes: None,
+        note: Some("base OS, /var, /tmp, kernel".into()),
+    });
+
+    crate::api::NodeDiskMetrics {
+        mount,
+        total_bytes,
+        used_bytes,
+        avail_bytes,
+        usage_pct,
+        sampled_at_ms,
+        breakdown,
+    }
+}
+
+#[cfg(test)]
+mod disk_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn parses_df_pk_and_du_sk_outputs() {
+        let df_out = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
+                      /dev/vda2         51290444  16450120  32215620      35% /\n";
+        let (total, used, avail, mount) = parse_df_pk(df_out).expect("parse df");
+        assert_eq!(total, 51_290_444 * 1024);
+        assert_eq!(used, 16_450_120 * 1024);
+        assert_eq!(avail, 32_215_620 * 1024);
+        assert_eq!(mount, "/");
+
+        assert_eq!(parse_du_sk("16384\t/nix/store\n"), Some(16_384 * 1024));
+        assert_eq!(parse_du_sk("0\t/tmp/empty\n"), Some(0));
+    }
+
+    #[test]
+    fn collect_disk_metrics_breaks_down_data_dir_without_double_counting() {
+        let tmp = std::env::temp_dir().join(format!("alakir-disk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("cas")).unwrap();
+        std::fs::create_dir_all(tmp.join("nix-cache-nar")).unwrap();
+        std::fs::create_dir_all(tmp.join("do-shards")).unwrap();
+        std::fs::write(tmp.join("cas/blob"), vec![0u8; 32 * 1024]).unwrap();
+        std::fs::write(tmp.join("wal.log"), vec![0u8; 16 * 1024]).unwrap();
+
+        let m = collect_disk_metrics(&tmp, 512 * 1024 * 1024, 512 * 1024 * 1024, false);
+        assert!(m.total_bytes > 0);
+        let ids: Vec<&str> = m.breakdown.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "nix-cache",
+                "cas",
+                "do-shards",
+                "neon-pg",
+                "raft-wal",
+                "os-other"
+            ]
+        );
+        let cas_cat = m.breakdown.iter().find(|c| c.id == "cas").unwrap();
+        assert!(cas_cat.bytes >= 32 * 1024);
+        assert_eq!(cas_cat.cap_bytes, Some(512 * 1024 * 1024));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -2175,35 +2175,168 @@ function renderAppSecrets(a) {
 }
 
 /* ===================== OPERATOR VIEWS (SYSTEM) ===================== */
+const DISK_CAT_COLORS = {
+  'nix-store': '#1b4fd8',
+  'nix-cache': '#0f766e',
+  'cas': '#7c3aed',
+  'do-shards': '#c25e00',
+  'neon-pg': '#157a3c',
+  'raft-wal': '#10263a',
+  'journald': '#b45309',
+  'os-other': '#9aa6b2',
+};
+
+function renderDiskStackedBar(disk, heightPx = 10) {
+  if (!disk || !disk.total_bytes) return '<div class="mut" style="font-size:11px">sampling…</div>';
+  const segs = (disk.breakdown || [])
+    .filter(c => c.bytes > 0)
+    .map(c => {
+      const pct = Math.max(0.4, (c.bytes / disk.total_bytes) * 100);
+      const col = DISK_CAT_COLORS[c.id] || '#64748b';
+      const title = `${c.label}: ${fmtBytes(c.bytes)} (${((c.bytes / disk.total_bytes) * 100).toFixed(1)}% of disk)`;
+      return `<div title="${esc(title)}" style="width:${pct.toFixed(2)}%;background:${col};height:100%"></div>`;
+    }).join('');
+  return `<div style="display:flex;width:100%;height:${heightPx}px;background:#eceae2;border:1px solid var(--rule);border-radius:3px;overflow:hidden">${segs}</div>`;
+}
+
 function renderSysCluster() {
   const st = S.data, s = st.state || {};
   const nodes = Object.values(s.nodes || {}).sort((a,b) => a.id - b.id);
   const h = S.metrics?.host || {};
   const memPct = h.mem_total_bytes ? ((h.mem_used_bytes / h.mem_total_bytes) * 100).toFixed(0) : '—';
+
+  const nodeDisks = Object.assign({}, S.costs?.node_disks || {});
+  if (S.metrics?.disk && !nodeDisks[st.node_id]) nodeDisks[st.node_id] = S.metrics.disk;
+  const diskList = Object.entries(nodeDisks)
+    .map(([id, d]) => ({ id: Number(id), ...d }))
+    .sort((a, b) => a.id - b.id);
+  const totalDiskUsed = diskList.reduce((acc, d) => acc + (d.used_bytes || 0), 0);
+  const totalDiskCap = diskList.reduce((acc, d) => acc + (d.total_bytes || 0), 0);
+  const maxDiskPct = diskList.reduce((mx, d) => Math.max(mx, d.usage_pct || 0), 0);
+  const clusterDiskPct = totalDiskCap ? ((totalDiskUsed / totalDiskCap) * 100).toFixed(0) : '—';
+  const diskDeltaCls = maxDiskPct >= 85 ? 'bad' : maxDiskPct >= 70 ? 'warn' : 'ok';
+
+  // Always compute cluster-wide aggregation for the KPI card, then filter if a single node is selected.
+  const allById = new Map();
+  for (const d of diskList) {
+    for (const c of (d.breakdown || [])) {
+      const prev = allById.get(c.id);
+      if (!prev) {
+        allById.set(c.id, { ...c, cap_bytes: c.cap_bytes != null ? c.cap_bytes : null, nodeCount: 1 });
+      } else {
+        prev.bytes += c.bytes || 0;
+        if (c.cap_bytes != null) prev.cap_bytes = (prev.cap_bytes || 0) + c.cap_bytes;
+        prev.nodeCount += 1;
+      }
+    }
+  }
+  const allBreakdownRows = Array.from(allById.values()).sort((a, b) => b.bytes - a.bytes);
+
+  const selNode = S.diskNode || 'all';
+  let breakdownRows = allBreakdownRows;
+  let denomUsed = totalDiskUsed;
+  let denomTotal = totalDiskCap;
+  if (selNode !== 'all') {
+    const d = nodeDisks[selNode];
+    denomUsed = d?.used_bytes || 0;
+    denomTotal = d?.total_bytes || 0;
+    breakdownRows = d ? [...(d.breakdown || [])].sort((a, b) => b.bytes - a.bytes) : [];
+  }
+
+  const legendItems = Object.entries({
+    'nix-store': 'Nix Store',
+    'nix-cache': 'Nix Cache',
+    'cas': 'CAS Cache',
+    'do-shards': 'DO Shards',
+    'neon-pg': 'Mini-Neon PG',
+    'raft-wal': 'Core Raft',
+    'journald': 'Journald',
+    'os-other': 'OS & Other',
+  }).map(([id, lbl]) => `<span style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--mut)"><span style="width:9px;height:9px;border-radius:2px;background:${DISK_CAT_COLORS[id]};display:inline-block"></span>${lbl}</span>`).join('');
+
   return `
     <div class="spark-grid-4">
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Raft Quorum</span><span class="spark-delta ok">term ${st.term}</span></div><div class="spark-val">${(st.voters||[]).length} voters</div><div class="spark-sub" style="margin-top:8px">leader: node-${st.leader_id ?? '?'} · idx ${st.applied_index}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Host Memory</span></div><div class="spark-val">${memPct}%</div>${sparkLine(S.hist.hostMem, '#1b4fd8')}<div class="spark-sub">${fmtBytes(h.mem_used_bytes)} / ${fmtBytes(h.mem_total_bytes)}</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Host Load (1m)</span></div><div class="spark-val">${(h.load_avg?.[0]??0).toFixed(2)}</div>${sparkLine(S.hist.hostLoad, '#10263a')}<div class="spark-sub">node-${st.node_id}</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">TLS Certs</span></div><div class="spark-val">${Object.keys(s.certs || {}).length}</div><div class="spark-sub" style="margin-top:8px">ACME auto-renew</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Host Load (1m)</span></div><div class="spark-val">${(h.load_avg?.[0]??0).toFixed(2)}</div>${sparkLine(S.hist.hostLoad, '#10263a')}<div class="spark-sub">node-${st.node_id} · ${Object.keys(s.certs || {}).length} TLS cert${Object.keys(s.certs || {}).length===1?'':'s'}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Cluster Disk</span><span class="spark-delta ${diskDeltaCls}">${diskList.length ? `max ${maxDiskPct.toFixed(0)}%` : 'sampling'}</span></div><div class="spark-val">${clusterDiskPct}%</div><div style="margin:8px 0 4px">${diskList.length ? renderDiskStackedBar({ total_bytes: totalDiskCap, breakdown: allBreakdownRows }, 6) : ''}</div><div class="spark-sub">${diskList.length ? `${fmtBytes(totalDiskUsed)} / ${fmtBytes(totalDiskCap)} (${diskList.length} nodes)` : 'waiting for disk sample…'}</div></div>
     </div>
     <div class="panel">
       <div class="panel-head"><div class="panel-title">Cluster Nodes</div><div class="panel-meta">WireGuard mesh · Raft control plane</div></div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Node</th><th>Role</th><th>WireGuard IP</th><th>Control</th><th>Capacity</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead>
-        <tbody>${nodes.map(n => `
+        <thead><tr><th>Node</th><th>Role</th><th>WireGuard IP</th><th>Control</th><th>Capacity</th><th>Disk</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead>
+        <tbody>${nodes.map(n => {
+          const d = nodeDisks[n.id];
+          const dBadge = d ? (d.usage_pct >= 85 ? 'bad' : d.usage_pct >= 70 ? 'warn' : 'ok') : 'mut';
+          return `
           <tr>
             <td class="mono"><strong>node-${n.id}</strong> ${n.id===st.leader_id?'<span class="badge b-run" style="margin-left:4px">LEADER</span>':''}</td>
             <td>${esc(n.role)}</td>
             <td class="mono">${(n.wg_ip||[]).join('.')}</td>
             <td class="mono">${esc(n.control_addr)}</td>
             <td class="num">${(n.capacity?.cpu_millicores||0)/1000} vCPU · ${((n.capacity?.memory_mb||0)/1024).toFixed(1)} GiB</td>
+            <td style="min-width:165px">${d
+              ? `<div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:3px" class="mono"><span>${fmtBytes(d.used_bytes)} / ${fmtBytes(d.total_bytes)}</span><span class="${dBadge}" style="font-weight:600">${d.usage_pct.toFixed(0)}%</span></div>${renderDiskStackedBar(d, 5)}`
+              : '<span class="mut">—</span>'}</td>
             <td><span class="badge ${n.status==='Ready'?'b-ok':'b-warn'}">${esc(n.status)}</span></td>
             <td style="text-align:right">
               <button class="btn btn-xs" onclick="nodeAct(${n.id},'${n.status==='Draining'?'undrain':'drain'}')">${n.status==='Draining'?'Undrain':'Drain'}</button>
             </td>
-          </tr>`).join('')}</tbody>
+          </tr>`;
+        }).join('')}</tbody>
       </table></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">Disk Usage &amp; Breakdown</div>
+          <div class="panel-meta">what comes from what · sampled off hot path every 60s · hardlinks deduplicated</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-xs ${selNode==='all'?'btn-ink':''}" onclick="S.diskNode='all';renderMain()">All Nodes</button>
+          ${diskList.map(d => `<button class="btn btn-xs ${String(selNode)===String(d.id)?'btn-ink':''}" onclick="S.diskNode='${d.id}';renderMain()">node-${d.id} (${d.usage_pct.toFixed(0)}%)</button>`).join('')}
+        </div>
+      </div>
+      ${diskList.length ? `
+        <div style="padding:12px 16px;border-bottom:1px solid var(--rule);display:flex;flex-direction:column;gap:10px">
+          ${diskList.map(d => `
+            <div style="cursor:pointer" onclick="S.diskNode='${d.id}';renderMain()">
+              <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;font-size:12px">
+                <span class="mono"><strong>node-${d.id}</strong> <span class="mut">(${esc(d.mount || '/')})</span></span>
+                <span class="mono">${fmtBytes(d.used_bytes)} used · <strong>${fmtBytes(d.avail_bytes)} free</strong> / ${fmtBytes(d.total_bytes)} <span class="${d.usage_pct>=85?'bad':d.usage_pct>=70?'warn':'ok'}" style="font-weight:600">(${d.usage_pct.toFixed(1)}%)</span></span>
+              </div>
+              ${renderDiskStackedBar(d, 10)}
+            </div>`).join('')}
+          <div style="display:flex;gap:14px;flex-wrap:wrap;padding-top:4px">${legendItems}</div>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Source</th><th>Path</th><th style="text-align:right">Used</th><th style="text-align:right">% of Used</th><th style="text-align:right">Cap / GC Policy</th></tr></thead>
+          <tbody>${breakdownRows.map(c => {
+            const sharePct = denomUsed ? ((c.bytes / denomUsed) * 100).toFixed(1) : '0.0';
+            const diskPct = denomTotal ? ((c.bytes / denomTotal) * 100).toFixed(1) : '0.0';
+            const col = DISK_CAT_COLORS[c.id] || '#64748b';
+            const capTxt = c.cap_bytes
+              ? `${fmtBytes(c.cap_bytes)} cap`
+              : (c.id === 'nix-store' ? 'min-free 8G → 18G · daily >3d' : 'unbounded');
+            return `
+              <tr>
+                <td>
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <span style="width:10px;height:10px;border-radius:2px;background:${col};flex-shrink:0"></span>
+                    <div>
+                      <strong>${esc(c.label)}</strong>
+                      ${c.note ? `<div class="mut" style="font-size:11px">${esc(c.note)}</div>` : ''}
+                    </div>
+                  </div>
+                </td>
+                <td class="mono mut" style="font-size:11.5px">${esc(c.path)}</td>
+                <td class="num mono"><strong>${fmtBytes(c.bytes)}</strong></td>
+                <td class="num mono">${sharePct}% <span class="mut">(${diskPct}% disk)</span></td>
+                <td class="num mono mut" style="font-size:11.5px">${esc(capTxt)}</td>
+              </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+      ` : '<div style="padding:16px" class="mut">Collecting disk breakdown from cluster nodes…</div>'}
     </div>`;
 }
 
