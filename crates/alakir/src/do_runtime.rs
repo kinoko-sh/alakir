@@ -35,12 +35,12 @@ use tokio::task::JoinSet;
 use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 use crate::api::WorkerLogEntryView;
-use crate::telemetry::{
-    ACTIVE_TRACE, TelemetryHub, TelemetryLog, TelemetrySpan, TraceContext, current_trace, now_ns,
-};
 use crate::do_shard::diff_state_pages;
 use crate::js_worker::{JsHostCall, JsWorkerEngine};
 use crate::runtime::BoxFuture;
+use crate::telemetry::{
+    ACTIVE_TRACE, TelemetryHub, TelemetryLog, TelemetrySpan, TraceContext, current_trace, now_ns,
+};
 
 pub const DEFAULT_DO_LEASE_TTL_MS: u64 = 4_000;
 pub const DEFAULT_DO_FENCE_MARGIN_MS: u64 = 800;
@@ -2577,18 +2577,16 @@ impl DoRuntime {
                         payload,
                     } => {
                         let sname = StreamName(stream);
-                        let res = match self.check_stream_cap(
-                            &src_key.worker,
-                            &sname,
-                            StreamOp::Produce,
-                        ) {
-                            Err(reason) => EffectOutput::StreamErr(reason),
-                            Ok(()) => {
-                                self.bridge
-                                    .exec_stream_append(sname, key, tags, payload)
-                                    .await
-                            }
-                        };
+                        let res =
+                            match self.check_stream_cap(&src_key.worker, &sname, StreamOp::Produce)
+                            {
+                                Err(reason) => EffectOutput::StreamErr(reason),
+                                Ok(()) => {
+                                    self.bridge
+                                        .exec_stream_append(sname, key, tags, payload)
+                                        .await
+                                }
+                            };
                         (id, false, res)
                     }
                     _ => return false,

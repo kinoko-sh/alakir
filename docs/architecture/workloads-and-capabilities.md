@@ -30,7 +30,8 @@ Every Alakir primitive is available to **every** workload type — a native Nix 
 | Primitive | Operations | Elm-Wasm Interface (`Ctx` / `Cmd`) | Nix Service / Job Interface (`ALAKIR_SOCK`) |
 |---|---|---|---|
 | **Clock & Entropy** | Current wall time, deterministic UUID/random | `ctx.now_ms()`, `ctx.uuid_v4()`, `ctx.random_u64()` *(host-supplied on `StepInput`, 100% DST-pure)* | Standard OS syscalls |
-| **Logging** | Structured actor/service logs | `ctx.log(...)` *(pure `StepOutput.logs` → `/v1/logs/worker/...`)* | stdout/stderr (`journald` → `/v1/logs/...`) |
+| **Logging & Tracing** | Structured logs, W3C `traceparent` waterfalls, OTLP/HTTP | `ctx.log(...)` + automatic host spans → `_telemetry` | `journald` tailer + auto-injected `OTEL_EXPORTER_OTLP_*` (`x-alakir-alloc`) → `_telemetry` |
+| **Streams** | `append`, `read`, SSE `tail`, consumer groups | `Cmd::StreamAppend` | `ALAKIR_SOCK` `/v1/streams/...` |
 | **CAS** | `put(bytes) -> digest`, `get(digest)`, `head(digest)` | `Cmd::CasPut`, `Cmd::CasGet`, `Cmd::ReadAsset` | `ALAKIR_SOCK` `/v1/cas/...` |
 | **Leases** | `acquire` (with optional monotonic `generation` HWM), `renew`, `release` (monotonic `fence_token`) | `Cmd::AcquireLease`, `Cmd::RenewLease`, `Cmd::ReleaseLease` | `ALAKIR_SOCK` `/v1/leases/...` |
 | **Databases** | Parameterized SQL / `pgwire` | `Cmd::QueryDb { id, db, sql, params }` | `DATABASE_URL` + `ALAKIR_SOCK` |

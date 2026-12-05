@@ -52,13 +52,7 @@ async fn spawn_conditional_s3_server() -> String {
                             .get("if-none-match")
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
-                        let body = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .unwrap()
-                            .to_bytes()
-                            .to_vec();
+                        let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
 
                         let mut guard = store.lock().await;
                         match method {

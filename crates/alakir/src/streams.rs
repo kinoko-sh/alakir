@@ -113,6 +113,7 @@ fn record_approx_bytes(r: &StreamRecord) -> usize {
 #[derive(Debug, Clone)]
 pub struct StreamClusterSnapshot {
     pub self_node_id: NodeId,
+    pub ready: bool,
     pub api_token: Option<String>,
     pub streams: BTreeMap<StreamName, StreamSpec>,
     pub nodes: BTreeMap<NodeId, String>,
@@ -137,6 +138,7 @@ impl StreamClusterSnapshot {
             .collect();
         Self {
             self_node_id,
+            ready: !state.nodes.is_empty(),
             api_token,
             streams,
             nodes,
@@ -258,6 +260,7 @@ struct LocalPartitionInner {
 
 struct LocalPartition {
     inner: StdMutex<LocalPartitionInner>,
+    flush_lock: tokio::sync::Mutex<()>,
     dropped_records: AtomicU64,
     live_tx: broadcast::Sender<StreamRecord>,
     flush_notify: Notify,
@@ -268,13 +271,17 @@ struct LocalPartition {
 impl LocalPartition {
     fn new(max_pending_bytes: usize, flush_bytes: usize) -> Self {
         let (live_tx, _) = broadcast::channel(LIVE_BROADCAST_CAP);
+        // Anchor local offsets to `(epoch_ms << 12)` (53-bit JS-safe, 4096 rec/ms = 4M rec/s)
+        // so a restarted node never collides with its pre-crash S3 segments and stays monotonic!
+        let initial_offset = (now_ms() & 0x0fff_ffff_ffff) << 12;
         Self {
             inner: StdMutex::new(LocalPartitionInner {
-                next_offset: 0,
+                next_offset: initial_offset,
                 ring: VecDeque::with_capacity(256),
                 pending: Vec::new(),
                 pending_bytes: 0,
             }),
+            flush_lock: tokio::sync::Mutex::new(()),
             dropped_records: AtomicU64::new(0),
             live_tx,
             flush_notify: Notify::new(),
@@ -556,6 +563,22 @@ impl StreamEngine {
         self.snapshot().streams.get(name).cloned()
     }
 
+    fn resolve_stream_spec(&self, name: &StreamName) -> Result<StreamSpec, (u16, String)> {
+        if let Some(spec) = self.stream_spec(name) {
+            return Ok(spec);
+        }
+        if !self.snapshot().ready {
+            return Err((
+                503,
+                format!(
+                    "node catching up with cluster state for stream '{}'",
+                    name.0
+                ),
+            ));
+        }
+        Err((404, format!("unknown stream '{}'", name.0)))
+    }
+
     pub fn list_streams(&self) -> Vec<StreamSpec> {
         self.snapshot().streams.values().cloned().collect()
     }
@@ -573,7 +596,11 @@ impl StreamEngine {
             .clone()
     }
 
-    fn durable_live_tx(&self, stream: &StreamName, partition: u32) -> broadcast::Sender<StreamRecord> {
+    fn durable_live_tx(
+        &self,
+        stream: &StreamName,
+        partition: u32,
+    ) -> broadcast::Sender<StreamRecord> {
         let mut guard = self.durable_live.lock().unwrap();
         guard
             .entry((stream.clone(), partition))
@@ -624,9 +651,7 @@ impl StreamEngine {
         if records.is_empty() {
             return Err((400, "append requires at least one record".to_string()));
         }
-        let Some(spec) = self.stream_spec(stream) else {
-            return Err((404, format!("unknown stream '{}'", stream.0)));
-        };
+        let spec = self.resolve_stream_spec(stream)?;
 
         match spec.mode {
             StreamMode::Local => {
@@ -682,7 +707,9 @@ impl StreamEngine {
                         );
                         if let Ok(Ok(resp)) = tokio::time::timeout(
                             Duration::from_secs(3),
-                            client.post::<StreamAppendRequest, StreamAppendResponse>(&path, &req_body),
+                            client.post::<StreamAppendRequest, StreamAppendResponse>(
+                                &path, &req_body,
+                            ),
                         )
                         .await
                         {
@@ -711,11 +738,9 @@ impl StreamEngine {
                         }
                         Ok(Ok(Err(e))) if !forwarded && attempt < 3 && e.contains("HTTP 409") => {
                             last_err = e;
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(80),
-                                rx_state.changed(),
-                            )
-                            .await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(80), rx_state.changed())
+                                    .await;
                         }
                         Ok(Ok(Err(e))) => return Err((503, e)),
                         Ok(Err(_)) => return Err((503, "partition writer cancelled".to_string())),
@@ -736,13 +761,14 @@ impl StreamEngine {
         next_offset: u64,
         forwarded: bool,
     ) -> Result<StreamGroupCommitResponse, (u16, String)> {
-        let Some(spec) = self.stream_spec(stream) else {
-            return Err((404, format!("unknown stream '{}'", stream.0)));
-        };
+        let spec = self.resolve_stream_spec(stream)?;
         if spec.mode != StreamMode::Durable {
             return Err((
                 400,
-                format!("stream '{}' is Local and does not support consumer groups", stream.0),
+                format!(
+                    "stream '{}' is Local and does not support consumer groups",
+                    stream.0
+                ),
             ));
         }
         if partition >= spec.partitions {
@@ -754,20 +780,19 @@ impl StreamEngine {
         let mut rx_state = self.state_rx.clone();
         let mut last_err = String::new();
         for attempt in 0..4u8 {
-            if !forwarded && let Some(owner_addr) = self.durable_peer_owner_addr(stream, partition) {
+            if !forwarded && let Some(owner_addr) = self.durable_peer_owner_addr(stream, partition)
+            {
                 let snap = self.snapshot();
                 let client = ApiClient::new(owner_addr).with_token(snap.api_token.clone());
-                let path = format!(
-                    "/v1/streams/{}/groups/{group}/commit?forwarded=1",
-                    stream.0
-                );
+                let path = format!("/v1/streams/{}/groups/{group}/commit?forwarded=1", stream.0);
                 let body = StreamGroupCommitRequest {
                     partition,
                     next_offset,
                 };
                 if let Ok(Ok(resp)) = tokio::time::timeout(
                     Duration::from_secs(3),
-                    client.post::<StreamGroupCommitRequest, StreamGroupCommitResponse>(&path, &body),
+                    client
+                        .post::<StreamGroupCommitRequest, StreamGroupCommitResponse>(&path, &body),
                 )
                 .await
                 {
@@ -815,19 +840,23 @@ impl StreamEngine {
         group: &str,
         req: StreamGroupPollRequest,
     ) -> Result<StreamGroupPollResponse, (u16, String)> {
-        let Some(spec) = self.stream_spec(stream) else {
-            return Err((404, format!("unknown stream '{}'", stream.0)));
-        };
+        let spec = self.resolve_stream_spec(stream)?;
         if spec.mode != StreamMode::Durable {
             return Err((
                 400,
-                format!("stream '{}' is Local and does not support consumer groups", stream.0),
+                format!(
+                    "stream '{}' is Local and does not support consumer groups",
+                    stream.0
+                ),
             ));
         }
         if req.consumer_id.is_empty() {
             return Err((400, "consumer_id must not be empty".to_string()));
         }
-        let ttl_ms = req.lease_ttl_ms.unwrap_or(DEFAULT_CG_LEASE_TTL_MS).clamp(1_000, 120_000);
+        let ttl_ms = req
+            .lease_ttl_ms
+            .unwrap_or(DEFAULT_CG_LEASE_TTL_MS)
+            .clamp(1_000, 120_000);
         let partition = match req.partition {
             Some(p) if p < spec.partitions => p,
             Some(p) => {
@@ -837,8 +866,14 @@ impl StreamEngine {
                 ));
             }
             None => {
-                self.claim_consumer_group_partition(stream, group, &req.consumer_id, spec.partitions, ttl_ms)
-                    .await?
+                self.claim_consumer_group_partition(
+                    stream,
+                    group,
+                    &req.consumer_id,
+                    spec.partitions,
+                    ttl_ms,
+                )
+                .await?
             }
         };
 
@@ -911,7 +946,11 @@ impl StreamEngine {
             {
                 return Ok(p);
             }
-            if self.acquire_lease(&lname, consumer_id, ttl_ms).await.is_ok() {
+            if self
+                .acquire_lease(&lname, consumer_id, ttl_ms)
+                .await
+                .is_ok()
+            {
                 return Ok(p);
             }
         }
@@ -938,9 +977,36 @@ impl StreamEngine {
         limit: usize,
         local_only: bool,
     ) -> Result<StreamReadResponse, (u16, String)> {
-        let Some(spec) = self.stream_spec(stream) else {
-            return Err((404, format!("unknown stream '{}'", stream.0)));
-        };
+        self.read_with_options(
+            stream,
+            partition,
+            from_offset,
+            since_ns,
+            until_ns,
+            key_filter,
+            tag_filter,
+            limit,
+            local_only,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_with_options(
+        self: &Arc<Self>,
+        stream: &StreamName,
+        partition: Option<u32>,
+        from_offset: u64,
+        since_ns: Option<u64>,
+        until_ns: Option<u64>,
+        key_filter: Option<Vec<u8>>,
+        tag_filter: BTreeMap<String, String>,
+        limit: usize,
+        local_only: bool,
+        ring_only: bool,
+    ) -> Result<StreamReadResponse, (u16, String)> {
+        let spec = self.resolve_stream_spec(stream)?;
         let limit = limit.clamp(1, 10_000);
 
         match spec.mode {
@@ -976,24 +1042,101 @@ impl StreamEngine {
                     next_offset: Some(manifest.next_offset),
                     records,
                     groups: manifest.groups,
+                    partial: false,
                 })
             }
             StreamMode::Local => {
                 let snap = self.snapshot();
                 let self_id = snap.self_node_id;
-                let mut all_records = self
-                    .read_local_self(
-                        stream,
-                        self_id,
-                        from_offset,
-                        since_ns,
-                        until_ns,
-                        key_filter.as_deref(),
-                        &tag_filter,
-                        limit,
-                    )
-                    .await;
+                let mut by_node_offset: BTreeMap<(u64, u64), StreamRecordJson> = BTreeMap::new();
+                let mut partial = false;
 
+                // 1. Local RAM ring records on this node.
+                let lp = self.get_or_create_local(stream);
+                let (ring_recs, local_next) = lp.snapshot_ring();
+                let ring_min_off = ring_recs.first().map(|r| r.offset);
+                let ring_min_ts = ring_recs.first().map(|r| r.ts_ns);
+
+                // 2. S3 segment scan (skipped for peer `ring_only=true` fan-out calls).
+                let need_s3 = !ring_only
+                    && (!local_only
+                        || ring_min_off.is_none_or(|m| from_offset < m)
+                        || since_ns.is_some_and(|s| ring_min_ts.is_none_or(|mt| s < mt))
+                        || key_filter.is_some());
+                if need_s3 {
+                    // Cluster-wide reads scan ALL nodes' S3 segments directly so flushed data from
+                    // crashed or S3-partitioned peers stays queryable with a single S3 listing.
+                    let prefix = if local_only {
+                        format!("streams/{}/n{}/", stream.0, self_id.0)
+                    } else {
+                        format!("streams/{}/", stream.0)
+                    };
+                    match list_objects(&self.target, &prefix).await {
+                        Ok(mut objects) => {
+                            objects.sort_by(|a, b| a.key.cmp(&b.key));
+                            for obj in objects {
+                                if !obj.key.ends_with(".alst") {
+                                    continue;
+                                }
+                                let seg_node_id = parse_local_s3_node_id(&stream.0, &obj.key)
+                                    .unwrap_or(self_id.0);
+                                match self.fetch_segment_cached(&obj.key).await {
+                                    Ok(seg_bytes) => {
+                                        if let Ok((hdr, recs)) = decode_segment_filtered(
+                                            &seg_bytes,
+                                            from_offset,
+                                            key_filter.as_deref(),
+                                            &tag_filter,
+                                        ) && hdr.overlaps_time(since_ns, until_ns)
+                                        {
+                                            for r in recs {
+                                                if since_ns.is_none_or(|s| r.ts_ns >= s)
+                                                    && until_ns.is_none_or(|u| r.ts_ns <= u)
+                                                {
+                                                    let off = r.offset;
+                                                    by_node_offset.insert(
+                                                        (seg_node_id, off),
+                                                        record_to_json(
+                                                            Some(seg_node_id),
+                                                            seg_node_id as u32,
+                                                            r,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        partial = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            partial = true;
+                        }
+                    }
+                }
+
+                // 3. Merge own live RAM ring records.
+                for r in ring_recs {
+                    if r.offset >= from_offset
+                        && since_ns.is_none_or(|s| r.ts_ns >= s)
+                        && until_ns.is_none_or(|u| r.ts_ns <= u)
+                        && key_filter.as_deref().is_none_or(|k| r.key.as_slice() == k)
+                        && tag_filter
+                            .iter()
+                            .all(|(tk, tv)| r.tags.get(tk).is_some_and(|v| v == tv))
+                    {
+                        let off = r.offset;
+                        by_node_offset.insert(
+                            (self_id.0, off),
+                            record_to_json(Some(self_id.0), self_id.0 as u32, r),
+                        );
+                    }
+                }
+
+                // 4. For cluster-wide reads, fan out `ring_only=1` to live peers for unflushed RAM.
                 if !local_only {
                     let peers: Vec<(NodeId, String)> = snap
                         .nodes
@@ -1010,37 +1153,47 @@ impl StreamEngine {
                         &tag_filter,
                         limit,
                         true,
+                        true,
                     );
                     let path = format!("/v1/streams/{}/read?{qs}", stream.0);
-                    for (_pid, addr) in peers {
+                    for (pid, addr) in peers {
                         let tok = snap.api_token.clone();
                         let pth = path.clone();
                         handles.push(tokio::spawn(async move {
                             let client = ApiClient::new(addr).with_token(tok);
-                            tokio::time::timeout(
+                            let res = tokio::time::timeout(
                                 Duration::from_secs(2),
                                 client.get::<StreamReadResponse>(&pth),
                             )
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .map(|resp| resp.records)
-                            .unwrap_or_default()
+                            .await;
+                            match res {
+                                Ok(Ok(resp)) => Ok((pid.0, resp.records)),
+                                _ => Err(()),
+                            }
                         }));
                     }
                     for h in handles {
-                        if let Ok(mut recs) = h.await {
-                            all_records.append(&mut recs);
+                        match h.await {
+                            Ok(Ok((pid, recs))) => {
+                                for rec in recs {
+                                    let nid = rec.node_id.unwrap_or(pid);
+                                    by_node_offset.insert((nid, rec.offset), rec);
+                                }
+                            }
+                            _ => {
+                                partial = true;
+                            }
                         }
                     }
-                    all_records.sort_by_key(|r| (r.ts_ns, r.node_id.unwrap_or(0), r.offset));
-                    if all_records.len() > limit {
-                        let drop_n = all_records.len() - limit;
-                        all_records.drain(..drop_n);
-                    }
                 }
-                let lp = self.get_or_create_local(stream);
-                let (_, local_next, _) = lp.stats();
+
+                let mut all_records: Vec<StreamRecordJson> = by_node_offset.into_values().collect();
+                all_records.sort_by_key(|r| (r.ts_ns, r.node_id.unwrap_or(0), r.offset));
+                if all_records.len() > limit {
+                    let drop_n = all_records.len() - limit;
+                    all_records.drain(..drop_n);
+                }
+
                 Ok(StreamReadResponse {
                     stream: stream.clone(),
                     mode: StreamMode::Local,
@@ -1048,81 +1201,10 @@ impl StreamEngine {
                     next_offset: local_only.then_some(local_next),
                     records: all_records,
                     groups: BTreeMap::new(),
+                    partial,
                 })
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn read_local_self(
-        &self,
-        stream: &StreamName,
-        self_id: NodeId,
-        from_offset: u64,
-        since_ns: Option<u64>,
-        until_ns: Option<u64>,
-        key_filter: Option<&[u8]>,
-        tag_filter: &BTreeMap<String, String>,
-        limit: usize,
-    ) -> Vec<StreamRecordJson> {
-        let lp = self.get_or_create_local(stream);
-        let (ring_recs, _) = lp.snapshot_ring();
-        let mut by_offset: BTreeMap<u64, StreamRecord> = BTreeMap::new();
-
-        // Check if we also need S3 segments (either ring is empty/evicted past from_offset, or historical since_ns/key query).
-        let ring_min_off = ring_recs.first().map(|r| r.offset);
-        let ring_min_ts = ring_recs.first().map(|r| r.ts_ns);
-        let need_s3 = ring_min_off.is_none_or(|m| from_offset < m)
-            || since_ns.is_some_and(|s| ring_min_ts.is_none_or(|mt| s < mt))
-            || key_filter.is_some();
-
-        if need_s3 {
-            let prefix = format!("streams/{}/n{}/", stream.0, self_id.0);
-            if let Ok(mut objects) = list_objects(&self.target, &prefix).await {
-                objects.sort_by(|a, b| a.key.cmp(&b.key));
-                for obj in objects {
-                    if !obj.key.ends_with(".alst") {
-                        continue;
-                    }
-                    if let Ok(seg_bytes) = self.fetch_segment_cached(&obj.key).await
-                        && let Ok((hdr, recs)) =
-                            decode_segment_filtered(&seg_bytes, from_offset, key_filter, tag_filter)
-                        && hdr.overlaps_time(since_ns, until_ns)
-                    {
-                        for r in recs {
-                            if since_ns.is_none_or(|s| r.ts_ns >= s)
-                                && until_ns.is_none_or(|u| r.ts_ns <= u)
-                            {
-                                by_offset.insert(r.offset, r);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for r in ring_recs {
-            if r.offset >= from_offset
-                && since_ns.is_none_or(|s| r.ts_ns >= s)
-                && until_ns.is_none_or(|u| r.ts_ns <= u)
-                && key_filter.is_none_or(|k| r.key.as_slice() == k)
-                && tag_filter
-                    .iter()
-                    .all(|(tk, tv)| r.tags.get(tk).is_some_and(|v| v == tv))
-            {
-                by_offset.insert(r.offset, r);
-            }
-        }
-
-        let mut out: Vec<StreamRecordJson> = by_offset
-            .into_values()
-            .map(|r| record_to_json(Some(self_id.0), self_id.0 as u32, r))
-            .collect();
-        if out.len() > limit {
-            let drop_n = out.len() - limit;
-            out.drain(..drop_n);
-        }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1153,9 +1235,8 @@ impl StreamEngine {
                 continue;
             }
             let bytes = self.fetch_segment_cached(&seg.key).await?;
-            let (_, matched) =
-                decode_segment_filtered(&bytes, from_offset, key_filter, tag_filter)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let (_, matched) = decode_segment_filtered(&bytes, from_offset, key_filter, tag_filter)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             for r in matched {
                 if since_ns.is_none_or(|s| r.ts_ns >= s) && until_ns.is_none_or(|u| r.ts_ns <= u) {
                     out.push(record_to_json(None, partition, r));
@@ -1185,20 +1266,23 @@ impl StreamEngine {
         };
         let mut flushed_segments = 0usize;
         for (name, lp) in entries {
-            if self.flush_local_partition(&name, &lp).await? {
+            if self.flush_local_partition(&name, &lp).await?.is_some() {
                 flushed_segments += 1;
             }
         }
         Ok(flushed_segments)
     }
 
-    pub async fn flush_local_stream(&self, stream: &StreamName) -> io::Result<bool> {
+    pub async fn flush_local_stream(
+        &self,
+        stream: &StreamName,
+    ) -> io::Result<Option<(u64, u64, usize)>> {
         let lp = {
             let guard = self.local_streams.lock().unwrap();
             guard.get(stream).cloned()
         };
         let Some(lp) = lp else {
-            return Ok(false);
+            return Ok(None);
         };
         self.flush_local_partition(stream, &lp).await
     }
@@ -1207,17 +1291,22 @@ impl StreamEngine {
         &self,
         stream: &StreamName,
         lp: &Arc<LocalPartition>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<(u64, u64, usize)>> {
+        // Serialize S3 flushes per local partition so a failed flush restoring `pending` can never
+        // reorder or interleave gaps with a concurrent flush (background timer vs explicit `/flush`).
+        let _flush_guard = lp.flush_lock.lock().await;
         let (records, _) = lp.drain_pending();
         if records.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let base_offset = records[0].offset;
+        let first_offset = records[0].offset;
+        let last_offset = records.last().map(|r| r.offset).unwrap_or(first_offset);
+        let count = records.len();
         let ts_ms = records[0].ts_ns / 1_000_000;
         let (day, hour) = utc_date_hour(ts_ms);
         let node_id = self.snapshot().self_node_id.0;
         let s3_key = format!(
-            "streams/{}/n{node_id}/{day}/{hour}/{ts_ms:013}-{base_offset:016x}.alst",
+            "streams/{}/n{node_id}/{day}/{hour}/{ts_ms:013}-{first_offset:016x}.alst",
             stream.0
         );
         let (_, seg_bytes) = match encode_segment(&records) {
@@ -1232,7 +1321,7 @@ impl StreamEngine {
             return Err(e);
         }
         self.cache.put(&s3_key, &seg_bytes);
-        Ok(true)
+        Ok(Some((first_offset, last_offset, count)))
     }
 
     async fn run_local_retention_gc(&self) {
@@ -1258,9 +1347,7 @@ impl StreamEngine {
     }
 
     pub fn stats(&self, stream: &StreamName) -> Result<StreamStatsResponse, (u16, String)> {
-        let Some(spec) = self.stream_spec(stream) else {
-            return Err((404, format!("unknown stream '{}'", stream.0)));
-        };
+        let spec = self.resolve_stream_spec(stream)?;
         let (ring_len, next_off, dropped) = {
             let guard = self.local_streams.lock().unwrap();
             guard.get(stream).map_or((0, 0, 0), |lp| lp.stats())
@@ -1367,10 +1454,7 @@ impl StreamEngine {
                             fail_pending(
                                 appends,
                                 commits,
-                                format!(
-                                    "deposed by newer fence {} > {fence_token}",
-                                    m.fence_token
-                                ),
+                                format!("deposed by newer fence {} > {fence_token}", m.fence_token),
                             );
                             return;
                         }
@@ -1442,7 +1526,8 @@ impl StreamEngine {
             if let Some(spec) = self.stream_spec(&writer.stream)
                 && spec.retention_ms > 0
             {
-                let cutoff_ns = now_ns().saturating_sub(spec.retention_ms.saturating_mul(1_000_000));
+                let cutoff_ns =
+                    now_ns().saturating_sub(spec.retention_ms.saturating_mul(1_000_000));
                 if let Ok((m_gc, deleted)) = next_manifest.apply_retention(fence_token, cutoff_ns)
                     && !deleted.is_empty()
                 {
@@ -1458,7 +1543,11 @@ impl StreamEngine {
                 if attempt == 0 {
                     continue;
                 }
-                fail_pending(appends, commits, "writer lease expired before S3 commit".into());
+                fail_pending(
+                    appends,
+                    commits,
+                    "writer lease expired before S3 commit".into(),
+                );
                 return;
             }
 
@@ -1584,6 +1673,7 @@ impl StreamEngine {
                     holder: holder.to_string(),
                     ttl_ms,
                     now_ms: now_ms(),
+                    generation: None,
                 },
                 reply: tx,
             })
@@ -1634,7 +1724,10 @@ impl StreamEngine {
             serde_json::from_slice::<Lease>(&resp.body)
                 .map_err(|e| format!("decode renew lease response: {e}"))
         } else {
-            Err(format!("renew lease '{name}' failed (HTTP {})", resp.status))
+            Err(format!(
+                "renew lease '{name}' failed (HTTP {})",
+                resp.status
+            ))
         }
     }
 
@@ -1695,7 +1788,7 @@ impl StreamEngine {
                 let stream = StreamName(percent_decode_segment(raw_name));
                 let params = parse_read_params(query);
                 match self
-                    .read(
+                    .read_with_options(
                         &stream,
                         params.partition,
                         params.from_offset,
@@ -1705,6 +1798,7 @@ impl StreamEngine {
                         params.tag_filter,
                         params.limit,
                         params.local_only,
+                        params.ring_only,
                     )
                     .await
                 {
@@ -1733,7 +1827,13 @@ impl StreamEngine {
                 };
                 let forwarded = query_param(query, "forwarded").as_deref() == Some("1");
                 match self
-                    .commit_group_offset(&stream, &group, body.partition, body.next_offset, forwarded)
+                    .commit_group_offset(
+                        &stream,
+                        &group,
+                        body.partition,
+                        body.next_offset,
+                        forwarded,
+                    )
                     .await
                 {
                     Ok(resp) => Some(HttpResponse::json(200, &resp)),
@@ -1743,9 +1843,19 @@ impl StreamEngine {
             ("POST", ["v1", "streams", raw_name, "flush"]) => {
                 let stream = StreamName(percent_decode_segment(raw_name));
                 match self.flush_local_stream(&stream).await {
-                    Ok(flushed) => Some(HttpResponse::json(
+                    Ok(Some((first_offset, last_offset, records))) => Some(HttpResponse::json(
                         200,
-                        &serde_json::json!({ "ok": true, "flushed": flushed }),
+                        &serde_json::json!({
+                            "ok": true,
+                            "flushed": true,
+                            "first_offset": first_offset,
+                            "last_offset": last_offset,
+                            "records": records
+                        }),
+                    )),
+                    Ok(None) => Some(HttpResponse::json(
+                        200,
+                        &serde_json::json!({ "ok": true, "flushed": false }),
                     )),
                     Err(e) => Some(HttpResponse::error(503, format!("flush failed: {e}"))),
                 }
@@ -1834,6 +1944,7 @@ impl StreamEngine {
                 &params.tag_filter,
                 params.limit,
                 true,
+                false,
             );
             let peer_path = format!("/v1/streams/{}/tail?{peer_qs}", stream_name.0);
             for (pid, addr) in &snap.nodes {
@@ -2009,7 +2120,8 @@ pub fn decode_append_request(req: &StreamAppendRequest) -> Result<Vec<NewStreamR
 
 fn decode_append_item(item: &StreamAppendItem) -> Result<NewStreamRecord, String> {
     let key = if let Some(b64) = &item.key_b64 {
-        B64.decode(b64).map_err(|e| format!("invalid key_b64: {e}"))?
+        B64.decode(b64)
+            .map_err(|e| format!("invalid key_b64: {e}"))?
     } else if let Some(k) = &item.key {
         k.as_bytes().to_vec()
     } else {
@@ -2074,6 +2186,14 @@ struct ReadParams {
     tag_filter: BTreeMap<String, String>,
     limit: usize,
     local_only: bool,
+    ring_only: bool,
+}
+
+fn parse_local_s3_node_id(stream: &str, key: &str) -> Option<u64> {
+    let prefix = format!("streams/{stream}/n");
+    let rest = key.strip_prefix(&prefix)?;
+    let (num, _) = rest.split_once('/')?;
+    num.parse::<u64>().ok()
 }
 
 fn parse_read_params(query: &str) -> ReadParams {
@@ -2093,6 +2213,10 @@ fn parse_read_params(query: &str) -> ReadParams {
         .unwrap_or(200);
     let local_only = matches!(
         query_param(query, "local_only").as_deref(),
+        Some("1" | "true")
+    );
+    let ring_only = matches!(
+        query_param(query, "ring_only").as_deref(),
         Some("1" | "true")
     );
     let mut tag_filter = BTreeMap::new();
@@ -2115,9 +2239,11 @@ fn parse_read_params(query: &str) -> ReadParams {
         tag_filter,
         limit,
         local_only,
+        ring_only,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_read_query(
     from_offset: u64,
     since_ns: Option<u64>,
@@ -2126,6 +2252,7 @@ fn build_read_query(
     tag_filter: &BTreeMap<String, String>,
     limit: usize,
     local_only: bool,
+    ring_only: bool,
 ) -> String {
     let mut parts = vec![
         format!("from_offset={from_offset}"),
@@ -2145,6 +2272,9 @@ fn build_read_query(
     }
     if local_only {
         parts.push("local_only=1".to_string());
+    }
+    if ring_only {
+        parts.push("ring_only=1".to_string());
     }
     parts.join("&")
 }

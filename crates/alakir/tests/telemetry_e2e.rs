@@ -85,6 +85,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
     let spec = ServiceSpec {
         name: ServiceName("demo-svc".into()),
         store_path: StorePath("/nix/store/demo-svc".into()),
+        bundle_digest: None,
         exec: vec!["bin/demo-svc".into()],
         replicas: 1,
         routes: vec![Route {
@@ -176,7 +177,10 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         Some(format!("http://{otlp_addr}").as_str())
     );
     assert_eq!(
-        started_spec.env.get("OTEL_SERVICE_NAME").map(String::as_str),
+        started_spec
+            .env
+            .get("OTEL_SERVICE_NAME")
+            .map(String::as_str),
         Some("demo-svc")
     );
     let otlp_hdr = started_spec
@@ -197,7 +201,10 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
     let mut raw_resp = Vec::new();
     tcp.read_to_end(&mut raw_resp).await.unwrap();
     let resp_str = String::from_utf8_lossy(&raw_resp);
-    assert!(resp_str.contains("200 OK"), "unexpected ingress resp: {resp_str}");
+    assert!(
+        resp_str.contains("200 OK"),
+        "unexpected ingress resp: {resp_str}"
+    );
     assert!(resp_str.contains("hello-traced"));
 
     let resp_trace_id = resp_str
@@ -267,11 +274,17 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         proto_bytes.clone(),
     )
     .await;
-    assert!(bad.starts_with("HTTP/1.1 401"), "expected 401 on forged OTLP token, got: {bad}");
+    assert!(
+        bad.starts_with("HTTP/1.1 401"),
+        "expected 401 on forged OTLP token, got: {bad}"
+    );
 
     // Valid per-alloc token succeeds!
     let ok_tr = send_otlp("/v1/traces".into(), alloc_token.clone(), proto_bytes).await;
-    assert!(ok_tr.starts_with("HTTP/1.1 200"), "expected 200 on OTLP traces, got: {ok_tr}");
+    assert!(
+        ok_tr.starts_with("HTTP/1.1 200"),
+        "expected 200 on OTLP traces, got: {ok_tr}"
+    );
 
     let log_req = otlp::ExportLogsServiceRequest {
         resource_logs: vec![otlp::ResourceLogs {
@@ -292,11 +305,16 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         }],
     };
     let ok_lg = send_otlp("/v1/logs".into(), alloc_token, log_req.encode_to_vec()).await;
-    assert!(ok_lg.starts_with("HTTP/1.1 200"), "expected 200 on OTLP logs, got: {ok_lg}");
+    assert!(
+        ok_lg.starts_with("HTTP/1.1 200"),
+        "expected 200 on OTLP logs, got: {ok_lg}"
+    );
 
     // 6. Query `_telemetry` by `key=<trace_id>` and verify BOTH ingress root span + OTLP child span + OTLP log stitched!
     let rd: StreamReadResponse = client
-        .get(&format!("/v1/streams/_telemetry/read?key={resp_trace_id}&limit=50"))
+        .get(&format!(
+            "/v1/streams/_telemetry/read?key={resp_trace_id}&limit=50"
+        ))
         .await
         .unwrap();
     let mut saw_ingress = false;
@@ -328,7 +346,10 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         }
     }
     assert!(saw_ingress, "missing ingress root span in _telemetry");
-    assert!(saw_child_span, "missing OTLP child span parented to ingress span");
+    assert!(
+        saw_child_span,
+        "missing OTLP child span parented to ingress span"
+    );
     assert!(saw_child_log, "missing OTLP correlated log in _telemetry");
 
     // 7. Verify daemon `tracing::info!` landed in `_telemetry` with source=daemon!
@@ -344,6 +365,33 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         }),
         "expected daemon tracing::info! in _telemetry"
     );
+
+    // 8. Verify operator query endpoints (`/v1/telemetry/{logs,traces,traces/<id>}`)!
+    let tel_logs: alakir::telemetry::TelemetryLogsResponse = client
+        .get(&format!("/v1/telemetry/logs?trace_id={resp_trace_id}"))
+        .await
+        .unwrap();
+    assert!(tel_logs.logs.iter().any(|l| l.body == "greeted user"));
+
+    let tel_traces: alakir::telemetry::TelemetryTracesResponse = client
+        .get("/v1/telemetry/traces?service=demo-svc")
+        .await
+        .unwrap();
+    assert!(
+        tel_traces
+            .traces
+            .iter()
+            .any(|t| t.trace_id == resp_trace_id && t.span_count >= 2),
+        "expected trace {resp_trace_id} with >=2 spans in /v1/telemetry/traces"
+    );
+
+    let detail: alakir::telemetry::TraceDetailResponse = client
+        .get(&format!("/v1/telemetry/traces/{resp_trace_id}"))
+        .await
+        .unwrap();
+    assert_eq!(detail.trace_id, resp_trace_id);
+    assert!(detail.spans.len() >= 2);
+    assert!(detail.logs.iter().any(|l| l.body == "greeted user"));
 
     let _ = handle.shutdown().await;
 }

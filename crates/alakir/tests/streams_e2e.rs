@@ -17,7 +17,9 @@ use alakir::runtime::mock::MockRuntime;
 use alakir::wg::mock::MockWgRuntime;
 use alakir_core::capabilities::{Capabilities, StreamCapability, StreamOp};
 use alakir_core::streams::{StreamMode, StreamSpec, TELEMETRY_STREAM};
-use alakir_core::types::{NodeRole, NodeStatus, Resources, ServiceName, ServiceSpec, StorePath, UpdateStrategy};
+use alakir_core::types::{
+    NodeRole, NodeStatus, Resources, ServiceName, ServiceSpec, StorePath, UpdateStrategy,
+};
 use common::{TempDir, engine_cfg, free_local_addr, wait_until};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -51,9 +53,14 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
     let api_token = cfg1.api_token.clone().unwrap();
 
     let rt1 = Arc::new(MockRuntime::new());
-    let h1 = spawn_daemon(&d1.0, rt1.clone(), Arc::new(MockWgRuntime::new()), engine_cfg())
-        .await
-        .unwrap();
+    let h1 = spawn_daemon(
+        &d1.0,
+        rt1.clone(),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+    )
+    .await
+    .unwrap();
     let api1 = h1.api_addr.to_string();
     wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
         st.is_leader && st.state.nodes.len() == 1
@@ -122,6 +129,7 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
         services: vec![ServiceSpec {
             name: ServiceName("producer-svc".into()),
             store_path: StorePath("/nix/store/dummy-producer".into()),
+            bundle_digest: None,
             exec: vec!["bin/producer".into()],
             replicas: 1,
             routes: Vec::new(),
@@ -153,7 +161,9 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
     // Wait for stream declaration to replicate across all 3 nodes.
     for api in &apis {
         wait_until(api, &api_token, Duration::from_secs(5), |st| {
-            st.state.streams.contains_key(&alakir_core::types::StreamName("orders".into()))
+            st.state
+                .streams
+                .contains_key(&alakir_core::types::StreamName("orders".into()))
         })
         .await;
     }
@@ -300,7 +310,11 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
     while !sock_path.exists() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(sock_path.exists(), "expected ALAKIR_SOCK at {}", sock_path.display());
+    assert!(
+        sock_path.exists(),
+        "expected ALAKIR_SOCK at {}",
+        sock_path.display()
+    );
 
     let produce_body = serde_json::to_vec(&StreamAppendRequest {
         partition: Some(0),
@@ -309,15 +323,28 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
         ..Default::default()
     })
     .unwrap();
-    let ok_resp = http_request_unix(&sock_path, "POST", "/v1/streams/orders/append", Some(&produce_body))
-        .await
-        .unwrap();
+    let ok_resp = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/streams/orders/append",
+        Some(&produce_body),
+    )
+    .await
+    .unwrap();
     assert_eq!(ok_resp.status, 200, "declared Produce cap should succeed");
 
-    let denied_read = http_request_unix(&sock_path, "GET", "/v1/streams/orders/read?partition=0", None)
-        .await
-        .unwrap();
-    assert_eq!(denied_read.status, 403, "undeclared Consume cap must be 403");
+    let denied_read = http_request_unix(
+        &sock_path,
+        "GET",
+        "/v1/streams/orders/read?partition=0",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        denied_read.status, 403,
+        "undeclared Consume cap must be 403"
+    );
 
     // 7. Local `_telemetry` cluster-wide reads + S3 flush + key bloom lookup + live cluster-wide SSE tail!
     // Open SSE tail on Node 1 BEFORE producing on Node 2 & Node 3!
@@ -364,7 +391,8 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
     let sse_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while sse_seen.len() < 3 && tokio::time::Instant::now() < sse_deadline {
         let mut line = String::new();
-        let read_res = tokio::time::timeout(Duration::from_secs(1), sse_reader.read_line(&mut line)).await;
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(1), sse_reader.read_line(&mut line)).await;
         if let Ok(Ok(n)) = read_res
             && n > 0
             && let Some(data) = line.strip_prefix("data: ")
@@ -374,7 +402,11 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
             sse_seen.insert(body);
         }
     }
-    assert_eq!(sse_seen.len(), 3, "cluster-wide SSE tail missed records: {sse_seen:?}");
+    assert_eq!(
+        sse_seen.len(),
+        3,
+        "cluster-wide SSE tail missed records: {sse_seen:?}"
+    );
 
     // Cluster-wide read by key=trace-xyz merges all 3 nodes.
     let cluster_rd: StreamReadResponse = c1

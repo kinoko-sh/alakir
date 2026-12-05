@@ -429,6 +429,7 @@ pub async fn spawn_daemon_with_ci_backends(
         let mut accept_shutdown = shutdown_rx.clone();
         let nc_accept = nix_cache.clone();
         let streams_accept = streams.clone();
+        let tel_accept = telemetry.clone();
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
         tokio::spawn(async move {
@@ -443,6 +444,7 @@ pub async fn spawn_daemon_with_ci_backends(
                         let tx = api_tx.clone();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
+                        let tel_hub = tel_accept.clone();
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
                         tokio::spawn(async move {
@@ -459,6 +461,19 @@ pub async fn spawn_daemon_with_ci_backends(
                                     if segs.first() == Some(&"nix-cache") {
                                         io_timeout = Duration::from_secs(120);
                                         handle_nix_cache_http(&nc, expected_tok.as_deref(), &req, &segs).await
+                                    } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "telemetry" {
+                                        if let Some(expected) = expected_tok.as_deref()
+                                            && req.auth_token.as_deref() != Some(expected)
+                                        {
+                                            HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
+                                        } else if req.method == "GET" && segs.as_slice() == ["v1", "telemetry", "stream"] {
+                                            tel_hub.serve_logs_sse(query, &mut stream, sse_sd).await;
+                                            return;
+                                        } else if let Some(resp) = tel_hub.handle_query_http(&req.method, &segs, query).await {
+                                            resp
+                                        } else {
+                                            HttpResponse::error(404, format!("unknown telemetry route: {} {}", req.method, req.path))
+                                        }
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "streams" {
                                         if let Some(expected) = expected_tok.as_deref()
                                             && req.auth_token.as_deref() != Some(expected)

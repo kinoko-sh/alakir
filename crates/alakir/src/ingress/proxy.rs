@@ -304,7 +304,11 @@ async fn handle_http(
             name: format!("{req_method} {path}"),
             start_ns,
             end_ns: now_ns(),
-            status: if code >= 500 { "error".into() } else { "ok".into() },
+            status: if code >= 500 {
+                "error".into()
+            } else {
+                "ok".into()
+            },
             error: (code >= 500).then(|| format!("HTTP {code}")),
             attrs,
         });

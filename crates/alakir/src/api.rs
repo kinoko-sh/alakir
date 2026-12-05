@@ -801,6 +801,8 @@ pub struct StreamReadResponse {
     pub records: Vec<StreamRecordJson>,
     #[serde(default)]
     pub groups: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

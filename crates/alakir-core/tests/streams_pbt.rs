@@ -6,9 +6,10 @@ use alakir_core::capabilities::{
 };
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::streams::{
-    DEFAULT_STREAM_RETENTION_MS, KeyBloom, NewStreamRecord, PartitionManifest, STREAM_SEGMENT_MAGIC,
-    StreamManifestError, StreamMode, StreamRecord, StreamSpec, TELEMETRY_STREAM, decode_segment,
-    decode_segment_filtered, decode_segment_header_prefix, encode_segment, route_partition,
+    DEFAULT_STREAM_RETENTION_MS, KeyBloom, NewStreamRecord, PartitionManifest,
+    STREAM_SEGMENT_MAGIC, StreamManifestError, StreamMode, StreamRecord, StreamSpec,
+    TELEMETRY_STREAM, decode_segment, decode_segment_filtered, decode_segment_header_prefix,
+    encode_segment, route_partition,
 };
 use alakir_core::types::StreamName;
 
@@ -181,7 +182,10 @@ fn high_cardinality_tag_index_degrades_safely_without_false_negatives() {
         assert!(hdr.may_match_tags(&tf));
         let (_, matched) = decode_segment_filtered(&encoded, 0, None, &tf).expect("filter");
         assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].tags.get("user_id").map(String::as_str), Some(probe));
+        assert_eq!(
+            matched[0].tags.get("user_id").map(String::as_str),
+            Some(probe)
+        );
     }
 }
 
@@ -351,9 +355,7 @@ fn cluster_state_streams_and_capabilities_fail_closed() {
         ],
         ..Default::default()
     };
-    assert!(
-        validate_capabilities("svc:api", None, &good_caps, [], [], &known).is_empty()
-    );
+    assert!(validate_capabilities("svc:api", None, &good_caps, [], [], &known).is_empty());
     assert!(good_caps.allows_stream(&StreamName("events".into()), StreamOp::Produce));
     assert!(!good_caps.allows_stream(&StreamName("events".into()), StreamOp::Consume));
 
@@ -380,6 +382,7 @@ fn cluster_state_streams_and_capabilities_fail_closed() {
         holder: "n1".into(),
         ttl_ms: 10_000,
         now_ms: 1000,
+        generation: None,
     });
     assert!(state.leases.contains_key("stream/events/0"));
     assert_eq!(

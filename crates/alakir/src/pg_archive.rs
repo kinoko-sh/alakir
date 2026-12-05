@@ -402,12 +402,9 @@ pub async fn put_object_conditional(
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let file_name = full
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "empty object filename")
-                })?;
+            let file_name = full.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "empty object filename")
+            })?;
             let parent = full.parent().unwrap_or_else(|| Path::new(dir));
             let etag = file_etag(&data);
             crate::wal::atomic_write_file(parent, file_name, &data)?;

@@ -129,7 +129,8 @@ impl AllocSockManager {
                             let method = req.method.clone();
                             let path_only =
                                 req.path.split('?').next().unwrap_or(&req.path).to_string();
-                            let (tctx, parent_sid) = TraceContext::from_headers_or_new(&req.headers);
+                            let (tctx, parent_sid) =
+                                TraceContext::from_headers_or_new(&req.headers);
                             let resp = ACTIVE_TRACE
                                 .scope(tctx.clone(), handle_alloc_sock_request(&ctx, req))
                                 .await;

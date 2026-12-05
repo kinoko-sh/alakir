@@ -26,6 +26,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::do_backend::percent_decode_segment;
 use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
 use crate::streams::StreamEngine;
 
@@ -189,6 +190,43 @@ pub struct TelemetryLog {
     pub attrs: BTreeMap<String, serde_json::Value>,
 }
 
+/// Response for `GET /v1/telemetry/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryLogsResponse {
+    pub logs: Vec<TelemetryLog>,
+}
+
+/// Compact summary row returned by `GET /v1/telemetry/traces`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceSummary {
+    pub trace_id: String,
+    pub root_name: String,
+    pub root_service: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub duration_ms: f64,
+    pub span_count: usize,
+    pub has_error: bool,
+    pub services: Vec<String>,
+}
+
+/// Response for `GET /v1/telemetry/traces`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryTracesResponse {
+    pub traces: Vec<TraceSummary>,
+}
+
+/// Full stitched waterfall + correlated logs returned by `GET /v1/telemetry/traces/<trace_id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceDetailResponse {
+    pub trace_id: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub duration_ms: f64,
+    pub spans: Vec<TelemetrySpan>,
+    pub logs: Vec<TelemetryLog>,
+}
+
 /// Per-node observability hub writing non-blocking spans & logs into `_telemetry`.
 pub struct TelemetryHub {
     pub streams: Arc<StreamEngine>,
@@ -314,7 +352,14 @@ impl TelemetryHub {
             for (k, v) in map {
                 if !matches!(
                     k.as_str(),
-                    "level" | "severity" | "message" | "msg" | "trace_id" | "traceId" | "span_id" | "spanId"
+                    "level"
+                        | "severity"
+                        | "message"
+                        | "msg"
+                        | "trace_id"
+                        | "traceId"
+                        | "span_id"
+                        | "spanId"
                 ) {
                     attrs.insert(k, v);
                 }
@@ -395,7 +440,10 @@ impl TelemetryHub {
                     Err(e) => HttpResponse::error(400, format!("invalid OTLP logs: {e}")),
                 }
             }
-            _ => HttpResponse::error(404, "unknown OTLP route (expected POST /v1/traces or /v1/logs)"),
+            _ => HttpResponse::error(
+                404,
+                "unknown OTLP route (expected POST /v1/traces or /v1/logs)",
+            ),
         }
     }
 
@@ -427,16 +475,17 @@ impl TelemetryHub {
                     } else {
                         bytes_to_hex(&sp.span_id)
                     };
-                    let parent_span_id = (!sp.parent_span_id.is_empty())
-                        .then(|| bytes_to_hex(&sp.parent_span_id));
+                    let parent_span_id =
+                        (!sp.parent_span_id.is_empty()).then(|| bytes_to_hex(&sp.parent_span_id));
                     let mut attrs = otlp_attrs_to_map(&sp.attributes);
                     if let Some((aid, _)) = alloc_id {
                         attrs.insert("alloc_id".to_string(), serde_json::json!(aid.0));
                     }
                     let (status, error) = match sp.status {
-                        Some(st) if st.code == 2 => {
-                            ("error".to_string(), (!st.message.is_empty()).then_some(st.message))
-                        }
+                        Some(st) if st.code == 2 => (
+                            "error".to_string(),
+                            (!st.message.is_empty()).then_some(st.message),
+                        ),
                         _ => ("ok".to_string(), None),
                     };
                     let links = sp
@@ -499,11 +548,7 @@ impl TelemetryHub {
                     } else {
                         otlp_severity_num_to_level(lr.severity_number).to_string()
                     };
-                    let body_str = lr
-                        .body
-                        .as_ref()
-                        .map(otlp_any_to_string)
-                        .unwrap_or_default();
+                    let body_str = lr.body.as_ref().map(otlp_any_to_string).unwrap_or_default();
                     let trace_id = (!lr.trace_id.is_empty()).then(|| bytes_to_hex(&lr.trace_id));
                     let span_id = (!lr.span_id.is_empty()).then(|| bytes_to_hex(&lr.span_id));
                     let mut attrs = otlp_attrs_to_map(&lr.attributes);
@@ -583,7 +628,8 @@ impl TelemetryHub {
                         .and_then(|v| v.as_str())
                         .unwrap_or("span")
                         .to_string();
-                    let start_ns = parse_u64_json(sp.get("startTimeUnixNano")).unwrap_or_else(now_ns);
+                    let start_ns =
+                        parse_u64_json(sp.get("startTimeUnixNano")).unwrap_or_else(now_ns);
                     let end_ns = parse_u64_json(sp.get("endTimeUnixNano"))
                         .unwrap_or(start_ns)
                         .max(start_ns);
@@ -702,6 +748,293 @@ impl TelemetryHub {
         }
         Ok(accepted)
     }
+
+    /// Handle `/v1/telemetry/{logs,traces,traces/<id>}` queries over `_telemetry` across the cluster.
+    pub async fn handle_query_http(
+        self: &Arc<Self>,
+        method: &str,
+        segs: &[&str],
+        query: &str,
+    ) -> Option<HttpResponse> {
+        let tel_stream = StreamName(TELEMETRY_STREAM.to_string());
+        match (method, segs) {
+            ("GET", ["v1", "telemetry", "logs"]) => {
+                let mut tags = BTreeMap::new();
+                tags.insert("type".to_string(), "log".to_string());
+                if let Some(svc) = tel_qparam(query, "service")
+                    && !svc.is_empty()
+                    && svc != "all"
+                {
+                    tags.insert("service".to_string(), svc);
+                }
+                if let Some(lvl) = tel_qparam(query, "level")
+                    && !lvl.is_empty()
+                {
+                    tags.insert("level".to_string(), normalize_level(&lvl));
+                }
+                let trace_key = tel_qparam(query, "trace_id")
+                    .or_else(|| tel_qparam(query, "trace"))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase().into_bytes());
+                let q_sub = tel_qparam(query, "q")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+                let since_ns = tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok());
+                let limit = tel_qparam(query, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(200)
+                    .clamp(1, 2_000);
+                let fetch_limit = if q_sub.is_some() {
+                    (limit * 4).min(4_000)
+                } else {
+                    limit
+                };
+                match self
+                    .streams
+                    .read(
+                        &tel_stream,
+                        None,
+                        0,
+                        since_ns,
+                        None,
+                        trace_key,
+                        tags,
+                        fetch_limit,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(rd) => {
+                        let mut logs: Vec<TelemetryLog> = rd
+                            .records
+                            .into_iter()
+                            .filter_map(|r| {
+                                let raw = r.payload_utf8?;
+                                serde_json::from_str::<TelemetryLog>(&raw).ok()
+                            })
+                            .filter(|l| {
+                                q_sub.as_deref().is_none_or(|needle| {
+                                    l.body.to_ascii_lowercase().contains(needle)
+                                        || l.service.to_ascii_lowercase().contains(needle)
+                                })
+                            })
+                            .collect();
+                        if logs.len() > limit {
+                            let drop_n = logs.len() - limit;
+                            logs.drain(..drop_n);
+                        }
+                        Some(HttpResponse::json(200, &TelemetryLogsResponse { logs }))
+                    }
+                    Err((code, msg)) => Some(HttpResponse::error(code, msg)),
+                }
+            }
+            ("GET", ["v1", "telemetry", "traces"]) => {
+                let mut tags = BTreeMap::new();
+                tags.insert("type".to_string(), "span".to_string());
+                let service_filter =
+                    tel_qparam(query, "service").filter(|s| !s.is_empty() && s != "all");
+                let errors_only =
+                    matches!(tel_qparam(query, "errors").as_deref(), Some("1" | "true"));
+                let min_ms = tel_qparam(query, "min_ms").and_then(|v| v.parse::<f64>().ok());
+                let since_ns = tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok());
+                let limit = tel_qparam(query, "limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(50)
+                    .clamp(1, 500);
+                match self
+                    .streams
+                    .read(
+                        &tel_stream,
+                        None,
+                        0,
+                        since_ns,
+                        None,
+                        None,
+                        tags,
+                        4_000,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(rd) => {
+                        let mut by_trace: BTreeMap<String, Vec<TelemetrySpan>> = BTreeMap::new();
+                        for r in rd.records {
+                            if let Some(raw) = r.payload_utf8
+                                && let Ok(sp) = serde_json::from_str::<TelemetrySpan>(&raw)
+                            {
+                                by_trace.entry(sp.trace_id.clone()).or_default().push(sp);
+                            }
+                        }
+                        let mut traces: Vec<TraceSummary> = by_trace
+                            .into_iter()
+                            .filter_map(|(trace_id, mut spans)| {
+                                spans.sort_by_key(|s| s.start_ns);
+                                let start_ns = spans.iter().map(|s| s.start_ns).min()?;
+                                let end_ns = spans.iter().map(|s| s.end_ns).max()?;
+                                let duration_ms =
+                                    end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
+                                let root = spans
+                                    .iter()
+                                    .find(|s| s.parent_span_id.is_none())
+                                    .unwrap_or(&spans[0]);
+                                let has_error = spans.iter().any(|s| s.status == "error");
+                                let mut svcs: Vec<String> = Vec::new();
+                                for s in &spans {
+                                    if !svcs.contains(&s.service) {
+                                        svcs.push(s.service.clone());
+                                    }
+                                }
+                                if let Some(ref sf) = service_filter
+                                    && !svcs.iter().any(|s| s == sf)
+                                {
+                                    return None;
+                                }
+                                if errors_only && !has_error {
+                                    return None;
+                                }
+                                if let Some(mm) = min_ms
+                                    && duration_ms < mm
+                                {
+                                    return None;
+                                }
+                                Some(TraceSummary {
+                                    trace_id,
+                                    root_name: root.name.clone(),
+                                    root_service: root.service.clone(),
+                                    start_ns,
+                                    end_ns,
+                                    duration_ms,
+                                    span_count: spans.len(),
+                                    has_error,
+                                    services: svcs,
+                                })
+                            })
+                            .collect();
+                        traces.sort_by_key(|a| std::cmp::Reverse(a.start_ns));
+                        traces.truncate(limit);
+                        Some(HttpResponse::json(200, &TelemetryTracesResponse { traces }))
+                    }
+                    Err((code, msg)) => Some(HttpResponse::error(code, msg)),
+                }
+            }
+            ("GET", ["v1", "telemetry", "traces", raw_id]) => {
+                let trace_id = percent_decode_segment(raw_id).to_ascii_lowercase();
+                match self
+                    .streams
+                    .read(
+                        &tel_stream,
+                        None,
+                        0,
+                        None,
+                        None,
+                        Some(trace_id.as_bytes().to_vec()),
+                        BTreeMap::new(),
+                        5_000,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(rd) => {
+                        let mut spans = Vec::new();
+                        let mut logs = Vec::new();
+                        for r in rd.records {
+                            let Some(raw) = r.payload_utf8 else { continue };
+                            match r.tags.get("type").map(String::as_str) {
+                                Some("span") => {
+                                    if let Ok(sp) = serde_json::from_str::<TelemetrySpan>(&raw) {
+                                        spans.push(sp);
+                                    }
+                                }
+                                Some("log") => {
+                                    if let Ok(lg) = serde_json::from_str::<TelemetryLog>(&raw) {
+                                        logs.push(lg);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        spans.sort_by_key(|s| (s.start_ns, s.end_ns));
+                        logs.sort_by_key(|l| l.ts_ns);
+                        let start_ns = spans
+                            .iter()
+                            .map(|s| s.start_ns)
+                            .chain(logs.iter().map(|l| l.ts_ns))
+                            .min()
+                            .unwrap_or(0);
+                        let end_ns = spans
+                            .iter()
+                            .map(|s| s.end_ns)
+                            .chain(logs.iter().map(|l| l.ts_ns))
+                            .max()
+                            .unwrap_or(start_ns);
+                        let duration_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
+                        Some(HttpResponse::json(
+                            200,
+                            &TraceDetailResponse {
+                                trace_id,
+                                start_ns,
+                                end_ns,
+                                duration_ms,
+                                spans,
+                                logs,
+                            },
+                        ))
+                    }
+                    Err((code, msg)) => Some(HttpResponse::error(code, msg)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Stream live cluster-wide logs over SSE (`GET /v1/telemetry/stream`).
+    pub async fn serve_logs_sse<S: tokio::io::AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        query: &str,
+        socket: &mut S,
+        shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut qs_parts = vec!["tag=type:log".to_string(), "replay=1".to_string()];
+        if let Some(svc) = tel_qparam(query, "service")
+            && !svc.is_empty()
+            && svc != "all"
+        {
+            qs_parts.push(format!("tag=service:{svc}"));
+        }
+        if let Some(lvl) = tel_qparam(query, "level")
+            && !lvl.is_empty()
+        {
+            qs_parts.push(format!("tag=level:{}", normalize_level(&lvl)));
+        }
+        if let Some(tid) = tel_qparam(query, "trace_id").or_else(|| tel_qparam(query, "trace"))
+            && !tid.is_empty()
+        {
+            qs_parts.push(format!("key={}", tid.to_ascii_lowercase()));
+        }
+        if let Some(lim) = tel_qparam(query, "limit") {
+            qs_parts.push(format!("limit={lim}"));
+        }
+        let stream_query = qs_parts.join("&");
+        self.streams
+            .serve_sse_tail(
+                &StreamName(TELEMETRY_STREAM.to_string()),
+                &stream_query,
+                socket,
+                shutdown_rx,
+            )
+            .await;
+    }
+}
+
+fn tel_qparam(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode_segment(v));
+        }
+    }
+    None
 }
 
 /// Spawn the localhost OTLP/HTTP receiver (`127.0.0.1:<port>`).
@@ -857,8 +1190,10 @@ impl tracing::field::Visit for JsonFieldVisitor {
         if field.name() == "message" {
             self.message = format!("{value:?}");
         } else {
-            self.attrs
-                .insert(field.name().to_string(), serde_json::json!(format!("{value:?}")));
+            self.attrs.insert(
+                field.name().to_string(),
+                serde_json::json!(format!("{value:?}")),
+            );
         }
     }
 

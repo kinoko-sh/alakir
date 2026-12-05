@@ -38,12 +38,12 @@ use crate::do_runtime::{
 };
 use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pages};
 use crate::neon_compute::NeonCompute;
+use crate::pg_archive::system_tls_client_config;
+use crate::runtime::BoxFuture;
 use crate::streams::StreamEngine;
 use crate::telemetry::{
     TRACEPARENT_HEADER, TelemetryHub, TelemetrySpan, TraceContext, current_trace, now_ns,
 };
-use crate::pg_archive::system_tls_client_config;
-use crate::runtime::BoxFuture;
 
 /// Lock-free snapshot of `ClusterState` fields needed by `DoRuntime` & `DoGateway`.
 #[derive(Debug, Clone)]
@@ -1064,7 +1064,9 @@ impl DoClusterBridge for DaemonDoBridge {
                         partition: resp.partition,
                         offset,
                     },
-                    None => EffectOutput::StreamErr("stream record dropped under backpressure".into()),
+                    None => {
+                        EffectOutput::StreamErr("stream record dropped under backpressure".into())
+                    }
                 },
                 Err((code, msg)) => EffectOutput::StreamErr(format!("stream HTTP {code}: {msg}")),
             }

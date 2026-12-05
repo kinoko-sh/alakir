@@ -42,19 +42,19 @@ STREAM_CREATED = False
 # - INVOKED_VALS[p] = set of every payload ever submitted (to detect phantom/corrupt records)
 # - ACKED_WRITES[p] = list of dicts {val, offset, t_start, t_end}
 # - OFFSET_TRUTH[p] = {offset: val} (first observed or acknowledged value at (p, offset))
-# - GROUP_HIGH[(group, p)] = highest acknowledged committed offset
+# - GROUP_COMMITS[(group, p)] = list of dicts {offset, t_start, t_end}
 INVOKED_VALS = {0: set(), 1: set()}
 ACKED_WRITES = {0: [], 1: []}
 OFFSET_TRUTH = {0: {}, 1: {}}
-GROUP_HIGH = {}
+GROUP_COMMITS = {}
 
 # Ground-truth for `Local` `_telemetry`:
 # - LOCAL_FLUSHED_TRACES[trace_id] = set of payloads whose node succeeded `/flush` to S3
 # - LOCAL_PENDING_BY_NODE[node_idx] = list of (trace_id, payload) appended since last flush
-# - LOCAL_LAST_OFFSET[node_idx] = last observed monotonic local offset
+# - LOCAL_ACKS[node_idx] = list of dicts {offset, t_start, t_end}
 LOCAL_FLUSHED_TRACES = {}
 LOCAL_PENDING_BY_NODE = {0: [], 1: [], 2: []}
-LOCAL_LAST_OFFSET = {0: -1, 1: -1, 2: -1}
+LOCAL_ACKS = {0: [], 1: [], 2: []}
 
 VIOLATIONS = {
     "lost_ack_violation": 0,
@@ -157,12 +157,14 @@ def verify_durable_read(p: int, rd: dict, read_t_start: float):
             elif off in seen and seen[off] != val:
                 VIOLATIONS["offset_conflict_violation"] += 1
 
-        # 3. Consumer group commit monotonicity check.
+        # 3. Consumer group commit monotonicity check (linearizable real-time precedence!).
         groups = rd.get("groups") or {}
-        for (g, gp), hi in GROUP_HIGH.items():
-            if gp == p:
-                obs_off = groups.get(g, 0)
-                if obs_off < hi:
+        for (g, gp), commits in GROUP_COMMITS.items():
+            if gp != p:
+                continue
+            obs_off = groups.get(g, 0)
+            for c in commits:
+                if c["t_end"] < read_t_start and obs_off < c["offset"]:
                     VIOLATIONS["group_regression_violation"] += 1
 
 
@@ -331,6 +333,7 @@ def do_durable_read(p: int, node_idx: int):
 
 def do_group_step(group: str, p: int, node_idx: int):
     node = NODES[node_idx % len(NODES)]
+    t_poll_start = time.monotonic()
     code, poll = http_json(
         f"http://{node}/v1/streams/{DURABLE_STREAM}/groups/{group}/poll",
         "POST",
@@ -343,27 +346,33 @@ def do_group_step(group: str, p: int, node_idx: int):
     committed = int(poll.get("committed_offset", 0))
     next_off = int(poll.get("next_offset", 0))
     with LOCK:
-        prev_hi = GROUP_HIGH.get((group, p), 0)
-        if committed < prev_hi:
-            VIOLATIONS["group_regression_violation"] += 1
+        for prev in GROUP_COMMITS.get((group, p), []):
+            if prev["t_end"] < t_poll_start and committed < prev["offset"]:
+                VIOLATIONS["group_regression_violation"] += 1
 
     if next_off == 0:
         return 200, {"group": group, "partition": p, "committed": committed}
 
     target = min(next_off, committed + max(1, len(poll.get("records") or [])))
+    t_commit_start = time.monotonic()
     c_code, c_resp = http_json(
         f"http://{node}/v1/streams/{DURABLE_STREAM}/groups/{group}/commit",
         "POST",
         {"partition": p, "next_offset": target},
         timeout=4.0,
     )
+    t_commit_end = time.monotonic()
     if c_code == 200 and isinstance(c_resp, dict):
         new_comm = int(c_resp.get("committed_offset", 0))
         with LOCK:
-            prev_hi = GROUP_HIGH.get((group, p), 0)
-            if new_comm < prev_hi or new_comm < target:
+            if new_comm < target:
                 VIOLATIONS["group_regression_violation"] += 1
-            GROUP_HIGH[(group, p)] = max(prev_hi, new_comm)
+            for prev in GROUP_COMMITS.get((group, p), []):
+                if prev["t_end"] < t_commit_start and new_comm < prev["offset"]:
+                    VIOLATIONS["group_regression_violation"] += 1
+            GROUP_COMMITS.setdefault((group, p), []).append(
+                {"offset": new_comm, "t_start": t_commit_start, "t_end": t_commit_end}
+            )
             COUNTS["group_commits_ok"] += 1
         return 200, {"group": group, "partition": p, "committed": new_comm}
     return (503 if c_code in (409, 503, 504, 599) else c_code), c_resp
@@ -378,18 +387,21 @@ def do_local_emit(node_idx: int, trace_id: str):
         "tags": {"type": "span", "service": f"svc-{node_idx}"},
         "payload_utf8": payload,
     }
+    t_start = time.monotonic()
     code, resp = http_json(f"http://{node}/v1/streams/{LOCAL_STREAM}/append", "POST", body, timeout=2.0)
+    t_end = time.monotonic()
     if code == 200 and isinstance(resp, dict):
         offsets = resp.get("offsets") or []
         if offsets:
             off = offsets[0]
             with LOCK:
-                if off <= LOCAL_LAST_OFFSET[node_idx]:
-                    # Only flag regression if node did not restart (offset 0 means fresh boot).
-                    if off != 0:
+                for prev in LOCAL_ACKS[node_idx]:
+                    if prev["t_end"] < t_start and off <= prev["offset"]:
                         VIOLATIONS["local_offset_violation"] += 1
-                LOCAL_LAST_OFFSET[node_idx] = off
-                LOCAL_PENDING_BY_NODE[node_idx].append((trace_id, payload))
+                    if t_end < prev["t_start"] and prev["offset"] <= off:
+                        VIOLATIONS["local_offset_violation"] += 1
+                LOCAL_ACKS[node_idx].append({"offset": off, "t_start": t_start, "t_end": t_end})
+                LOCAL_PENDING_BY_NODE[node_idx].append((off, trace_id, payload))
                 COUNTS["local_emits_ok"] += 1
         return 200, resp
     return (503 if code in (503, 504, 599) else code), resp
@@ -399,12 +411,18 @@ def do_local_flush(node_idx: int):
     node = NODES[node_idx % len(NODES)]
     code, resp = http_json(f"http://{node}/v1/streams/{LOCAL_STREAM}/flush", "POST", {}, timeout=3.0)
     if code == 200 and isinstance(resp, dict):
-        with LOCK:
-            pending = LOCAL_PENDING_BY_NODE[node_idx]
-            LOCAL_PENDING_BY_NODE[node_idx] = []
-            for tid, payload in pending:
-                LOCAL_FLUSHED_TRACES.setdefault(tid, set()).add(payload)
-            if resp.get("flushed"):
+        if resp.get("flushed") and resp.get("first_offset") is not None and resp.get("last_offset") is not None:
+            first_off = int(resp["first_offset"])
+            last_off = int(resp["last_offset"])
+            with LOCK:
+                remaining = []
+                for off, tid, payload in LOCAL_PENDING_BY_NODE[node_idx]:
+                    if first_off <= off <= last_off:
+                        LOCAL_FLUSHED_TRACES.setdefault(tid, set()).add(payload)
+                    elif off > last_off:
+                        remaining.append((off, tid, payload))
+                    # off < first_off was dropped in RAM (crash or flood overflow) before flush.
+                LOCAL_PENDING_BY_NODE[node_idx] = remaining
                 COUNTS["local_flushes_ok"] += 1
         return 200, resp
     return (503 if code in (503, 504, 599) else code), resp
@@ -412,9 +430,10 @@ def do_local_flush(node_idx: int):
 
 def do_local_verify_trace(trace_id: str, node_idx: int):
     node = NODES[node_idx % len(NODES)]
-    # Only verify strict bloom recall when all 3 nodes + S3 are reachable; otherwise still check no 500s.
-    states = [f.result() for f in [POOL.submit(poll_node_state, n) for n in NODES]]
-    s3_ok = poll_s3_stats() is not None
+    # Snapshot flushed payloads strictly BEFORE starting the HTTP read so concurrent flushes
+    # completing mid-read don't race with the read's S3 listing (real-time linearizability).
+    with LOCK:
+        expected = set(LOCAL_FLUSHED_TRACES.get(trace_id, set()))
     code, rd = http_json(
         f"http://{node}/v1/streams/{LOCAL_STREAM}/read?key={urllib.parse.quote(trace_id)}&limit=5000",
         timeout=3.0,
@@ -423,14 +442,15 @@ def do_local_verify_trace(trace_id: str, node_idx: int):
         return (503 if code in (503, 504, 599) else code), rd
 
     got_payloads = {r.get("payload_utf8") for r in (rd.get("records") or []) if r.get("payload_utf8")}
-    if all(s is not None for s in states) and s3_ok:
+    # Whenever the coordinator completed a non-degraded S3 + ring scan (`partial` is False),
+    # every record confirmed flushed to S3 strictly before this read MUST be returned by the ALST bloom index.
+    if not rd.get("partial", False) and expected:
         with LOCK:
-            expected = set(LOCAL_FLUSHED_TRACES.get(trace_id, set()))
-            if expected and not expected.issubset(got_payloads):
+            if not expected.issubset(got_payloads):
                 VIOLATIONS["local_bloom_miss_violation"] += 1
-            elif expected:
+            else:
                 COUNTS["local_bloom_checks_ok"] += 1
-    return 200, {"trace": trace_id, "found": len(got_payloads)}
+    return 200, {"trace": trace_id, "found": len(got_payloads), "partial": bool(rd.get("partial", False))}
 
 
 def do_local_flood(node_idx: int):

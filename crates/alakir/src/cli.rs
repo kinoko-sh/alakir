@@ -353,10 +353,41 @@ pub enum Commands {
         action: SecretAction,
     },
     /// Read recent logs for a service.
+    /// View or live-tail (`-f`) structured cluster-wide logs across all nodes.
     Logs {
-        service: String,
+        /// Optional service/worker name (omit for all cluster logs).
+        service: Option<String>,
+        /// Follow live cluster-wide logs over SSE.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long)]
+        trace: Option<String>,
+        #[arg(long = "q")]
+        query: Option<String>,
         #[arg(long, default_value_t = 100)]
         lines: usize,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// List recent distributed traces across the cluster.
+    Traces {
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        errors: bool,
+        /// Minimum trace duration in milliseconds.
+        #[arg(long)]
+        slow: Option<f64>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Render the execution waterfall and correlated logs for a single trace ID.
+    Trace {
+        trace_id: String,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
     },
@@ -1508,15 +1539,106 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         },
         Commands::Logs {
             service,
+            follow,
+            level,
+            trace,
+            query,
             lines,
             api,
         } => {
-            let parsed: LogsResponse = client_for(api)
-                .get(&format!("/v1/logs/{service}?lines={lines}"))
-                .await?;
-            for (alloc_id, text) in parsed.logs {
-                println!("=== alloc {} ===\n{}", alloc_id.0, text);
+            let mut qs = vec![format!("limit={lines}")];
+            if let Some(ref svc) = service {
+                qs.push(format!("service={svc}"));
             }
+            if let Some(ref lvl) = level {
+                qs.push(format!("level={lvl}"));
+            }
+            if let Some(ref tid) = trace {
+                qs.push(format!("trace_id={tid}"));
+            }
+            if let Some(ref q) = query {
+                qs.push(format!("q={q}"));
+            }
+            let qstr = qs.join("&");
+            if follow {
+                return stream_telemetry_logs_to_stdout(
+                    &api,
+                    api_token.as_deref(),
+                    &format!("/v1/telemetry/stream?{qstr}"),
+                )
+                .await;
+            }
+            let parsed: crate::telemetry::TelemetryLogsResponse = client_for(api.clone())
+                .get(&format!("/v1/telemetry/logs?{qstr}"))
+                .await?;
+            if parsed.logs.is_empty()
+                && let Some(ref svc) = service
+                && level.is_none()
+                && trace.is_none()
+                && query.is_none()
+            {
+                // Fallback to local journald unit logs if `_telemetry` has no entries yet.
+                if let Ok(legacy) = client_for(api)
+                    .get::<LogsResponse>(&format!("/v1/logs/{svc}?lines={lines}"))
+                    .await
+                {
+                    for (alloc_id, text) in legacy.logs {
+                        println!("=== alloc {} ===\n{}", alloc_id.0, text);
+                    }
+                    return Ok(());
+                }
+            }
+            for log in parsed.logs {
+                print_telemetry_log(&log);
+            }
+            Ok(())
+        }
+        Commands::Traces {
+            service,
+            errors,
+            slow,
+            limit,
+            api,
+        } => {
+            let mut qs = vec![format!("limit={limit}")];
+            if let Some(svc) = service {
+                qs.push(format!("service={svc}"));
+            }
+            if errors {
+                qs.push("errors=1".to_string());
+            }
+            if let Some(ms) = slow {
+                qs.push(format!("min_ms={ms}"));
+            }
+            let resp: crate::telemetry::TelemetryTracesResponse = client_for(api)
+                .get(&format!("/v1/telemetry/traces?{}", qs.join("&")))
+                .await?;
+            if resp.traces.is_empty() {
+                println!("No traces found.");
+                return Ok(());
+            }
+            println!(
+                "{:<34} {:<6} {:>9} {:>5}  {:<16} OPERATION",
+                "TRACE ID", "STATUS", "DURATION", "SPANS", "ROOT SVC"
+            );
+            for t in resp.traces {
+                let st = if t.has_error { "ERR" } else { "OK" };
+                println!(
+                    "{:<34} {:<6} {:>7.2}ms {:>5}  {:<16} {}",
+                    t.trace_id, st, t.duration_ms, t.span_count, t.root_service, t.root_name
+                );
+            }
+            Ok(())
+        }
+        Commands::Trace { trace_id, api } => {
+            let detail: crate::telemetry::TraceDetailResponse = client_for(api)
+                .get(&format!("/v1/telemetry/traces/{trace_id}"))
+                .await?;
+            if detail.spans.is_empty() && detail.logs.is_empty() {
+                println!("Trace '{trace_id}' not found.");
+                return Ok(());
+            }
+            print_trace_waterfall(&detail);
             Ok(())
         }
         Commands::Drain { node_id, api } => {
@@ -1731,7 +1853,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     other => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("invalid stream mode '{other}' (expected 'durable' or 'local')"),
+                            format!(
+                                "invalid stream mode '{other}' (expected 'durable' or 'local')"
+                            ),
                         ));
                     }
                 };
@@ -3179,6 +3303,169 @@ fn read_secret_values_interactive(names: &[String]) -> io::Result<Vec<(String, S
         out.push((name.clone(), val));
     }
     Ok(out)
+}
+
+fn print_telemetry_log(log: &crate::telemetry::TelemetryLog) {
+    let tid = log
+        .trace_id
+        .as_deref()
+        .map(|t| &t[..t.len().min(12)])
+        .unwrap_or("-");
+    println!(
+        "[n{} {:<5} {:<14} trace={}] {}",
+        log.node_id,
+        log.level.to_ascii_uppercase(),
+        log.service,
+        tid,
+        log.body
+    );
+}
+
+fn print_trace_waterfall(detail: &crate::telemetry::TraceDetailResponse) {
+    println!(
+        "Trace {}  duration={:.2}ms  spans={}  logs={}",
+        detail.trace_id,
+        detail.duration_ms,
+        detail.spans.len(),
+        detail.logs.len()
+    );
+    let total_ns = detail.end_ns.saturating_sub(detail.start_ns).max(1);
+    let bar_w = 32usize;
+
+    // Build parent -> children map for clean tree indentation.
+    let known_ids: std::collections::BTreeSet<&str> =
+        detail.spans.iter().map(|s| s.span_id.as_str()).collect();
+    let mut children: BTreeMap<Option<&str>, Vec<&crate::telemetry::TelemetrySpan>> =
+        BTreeMap::new();
+    for sp in &detail.spans {
+        let parent = sp
+            .parent_span_id
+            .as_deref()
+            .filter(|pid| known_ids.contains(pid));
+        children.entry(parent).or_default().push(sp);
+    }
+
+    fn walk<'a>(
+        parent: Option<&'a str>,
+        depth: usize,
+        children: &BTreeMap<Option<&'a str>, Vec<&'a crate::telemetry::TelemetrySpan>>,
+        logs: &[crate::telemetry::TelemetryLog],
+        trace_start: u64,
+        total_ns: u64,
+        bar_w: usize,
+    ) {
+        let Some(list) = children.get(&parent) else {
+            return;
+        };
+        for sp in list {
+            let rel_start = sp.start_ns.saturating_sub(trace_start);
+            let rel_end = sp.end_ns.saturating_sub(trace_start).max(rel_start);
+            let dur_ms = sp.end_ns.saturating_sub(sp.start_ns) as f64 / 1_000_000.0;
+            let left = ((rel_start as u128 * bar_w as u128) / total_ns as u128) as usize;
+            let right = (((rel_end as u128 * bar_w as u128) / total_ns as u128) as usize)
+                .max(left + 1)
+                .min(bar_w);
+            let mut bar = vec![' '; bar_w];
+            for ch in bar.iter_mut().take(right).skip(left.min(bar_w - 1)) {
+                *ch = if sp.status == "error" { '!' } else { '=' };
+            }
+            let bar_s: String = bar.into_iter().collect();
+            let indent = "  ".repeat(depth);
+            let st = if sp.status == "error" { "ERR" } else { "OK " };
+            println!(
+                "[{bar_s}] {:>7.2}ms {st} n{} {indent}{} ({}:{})",
+                dur_ms, sp.node_id, sp.name, sp.service, sp.kind
+            );
+            for lg in logs
+                .iter()
+                .filter(|l| l.span_id.as_deref() == Some(sp.span_id.as_str()))
+            {
+                println!(
+                    "  {:>42} {indent}  · [{}] {}",
+                    "",
+                    lg.level.to_ascii_uppercase(),
+                    lg.body
+                );
+            }
+            walk(
+                Some(sp.span_id.as_str()),
+                depth + 1,
+                children,
+                logs,
+                trace_start,
+                total_ns,
+                bar_w,
+            );
+        }
+    }
+
+    walk(
+        None,
+        0,
+        &children,
+        &detail.logs,
+        detail.start_ns,
+        total_ns,
+        bar_w,
+    );
+    let orphan_logs: Vec<_> = detail
+        .logs
+        .iter()
+        .filter(|l| {
+            l.span_id
+                .as_deref()
+                .is_none_or(|sid| !known_ids.contains(sid))
+        })
+        .collect();
+    if !orphan_logs.is_empty() {
+        println!("\nCorrelated logs:");
+        for lg in orphan_logs {
+            print_telemetry_log(lg);
+        }
+    }
+}
+
+async fn stream_telemetry_logs_to_stdout(
+    api_addr: &str,
+    api_token: Option<&str>,
+    path: &str,
+) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let host_port = api_addr
+        .strip_prefix("http://")
+        .or_else(|| api_addr.strip_prefix("https://"))
+        .unwrap_or(api_addr)
+        .trim_end_matches('/');
+    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    if let Some(tok) = api_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            break;
+        }
+        if let Some(json_str) = line.strip_prefix("data: ")
+            && let Ok(rec) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str.trim())
+            && let Some(raw) = rec.payload_utf8
+            && let Ok(lg) = serde_json::from_str::<crate::telemetry::TelemetryLog>(&raw)
+        {
+            print_telemetry_log(&lg);
+        }
+    }
+    Ok(())
 }
 
 async fn stream_sse_to_stdout(

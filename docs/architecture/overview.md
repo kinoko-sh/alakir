@@ -19,10 +19,11 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
 │   In-Process Edge Ingress (ACME TLS, dynamic SNI) & `.alakir` VIP/DNS       │
 │   Unified Primitive Surface: Wasm `Ctx`/`Cmd`  ≡  Nix `ALAKIR_SOCK`         │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ Layer 2 · Separated Storage Engine (Mini-Neon)                              │
-│   Multi-Raft Safekeeper / Shard WAL Quorum  →  4 KiB LSM PageServer  →  S3  │
-│   `ALKR\x01` binary layers · O(1) CoW branching · `AT LSN` · auto-GC        │
-│   Powers BOTH Managed Postgres (`pgwire` SQL) AND Durable Objects           │
+│ Layer 2 · Separated Storage Engines (Mini-Neon & Alakir Streams)            │
+│   2A: Multi-Raft Safekeeper / Shard WAL → 4 KiB LSM PageServer → S3 (ALKR)  │
+│       Powers Managed Postgres (`pgwire` SQL) AND Durable Objects            │
+│   2B: Alakir Streams (`ALST\x01` immutable S3 segments + 2 KiB key bloom)   │
+│       `Local` (node-local → `_telemetry` logs/traces) & `Durable` (If-Match)│
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1 · Coordination & Consensus Core (Sans-IO Raft + Chubby)             │
 │   One generic `RaftNode<C, S>` state machine (Control Plane, Shards, WALs)  │

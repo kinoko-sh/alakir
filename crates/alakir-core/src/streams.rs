@@ -284,8 +284,8 @@ pub fn encode_segment(records: &[StreamRecord]) -> Result<(SegmentHeader, Vec<u8
     if records.is_empty() {
         return Err("cannot encode empty stream segment".to_string());
     }
-    let record_count = u32::try_from(records.len())
-        .map_err(|_| "segment record count exceeds u32".to_string())?;
+    let record_count =
+        u32::try_from(records.len()).map_err(|_| "segment record count exceeds u32".to_string())?;
     let mut min_offset = u64::MAX;
     let mut max_offset = 0u64;
     let mut min_ts_ns = u64::MAX;
@@ -342,7 +342,8 @@ pub fn encode_segment(records: &[StreamRecord]) -> Result<(SegmentHeader, Vec<u8
 
     let hdr_len =
         u32::try_from(hdr_bytes.len()).map_err(|_| "segment header exceeds u32".to_string())?;
-    let mut out = Vec::with_capacity(STREAM_SEGMENT_PREFIX_LEN + hdr_bytes.len() + records.len() * 64);
+    let mut out =
+        Vec::with_capacity(STREAM_SEGMENT_PREFIX_LEN + hdr_bytes.len() + records.len() * 64);
     out.extend_from_slice(STREAM_SEGMENT_MAGIC);
     out.extend_from_slice(&hdr_len.to_le_bytes());
     out.extend_from_slice(&hdr_bytes);
@@ -366,9 +367,12 @@ pub fn encode_segment(records: &[StreamRecord]) -> Result<(SegmentHeader, Vec<u8
 ///
 /// Returns `Ok(None)` if `bytes` is valid so far but shorter than the complete header.
 /// Returns `Ok(Some((body_offset, header)))` when the complete header has been decoded.
-pub fn decode_segment_header_prefix(bytes: &[u8]) -> Result<Option<(usize, SegmentHeader)>, String> {
+pub fn decode_segment_header_prefix(
+    bytes: &[u8],
+) -> Result<Option<(usize, SegmentHeader)>, String> {
     if bytes.len() < STREAM_SEGMENT_PREFIX_LEN {
-        if !STREAM_SEGMENT_MAGIC.starts_with(&bytes[..bytes.len().min(STREAM_SEGMENT_MAGIC.len())]) {
+        if !STREAM_SEGMENT_MAGIC.starts_with(&bytes[..bytes.len().min(STREAM_SEGMENT_MAGIC.len())])
+        {
             return Err("invalid ALST segment magic".to_string());
         }
         return Ok(None);
@@ -705,11 +709,7 @@ impl PartitionManifest {
         }
         let mut next = self.clone();
         next.fence_token = fence_token;
-        let deleted = next
-            .segments
-            .drain(..drop_count)
-            .map(|s| s.key)
-            .collect();
+        let deleted = next.segments.drain(..drop_count).map(|s| s.key).collect();
         Ok((next, deleted))
     }
 }
