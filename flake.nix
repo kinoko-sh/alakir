@@ -271,6 +271,7 @@
               "alakir__test__peer_transport_test"
               "alakir__test__runtime_test"
               "alakir__test__tls_wg_test"
+              "alakir__test__wire_compat"
             ];
           };
           alakirTestBins = mkTestBins {

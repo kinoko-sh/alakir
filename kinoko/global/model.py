@@ -456,6 +456,7 @@ def rolling_upgrade_safety_holds(obs):
 @global_cluster.eventually
 def all_subsystems_converge(obs):
     assert obs["converged"] is True, f"global cluster did not converge: {obs}"
+    assert obs["all_do_shards_loaded"] is True, f"voter dropped DO shard(s) after settle/upgrade: {obs}"
     assert obs["ci_active_leases"] == 0, f"leaked ci/drv/* leases after settle: {obs}"
 
 

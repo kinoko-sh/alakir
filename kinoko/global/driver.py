@@ -199,6 +199,51 @@ def _check_pg_costs():
     return False
 
 
+def _check_all_do_shards_loaded() -> bool:
+    """Verify every voter node loaded 100% of the DO shards assigned to it in ClusterState.
+
+    Catches rolling-upgrade/rollback WAL or snapshot deserialization bugs where a node boots
+    cleanly but silently skips loading non-empty DO shards.
+    """
+    def _check_node(node: str) -> bool:
+        headers = {"Authorization": f"Bearer {API_TOKEN}"}
+        try:
+            req_st = urllib.request.Request(f"http://{node}/v1/state", headers=headers, method="GET")
+            req_sh = urllib.request.Request(f"http://{node}/v1/do/shards", headers=headers, method="GET")
+            with urllib.request.urlopen(req_st, timeout=1.0) as r1:
+                if r1.status != 200:
+                    return False
+                st = json.loads(r1.read().decode("utf-8"))
+            with urllib.request.urlopen(req_sh, timeout=1.0) as r2:
+                if r2.status != 200:
+                    return False
+                shards = json.loads(r2.read().decode("utf-8"))
+        except Exception:
+            return False
+        my_id = st.get("node_id")
+        do_shards = (st.get("state") or {}).get("do_shards") or {}
+        if not do_shards or my_id is None:
+            return False
+        expected = [
+            int(sp.get("id"))
+            for sp in do_shards.values()
+            if my_id in (sp.get("members") or [])
+        ]
+        if not expected:
+            return True
+        loaded = {int(s.get("shard_id")) for s in shards if isinstance(s, dict) and s.get("shard_id") is not None}
+        return all(sid in loaded for sid in expected)
+
+    futs = [POOL.submit(_check_node, node) for node in NODES]
+    done, _ = concurrent.futures.wait(futs, timeout=1.5)
+    if len(done) < len(futs):
+        return False
+    try:
+        return all(bool(f.result(timeout=0)) for f in futs)
+    except Exception:
+        return False
+
+
 def _cap(d: dict, key: str, hi: int) -> int:
     return min(int(d.get(key, 0) or 0), hi)
 
@@ -236,6 +281,7 @@ def _compute_global_obs() -> dict:
     futs = {k: POOL.submit(_http, port, "GET", "/observe", 4.0) for k, port in PORTS.items()}
     pg_cost_fut = POOL.submit(_check_pg_costs)
     ver_fut = POOL.submit(_poll_agent_versions)
+    shards_fut = POOL.submit(_check_all_do_shards_loaded)
 
     sub = {}
     all_fresh = True
@@ -268,6 +314,11 @@ def _compute_global_obs() -> dict:
     except Exception:
         epochs_before, seen_versions = {}, {}
 
+    try:
+        all_do_shards_loaded = bool(shards_fut.result(timeout=1.5))
+    except Exception:
+        all_do_shards_loaded = False
+
     ci = sub["ci"]
     do = sub["do"]
     ch = sub["ch"]
@@ -277,6 +328,7 @@ def _compute_global_obs() -> dict:
     # Unified convergence across all 5 subsystems (zero active CI leases, all DOs flushed, Raft backup synced).
     converged = (
         all_fresh
+        and all_do_shards_loaded
         and _bool(ci, "converged")
         and _bool(do, "converged")
         and _bool(do, "all_dos_flushed_to_s3")
@@ -348,6 +400,7 @@ def _compute_global_obs() -> dict:
     return {
         "phase": phase,
         "converged": converged,
+        "all_do_shards_loaded": all_do_shards_loaded,
         "has_leader": _bool(ch, "has_leader") and _bool(pg, "has_leader"),
         "leader_ready": _bool(ch, "leader_ready"),
         "n4_in_cluster": _bool(pg, "n4_in_cluster"),
