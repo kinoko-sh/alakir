@@ -74,6 +74,12 @@ pub struct ClusterState {
     /// any edge node can answer `/.well-known/acme-challenge/<token>` from local memory.
     #[cfg_attr(feature = "serde", serde(default))]
     pub acme_challenges: BTreeMap<String, String>,
+    /// Cluster-wide Raft-gated switch enabling HKDF-derived 256-bit WireGuard preshared keys (PSKs)
+    /// for post-quantum / Curve25519-break confidentiality across the `alakir0` mesh.
+    /// Defaults to `false` so rolling upgrades (`N-1 <-> N`) never sever WireGuard handshakes
+    /// before all nodes support PSKs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub wg_psk_enabled: bool,
 }
 
 /// Linearizable outcome returned by `ClusterState::apply_mut` at the exact log index where a
@@ -328,6 +334,10 @@ pub enum Command {
     DeleteStream {
         name: StreamName,
     },
+    /// Enable or disable HKDF-derived WireGuard preshared keys (PSKs) across the cluster mesh.
+    SetWgPskEnabled {
+        enabled: bool,
+    },
 }
 
 impl Command {
@@ -375,6 +385,7 @@ impl ClusterState {
             secrets: BTreeMap::new(),
             certs: BTreeMap::new(),
             acme_challenges: BTreeMap::new(),
+            wg_psk_enabled: false,
         }
     }
 
@@ -1301,6 +1312,9 @@ impl ClusterState {
                 let cg_prefix = format!("stream-cg/{}/", name.0);
                 self.leases
                     .retain(|k, _| !k.starts_with(&writer_prefix) && !k.starts_with(&cg_prefix));
+            }
+            Command::SetWgPskEnabled { enabled } => {
+                self.wg_psk_enabled = *enabled;
             }
         }
         CommandOutcome::Ok

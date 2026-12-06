@@ -81,7 +81,7 @@ use crate::nix_cache::{
     NixBinaryCache, NixCacheInvalidateRequest, NixCacheInvalidateResponse, NixCacheMissingRequest,
     NixCacheMissingResponse,
 };
-use crate::peer::{PeerFrame, PeerTransport};
+use crate::peer::{AuthenticatedPeerFrame, PeerFrame, PeerTransport};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
 use crate::streams::{StreamClusterSnapshot, StreamEngine};
@@ -399,7 +399,7 @@ async fn spawn_daemon_inner(
         } else {
             (node_cfg.peer_addr.clone(), None)
         };
-    let (peer_in_tx, peer_in_rx) = mpsc::channel::<PeerFrame>(256);
+    let (peer_in_tx, peer_in_rx) = mpsc::channel::<AuthenticatedPeerFrame>(256);
     let server_tls = build_mtls_server_config(&ca_pem, &node_cert)?;
     let client_tls = build_mtls_client_config(&ca_pem, &node_cert)?;
     let (mut peer_transport, peer_addr) = PeerTransport::bind(
@@ -538,7 +538,7 @@ async fn spawn_daemon_inner(
     let telemetry = TelemetryHub::new(
         streams.clone(),
         node_cfg.node_id,
-        secret_key.to_b64().as_bytes(),
+        &secret_key.derive_telemetry_hmac_key(),
         node_cfg.api_token.clone(),
     );
     register_global_tracing_hub(telemetry.clone());
@@ -944,6 +944,7 @@ async fn spawn_daemon_inner(
         secret_key,
         wg_privkey,
         wg_configured_ip: None,
+        wg_psk_applied: false,
         engine,
         wal,
         peer_transport,
@@ -1131,6 +1132,7 @@ struct DaemonCtx {
     secret_key: SecretKey,
     wg_privkey: String,
     wg_configured_ip: Option<WgIp>,
+    wg_psk_applied: bool,
     engine: NodeEngine,
     wal: Option<WalStore>,
     peer_transport: PeerTransport,
@@ -1538,14 +1540,26 @@ impl DaemonCtx {
                     Err(e) => eprintln!("alakir: wg ensure_interface failed: {e}"),
                 }
             }
+            let psk_changed = self.engine.state.wg_psk_enabled != self.wg_psk_applied;
+            if psk_changed {
+                let psk = self
+                    .engine
+                    .state
+                    .wg_psk_enabled
+                    .then(|| self.secret_key.derive_wg_psk());
+                self.wg_runtime.set_preshared_key(psk);
+            }
             match self.wg_runtime.list_peers() {
                 Ok(local_peers) => {
-                    for action in diff_wg(
-                        &self.engine.state,
-                        my_id,
-                        self.node_cfg.wg_port,
-                        &local_peers,
-                    ) {
+                    let empty_peers = BTreeMap::new();
+                    let diff_base = if psk_changed {
+                        &empty_peers
+                    } else {
+                        &local_peers
+                    };
+                    for action in
+                        diff_wg(&self.engine.state, my_id, self.node_cfg.wg_port, diff_base)
+                    {
                         match action {
                             WgAction::UpsertPeer(p) => {
                                 if let Err(e) = self.wg_runtime.upsert_peer(&p) {
@@ -1558,6 +1572,9 @@ impl DaemonCtx {
                                 }
                             }
                         }
+                    }
+                    if psk_changed {
+                        self.wg_psk_applied = self.engine.state.wg_psk_enabled;
                     }
                 }
                 Err(e) => eprintln!("alakir: wg list_peers failed: {e}"),
@@ -2412,8 +2429,8 @@ impl DaemonCtx {
             200,
             &JoinResponse {
                 node_id: new_id,
-                ca_pem: ca.cert_pem,
-                ca_key: is_voter.then_some(ca.key_pem),
+                ca_pem: ca.cert_pem.clone(),
+                ca_key: is_voter.then_some(ca.key_pem.clone()),
                 join_token: is_voter.then_some(expected_token),
                 api_token: self.node_cfg.api_token.clone(),
                 secrets_key_b64: self.secret_key.to_b64(),
@@ -4593,6 +4610,18 @@ impl DaemonCtx {
                     },
                 )
             }
+            ("POST", ["v1", "cluster", "wg-psk"]) => {
+                #[derive(serde::Deserialize)]
+                struct WgPskReq {
+                    enabled: bool,
+                }
+                match parse_json::<WgPskReq>(&req.body, "WgPskReq") {
+                    Ok(body) => self.propose_or_forward(Command::SetWgPskEnabled {
+                        enabled: body.enabled,
+                    }),
+                    Err(resp) => resp,
+                }
+            }
             ("GET", ["v1", "version"]) => HttpResponse::json(
                 200,
                 &VersionResponse {
@@ -5469,7 +5498,7 @@ fn parse_json<T: DeserializeOwned>(body: &[u8], label: &str) -> Result<T, HttpRe
 async fn run_loop(
     mut ctx: DaemonCtx,
     mut api_rx: mpsc::Receiver<ApiCall>,
-    mut peer_rx: mpsc::Receiver<PeerFrame>,
+    mut peer_rx: mpsc::Receiver<AuthenticatedPeerFrame>,
     mut internal_rx: mpsc::Receiver<InternalEvent>,
     mut neon_req_rx: mpsc::Receiver<NeonDaemonReq>,
     mut do_req_rx: mpsc::Receiver<DoDaemonReq>,
@@ -5630,9 +5659,10 @@ async fn run_loop(
                     }
                 }
             },
-            Some(frame) = peer_rx.recv() => {
+            Some(auth_frame) = peer_rx.recv() => {
                 let now = now_ms();
-                match frame {
+                let peer_id = auth_frame.peer_id;
+                match auth_frame.frame {
                     PeerFrame::Raft {
                         from,
                         from_addr,
@@ -5663,7 +5693,25 @@ async fn run_loop(
                         let _ = ctx.step(NodeEvent::Heartbeat { report, now_ms: now })?;
                     }
                     PeerFrame::ForwardCommand { cmd } => {
-                        if ctx.engine.is_leader() {
+                        let cfg = ctx.engine.raft.config();
+                        let is_voter = peer_id.is_some_and(|pid| cfg.voters.contains(&pid));
+                        let is_member = is_voter
+                            || peer_id.is_some_and(|pid| cfg.learners.contains(&pid));
+                        let is_voter_only_cmd = matches!(
+                            cmd.as_ref(),
+                            Command::AddNode { .. }
+                                | Command::RemoveNode { .. }
+                                | Command::SetWgPskEnabled { .. }
+                                | Command::SetCert { .. }
+                        );
+                        if !is_member || (is_voter_only_cmd && !is_voter) {
+                            tracing::warn!(
+                                peer_id = ?peer_id,
+                                is_voter,
+                                is_member,
+                                "rejected unauthorized PeerFrame::ForwardCommand"
+                            );
+                        } else if ctx.engine.is_leader() {
                             let _ = ctx.step(NodeEvent::Propose(*cmd))?;
                         }
                     }

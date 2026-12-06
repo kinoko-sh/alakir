@@ -7,23 +7,29 @@ use std::sync::Arc;
 use alakir_core::types::NodeId;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyIdMethod, KeyPair, KeyUsagePurpose,
+    KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
 };
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
+use time::{Duration as TimeDuration, OffsetDateTime};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PEER_SERVER_NAME: &str = "alakir-peer";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ClusterCa {
+    #[zeroize(skip)]
     pub cert_pem: String,
     pub key_pem: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct NodeCert {
+    #[zeroize(skip)]
     pub cert_pem: String,
     pub key_pem: String,
 }
@@ -38,6 +44,9 @@ impl ClusterCa {
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.serial_number = Some(1u64.into());
         params.key_identifier_method = KeyIdMethod::Sha256;
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - TimeDuration::hours(1);
+        params.not_after = now + TimeDuration::days(3650);
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "alakir-cluster-ca");
         params.distinguished_name = dn;
@@ -46,7 +55,8 @@ impl ClusterCa {
 
     pub fn generate() -> io::Result<Self> {
         let params = Self::ca_params();
-        let key_pair = KeyPair::generate().map_err(io::Error::other)?;
+        // Use ECDSA P-384 (CNSA 1.0 compliant, avoiding 256-bit ECC curves).
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(io::Error::other)?;
         let cert = params.self_signed(&key_pair).map_err(io::Error::other)?;
         Ok(Self {
             cert_pem: cert.pem(),
@@ -67,6 +77,9 @@ impl ClusterCa {
             format!("node-{}.alakir", node_id.0),
         ])
         .map_err(io::Error::other)?;
+        let now = OffsetDateTime::now_utc();
+        leaf_params.not_before = now - TimeDuration::hours(1);
+        leaf_params.not_after = now + TimeDuration::days(365);
         leaf_params.is_ca = IsCa::NoCa;
         leaf_params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
@@ -76,7 +89,7 @@ impl ClusterCa {
         dn.push(DnType::CommonName, format!("node-{}", node_id.0));
         leaf_params.distinguished_name = dn;
 
-        let leaf_key = KeyPair::generate().map_err(io::Error::other)?;
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(io::Error::other)?;
         let leaf_cert = leaf_params
             .signed_by(&leaf_key, &ca_cert, &ca_key)
             .map_err(io::Error::other)?;
@@ -130,19 +143,40 @@ pub fn load_ca_cert(dir: &Path) -> io::Result<String> {
     fs::read_to_string(dir.join("ca.pem"))
 }
 
+/// Internal peer mTLS crypto provider: TLS 1.3 with hybrid PQC (`X25519MLKEM768`) first,
+/// followed by `SECP384R1`, keeping `X25519`/`SECP256R1` fallback for rolling upgrades with `N-1`.
+fn mtls_crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.cipher_suites = vec![
+        aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    provider.kx_groups = vec![
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::SECP384R1,
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+    ];
+    Arc::new(provider)
+}
+
 pub fn build_mtls_server_config(
     ca_pem: &str,
     node_cert: &NodeCert,
 ) -> io::Result<Arc<ServerConfig>> {
     ensure_crypto_provider();
+    let provider = mtls_crypto_provider();
     let roots = parse_root_store(ca_pem)?;
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(io::Error::other)?;
     let certs = parse_certs(node_cert.cert_pem.as_bytes())?;
     let key = parse_private_key(node_cert.key_pem.as_bytes())?;
 
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(io::Error::other)?;
@@ -154,15 +188,77 @@ pub fn build_mtls_client_config(
     node_cert: &NodeCert,
 ) -> io::Result<Arc<ClientConfig>> {
     ensure_crypto_provider();
+    let provider = mtls_crypto_provider();
     let roots = parse_root_store(ca_pem)?;
     let certs = parse_certs(node_cert.cert_pem.as_bytes())?;
     let key = parse_private_key(node_cert.key_pem.as_bytes())?;
 
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key)
         .map_err(io::Error::other)?;
     Ok(Arc::new(cfg))
+}
+
+/// Extract the verified `NodeId` from a CA-signed peer leaf certificate's `subjectAltName`
+/// extension (`2.5.29.17`) by parsing `dNSName` (`0x82`) entries matching `node-<id>.alakir`.
+pub fn extract_peer_node_id(leaf_der: &[u8]) -> Option<NodeId> {
+    // OID 2.5.29.17 (id-ce-subjectAltName): 06 03 55 1d 11
+    const SAN_OID: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+    let oid_pos = leaf_der.windows(SAN_OID.len()).position(|w| w == SAN_OID)?;
+    let mut rest = &leaf_der[oid_pos + SAN_OID.len()..];
+    // Optional BOOLEAN critical flag (0x01 0x01 <val>)
+    if rest.len() >= 3 && rest[0] == 0x01 && rest[1] == 0x01 {
+        rest = &rest[3..];
+    }
+    // extnValue OCTET STRING (0x04) containing GeneralNames SEQUENCE (0x30)
+    let (ext_tag, ext_val, _) = read_der_tlv(rest)?;
+    if ext_tag != 0x04 {
+        return None;
+    }
+    let (seq_tag, mut names, _) = read_der_tlv(ext_val)?;
+    if seq_tag != 0x30 {
+        return None;
+    }
+    while !names.is_empty() {
+        let (tag, val, next) = read_der_tlv(names)?;
+        names = next;
+        if tag == 0x82
+            && let Ok(dns) = std::str::from_utf8(val)
+            && let Some(id_str) = dns
+                .strip_prefix("node-")
+                .and_then(|s| s.strip_suffix(".alakir"))
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            return Some(NodeId(id));
+        }
+    }
+    None
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let n = (len_byte & 0x7f) as usize;
+        if n == 0 || n > 4 || input.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + n] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + n)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if input.len() < end {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
 }
 
 pub fn generate_join_token() -> io::Result<String> {
@@ -176,7 +272,7 @@ pub fn generate_join_token() -> io::Result<String> {
 }
 
 pub(crate) fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = aws_lc_rs::default_provider().install_default();
 }
 
 pub(crate) fn parse_certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {

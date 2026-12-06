@@ -107,13 +107,14 @@ impl MockNixRunner {
         .unwrap();
         assert_eq!(r1.status, 200);
 
+        let file_hash = alakir::crypto::nix_base32_sha256(payload.as_bytes());
         let narinfo = format!(
             "StorePath: {out_path}\n\
              URL: nar/{nar_name}\n\
              Compression: zstd\n\
-             FileHash: sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73\n\
+             FileHash: {file_hash}\n\
              FileSize: {}\n\
-             NarHash: sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73\n\
+             NarHash: {file_hash}\n\
              NarSize: 128\n\
              References:\n",
             payload.len()
