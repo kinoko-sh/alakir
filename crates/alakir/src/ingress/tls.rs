@@ -23,6 +23,16 @@ use crate::tls::{ensure_crypto_provider, parse_certs, parse_private_key};
 
 pub const DEFAULT_RENEW_BEFORE_MS: u64 = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CERT_VALIDITY_MS: u64 = 90 * 24 * 60 * 60 * 1000; // 90 days
+const CERT_RETRY_BASE_MS: u64 = 30_000; // 30s
+const CERT_RETRY_MAX_MS: u64 = 30 * 60 * 1000; // 30m
+
+/// Exponential backoff for failed certificate issuance attempts (`30s, 60s, 120s, ..., 30m`).
+pub fn cert_retry_backoff_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(6);
+    CERT_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(CERT_RETRY_MAX_MS)
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -139,6 +149,7 @@ impl CertIssuer for SelfSignedIssuer {
 pub struct AcmeHttp01Issuer {
     pub email: String,
     pub directory_url: String,
+    account: tokio::sync::Mutex<Option<Account>>,
 }
 
 impl AcmeHttp01Issuer {
@@ -151,7 +162,29 @@ impl AcmeHttp01Issuer {
         Self {
             email,
             directory_url,
+            account: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn get_or_create_account(&self) -> io::Result<Account> {
+        let mut guard = self.account.lock().await;
+        if let Some(account) = guard.as_ref() {
+            return Ok(account.clone());
+        }
+        let contact = format!("mailto:{}", self.email);
+        let (account, _creds) = Account::create(
+            &NewAccount {
+                contact: &[&contact],
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            &self.directory_url,
+            None,
+        )
+        .await
+        .map_err(|e| io::Error::other(format!("acme account create: {e}")))?;
+        *guard = Some(account.clone());
+        Ok(account)
     }
 }
 
@@ -163,18 +196,7 @@ impl CertIssuer for AcmeHttp01Issuer {
         raft_tx: mpsc::Sender<Command>,
     ) -> BoxFuture<'a, io::Result<TlsCert>> {
         Box::pin(async move {
-            let contact = format!("mailto:{}", self.email);
-            let (account, _creds) = Account::create(
-                &NewAccount {
-                    contact: &[&contact],
-                    terms_of_service_agreed: true,
-                    only_return_existing: false,
-                },
-                &self.directory_url,
-                None,
-            )
-            .await
-            .map_err(|e| io::Error::other(format!("acme account create: {e}")))?;
+            let account = self.get_or_create_account().await?;
 
             let mut order = account
                 .new_order(&NewOrder {
@@ -283,5 +305,20 @@ impl CertIssuer for AcmeHttp01Issuer {
                 expires_at_ms: now_ms.saturating_add(CERT_VALIDITY_MS),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_retry_backoff_grows_exponentially_and_caps() {
+        assert_eq!(cert_retry_backoff_ms(1), 30_000);
+        assert_eq!(cert_retry_backoff_ms(2), 60_000);
+        assert_eq!(cert_retry_backoff_ms(3), 120_000);
+        assert_eq!(cert_retry_backoff_ms(6), 960_000);
+        assert_eq!(cert_retry_backoff_ms(7), 1_800_000);
+        assert_eq!(cert_retry_backoff_ms(20), 1_800_000);
     }
 }

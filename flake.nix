@@ -464,8 +464,7 @@ cat > "$SPEC" <<JSON
   "exec": ["bin/alakir-site-server"],
   "replicas": 2,
   "routes": [
-    { "host": "alakir.dev", "path_prefix": "/" },
-    { "host": "www.alakir.dev", "path_prefix": "/" }
+    { "host": "alakir.dev", "path_prefix": "/" }
   ],
   "healthcheck": { "HttpGet": { "path": "/" } },
   "resources": { "memory_mb": 64, "cpu_millicores": 250 }
@@ -900,7 +899,6 @@ REMOTE_DEPLOY
           replicas = 2;
           routes = [
             { host = "alakir.dev"; path_prefix = "/"; }
-            { host = "www.alakir.dev"; path_prefix = "/"; }
           ];
           healthcheck = { HttpGet = { path = "/"; }; };
           resources = { memory_mb = 64; cpu_millicores = 250; };

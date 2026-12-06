@@ -68,7 +68,9 @@ use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_respo
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress_with_do;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
-use crate::ingress::tls::{CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS};
+use crate::ingress::tls::{
+    CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, cert_retry_backoff_ms,
+};
 use crate::neon::{NeonStorageManager, SafekeeperAppendResult, SharedNeonStorage};
 use crate::neon_backend::{
     DaemonNeonBackend, NeonClusterSnapshot, NeonDaemonReq, neon_branch_lease_name,
@@ -931,6 +933,7 @@ async fn spawn_daemon_inner(
         cert_resolver,
         cert_issuer: ingress_cfg.cert_issuer,
         cert_inflight: BTreeSet::new(),
+        cert_backoff: BTreeMap::new(),
         probe_states: BTreeMap::new(),
         pending_commits: Vec::new(),
         pending_reads: Vec::new(),
@@ -1087,6 +1090,8 @@ struct DaemonCtx {
     cert_resolver: Arc<ClusterCertResolver>,
     cert_issuer: Option<Arc<dyn CertIssuer>>,
     cert_inflight: BTreeSet<Domain>,
+    /// `(consecutive_failures, retry_after_ms)` per domain to prevent ACME rate-limit loops.
+    cert_backoff: BTreeMap<Domain, (u32, u64)>,
     probe_states: BTreeMap<AllocId, ProbeState>,
     pending_commits: Vec<PendingCommit>,
     pending_reads: Vec<PendingRead>,
@@ -1496,6 +1501,13 @@ impl DaemonCtx {
             return;
         };
         for domain in domains_needing_cert(&self.engine.state, now, DEFAULT_RENEW_BEFORE_MS) {
+            if self
+                .cert_backoff
+                .get(&domain)
+                .is_some_and(|&(_, retry_after)| now < retry_after)
+            {
+                continue;
+            }
             if !self.cert_inflight.insert(domain.clone()) {
                 continue;
             }
@@ -5516,14 +5528,35 @@ async fn run_loop(
                 }
                 InternalEvent::CertIssued(domain, res) => {
                     ctx.cert_inflight.remove(&domain);
-                    if let Ok(mut cert) = res
-                        && ctx.engine.is_leader()
-                    {
-                        let aad = format!("cert:{}", cert.domain.0.to_ascii_lowercase());
-                        if let Ok(enc) = ctx.secret_key.encrypt(aad.as_bytes(), &cert.key_encrypted)
-                        {
-                            cert.key_encrypted = enc;
-                            let _ = ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
+                    match res {
+                        Ok(mut cert) => {
+                            ctx.cert_backoff.remove(&domain);
+                            if ctx.engine.is_leader() {
+                                let aad = format!("cert:{}", cert.domain.0.to_ascii_lowercase());
+                                if let Ok(enc) =
+                                    ctx.secret_key.encrypt(aad.as_bytes(), &cert.key_encrypted)
+                                {
+                                    cert.key_encrypted = enc;
+                                    let _ =
+                                        ctx.step(NodeEvent::Propose(Command::SetCert { cert }))?;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let failures = ctx
+                                .cert_backoff
+                                .get(&domain)
+                                .map_or(0, |&(n, _)| n)
+                                .saturating_add(1);
+                            let delay = cert_retry_backoff_ms(failures);
+                            ctx.cert_backoff
+                                .insert(domain.clone(), (failures, now_ms().saturating_add(delay)));
+                            eprintln!(
+                                "alakir: ACME cert issuance failed for {} (attempt {}, retry in {}s): {err}",
+                                domain.0,
+                                failures,
+                                delay / 1000
+                            );
                         }
                     }
                 }
