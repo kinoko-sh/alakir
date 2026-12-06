@@ -1,12 +1,20 @@
 import * as Alakir from "@alchemy.run/alakir";
 import * as DomainAlakir from "@alchemy.run/alakir/Domain";
+import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { CompleteTodo, CreateTodo, Todo, TodoModel, TodoSummary } from "./domain.ts";
-import { ApiBanner, NotesDb, ObjectsWorker, TodoDomainWorker } from "./resources.ts";
+import {
+  ApiBanner,
+  isPreviewStage,
+  NotesBranch,
+  NotesDb,
+  ObjectsWorker,
+  TodoDomainWorker,
+} from "./resources.ts";
 
 const TodoModelClientLive = TodoModel.layer(Layer.empty).pipe(
   Layer.provide(DomainAlakir.layerDurableObjects()),
@@ -17,15 +25,18 @@ export default class Api extends Alakir.Service<Api>()(
   "Api",
   {
     main: import.meta.url,
-    name: "notes-api",
-    routes: [{ host: "notes.local", pathPrefix: "/" }],
     healthcheck: { path: "/health" },
   },
   Effect.gen(function* () {
+    const stage = yield* Stage;
+    const preview = isPreviewStage(stage);
+
     // Construction phase:
     // - At deploy-time: registers Alakir Capabilities (`databases`, `cas`, `secrets`, `dos`).
     // - At runtime:     hands back live ALAKIR_SOCK clients.
-    const db = yield* Alakir.ConnectDatabase(NotesDb);
+    const db = preview
+      ? yield* Alakir.ConnectDatabase(NotesBranch)
+      : yield* Alakir.ConnectDatabase(NotesDb);
     const cas = yield* Alakir.ReadWriteCas();
     const banner = yield* Alakir.GetSecret(ApiBanner);
     const counter = yield* Alakir.CallDo(ObjectsWorker, "NoteCounter");
@@ -49,7 +60,8 @@ export default class Api extends Alakir.Service<Api>()(
         if (req.method === "GET" && url.pathname === "/health") {
           return yield* HttpServerResponse.json({
             ok: true,
-            service: "notes-api",
+            stage,
+            branch: db.branch,
             banner: yield* banner.value,
           });
         }
