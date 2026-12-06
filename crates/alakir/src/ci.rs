@@ -7,7 +7,7 @@
 //! - Build & eval logs are stored as immutable blobs in [`CasStore`] (only 32-byte `CasDigest`
 //!   pointers are stored in DO state — Core Raft stays untouched).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -1116,6 +1116,8 @@ pub struct CiController {
     /// Last synced `(status, attempts, github_check_id)` per `(run_key, node_id)` so
     /// `sync_check_runs` stays `O(N)` instead of making `O(N^2)` GitHub API calls per run.
     synced_check_states: std::sync::Mutex<SyncedCheckCache>,
+    /// Bounded LRU of recently seen `X-GitHub-Delivery` UUIDs to prevent webhook replay attacks.
+    seen_deliveries: std::sync::Mutex<(VecDeque<String>, BTreeSet<String>)>,
 }
 
 impl CiController {
@@ -1140,6 +1142,7 @@ impl CiController {
             github,
             list_workers,
             synced_check_states: std::sync::Mutex::new(BTreeMap::new()),
+            seen_deliveries: std::sync::Mutex::new((VecDeque::new(), BTreeSet::new())),
         }
     }
 
@@ -1455,6 +1458,7 @@ impl CiController {
         self: &Arc<Self>,
         event: &str,
         signature: Option<&str>,
+        delivery_id: Option<&str>,
         body: &[u8],
         creds: GitHubCreds,
     ) -> Result<CiWebhookResponse, (u16, String)> {
@@ -1469,6 +1473,28 @@ impl CiController {
         };
         if !verify_github_webhook_signature(secret.as_bytes(), body, sig) {
             return Err((401, "invalid X-Hub-Signature-256 webhook signature".into()));
+        }
+        if let Some(did) = delivery_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut guard = self
+                .seen_deliveries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.1.contains(did) {
+                return Ok(CiWebhookResponse {
+                    action: "ignored".into(),
+                    repo: None,
+                    run_id: None,
+                    node_id: None,
+                    reason: Some(format!("duplicate webhook delivery {did}")),
+                });
+            }
+            if guard.0.len() >= 4096
+                && let Some(old) = guard.0.pop_front()
+            {
+                guard.1.remove(&old);
+            }
+            guard.0.push_back(did.to_string());
+            guard.1.insert(did.to_string());
         }
         let action =
             parse_github_webhook(event, body).map_err(|e| (400, format!("bad webhook: {e}")))?;

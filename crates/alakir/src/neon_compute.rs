@@ -6138,4 +6138,4 @@ pub fn substitute_typed_sql_params(sql: &str, params: &[alakir_sdk::SqlParam]) -
     out
 }
 
-pub use crate::neon_pgwire::spawn_pgwire_server;
+pub use crate::neon_pgwire::{spawn_pgwire_server, spawn_pgwire_server_with_auth};

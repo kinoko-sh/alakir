@@ -32,7 +32,12 @@ use tokio::net::TcpStream;
 use common::{TempDir, engine_cfg, free_local_addr, wait_until};
 
 /// Minimal real PostgreSQL v3 wire-protocol client to verify `pgwire` TCP interoperability.
-async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<String>>, String> {
+async fn pgwire_query(
+    addr: &str,
+    database: &str,
+    password: &str,
+    sql: &str,
+) -> Result<Vec<Vec<String>>, String> {
     let mut stream = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("connect {addr}: {e}"))?;
@@ -84,6 +89,19 @@ async fn pgwire_query(addr: &str, database: &str, sql: &str) -> Result<Vec<Vec<S
             .read_exact(&mut payload)
             .await
             .map_err(|e| e.to_string())?;
+        if tag == b'R' && payload.len() >= 4 {
+            let auth_code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            if auth_code == 3 {
+                // AuthenticationCleartextPassword -> send PasswordMessage ('p').
+                let mut pw = Vec::with_capacity(5 + password.len() + 1);
+                pw.push(b'p');
+                pw.extend_from_slice(&((4 + password.len() + 1) as u32).to_be_bytes());
+                pw.extend_from_slice(password.as_bytes());
+                pw.push(0);
+                stream.write_all(&pw).await.map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
         if tag == b'E' {
             return Err(format!(
                 "startup error: {}",
@@ -329,10 +347,33 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         .unwrap();
     assert_eq!(upd.rows, vec![vec![Some("2".into())]]);
 
+    // Fetch generated DB password from `GET /v1/databases/neon/url` and verify pgwire auth + DB pinning!
+    let url_resp: alakir::api::DatabaseUrlResponse =
+        client1.get("/v1/databases/neon/url").await.unwrap();
+    let db_pw = url_resp
+        .url
+        .strip_prefix("postgres://postgres:")
+        .and_then(|s| s.split_once('@'))
+        .map(|(pw, _)| pw.to_string())
+        .expect("database URL must include generated password");
+
+    // Wrong password MUST be rejected (28P01) and cross-DB routing MUST be rejected (3D000).
+    let bad_pw = pgwire_query(&pgwire_addr, "neon", "wrong-password", "SELECT 1").await;
+    assert!(
+        bad_pw.as_ref().is_err_and(|e| e.contains("28P01")),
+        "pgwire must reject wrong password, got: {bad_pw:?}"
+    );
+    let cross_db = pgwire_query(&pgwire_addr, "other_tenant_db", &db_pw, "SELECT 1").await;
+    assert!(
+        cross_db.as_ref().is_err_and(|e| e.contains("3D000")),
+        "pgwire must pin listener to its database, got: {cross_db:?}"
+    );
+
     // Insert a second row via real PostgreSQL v3 wire protocol (`pgwire`)!
     let pg_res = pgwire_query(
         &pgwire_addr,
         "neon",
+        &db_pw,
         "INSERT INTO items (k, ver, val) VALUES ('beta', 1, 'from-pgwire') RETURNING k, val",
     )
     .await
@@ -346,6 +387,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let hist = pgwire_query(
         &pgwire_addr,
         "neon",
+        &db_pw,
         &format!("SELECT k, ver, val FROM items AT LSN {lsn_after_v1} ORDER BY k"),
     )
     .await
@@ -387,6 +429,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let br_initial = pgwire_query(
         &pgwire_addr,
         "neon/pr-42",
+        &db_pw,
         "SELECT k, val FROM items ORDER BY k",
     )
     .await
@@ -401,13 +444,19 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let _ = pgwire_query(
         &pgwire_addr,
         "neon/pr-42",
+        &db_pw,
         "UPDATE items SET val = 'branch-only' WHERE k = 'alpha'",
     )
     .await
     .unwrap();
-    let main_rows = pgwire_query(&pgwire_addr, "neon", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let main_rows = pgwire_query(
+        &pgwire_addr,
+        "neon",
+        &db_pw,
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         main_rows,
         vec![
@@ -419,6 +468,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let pr_rows = pgwire_query(
         &pgwire_addr,
         "neon/pr-42",
+        &db_pw,
         "SELECT k, val FROM items ORDER BY k",
     )
     .await
@@ -459,6 +509,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let pr_after_gc = pgwire_query(
         &pgwire_addr,
         "neon/pr-42",
+        &db_pw,
         "SELECT k, val FROM items ORDER BY k",
     )
     .await
@@ -484,9 +535,14 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     .await;
 
     // Connect straight over `pgwire` while SUSPENDED -> must wake transparently and return all rows!
-    let woke_rows = pgwire_query(&pgwire_addr, "neon", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let woke_rows = pgwire_query(
+        &pgwire_addr,
+        "neon",
+        &db_pw,
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         woke_rows,
         vec![
@@ -501,9 +557,14 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
         .post("/v1/databases/neon/wipe-compute", &serde_json::json!({}))
         .await
         .unwrap();
-    let after_wipe = pgwire_query(&pgwire_addr, "neon", "SELECT k, val FROM items ORDER BY k")
-        .await
-        .unwrap();
+    let after_wipe = pgwire_query(
+        &pgwire_addr,
+        "neon",
+        &db_pw,
+        "SELECT k, val FROM items ORDER BY k",
+    )
+    .await
+    .unwrap();
     assert_eq!(after_wipe, woke_rows);
 
     // Find current Safekeeper leader and attempt a stale zombie append with `fence_token = 1`
@@ -512,6 +573,7 @@ async fn test_3node_mini_neon_safekeeper_pageserver_branching_gc_wake_and_pgwire
     let _ = pgwire_query(
         &pgwire_addr,
         "neon",
+        &db_pw,
         "INSERT INTO items (k, ver, val) VALUES ('gamma', 1, 'post-wake')",
     )
     .await

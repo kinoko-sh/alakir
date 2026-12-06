@@ -65,15 +65,27 @@ impl AllocSockManager {
         let socks_dir = if preferred.to_string_lossy().len() + 20 < 100 {
             preferred
         } else {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            data_dir.hash(&mut h);
-            std::process::id().hash(&mut h);
-            PathBuf::from(format!("/tmp/ak-{:012x}", h.finish() & 0xffff_ffff_ffff))
+            let marker = data_dir.join(".socks_dir");
+            let existing = fs::read_to_string(&marker)
+                .ok()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|p| p.to_string_lossy().starts_with("/tmp/ak-") && p.is_dir());
+            if let Some(p) = existing {
+                p
+            } else {
+                let mut nonce = [0u8; 6];
+                let _ = getrandom::getrandom(&mut nonce);
+                let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+                let p = PathBuf::from(format!("/tmp/ak-{hex}"));
+                crate::tls::create_private_dir(&p)?;
+                let _ = crate::tls::write_secret_file(&marker, p.to_string_lossy().as_bytes());
+                p
+            }
         };
-        fs::create_dir_all(&socks_dir)?;
-        let _ = fs::set_permissions(&socks_dir, fs::Permissions::from_mode(0o755));
+        if !socks_dir.to_string_lossy().starts_with("/tmp/ak-") {
+            fs::create_dir_all(&socks_dir)?;
+            let _ = fs::set_permissions(&socks_dir, fs::Permissions::from_mode(0o755));
+        }
         Ok(Self {
             socks_dir,
             active: BTreeMap::new(),
@@ -119,12 +131,30 @@ impl AllocSockManager {
             do_req_tx,
         };
 
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let expected_alloc_id = alloc.id;
         let handle = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                if !verify_alloc_sock_peer(&stream, expected_alloc_id) {
+                    tracing::warn!(
+                        alloc_id = expected_alloc_id.0,
+                        "rejected cross-allocation ALAKIR_SOCK connection via SO_PEERCRED"
+                    );
+                    continue;
+                }
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
-                    let resp = match read_http_request_stream(&mut stream).await {
-                        Ok(req) => {
+                    let _permit = permit;
+                    let resp = match tokio::time::timeout(
+                        Duration::from_secs(30),
+                        read_http_request_stream(&mut stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(req)) => {
                             let start = now_ns();
                             let method = req.method.clone();
                             let path_only =
@@ -161,9 +191,14 @@ impl AllocSockManager {
                             });
                             resp
                         }
-                        Err(e) => HttpResponse::error(400, format!("bad request: {e}")),
+                        Ok(Err(e)) => HttpResponse::error(400, format!("bad request: {e}")),
+                        Err(_) => HttpResponse::error(408, "ALAKIR_SOCK request timeout"),
                     };
-                    let _ = write_http_response_stream(&mut stream, &resp).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        write_http_response_stream(&mut stream, &resp),
+                    )
+                    .await;
                 });
             }
         });
@@ -507,6 +542,9 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
         ("POST", ["v1", "do", worker, class, id, "call"]) => {
             let w = WorkerName(percent_decode_segment(worker));
             let c = percent_decode_segment(class);
+            if w.0.contains('/') || c.contains('/') || w.0.is_empty() || c.is_empty() {
+                return HttpResponse::error(400, "invalid DO worker or class name");
+            }
             if let Err(resp) = check_do(ctx, &w, &c, DoOp::Call) {
                 return resp;
             }
@@ -522,9 +560,14 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
             };
             let timeout =
                 Duration::from_millis(body.timeout_ms.unwrap_or(5_000).clamp(50, 300_000));
+            let verified_from = Some(ObjectKey::new(
+                "_service",
+                ctx.service.0.clone(),
+                ctx.alloc_id.0.to_string(),
+            ));
             match ctx
                 .do_gateway
-                .invoke_call(&key, body.from, payload, timeout, true)
+                .invoke_call(&key, verified_from, payload, timeout, true)
                 .await
             {
                 Ok((lsn, reply_bytes)) => HttpResponse::json(
@@ -540,6 +583,9 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
         ("POST", ["v1", "do", worker, class, id, "cast"]) => {
             let w = WorkerName(percent_decode_segment(worker));
             let c = percent_decode_segment(class);
+            if w.0.contains('/') || c.contains('/') || w.0.is_empty() || c.is_empty() {
+                return HttpResponse::error(400, "invalid DO worker or class name");
+            }
             if let Err(resp) = check_do(ctx, &w, &c, DoOp::Cast) {
                 return resp;
             }
@@ -607,4 +653,32 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
 
         _ => HttpResponse::error(404, "unknown ALAKIR_SOCK endpoint"),
     }
+}
+
+/// On Linux, enforce kernel `SO_PEERCRED` isolation so a `DynamicUser` workload can ONLY connect
+/// to its own allocation's `ALAKIR_SOCK` (never a sibling workload's socket). Connections from
+/// the daemon's own UID (e.g. local dev/tests) are allowed.
+#[cfg(target_os = "linux")]
+fn verify_alloc_sock_peer(stream: &tokio::net::UnixStream, expected_alloc_id: AllocId) -> bool {
+    let Ok(cred) = stream.peer_cred() else {
+        return false;
+    };
+    let my_uid = fs::metadata("/proc/self")
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+        .unwrap_or(0);
+    if cred.uid() == my_uid {
+        return true;
+    }
+    let Some(pid) = cred.pid() else {
+        return false;
+    };
+    let expected_unit = crate::runtime::unit_name(expected_alloc_id);
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map(|cg| cg.contains(&expected_unit))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_alloc_sock_peer(_stream: &tokio::net::UnixStream, _expected_alloc_id: AllocId) -> bool {
+    true
 }

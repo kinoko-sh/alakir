@@ -8,6 +8,12 @@ if [ -f /etc/nixos/.alakir-bootstrapped ]; then
 fi
 
 mkdir -p /etc/nixos
+install -d -m 0700 /var/lib/alakir
+cat > /var/lib/alakir/bootstrap.env <<'BOOTEOF'
+ALAKIR_JOIN_TOKEN=${join_token}
+ALAKIR_API_TOKEN=${api_token}
+BOOTEOF
+chmod 0600 /var/lib/alakir/bootstrap.env
 
 cat > /etc/nixos/flake.nix <<'FLAKEEOF'
 {
@@ -48,7 +54,10 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
     wireguard-tools
   ];
 
-  services.openssh.enable = true;
+  services.openssh = {
+    enable = true;
+    settings.PasswordAuthentication = false;
+  };
   users.users.root.openssh.authorizedKeys.keys = [
     "${ssh_public_key}"
   ];
@@ -79,29 +88,31 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
+      EnvironmentFile = "/var/lib/alakir/bootstrap.env";
     };
     script = ''
       set -euo pipefail
 %{ if is_bootstrap ~}
       /run/current-system/sw/bin/alakir init \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${private_ip}:7400 \
         --peer-addr ${private_ip}:7401 \
-        --join-token ${join_token} \
-        --init-api-token ${api_token}
+        --join-token "$ALAKIR_JOIN_TOKEN" \
+        --init-api-token "$ALAKIR_API_TOKEN"
 %{ else ~}
       sleep ${join_delay}
       until /run/current-system/sw/bin/alakir join \
         --peer ${bootstrap_ip}:7400 \
-        --token ${join_token} \
+        --token "$ALAKIR_JOIN_TOKEN" \
         --role voter \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${private_ip}:7400 \
         --peer-addr ${private_ip}:7401; do
         echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
         sleep 3
       done
 %{ endif ~}
+      rm -f /var/lib/alakir/bootstrap.env
     '';
   };
 

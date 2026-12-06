@@ -22,20 +22,36 @@ pub async fn spawn_pgwire_server(
     bind_addr: &str,
     default_db: DbName,
     compute: Arc<NeonCompute>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<std::net::SocketAddr> {
+    spawn_pgwire_server_with_auth(bind_addr, default_db, None, compute, shutdown_rx).await
+}
+
+/// Bind and serve a PostgreSQL v3 (`pgwire`) listener pinned to `default_db` with optional
+/// password authentication (`AuthenticationCleartextPassword`) against `expected_password`.
+pub async fn spawn_pgwire_server_with_auth(
+    bind_addr: &str,
+    default_db: DbName,
+    expected_password: Option<String>,
+    compute: Arc<NeonCompute>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(512));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else { continue };
                     let comp = compute.clone();
                     let def_db = default_db.clone();
+                    let pw = expected_password.clone();
                     tokio::spawn(async move {
-                        let _ = handle_pgwire_conn(stream, def_db, comp).await;
+                        let _permit = permit;
+                        let _ = handle_pgwire_conn(stream, def_db, pw, comp).await;
                     });
                 }
             }
@@ -47,6 +63,7 @@ pub async fn spawn_pgwire_server(
 async fn handle_pgwire_conn(
     mut stream: TcpStream,
     default_db: DbName,
+    expected_password: Option<String>,
     compute: Arc<NeonCompute>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
@@ -85,16 +102,62 @@ async fn handle_pgwire_conn(
     };
 
     // Route database / CoW branch from startup `database` parameter (`<db>` or `<db>/<branch>`).
+    // Pin strictly to `default_db` so one DB's pgwire listener can never access another tenant DB.
     let (db_name, branch_name) = match params.get("database").map(String::as_str) {
         Some(raw) if !raw.is_empty() && raw != "postgres" => {
-            if let Some((d, b)) = raw.split_once('/').or_else(|| raw.split_once("__")) {
+            let (d, b) = if let Some((d, b)) = raw.split_once('/').or_else(|| raw.split_once("__"))
+            {
                 (DbName(d.to_string()), BranchName(b.to_string()))
             } else {
                 (DbName(raw.to_string()), BranchName::main())
+            };
+            if d != default_db {
+                write_error_response(
+                    &mut stream,
+                    "3D000",
+                    &format!("database '{}' is not served on this listener", d.0),
+                )
+                .await?;
+                return Ok(());
             }
+            (d, b)
         }
         _ => (default_db, BranchName::main()),
     };
+
+    // Enforce password authentication when configured (`db/<name>/password`).
+    if let Some(expected_pw) = expected_password.as_deref() {
+        let mut auth_req = Vec::with_capacity(9);
+        push_pg_msg(&mut auth_req, b'R', &3u32.to_be_bytes()); // AuthenticationCleartextPassword
+        stream.write_all(&auth_req).await?;
+        stream.flush().await?;
+
+        let mut hdr = [0u8; 5];
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_exact(&mut hdr),
+        )
+        .await
+        .is_err()
+        {
+            return Ok(());
+        }
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if tag != b'p' || !(4..=4096).contains(&len) {
+            write_error_response(&mut stream, "28P01", "password authentication required").await?;
+            return Ok(());
+        }
+        let mut pw_buf = vec![0u8; len - 4];
+        if stream.read_exact(&mut pw_buf).await.is_err() {
+            return Ok(());
+        }
+        let provided = cstr_prefix(&pw_buf);
+        if !crate::crypto::ct_eq(&provided, expected_pw) {
+            write_error_response(&mut stream, "28P01", "password authentication failed").await?;
+            return Ok(());
+        }
+    }
 
     // Wake-on-connect right during startup if branch is suspended!
     if let Err(e) = compute.backend.ensure_awake(&db_name, &branch_name).await {

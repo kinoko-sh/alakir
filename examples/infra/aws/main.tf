@@ -190,6 +190,24 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "neon" {
   }
 }
 
+resource "aws_s3_bucket_policy" "neon_tls_only" {
+  bucket = aws_s3_bucket.neon.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.neon.arn, "${aws_s3_bucket.neon.arn}/*"]
+      Condition = {
+        Bool = { "aws:SecureTransport" = "false" }
+      }
+    }]
+  })
+}
+
 resource "aws_iam_role" "node" {
   name = "${var.cluster_name}-node-${random_id.bucket_suffix.hex}"
 
@@ -261,7 +279,7 @@ resource "aws_instance" "node" {
   metadata_options {
     http_endpoint               = "enabled"
     http_tokens                 = "required" # Enforce IMDSv2
-    http_put_response_hop_limit = 2
+    http_put_response_hop_limit = 1
   }
 
   root_block_device {
