@@ -21,6 +21,12 @@ use crate::runtime::{HostMetrics, UnitMetrics};
 use crate::tls::NodeCert;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionResponse {
+    pub version: String,
+    pub node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteView {
     pub host: Domain,
     pub path_prefix: String,

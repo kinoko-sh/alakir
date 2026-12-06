@@ -1,5 +1,7 @@
 # Deploy a 3-Node Alakir Cluster on UpCloud (OpenTofu + `nixos-anywhere` + `disko` + Managed Object Storage)
 
+> **Alpha Software:** Alakir is in active alpha with fast-moving changes and no stability guarantees. See [CHANGELOG.md](../../../CHANGELOG.md) and [docs/operations/upgrades.md](../../../docs/operations/upgrades.md) before upgrading.
+
 Declarative OpenTofu stack using the single official `UpCloudLtd/upcloud` provider to provision a **3-node `x86_64-linux` NixOS Alakir cluster** on UpCloud with **private SDN Managed Object Storage** (zero egress fees, zero per-request fees, ~€5/mo for 250 GiB):
 
 - **Single provider, single API token:** OpenTofu provisions the private SDN network (`10.20.1.0/24`), anti-affinity server group, firewall rules, 3 VMs, Managed Object Storage instance, S3 bucket, least-privilege S3 policy, S3 user, and S3 access keys automatically.

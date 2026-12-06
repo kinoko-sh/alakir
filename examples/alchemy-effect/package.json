@@ -1,6 +1,7 @@
 {
   "name": "alakir-alchemy-effect-example",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
     "plan": "alchemy plan",

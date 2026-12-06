@@ -41,7 +41,11 @@ use crate::wg::mock::MockWgRuntime;
 use crate::wg::{DEFAULT_WG_PORT, WgKeypair, WgRuntime};
 
 #[derive(Parser, Debug)]
-#[command(name = "alakir", about = "Tiny Nix + systemd orchestrator")]
+#[command(
+    name = "alakir",
+    version,
+    about = "Self-contained single-binary cluster orchestrator and cloud runtime"
+)]
 pub struct Cli {
     /// Control API bearer token (falls back to ALAKIR_TOKEN env var).
     #[arg(long, global = true)]
