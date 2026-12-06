@@ -1,0 +1,57 @@
+/* Alakir theme aligned with the landing page palette (#f6f4ee paper, #10263a ink, #1b4fd8 accent) */
+
+:root {
+  --sl-font: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
+  --sl-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+  /* Dark mode — built from the landing page's deep ink (#10263a) */
+  --sl-color-accent-low: #122449;
+  --sl-color-accent: #4c82f7;
+  --sl-color-accent-high: #b8ceff;
+
+  --sl-color-white: #f6f4ee;
+  --sl-color-gray-1: #e4e1d7;
+  --sl-color-gray-2: #b8c2cc;
+  --sl-color-gray-3: #8395a7;
+  --sl-color-gray-4: #4d6277;
+  --sl-color-gray-5: #243b50;
+  --sl-color-gray-6: #162c40;
+  --sl-color-black: #0e1e2d;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e4ecfc;
+  --sl-color-accent: #1b4fd8;
+  --sl-color-accent-high: #10263a;
+
+  --sl-color-white: #10263a;
+  --sl-color-gray-1: #1e354a;
+  --sl-color-gray-2: #3b4f63;
+  --sl-color-gray-3: #6c7c8c;
+  --sl-color-gray-4: #99a3ac;
+  --sl-color-gray-5: #d6d2c6;
+  --sl-color-gray-6: #edeae1;
+  --sl-color-gray-7: #f6f4ee;
+  --sl-color-black: #fdfcfa;
+
+  --sl-color-bg: #f6f4ee;
+  --sl-color-bg-nav: rgba(246, 244, 238, 0.94);
+  --sl-color-bg-sidebar: #f6f4ee;
+  --sl-color-bg-inline-code: #edeae1;
+  --sl-color-hairline-light: #d6d2c6;
+  --sl-color-hairline: #d6d2c6;
+  --sl-color-hairline-shade: #b9b4a6;
+}
+
+.site-title {
+  font-family: var(--sl-font-mono);
+  font-weight: 700;
+  font-size: 0.95rem;
+  letter-spacing: 0.08em;
+  gap: 0.6rem;
+}
+
+.site-title img {
+  height: 18px;
+  width: auto;
+}

@@ -38,9 +38,16 @@
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
-              (htmlFilter path type)
-              || (sltFilter path type)
-              || (craneLib.filterCargoSources path type);
+              let
+                rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
+                inSite = rel == "site" || pkgs.lib.hasPrefix "site/" rel;
+              in
+              !inSite
+              && (
+                (htmlFilter path type)
+                || (sltFilter path type)
+                || (craneLib.filterCargoSources path type)
+              );
           };
           cargoVendorDir = craneLib.vendorCargoDeps { src = ./.; };
           dummySrc = craneLib.mkDummySrc { inherit src; };
@@ -411,6 +418,64 @@ REMOTE_SELF
               echo "==> Rolling AWS deploy complete for $FLAKE_REF!"
             '';
           };
+          sitePkg = import ./site { inherit pkgs; };
+          siteServerPkg = pkgs.writeShellApplication {
+            name = "alakir-site-server";
+            runtimeInputs = [ pkgs.static-web-server ];
+            text = ''
+              exec static-web-server \
+                --host "''${HOST:-0.0.0.0}" \
+                --port "''${PORT:-8080}" \
+                --root "${sitePkg}" \
+                --page404 "${sitePkg}/404.html" \
+                --health
+            '';
+          };
+          deploySitePkg = pkgs.writeShellApplication {
+            name = "alakir-deploy-site";
+            runtimeInputs = [
+              pkgs.openssh
+              pkgs.coreutils
+            ];
+            text = ''
+              set -euo pipefail
+              STORE_PATH="''${ALAKIR_CI_OUT_SITE_SERVER:?ALAKIR_CI_OUT_SITE_SERVER must be set}"
+              DEPLOY_HOST="''${DEPLOY_HOST:-10.20.1.10}"
+
+              KEY_FILE=$(mktemp /tmp/alakir-deploy-site-key.XXXXXX)
+              KNOWN_HOSTS=$(mktemp /tmp/alakir-deploy-site-hosts.XXXXXX)
+              trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS"' EXIT
+              chmod 600 "$KEY_FILE"
+              printf '%b\n' "''${AWS_DEPLOY_SSH_KEY:?AWS_DEPLOY_SSH_KEY secret missing}" | tr -d '\r' > "$KEY_FILE"
+
+              SSH_OPTS=(-i "$KEY_FILE" -o BatchMode=yes -o StrictHostKeyChecking=no -o "UserKnownHostsFile=$KNOWN_HOSTS" -o ConnectTimeout=15)
+
+              echo "==> Deploying alakir.dev site ($STORE_PATH) via $DEPLOY_HOST..."
+              ssh "''${SSH_OPTS[@]}" "root@$DEPLOY_HOST" bash -s -- "$STORE_PATH" <<'REMOTE_DEPLOY'
+set -euo pipefail
+store_path="$1"
+TOKEN=$(sed -n 's/.*"api_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/lib/alakir/node.json || true)
+SPEC=$(mktemp /tmp/alakir-site-spec.XXXXXX.json)
+trap 'rm -f "$SPEC"' EXIT
+cat > "$SPEC" <<JSON
+{
+  "name": "site",
+  "store_path": "$store_path",
+  "exec": ["bin/alakir-site-server"],
+  "replicas": 2,
+  "routes": [
+    { "host": "alakir.dev", "path_prefix": "/" },
+    { "host": "www.alakir.dev", "path_prefix": "/" }
+  ],
+  "healthcheck": { "HttpGet": { "path": "/" } },
+  "resources": { "memory_mb": 64, "cpu_millicores": 250 }
+}
+JSON
+ALAKIR_TOKEN="$TOKEN" alakir deploy "$SPEC" --api 127.0.0.1:7400 --wait --timeout 120
+REMOTE_DEPLOY
+              echo "==> Deployed alakir.dev ($STORE_PATH)!"
+            '';
+          };
         in
         {
           inherit
@@ -424,6 +489,9 @@ REMOTE_SELF
             defaultPkg
             canaryPkg
             deployClusterPkg
+            sitePkg
+            siteServerPkg
+            deploySitePkg
             mkTestSuite
             coreTestSuites
             coreTestBins
@@ -443,6 +511,9 @@ REMOTE_SELF
           default = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
+          site = b.sitePkg;
+          site-server = b.siteServerPkg;
+          deploy-site = b.deploySitePkg;
         });
 
       checks = forLinuxSystems (pkgs:
@@ -530,6 +601,9 @@ REMOTE_SELF
           build = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
+          site = b.sitePkg;
+          site-server = b.siteServerPkg;
+          deploy-site = b.deploySitePkg;
         });
 
       # First-class Alakir CI impure post-build CD effects (evaluated by `nix eval --json .#alakirCi.effects`).
@@ -563,6 +637,25 @@ REMOTE_SELF
           placement = { };
           system = "x86_64-linux";
           concurrency_group = "deploy-upcloud";
+        }
+        {
+          name = "deploy-site";
+          only_ref = "refs/heads/main";
+          needs = [
+            "checks.x86_64-linux.site-server"
+            "checks.x86_64-linux.deploy-site"
+          ];
+          store_path = "checks.x86_64-linux.deploy-site";
+          exec = [ "bin/alakir-deploy-site" ];
+          env = {
+            DEPLOY_HOST = "10.20.1.10";
+          };
+          secret_env = {
+            AWS_DEPLOY_SSH_KEY = "ci/upcloud_deploy_ssh_key";
+          };
+          placement = { };
+          system = "x86_64-linux";
+          concurrency_group = "deploy-site";
         }
       ];
 
@@ -800,6 +893,18 @@ REMOTE_SELF
           env = { CANARY_VERSION = "v1"; };
           secret_env = { CANARY_SECRET = "canary_secret"; };
         };
+        site = self.lib.alakir.mkService {
+          name = "site";
+          package = self.packages.${pkgs.system}.site-server;
+          exec = [ "bin/alakir-site-server" ];
+          replicas = 2;
+          routes = [
+            { host = "alakir.dev"; path_prefix = "/"; }
+            { host = "www.alakir.dev"; path_prefix = "/"; }
+          ];
+          healthcheck = { HttpGet = { path = "/"; }; };
+          resources = { memory_mb = 64; cpu_millicores = 250; };
+        };
       });
 
       nixosModules.alakir = { config, lib, pkgs, ... }:
@@ -874,6 +979,7 @@ REMOTE_SELF
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            bun
             cargo
             rustc
             rustfmt

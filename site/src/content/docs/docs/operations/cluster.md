@@ -1,0 +1,87 @@
+---
+title: Cluster & Infrastructure
+description: Bootstrap multi-node NixOS clusters, manage WireGuard and ACME TLS, drain nodes, and run S3 Raft disaster recovery.
+---
+
+A production Alakir cluster is typically **3 (or 5) Linux voter nodes** running NixOS plus an S3-compatible object store. Additional stateless compute can join as `--role worker` without growing the Raft voting quorum.
+
+## NixOS module (`nixosModules.alakir`)
+
+Alakir exports a ready-to-use NixOS module from `flake.nix`:
+
+```nix
+{
+  services.alakir = {
+    enable = true;
+    dataDir = "/var/lib/alakir";
+    ingressHttp = "0.0.0.0:80";
+    ingressHttps = "0.0.0.0:443";
+    redirectHttps = true;
+    acmeEmail = "ops@example.com";
+    dnsAddr = "127.0.0.1:5353";
+    casCacheMb = 256;
+    neonPageCacheMb = 64;
+    openFirewall = true; # opens 80, 443, 7400, 7401 TCP + 51820 UDP
+  };
+}
+```
+
+When `openFirewall = true`, the module trusts the `alakir0` WireGuard interface and opens the ingress (`80`/`443`), Control API (`7400`), mTLS peer (`7401`), and WireGuard (`51820/udp`) ports.
+
+## Ready-to-run OpenTofu templates
+
+The repository ships two complete 3-node OpenTofu + NixOS stacks under `examples/infra/`:
+
+### UpCloud (`examples/infra/upcloud/`)
+- Single `UpCloudLtd/upcloud` provider, 3 `x86_64-linux` NixOS VMs provisioned via `nixos-anywhere` + `disko`, anti-affinity server group, private SDN (`10.20.1.0/24`), and private SDN Managed Object Storage (zero egress fees).
+- Injects S3 credentials (`/var/lib/alakir/s3.env`) and bootstrap tokens (`/var/lib/alakir/bootstrap.env`) mode `0600` via `--extra-files` (zero secrets in `/nix/store`).
+- Supports migrating OpenTofu state directly into the cluster's UpCloud S3 bucket.
+
+### AWS (`examples/infra/aws/`)
+- 3-AZ NixOS Graviton (`aarch64-linux`) cluster with VPC, S3 bucket, and least-privilege EC2 IMDSv2 IAM instance profile (zero static AWS keys).
+- Automatic Raft + WireGuard bootstrap and Let's Encrypt ACME HTTP-01 TLS.
+
+## Day-2 cluster operations
+
+### Node maintenance (`drain` / `undrain`)
+
+```bash
+# Inspect nodes, roles, allocations, and routes
+alakir status
+
+# Gracefully move workloads off node 2 before maintenance or reboot
+alakir drain 2
+
+# Bring node 2 back into scheduling rotation
+alakir undrain 2
+```
+
+### S3 cost telemetry (`costs`)
+
+Every subsystem (`cas`, `neon`, `do_shard`, `nix_cache`, `raft_backup`, `streams`) tracks S3 API operations in real time:
+
+```bash
+alakir costs
+alakir costs --json
+```
+
+### Encrypted Raft S3 backup & disaster recovery
+
+Core Raft periodically snapshots encrypted `ClusterState` backups (`AES-256-GCM`) to S3 (`raft/backup-<term>-<idx>.enc`) whenever state is dirty. You can also trigger backups or perform full bare-metal recovery manually:
+
+```bash
+# Trigger an immediate encrypted Raft backup to S3
+alakir raft-backup
+
+# Disaster recovery: restore the latest S3 backup into a fresh data-dir
+alakir raft-restore \
+  --data-dir /var/lib/alakir \
+  --s3-target s3://my-bucket/alakir \
+  --s3-endpoint https://s3.example.com \
+  --s3-region europe-1 \
+  --node-id 1
+```
+
+### Rolling upgrades
+
+Alakir follows expand-and-contract wire and schema evolution rules so `N-1` and `N` binaries can coexist safely in a live cluster while rolling one node at a time (or rolling back mid-upgrade).

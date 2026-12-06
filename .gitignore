@@ -21,3 +21,6 @@ node_modules/
 .alchemy/
 .env
 .env.*
+site/node_modules
+site/dist
+site/.astro

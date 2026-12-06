@@ -1,0 +1,33 @@
+---
+title: Introduction
+description: Self-hosted cloud runtime and cluster orchestrator in a single Rust binary.
+---
+
+Alakir is a self-contained, single-binary Rust orchestrator and cloud runtime for small teams who want to self-host production backends without running Kubernetes, Docker registries, managed database SaaS, and a separate workflow engine.
+
+Instead of bolting unrelated services together, Alakir builds a complete backend stack out of a small set of layered primitives running on standard Linux boxes and S3-compatible object storage.
+
+## What comes in the binary
+
+| Capability | What you get | Built on |
+|---|---|---|
+| **Services, Jobs & Crons** | Rolling deploys, cgroup isolation, healthchecks, automatic HTTPS, internal `.alakir` VIPs | Nix store closures · systemd · WireGuard |
+| **Managed Postgres (Mini-Neon)** | `pgwire`-compatible SQL, O(1) copy-on-write branching, `AT LSN` time-travel, scale-to-zero | Multi-Raft WAL · 4 KiB LSM PageServer · S3 |
+| **Workers & Durable Objects** | Multi-turn edge handlers, single-writer stateful actors, alarms, S3 hibernation, static assets, plus JS Workers (`@alchemy.run/alakir`) | Pure Elm-Wasm (`wasmtime`) · JS ObjectHost · DO Shard Raft · S3 |
+| **Workflows & Temporal** | Ephemeral self-cleaning DO workflows, plus a drop-in Temporal gRPC server on `:7233` | DO Runtime · standard Temporal SDKs |
+| **Streams & Observability** | S3-backed append-only event streams (`durable` & `local`), structured cluster logs (`alakir logs -f`), distributed traces (`alakir traces`) | `ALST\x01` immutable S3 segments · `_telemetry` stream |
+| **Coordination & Blobs** | Chubby-style monotonic leases, atomic CAS KV, content-addressed blob storage | Core Raft · Local LRU → S3 CAS |
+| **Security & Capabilities** | Deny-by-default Capability Graph validated on deploy and enforced at runtime | Wasm `Cmd` checks · per-alloc `ALAKIR_SOCK` |
+| **Built-in CI & Nix Cache** | Distributed Nix DAG CI with work-stealing, signed `/nix-cache`, and post-build CD effects | Isolated Jobs · Chubby leases · `_ci/Run` DO |
+
+## Why build it this way?
+
+1. **Fewest moving parts possible.** One binary on each node, one Raft implementation, one separated page engine for both Postgres and Durable Objects, one S3 CAS for all immutable artifacts, and one capability model across native Nix processes and Wasm actors.
+2. **Flat hardware bills.** Run on 3 cheap NixOS VMs (UpCloud, Hetzner, AWS, or bare metal) plus an S3-compatible bucket. Cold Durable Objects and idle Postgres branches hibernate to S3 at zero RAM cost.
+3. **Verified under fault injection.** Every core state machine — Raft, scheduler, Mini-Neon PageServer, SQL planner, and Elm-Wasm actor runtime — is pure and sans-IO, tested with property-based tests and full-VM Linux deterministic simulation testing (DST) via [Kinoko](https://kinoko.sh).
+
+## Where to go next
+
+- **[Quickstart](/docs/getting-started/quickstart/)** — boot a node, open `/ui`, deploy a service, and connect with `psql`.
+- **[Architecture](/docs/getting-started/architecture/)** — see how the 5 layers compose and where every piece of state lives.
+- **[Apps & Nix Packaging](/docs/workloads/apps/)** — declare an entire app (databases, services, workers, DOs, jobs) in one `flake.nix`.
