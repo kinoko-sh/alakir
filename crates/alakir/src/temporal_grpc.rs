@@ -42,6 +42,9 @@ const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
 const LONG_POLL_FALLBACK_TICK: Duration = Duration::from_millis(120);
 const DO_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
+const MAX_TEMPORAL_GRPC_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TEMPORAL_GRPC_CONNS: usize = 512;
+
 /// Spawn the Temporal gRPC HTTP/2 listener on `bind_addr`, returning the bound `SocketAddr`.
 pub async fn spawn_temporal_grpc(
     bind_addr: SocketAddr,
@@ -50,6 +53,10 @@ pub async fn spawn_temporal_grpc(
 ) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_TEMPORAL_GRPC_CONNS));
+    let force_auth = std::env::var("ALAKIR_TEMPORAL_REQUIRE_AUTH")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
 
     tokio::spawn(async move {
         loop {
@@ -60,19 +67,33 @@ pub async fn spawn_temporal_grpc(
                     }
                 }
                 accept = listener.accept() => {
-                    let Ok((stream, _peer)) = accept else {
+                    let Ok((stream, peer_addr)) = accept else {
                         continue;
                     };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    // Require Bearer auth on public IPs or when `ALAKIR_TEMPORAL_REQUIRE_AUTH=1`
+                    // is set; private/loopback peers stay rolling-upgrade compatible while still
+                    // validating any `Authorization` header they send.
+                    let require_auth = force_auth
+                        || !crate::daemon::is_private_or_loopback_ip(peer_addr.ip());
                     let _ = stream.set_nodelay(true);
                     let gw = do_gateway.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let gw = gw.clone();
-                            async move { Ok::<_, Infallible>(handle_grpc_request(gw, req).await) }
+                            async move {
+                                Ok::<_, Infallible>(
+                                    handle_grpc_request(gw, req, require_auth).await,
+                                )
+                            }
                         });
                         let mut h2 = http2::Builder::new(TokioExecutor::new());
                         h2.timer(TokioTimer::new());
+                        h2.max_concurrent_streams(256);
                         h2.keep_alive_interval(Some(Duration::from_secs(30)));
                         let _ = h2.serve_connection(io, svc).await;
                     });
@@ -198,14 +219,45 @@ fn decode_grpc_frame(raw: &[u8]) -> Result<&[u8], TemporalError> {
 // RPC Router
 // ---------------------------------------------------------------------------
 
-async fn handle_grpc_request(gw: Arc<DoGateway>, req: Request<Incoming>) -> Response<GrpcBody> {
+async fn handle_grpc_request(
+    gw: Arc<DoGateway>,
+    req: Request<Incoming>,
+    require_auth: bool,
+) -> Response<GrpcBody> {
+    let expected_tok = gw.telemetry.streams.snapshot().api_token.clone();
+    if let Some(expected) = expected_tok.as_deref() {
+        let auth_hdr = req.headers().get(hyper::header::AUTHORIZATION);
+        if require_auth || auth_hdr.is_some() {
+            let provided = auth_hdr
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(str::trim);
+            if !provided.is_some_and(|got| crate::crypto::ct_eq(got, expected)) {
+                return grpc_response(GrpcBody::err(&TemporalError {
+                    grpc_code: 16, // UNAUTHENTICATED
+                    message: "missing or invalid Bearer token on Temporal gRPC".into(),
+                    detail_type_url: None,
+                    detail_b64: None,
+                }));
+            }
+        }
+    }
     let path = req.uri().path().to_string();
-    let collected = match req.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
+    let limited = http_body_util::Limited::new(req.into_body(), MAX_TEMPORAL_GRPC_BODY_BYTES);
+    let collected = match tokio::time::timeout(Duration::from_secs(15), limited.collect()).await {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(e)) => {
             return grpc_response(GrpcBody::err(&TemporalError {
-                grpc_code: grpc_code::INTERNAL,
+                grpc_code: grpc_code::RESOURCE_EXHAUSTED,
                 message: format!("failed reading gRPC body: {e}"),
+                detail_type_url: None,
+                detail_b64: None,
+            }));
+        }
+        Err(_) => {
+            return grpc_response(GrpcBody::err(&TemporalError {
+                grpc_code: 4, // DEADLINE_EXCEEDED
+                message: "gRPC request body read timed out".into(),
                 detail_type_url: None,
                 detail_b64: None,
             }));

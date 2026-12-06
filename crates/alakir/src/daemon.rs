@@ -79,7 +79,7 @@ use crate::neon::{NeonStorageManager, SafekeeperAppendResult, SharedNeonStorage}
 use crate::neon_backend::{
     DaemonNeonBackend, NeonClusterSnapshot, NeonDaemonReq, neon_branch_lease_name,
 };
-use crate::neon_compute::{NeonCompute, spawn_pgwire_server};
+use crate::neon_compute::{NeonCompute, spawn_pgwire_server_with_auth};
 use crate::nix_cache::{
     NixBinaryCache, NixCacheInvalidateRequest, NixCacheInvalidateResponse, NixCacheMissingRequest,
     NixCacheMissingResponse,
@@ -2105,14 +2105,43 @@ impl DaemonCtx {
             //   keeping Postgres strictly inside WireGuard + loopback and avoiding VIP collisions.
             // - With `MockWgRuntime` (Kinoko container DST / macOS dev): bind `0.0.0.0:<pg_port>`.
             if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
+                let insecure_no_auth = std::env::var("ALAKIR_INSECURE_NO_PG_AUTH")
+                    .ok()
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+                let force_pg_auth = std::env::var("ALAKIR_REQUIRE_PG_AUTH")
+                    .ok()
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+                // Only enforce password auth when the DB's connection URL actually embeds a
+                // password (`postgres://user:pass@host/...`) or `ALAKIR_REQUIRE_PG_AUTH=1` is set,
+                // preserving zero-downtime rolling upgrades for legacy `N-1` databases whose
+                // `db/<name>/url` was written without a password.
+                let url_has_password =
+                    self.decrypt_secret_string(&db.url_secret).is_some_and(|u| {
+                        u.split_once("://")
+                            .and_then(|(_, rest)| rest.split_once('@'))
+                            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+                    });
+                let expected_pw = if insecure_no_auth {
+                    None
+                } else if force_pg_auth || url_has_password {
+                    self.decrypt_secret_string(&db.password_secret)
+                } else {
+                    tracing::warn!(
+                        db = %db_name.0,
+                        "database has legacy passwordless url secret; recreate or update db/{}/url (or set ALAKIR_REQUIRE_PG_AUTH=1) to enforce pgwire password auth",
+                        db_name.0
+                    );
+                    None
+                };
                 let primary_bind = if self.wg_runtime.is_mesh_routable() {
                     format!("127.0.0.1:{}", db.spec.pg_port)
                 } else {
                     format!("0.0.0.0:{}", db.spec.pg_port)
                 };
-                match spawn_pgwire_server(
+                match spawn_pgwire_server_with_auth(
                     &primary_bind,
                     db_name.clone(),
+                    expected_pw.clone(),
                     self.neon_compute.clone(),
                     self.neon_shutdown_rx.clone(),
                 )
@@ -2124,9 +2153,10 @@ impl DaemonCtx {
                             && let Some(wg_ip) = self.wg_configured_ip
                         {
                             let wg_bind = format!("{wg_ip}:{}", db.spec.pg_port);
-                            if let Err(e) = spawn_pgwire_server(
+                            if let Err(e) = spawn_pgwire_server_with_auth(
                                 &wg_bind,
                                 db_name.clone(),
+                                expected_pw,
                                 self.neon_compute.clone(),
                                 self.neon_shutdown_rx.clone(),
                             )
@@ -2338,7 +2368,7 @@ impl DaemonCtx {
             return HttpResponse::error(500, "csprng failed");
         };
         let url = format!(
-            "postgres://postgres@127.0.0.1:{}/{}?sslmode=disable",
+            "postgres://postgres:{app_pw}@127.0.0.1:{}/{}?sslmode=disable",
             spec.pg_port, spec.name.0
         );
 
@@ -2683,7 +2713,11 @@ impl DaemonCtx {
                             .map(String::as_str)
                             .unwrap_or("");
                         let sig = headers.get("x-hub-signature-256").map(String::as_str);
-                        match ci.handle_github_webhook(event, sig, &body, gh_creds).await {
+                        let delivery = headers.get("x-github-delivery").map(String::as_str);
+                        match ci
+                            .handle_github_webhook(event, sig, delivery, &body, gh_creds)
+                            .await
+                        {
                             Ok(res) => HttpResponse::json(200, &res),
                             Err((status, msg)) => HttpResponse::error(status, msg),
                         }

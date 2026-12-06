@@ -67,6 +67,13 @@ done
 
 Wait until `/v1/state` reports the upgraded node back in quorum before proceeding to the next node.
 
+### Post-Upgrade: Enabling WireGuard PSKs (One-Time Cutover)
+After **every** node in the cluster is upgraded to a release supporting WireGuard preshared keys, enable HKDF-derived 256-bit PSKs across the `alakir0` mesh:
+
+```bash
+alakir wg-psk --enable --api "$ALAKIR_API"
+```
+
 ---
 
 ## Upgrading a Standalone Binary Cluster
