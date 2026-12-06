@@ -90,7 +90,8 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
     let mut transports: BTreeMap<NodeId, Arc<PeerTransport>> = BTreeMap::new();
     let mut node_shutdowns: BTreeMap<NodeId, watch::Sender<bool>> = BTreeMap::new();
     let mut addrs: BTreeMap<NodeId, String> = BTreeMap::new();
-    let mut in_rxs: BTreeMap<NodeId, mpsc::Receiver<PeerFrame>> = BTreeMap::new();
+    let mut in_rxs: BTreeMap<NodeId, mpsc::Receiver<alakir::peer::AuthenticatedPeerFrame>> =
+        BTreeMap::new();
     let mut raw_transports: BTreeMap<NodeId, PeerTransport> = BTreeMap::new();
 
     for i in 1..=3u64 {
@@ -147,8 +148,8 @@ async fn test_three_node_do_shard_group_commit_evict_failover_and_time_travel() 
                     _ = ticker.tick() => {
                         mgr.lock().await.tick_all(&transport);
                     }
-                    Some(frame) = in_rx.recv() => {
-                        if let PeerFrame::DoShardRaft { shard, from, msg } = frame {
+                    Some(auth) = in_rx.recv() => {
+                        if let PeerFrame::DoShardRaft { shard, from, msg } = auth.frame {
                             mgr.lock().await.on_raft_message(shard, from, *msg, &transport);
                         }
                     }

@@ -67,14 +67,33 @@ async fn test_mtls_peer_transport_roundtrip() {
         .unwrap()
         .unwrap();
 
+    assert_eq!(f2.peer_id, Some(NodeId(1)));
     assert!(matches!(
-        f2,
+        f2.frame,
         PeerFrame::Heartbeat { report } if report.node_id == NodeId(1)
     ));
+    assert_eq!(f1.peer_id, Some(NodeId(2)));
     assert!(matches!(
-        f1,
+        f1.frame,
         PeerFrame::Heartbeat { report } if report.node_id == NodeId(2)
     ));
+
+    // Spoofed NodeId (node 1 claiming to be node 99) MUST be dropped by mTLS SAN verification!
+    t1.send(
+        NodeId(2),
+        &PeerFrame::Heartbeat {
+            report: NodeReport {
+                node_id: NodeId(99),
+                allocs: BTreeMap::new(),
+            },
+        },
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), in2_rx.recv())
+            .await
+            .is_err(),
+        "mTLS peer transport must reject frames whose claimed NodeId does not match client cert SAN"
+    );
 
     let _ = shutdown_tx.send(true);
 }

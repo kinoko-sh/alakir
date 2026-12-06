@@ -100,6 +100,7 @@
             version = "0.1.0";
             inherit src cargoVendorDir;
             strictDeps = true;
+            nativeBuildInputs = [ pkgs.cmake ];
             CARGO_INCREMENTAL = "0";
             RUSTFLAGS = "-C debuginfo=0";
           };
@@ -171,7 +172,7 @@
               doCheck = false;
               doInstallCargoArtifacts = false;
               dontStrip = true;
-              nativeBuildInputs = [ pkgs.python3 ];
+              nativeBuildInputs = [ pkgs.cmake pkgs.python3 ];
               buildPhaseCargoCommand = ''
                 cargo test --no-run --message-format=json-render-diagnostics ${cargoTestBuildArgs} > test-artifacts.jsonl
               '';

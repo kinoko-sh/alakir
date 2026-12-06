@@ -176,13 +176,17 @@ async fn test_dynamic_sni_cert_resolver_and_renewal_detection() {
     let need = domains_needing_cert(&state, now_ms, DEFAULT_RENEW_BEFORE_MS);
     assert_eq!(need, vec![Domain("app.example.com".into())]);
 
-    // Issue cert via SelfSignedIssuer and commit to ClusterState.
+    // Issue cert via SelfSignedIssuer, encrypt private key with SecretKey, and commit to ClusterState.
+    let sk = alakir::crypto::SecretKey::generate().unwrap();
     let (tx, _rx) = mpsc::channel(4);
-    let cert = SelfSignedIssuer
+    let mut cert = SelfSignedIssuer
         .issue(&Domain("app.example.com".into()), now_ms, tx)
         .await
         .unwrap();
     let cert_pem_copy = cert.cert_pem.clone();
+    cert.key_encrypted = sk
+        .encrypt(b"cert:app.example.com", &cert.key_encrypted)
+        .unwrap();
     state = state.apply(&Command::SetCert { cert });
 
     // No longer needs renewal now; WILL need renewal 70 days later (within 30-day window).
@@ -198,7 +202,10 @@ async fn test_dynamic_sni_cert_resolver_and_renewal_detection() {
     let server_cfg = build_ingress_tls_config(resolver.clone());
     assert!(!resolver.has_cert("app.example.com"));
 
+    // Fail closed when secret_key is None, succeed when SecretKey is provided.
     resolver.sync_from_state(&state.certs, None);
+    assert!(!resolver.has_cert("app.example.com"));
+    resolver.sync_from_state(&state.certs, Some(&sk));
     assert!(resolver.has_cert("app.example.com"));
 
     // Trust the self-signed cert on the client side and drive an in-memory TLS handshake.
@@ -394,16 +401,20 @@ async fn test_ingress_proxy_strips_spoofed_identity_headers() {
             updated_at_ms: 1,
         },
     );
+    let sk = alakir::crypto::SecretKey::generate().unwrap();
     let (cert_tx, _cert_rx) = mpsc::channel(4);
-    let panel_cert = SelfSignedIssuer
+    let mut panel_cert = SelfSignedIssuer
         .issue(&Domain("panel.example.com".into()), 1_000_000, cert_tx)
         .await
         .unwrap();
     let panel_cert_pem = panel_cert.cert_pem.clone();
+    panel_cert.key_encrypted = sk
+        .encrypt(b"cert:panel.example.com", &panel_cert.key_encrypted)
+        .unwrap();
     state = state.apply(&Command::SetCert { cert: panel_cert });
 
     let resolver = Arc::new(ClusterCertResolver::new());
-    resolver.sync_from_state(&state.certs, None);
+    resolver.sync_from_state(&state.certs, Some(&sk));
 
     let snap = Arc::new(IngressSnapshot::from_state_with_control_port(
         &state,
