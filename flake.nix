@@ -829,7 +829,7 @@ REMOTE_SELF
           };
 
           config = lib.mkIf cfg.enable {
-            environment.systemPackages = [ cfg.package ];
+            environment.systemPackages = [ cfg.package pkgs.bun ];
             systemd.tmpfiles.rules = [
               "d /nix/var/nix/gcroots/alakir 0755 root root -"
             ];
@@ -843,7 +843,7 @@ REMOTE_SELF
               after = [ "network-online.target" ];
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
-              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux ];
+              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux pkgs.bun ];
               environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               serviceConfig = {
                 ExecStart = lib.concatStringsSep " " (
