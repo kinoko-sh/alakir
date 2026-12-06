@@ -8,6 +8,36 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hmac;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
+/// Constant-time string equality that also hides length differences via HMAC-SHA256 verification.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"alakir-ct-eq-v1");
+    let tag = hmac::sign(&key, a.as_bytes());
+    hmac::verify(&key, b.as_bytes(), tag.as_ref()).is_ok()
+}
+
+/// Validate a cluster secret name (allowing hierarchical `a/b/c` names like `db/app/url`
+/// while rejecting path traversal, absolute paths, backslashes, NULs, and control characters).
+pub fn validate_secret_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 256 {
+        return Err("secret name must be 1..=256 bytes");
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err("secret name must not start or end with '/'");
+    }
+    if name
+        .bytes()
+        .any(|b| b == b'\\' || b == 0 || b.is_ascii_control())
+    {
+        return Err("secret name contains forbidden characters");
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("secret name must not contain empty, '.', or '..' path segments");
+        }
+    }
+    Ok(())
+}
+
 use crate::tls::write_secret_file;
 
 /// Default Nix binary cache signing key name (`alakir-1:<base64>`).
@@ -187,5 +217,21 @@ mod tests {
         assert!(nk2.verify_fingerprint(fp, &sig));
         assert!(!nk2.verify_fingerprint(&format!("{fp}x"), &sig));
         assert!(!nk_other.verify_fingerprint(fp, &sig));
+    }
+
+    #[test]
+    fn ct_eq_and_secret_name_validation() {
+        assert!(ct_eq("secret-token-123", "secret-token-123"));
+        assert!(!ct_eq("secret-token-123", "secret-token-124"));
+        assert!(!ct_eq("short", "much-longer-token"));
+
+        assert!(validate_secret_name("db/myapp/url").is_ok());
+        assert!(validate_secret_name("ci/github_webhook_secret").is_ok());
+        assert!(validate_secret_name("").is_err());
+        assert!(validate_secret_name("/etc/passwd").is_err());
+        assert!(validate_secret_name("../escape").is_err());
+        assert!(validate_secret_name("a/../b").is_err());
+        assert!(validate_secret_name("a\\b").is_err());
+        assert!(validate_secret_name("a\nb").is_err());
     }
 }

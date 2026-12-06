@@ -3438,47 +3438,87 @@ fn print_trace_waterfall(detail: &crate::telemetry::TraceDetailResponse) {
     }
 }
 
+async fn stream_sse_lines<F: FnMut(&str)>(
+    api_addr: &str,
+    api_token: Option<&str>,
+    path: &str,
+    mut on_data: F,
+) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+    async fn drive<S: AsyncRead + AsyncWrite + Unpin, F: FnMut(&str)>(
+        mut stream: S,
+        host_header: &str,
+        api_token: Option<&str>,
+        path: &str,
+        on_data: &mut F,
+    ) -> io::Result<()> {
+        let mut req =
+            format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+        if let Some(tok) = api_token {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                break;
+            }
+            if let Some(json_str) = line.strip_prefix("data: ") {
+                on_data(json_str.trim());
+            }
+        }
+        Ok(())
+    }
+
+    let (use_tls, host, port, host_header) = crate::http::parse_http_endpoint(api_addr)?;
+    let connect_target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let stream = tokio::net::TcpStream::connect(&connect_target).await?;
+    if use_tls {
+        let tls_cfg = crate::pg_archive::system_tls_client_config()?;
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TLS host {host:?}: {e}"),
+                )
+            })?;
+        let tls_stream = tokio_rustls::TlsConnector::from(tls_cfg)
+            .connect(server_name, stream)
+            .await?;
+        drive(tls_stream, &host_header, api_token, path, &mut on_data).await
+    } else {
+        drive(stream, &host_header, api_token, path, &mut on_data).await
+    }
+}
+
 async fn stream_telemetry_logs_to_stdout(
     api_addr: &str,
     api_token: Option<&str>,
     path: &str,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let host_port = api_addr
-        .strip_prefix("http://")
-        .or_else(|| api_addr.strip_prefix("https://"))
-        .unwrap_or(api_addr)
-        .trim_end_matches('/');
-    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
-    if let Some(tok) = api_token {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        if let Some(json_str) = line.strip_prefix("data: ")
-            && let Ok(rec) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str.trim())
+    stream_sse_lines(api_addr, api_token, path, |json_str| {
+        if let Ok(rec) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str)
             && let Some(raw) = rec.payload_utf8
             && let Ok(lg) = serde_json::from_str::<crate::telemetry::TelemetryLog>(&raw)
         {
             print_telemetry_log(&lg);
         }
-    }
-    Ok(())
+    })
+    .await
 }
 
 async fn stream_sse_to_stdout(
@@ -3486,50 +3526,22 @@ async fn stream_sse_to_stdout(
     api_token: Option<&str>,
     path: &str,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let host_port = api_addr
-        .strip_prefix("http://")
-        .or_else(|| api_addr.strip_prefix("https://"))
-        .unwrap_or(api_addr)
-        .trim_end_matches('/');
-    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
-    if let Some(tok) = api_token {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-            break;
+    stream_sse_lines(api_addr, api_token, path, |json_str| {
+        if let Ok(r) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str) {
+            let body = r.payload_utf8.as_deref().unwrap_or(&r.payload_b64);
+            println!(
+                "[p={} off={} ts={}] key={} {}",
+                r.partition,
+                r.offset,
+                r.ts_ns,
+                r.key.as_deref().unwrap_or("-"),
+                body
+            );
+        } else {
+            println!("{json_str}");
         }
-    }
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        if let Some(json_str) = line.strip_prefix("data: ") {
-            if let Ok(r) = serde_json::from_str::<crate::api::StreamRecordJson>(json_str.trim()) {
-                let body = r.payload_utf8.as_deref().unwrap_or(&r.payload_b64);
-                println!(
-                    "[p={} off={} ts={}] key={} {}",
-                    r.partition,
-                    r.offset,
-                    r.ts_ns,
-                    r.key.as_deref().unwrap_or("-"),
-                    body
-                );
-            } else {
-                println!("{}", json_str.trim());
-            }
-        }
-    }
-    Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -404,10 +404,11 @@ impl TelemetryHub {
             .headers
             .get(OTLP_ALLOC_HEADER)
             .and_then(|v| self.verify_alloc_otlp_token(v));
-        let token_ok = self
-            .api_token
-            .as_deref()
-            .is_none_or(|exp| req.auth_token.as_deref() == Some(exp));
+        let token_ok = self.api_token.as_deref().is_none_or(|exp| {
+            req.auth_token
+                .as_deref()
+                .is_some_and(|got| crate::crypto::ct_eq(got, exp))
+        });
         if alloc_identity.is_none() && !token_ok {
             return HttpResponse::error(401, "unauthorized OTLP ingest");
         }
@@ -999,20 +1000,31 @@ impl TelemetryHub {
             && !svc.is_empty()
             && svc != "all"
         {
-            qs_parts.push(format!("tag=service:{svc}"));
+            qs_parts.push(format!(
+                "tag=service:{}",
+                crate::http::percent_encode_component(&svc)
+            ));
         }
         if let Some(lvl) = tel_qparam(query, "level")
             && !lvl.is_empty()
         {
-            qs_parts.push(format!("tag=level:{}", normalize_level(&lvl)));
+            qs_parts.push(format!(
+                "tag=level:{}",
+                crate::http::percent_encode_component(&normalize_level(&lvl))
+            ));
         }
         if let Some(tid) = tel_qparam(query, "trace_id").or_else(|| tel_qparam(query, "trace"))
             && !tid.is_empty()
         {
-            qs_parts.push(format!("key={}", tid.to_ascii_lowercase()));
+            qs_parts.push(format!(
+                "key={}",
+                crate::http::percent_encode_component(&tid.to_ascii_lowercase())
+            ));
         }
-        if let Some(lim) = tel_qparam(query, "limit") {
-            qs_parts.push(format!("limit={lim}"));
+        if let Some(lim) = tel_qparam(query, "limit")
+            && let Ok(n) = lim.parse::<usize>()
+        {
+            qs_parts.push(format!("limit={n}"));
         }
         let stream_query = qs_parts.join("&");
         self.streams

@@ -59,12 +59,15 @@ use crate::ci_github::{
     SECRET_GH_INSTALLATION_ID, SECRET_GH_TOKEN, SECRET_GH_WEBHOOK_SECRET,
 };
 use crate::config::{CacheConfig, NodeConfig};
-use crate::crypto::SecretKey;
+use crate::crypto::{SecretKey, ct_eq, validate_secret_name};
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
 use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway, percent_decode_segment};
 use crate::do_runtime::{DoClusterBridge, DoExecError};
 use crate::do_shard::{DoShardManager, DoShardProposalResult, SharedDoShardManager};
-use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
+use crate::http::{
+    HttpRequest, HttpResponse, MAX_UNAUTH_BODY_BYTES, max_body_for_path, read_http_body_stream,
+    read_http_head_stream, write_http_response,
+};
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress_with_do;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
@@ -542,6 +545,7 @@ async fn spawn_daemon_inner(
     let otlp_addr = spawn_otlp_listener(telemetry.clone(), shutdown_rx.clone()).await?;
     spawn_journald_tailer(telemetry.clone(), shutdown_rx.clone());
     tracing::info!(node_id = node_cfg.node_id.0, otlp_addr = %otlp_addr, "alakir daemon starting");
+    let api_conn_sem = Arc::new(tokio::sync::Semaphore::new(512));
     for listener in api_listeners {
         let mut accept_shutdown = shutdown_rx.clone();
         let api_tx_accept = api_tx.clone();
@@ -551,6 +555,7 @@ async fn spawn_daemon_inner(
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
         let allow_public_http_api = api_policy.allow_public_http_api;
+        let conn_sem = api_conn_sem.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -560,6 +565,15 @@ async fn spawn_daemon_inner(
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             continue;
                         };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            let resp = HttpResponse::error(503, "too many concurrent API connections");
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                write_http_response(&mut stream, &resp),
+                            )
+                            .await;
+                            continue;
+                        };
                         let tx = api_tx_accept.clone();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
@@ -567,18 +581,22 @@ async fn spawn_daemon_inner(
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if !allow_public_http_api && !is_private_or_loopback_ip(peer_addr.ip()) {
                                 tracing::warn!(
                                     peer = %peer_addr,
                                     "rejected plaintext control API request from public IP; use https://<control_host>, private/VPN network, or --allow-public-http-api"
                                 );
-                                // Best-effort drain of the request headers before replying 403 so
-                                // HTTP clients receive the error cleanly instead of TCP RST.
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    read_http_request(&mut stream),
-                                )
-                                .await;
+                                // Best-effort drain of bounded request headers only (never body!) so
+                                // HTTP clients receive 403 cleanly without pre-auth memory allocation.
+                                {
+                                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        read_http_head_stream(&mut reader),
+                                    )
+                                    .await;
+                                }
                                 let resp = HttpResponse::error(
                                     403,
                                     "plaintext control API on :7400 is restricted to loopback and private networks; use https://<control_host>, Tailscale/WireGuard, SSH tunnel, or start daemon with --allow-public-http-api",
@@ -591,13 +609,73 @@ async fn spawn_daemon_inner(
                                 return;
                             }
                             let mut io_timeout = Duration::from_secs(10);
-                            let resp = match tokio::time::timeout(
-                                Duration::from_secs(120),
-                                read_http_request(&mut stream),
-                            )
-                            .await
-                            {
-                                Ok(Ok(req)) => {
+                            let req_res = {
+                                let mut reader = tokio::io::BufReader::new(&mut stream);
+                                match tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    read_http_head_stream(&mut reader),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(head)) => {
+                                        let (path_only, _) = head
+                                            .path
+                                            .split_once('?')
+                                            .unwrap_or((head.path.as_str(), ""));
+                                        let segs: Vec<&str> =
+                                            path_only.trim_matches('/').split('/').collect();
+                                        let is_join = head.method == "POST"
+                                            && segs.as_slice() == ["v1", "join"];
+                                        let is_gh_webhook = head.method == "POST"
+                                            && segs.as_slice() == ["v1", "ci", "webhooks", "github"];
+                                        let requires_auth = (segs.first() == Some(&"v1")
+                                            && !is_join
+                                            && !is_gh_webhook)
+                                            || segs.first() == Some(&"nix-cache");
+                                        if requires_auth
+                                            && let Some(expected) = expected_tok.as_deref()
+                                            && !head
+                                                .auth_token
+                                                .as_deref()
+                                                .is_some_and(|got| ct_eq(got, expected))
+                                        {
+                                            Err(HttpResponse::error(
+                                                401,
+                                                "unauthorized: missing or invalid bearer token",
+                                            ))
+                                        } else {
+                                            let max_body = if is_join || is_gh_webhook {
+                                                MAX_UNAUTH_BODY_BYTES
+                                            } else {
+                                                max_body_for_path(&head.path)
+                                            };
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(120),
+                                                read_http_body_stream(&mut reader, head, max_body),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(req)) => Ok(req),
+                                                Ok(Err(e)) => Err(HttpResponse::error(
+                                                    400,
+                                                    format!("bad http request: {e}"),
+                                                )),
+                                                Err(_) => Err(HttpResponse::error(
+                                                    408,
+                                                    "request body read timeout",
+                                                )),
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(e)) => Err(HttpResponse::error(
+                                        400,
+                                        format!("bad http request: {e}"),
+                                    )),
+                                    Err(_) => Err(HttpResponse::error(408, "request timeout")),
+                                }
+                            };
+                            let resp = match req_res {
+                                Ok(req) => {
                                     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
                                     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
                                     if segs.first() == Some(&"nix-cache") {
@@ -605,7 +683,7 @@ async fn spawn_daemon_inner(
                                         handle_nix_cache_http(&nc, expected_tok.as_deref(), &req, &segs).await
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "telemetry" {
                                         if let Some(expected) = expected_tok.as_deref()
-                                            && req.auth_token.as_deref() != Some(expected)
+                                            && !req.auth_token.as_deref().is_some_and(|got| ct_eq(got, expected))
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.as_slice() == ["v1", "telemetry", "stream"] {
@@ -618,7 +696,7 @@ async fn spawn_daemon_inner(
                                         }
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "streams" {
                                         if let Some(expected) = expected_tok.as_deref()
-                                            && req.auth_token.as_deref() != Some(expected)
+                                            && !req.auth_token.as_deref().is_some_and(|got| ct_eq(got, expected))
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.len() == 4 && segs[3] == "tail" {
@@ -644,8 +722,7 @@ async fn spawn_daemon_inner(
                                         }
                                     }
                                 }
-                                Ok(Err(e)) => HttpResponse::error(400, format!("bad request: {e}")),
-                                Err(_) => return,
+                                Err(err_resp) => err_resp,
                             };
                             let _ = tokio::time::timeout(
                                 io_timeout,
@@ -1105,7 +1182,7 @@ impl DaemonCtx {
     fn is_trusted_internal_req(&self, req: &HttpRequest) -> bool {
         req.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER)
-                && v == &self.internal_loopback_secret
+                && ct_eq(v, &self.internal_loopback_secret)
         })
     }
 
@@ -2260,7 +2337,7 @@ impl DaemonCtx {
             ));
             return;
         };
-        if req.token != expected_token {
+        if !ct_eq(&req.token, &expected_token) {
             let _ = reply.send(HttpResponse::error(403, "invalid join token"));
             return;
         }
@@ -2482,7 +2559,10 @@ impl DaemonCtx {
             || segs.first() == Some(&"nix-cache");
         if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
-            && req.auth_token.as_deref() != Some(expected.as_str())
+            && !req
+                .auth_token
+                .as_deref()
+                .is_some_and(|got| ct_eq(got, expected.as_str()))
         {
             let _ = reply.send(HttpResponse::error(
                 401,
@@ -4082,6 +4162,13 @@ impl DaemonCtx {
             };
             // 1. Check registered JobDefs first.
             if self.engine.state.job_defs.contains_key(&target_name) {
+                if run_req.env.contains_key("ALAKIR_CI_JOB") {
+                    let _ = reply.send(HttpResponse::error(
+                        400,
+                        "ALAKIR_CI_JOB is reserved for daemon-internal CI workflows",
+                    ));
+                    return;
+                }
                 let (tx, rx) = oneshot::channel();
                 self.propose_linearizable(
                     Command::RunJobByName {
@@ -4817,18 +4904,22 @@ impl DaemonCtx {
                     .map(|s| percent_decode_segment(s))
                     .collect::<Vec<_>>()
                     .join("/");
-                match parse_json::<SetSecretRequest>(&req.body, "secret body") {
-                    Ok(body) => {
-                        let aad = format!("secret:{name}");
-                        match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
-                            Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
-                                name: SecretName(name),
-                                encrypted_blob,
-                            }),
-                            Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
+                if let Err(msg) = validate_secret_name(&name) {
+                    HttpResponse::error(400, msg)
+                } else {
+                    match parse_json::<SetSecretRequest>(&req.body, "secret body") {
+                        Ok(body) => {
+                            let aad = format!("secret:{name}");
+                            match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
+                                Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
+                                    name: SecretName(name),
+                                    encrypted_blob,
+                                }),
+                                Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
+                            }
                         }
+                        Err(resp) => resp,
                     }
-                    Err(resp) => resp,
                 }
             }
             ("DELETE", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
@@ -5223,12 +5314,13 @@ fn validate_public_job_spec(spec: &JobSpec, allow_internal_ci: bool) -> Option<S
         }
         return Some("job spec requires non-empty store_path".to_string());
     }
-    if spec
-        .exec
-        .first()
-        .is_some_and(|e| std::path::Path::new(e).is_absolute())
+    if let Err(msg) = crate::runtime::validate_store_path(&spec.store_path.0) {
+        return Some(format!("job spec {msg}"));
+    }
+    if let Some(e) = spec.exec.first()
+        && let Err(msg) = crate::runtime::validate_relative_exec_bin(e)
     {
-        return Some("job spec exec[0] must be relative to store_path".to_string());
+        return Some(format!("job spec {msg}"));
     }
     None
 }
@@ -5248,12 +5340,15 @@ fn validate_public_service_spec(spec: &ServiceSpec) -> Option<String> {
         {
             return Some("service spec requires non-empty store_path".to_string());
         }
-    } else if spec
-        .exec
-        .first()
-        .is_some_and(|e| std::path::Path::new(e).is_absolute())
-    {
-        return Some("service spec exec[0] must be relative to store_path".to_string());
+    } else {
+        if let Err(msg) = crate::runtime::validate_store_path(&spec.store_path.0) {
+            return Some(format!("service spec {msg}"));
+        }
+        if let Some(e) = spec.exec.first()
+            && let Err(msg) = crate::runtime::validate_relative_exec_bin(e)
+        {
+            return Some(format!("service spec {msg}"));
+        }
     }
     if let Some(pre) = &spec.pre_deploy {
         return validate_public_job_spec(pre, false);
@@ -5833,7 +5928,10 @@ async fn handle_nix_cache_http(
     segs: &[&str],
 ) -> HttpResponse {
     if let Some(expected) = expected_token
-        && req.auth_token.as_deref() != Some(expected)
+        && !req
+            .auth_token
+            .as_deref()
+            .is_some_and(|got| ct_eq(got, expected))
     {
         return HttpResponse::error(401, "unauthorized: missing or invalid bearer token");
     }

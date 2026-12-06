@@ -174,7 +174,7 @@ impl NodeConfig {
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
         fs::create_dir_all(data_dir)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        fs::write(data_dir.join("node.json"), bytes)
+        crate::tls::write_secret_file(&data_dir.join("node.json"), &bytes)
     }
 
     pub fn load(data_dir: &Path) -> io::Result<Self> {

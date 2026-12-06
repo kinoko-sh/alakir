@@ -1,6 +1,6 @@
-use std::fs;
-use std::io::{self, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -205,7 +205,38 @@ fn parse_root_store(ca_pem: &str) -> io::Result<RootCertStore> {
     Ok(roots)
 }
 
+/// Create a directory (recursively) with strict `0o700` permissions on the leaf directory.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Write sensitive bytes with strict Unix `mode` set atomically at file creation time
+/// (no `0644 -> 0600` TOCTOU window).
+pub fn write_secret_file_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Create with 0o600 first so we can write even if target mode is 0o400, then tighten mode.
+    let create_mode = mode | 0o200;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(create_mode)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(create_mode))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    if mode != create_mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 pub fn write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    write_secret_file_mode(path, bytes, 0o600)
 }
