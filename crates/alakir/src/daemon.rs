@@ -3,7 +3,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::capabilities::{
@@ -64,7 +64,11 @@ use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spaw
 use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway, percent_decode_segment};
 use crate::do_runtime::{DoClusterBridge, DoExecError};
 use crate::do_shard::{DoShardManager, DoShardProposalResult, SharedDoShardManager};
-use crate::http::{HttpRequest, HttpResponse, read_http_request, write_http_response};
+use crate::http::{
+    HttpRequest, HttpResponse, MAX_HTTP_BODY_BYTES, MAX_NIX_NAR_BODY_BYTES, MAX_UNAUTH_BODY_BYTES,
+    MAX_WAL_HTTP_BODY_BYTES, ct_eq, ct_token_matches, read_http_request_body,
+    read_http_request_head, write_http_response,
+};
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress_with_do;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
@@ -435,18 +439,28 @@ async fn spawn_daemon_inner(
     let listener = TcpListener::bind(&node_cfg.api_addr).await?;
     let api_addr = listener.local_addr()?;
     let mut api_listeners = vec![listener];
-    // When `api_addr` is bound to a specific private/non-loopback IP (e.g. `10.20.1.5:7400`),
-    // also bind a companion loopback listener on the same port so local CLI calls, Edge Ingress
-    // `system/control_host`, local deploy scripts, and Tailscale Serve remain reachable via
-    // `127.0.0.1:<port>` without ever binding `:7400` on public WAN interfaces.
+    // When `api_addr` is bound to a specific private/non-loopback IP (e.g. `10.20.1.5:7400` or
+    // `[fd7a:...]:7400`), also bind companion loopback listener(s) on the same port so local CLI
+    // calls, Edge Ingress `system/control_host` (`127.0.0.1:<port>`), local deploy scripts, and
+    // Tailscale Serve remain reachable via loopback without ever binding `:7400` on public WAN NICs.
     if !api_addr.ip().is_loopback() && !api_addr.ip().is_unspecified() {
-        let loopback_ip = match api_addr.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        let loopback_addr = SocketAddr::new(loopback_ip, api_addr.port());
-        let lo_listener = TcpListener::bind(loopback_addr).await?;
-        api_listeners.push(lo_listener);
+        let lo_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), api_addr.port());
+        match TcpListener::bind(lo_v4).await {
+            Ok(lo_listener) => api_listeners.push(lo_listener),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                tracing::warn!(
+                    addr = %lo_v4,
+                    "companion IPv4 loopback API address already in use; skipping"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+        if api_addr.ip().is_ipv6() {
+            let lo_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), api_addr.port());
+            if let Ok(lo_listener) = TcpListener::bind(lo_v6).await {
+                api_listeners.push(lo_listener);
+            }
+        }
     }
     let (api_tx, api_rx) = mpsc::channel::<ApiCall>(64);
 
@@ -544,6 +558,9 @@ async fn spawn_daemon_inner(
     let otlp_addr = spawn_otlp_listener(telemetry.clone(), shutdown_rx.clone()).await?;
     spawn_journald_tailer(telemetry.clone(), shutdown_rx.clone());
     tracing::info!(node_id = node_cfg.node_id.0, otlp_addr = %otlp_addr, "alakir daemon starting");
+    const MAX_CONCURRENT_API_CONNS: usize = 512;
+    let api_conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_API_CONNS));
+    let last_public_reject_log_ms = Arc::new(AtomicU64::new(0));
     for listener in api_listeners {
         let mut accept_shutdown = shutdown_rx.clone();
         let api_tx_accept = api_tx.clone();
@@ -553,6 +570,8 @@ async fn spawn_daemon_inner(
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
         let allow_public_http_api = api_policy.allow_public_http_api;
+        let conn_sem = api_conn_sem.clone();
+        let reject_log_ms = last_public_reject_log_ms.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -562,23 +581,48 @@ async fn spawn_daemon_inner(
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             continue;
                         };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            tokio::spawn(async move {
+                                let resp = HttpResponse::error(503, "too many concurrent control API connections");
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    write_http_response(&mut stream, &resp),
+                                )
+                                .await;
+                            });
+                            continue;
+                        };
                         let tx = api_tx_accept.clone();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
                         let tel_hub = tel_accept.clone();
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
+                        let reject_log = reject_log_ms.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if !allow_public_http_api && !is_private_or_loopback_ip(peer_addr.ip()) {
-                                tracing::warn!(
-                                    peer = %peer_addr,
-                                    "rejected plaintext control API request from public IP; use https://<control_host>, private/VPN network, or --allow-public-http-api"
-                                );
-                                // Best-effort drain of the request headers before replying 403 so
-                                // HTTP clients receive the error cleanly instead of TCP RST.
+                                // Rate-limit warning logs to at most once every 5s so public scans
+                                // cannot flood journald / `_telemetry`.
+                                let now = now_ms();
+                                let prev = reject_log.load(Ordering::Relaxed);
+                                if now.saturating_sub(prev) >= 5_000
+                                    && reject_log
+                                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                                        .is_ok()
+                                {
+                                    tracing::warn!(
+                                        peer = %peer_addr,
+                                        "rejected plaintext control API request from public IP; use https://<control_host>, private/VPN network, or --allow-public-http-api"
+                                    );
+                                }
+                                // Tiny fixed stack read (never `read_http_request`!) to avoid TCP RST
+                                // for well-behaved clients while preventing any pre-auth body allocation.
+                                use tokio::io::AsyncReadExt;
+                                let mut sink = [0u8; 1024];
                                 let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    read_http_request(&mut stream),
+                                    Duration::from_millis(100),
+                                    stream.read(&mut sink),
                                 )
                                 .await;
                                 let resp = HttpResponse::error(
@@ -586,20 +630,103 @@ async fn spawn_daemon_inner(
                                     "plaintext control API on :7400 is restricted to loopback and private networks; use https://<control_host>, Tailscale/WireGuard, SSH tunnel, or start daemon with --allow-public-http-api",
                                 );
                                 let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
+                                    Duration::from_secs(2),
                                     write_http_response(&mut stream, &resp),
                                 )
                                 .await;
                                 return;
                             }
                             let mut io_timeout = Duration::from_secs(10);
-                            let resp = match tokio::time::timeout(
-                                Duration::from_secs(120),
-                                read_http_request(&mut stream),
-                            )
-                            .await
-                            {
-                                Ok(Ok(req)) => {
+                            // Phase 1: Read bounded request head ONLY and verify authentication
+                            // BEFORE ever emitting `100 Continue` or allocating/reading body bytes.
+                            let read_res = {
+                                let mut reader = tokio::io::BufReader::new(&mut stream);
+                                match tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    read_http_request_head(&mut reader),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(head)) => {
+                                        let (path, _) = head
+                                            .path
+                                            .split_once('?')
+                                            .unwrap_or((head.path.as_str(), ""));
+                                        let segs: Vec<&str> =
+                                            path.trim_matches('/').split('/').collect();
+                                        let is_join = head.method == "POST"
+                                            && segs.as_slice() == ["v1", "join"];
+                                        let is_gh_webhook = head.method == "POST"
+                                            && segs.as_slice() == ["v1", "ci", "webhooks", "github"];
+                                        let requires_auth = (segs.first() == Some(&"v1")
+                                            && !is_join
+                                            && !is_gh_webhook)
+                                            || segs.first() == Some(&"nix-cache");
+                                        if requires_auth
+                                            && let Some(expected) = expected_tok.as_deref()
+                                            && !ct_token_matches(
+                                                head.auth_token.as_deref(),
+                                                expected,
+                                            )
+                                        {
+                                            Err(Some(HttpResponse::error(
+                                                401,
+                                                "unauthorized: missing or invalid bearer token",
+                                            )))
+                                        } else {
+                                            let max_body = if is_join || is_gh_webhook {
+                                                MAX_UNAUTH_BODY_BYTES
+                                            } else if path.starts_with("/nix-cache/nar/") {
+                                                MAX_NIX_NAR_BODY_BYTES
+                                            } else if path.starts_with("/v1/databases/")
+                                                && path.ends_with("/wal")
+                                            {
+                                                MAX_WAL_HTTP_BODY_BYTES
+                                            } else {
+                                                MAX_HTTP_BODY_BYTES
+                                            };
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(120),
+                                                read_http_request_body(&mut reader, head, max_body),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(req)) => Ok(req),
+                                                Ok(Err(e)) => {
+                                                    let msg = e.to_string();
+                                                    let status = if msg.contains("exceeds limit") {
+                                                        413
+                                                    } else {
+                                                        400
+                                                    };
+                                                    Err(Some(HttpResponse::error(
+                                                        status,
+                                                        format!("bad request: {msg}"),
+                                                    )))
+                                                }
+                                                Err(_) => Err(None),
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        let msg = e.to_string();
+                                        let status = if msg.contains("header")
+                                            && msg.contains("exceeds limit")
+                                        {
+                                            431
+                                        } else {
+                                            400
+                                        };
+                                        Err(Some(HttpResponse::error(
+                                            status,
+                                            format!("bad request: {msg}"),
+                                        )))
+                                    }
+                                    Err(_) => Err(None),
+                                }
+                            };
+                            let resp = match read_res {
+                                Ok(req) => {
                                     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
                                     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
                                     if segs.first() == Some(&"nix-cache") {
@@ -607,7 +734,7 @@ async fn spawn_daemon_inner(
                                         handle_nix_cache_http(&nc, expected_tok.as_deref(), &req, &segs).await
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "telemetry" {
                                         if let Some(expected) = expected_tok.as_deref()
-                                            && req.auth_token.as_deref() != Some(expected)
+                                            && !ct_token_matches(req.auth_token.as_deref(), expected)
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.as_slice() == ["v1", "telemetry", "stream"] {
@@ -620,7 +747,7 @@ async fn spawn_daemon_inner(
                                         }
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "streams" {
                                         if let Some(expected) = expected_tok.as_deref()
-                                            && req.auth_token.as_deref() != Some(expected)
+                                            && !ct_token_matches(req.auth_token.as_deref(), expected)
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.len() == 4 && segs[3] == "tail" {
@@ -646,8 +773,8 @@ async fn spawn_daemon_inner(
                                         }
                                     }
                                 }
-                                Ok(Err(e)) => HttpResponse::error(400, format!("bad request: {e}")),
-                                Err(_) => return,
+                                Err(Some(err_resp)) => err_resp,
+                                Err(None) => return,
                             };
                             let _ = tokio::time::timeout(
                                 io_timeout,
@@ -1110,7 +1237,7 @@ impl DaemonCtx {
     fn is_trusted_internal_req(&self, req: &HttpRequest) -> bool {
         req.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER)
-                && v == &self.internal_loopback_secret
+                && ct_eq(v, &self.internal_loopback_secret)
         })
     }
 
@@ -2272,7 +2399,7 @@ impl DaemonCtx {
             ));
             return;
         };
-        if req.token != expected_token {
+        if !ct_eq(&req.token, &expected_token) {
             let _ = reply.send(HttpResponse::error(403, "invalid join token"));
             return;
         }
@@ -2494,7 +2621,7 @@ impl DaemonCtx {
             || segs.first() == Some(&"nix-cache");
         if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
-            && req.auth_token.as_deref() != Some(expected.as_str())
+            && !ct_token_matches(req.auth_token.as_deref(), expected)
         {
             let _ = reply.send(HttpResponse::error(
                 401,
@@ -5859,7 +5986,7 @@ async fn handle_nix_cache_http(
     segs: &[&str],
 ) -> HttpResponse {
     if let Some(expected) = expected_token
-        && req.auth_token.as_deref() != Some(expected)
+        && !ct_token_matches(req.auth_token.as_deref(), expected)
     {
         return HttpResponse::error(401, "unauthorized: missing or invalid bearer token");
     }

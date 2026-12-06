@@ -3439,28 +3439,9 @@ async fn stream_telemetry_logs_to_stdout(
     api_token: Option<&str>,
     path: &str,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let host_port = api_addr
-        .strip_prefix("http://")
-        .or_else(|| api_addr.strip_prefix("https://"))
-        .unwrap_or(api_addr)
-        .trim_end_matches('/');
-    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
-    if let Some(tok) = api_token {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-    let mut reader = BufReader::new(stream);
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = crate::http::open_http_sse_stream(api_addr, path, api_token).await?;
     let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
     loop {
         line.clear();
         if reader.read_line(&mut line).await? == 0 {
@@ -3482,28 +3463,9 @@ async fn stream_sse_to_stdout(
     api_token: Option<&str>,
     path: &str,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let host_port = api_addr
-        .strip_prefix("http://")
-        .or_else(|| api_addr.strip_prefix("https://"))
-        .unwrap_or(api_addr)
-        .trim_end_matches('/');
-    let mut stream = tokio::net::TcpStream::connect(host_port).await?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
-    if let Some(tok) = api_token {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-    let mut reader = BufReader::new(stream);
+    use tokio::io::AsyncBufReadExt;
+    let mut reader = crate::http::open_http_sse_stream(api_addr, path, api_token).await?;
     let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
     loop {
         line.clear();
         if reader.read_line(&mut line).await? == 0 {

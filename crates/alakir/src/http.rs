@@ -1,22 +1,54 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ring::digest::{SHA256, digest};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpStream, UnixStream};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Smaller body limit for unauthenticated endpoints (`POST /v1/join`, GitHub webhooks).
+pub const MAX_UNAUTH_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Larger body limit dedicated to Nix binary cache NAR uploads (`PUT /nix-cache/nar/...`).
 pub const MAX_NIX_NAR_BODY_BYTES: usize = 512 * 1024 * 1024;
 /// Larger body limit for internal Mini-Neon WAL forwarding (`POST /v1/databases/.../wal`),
 /// matching `peer::MAX_FRAME_BYTES` so large DML/DDL batches never trip the generic 16 MiB cap.
 pub const MAX_WAL_HTTP_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum HTTP client response body size accepted by `http_request*`.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 128;
+const BODY_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Constant-time secret equality comparison that does not leak either content or length.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let da = digest(&SHA256, a.as_bytes());
+    let db = digest(&SHA256, b.as_bytes());
+    let mut diff = 0u8;
+    for (&x, &y) in da.as_ref().iter().zip(db.as_ref().iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Constant-time optional token check: returns `true` iff `provided == Some(expected)`.
+pub fn ct_token_matches(provided: Option<&str>, expected: &str) -> bool {
+    match provided {
+        Some(tok) => ct_eq(tok, expected),
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -25,6 +57,19 @@ pub struct HttpRequest {
     pub auth_token: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+}
+
+/// Parsed HTTP request line and headers before reading the request body.
+/// Allows servers to check authentication before allocating or reading body bytes.
+#[derive(Debug, Clone)]
+pub struct HttpRequestHead {
+    pub method: String,
+    pub path: String,
+    pub auth_token: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub content_length: Option<usize>,
+    pub chunked: bool,
+    pub expect_continue: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,24 +142,72 @@ struct ParsedHeaders {
     headers: BTreeMap<String, String>,
 }
 
+/// Read a single `\n`-terminated UTF-8 line capped at `max_bytes` to prevent unbounded
+/// memory allocation from malicious peers sending lines without newlines.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut raw = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut raw).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTP header line exceeds limit {max_bytes}"),
+        ));
+    }
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP header"))
+}
+
 async fn read_headers<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<ParsedHeaders> {
     let mut hdrs = ParsedHeaders::default();
+    let mut total_bytes = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
             break;
+        };
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(line.len());
+        if total_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP headers exceed total limit {MAX_TOTAL_HEADER_BYTES}"),
+            ));
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP header count exceeds limit {MAX_HEADER_COUNT}"),
+            ));
         }
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
             let v_trim = v.trim();
-            if hdrs.headers.len() < 128 && k_lower != "authorization" {
+            if k_lower != "authorization" {
                 hdrs.headers.insert(k_lower.clone(), v_trim.to_string());
             }
             if k_lower == "content-length" {
                 let len: usize = v_trim.parse().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
                 })?;
+                if let Some(prev) = hdrs.content_length
+                    && prev != len
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting content-length headers",
+                    ));
+                }
                 hdrs.content_length = Some(len);
             } else if k_lower == "transfer-encoding"
                 && v_trim.to_ascii_lowercase().contains("chunked")
@@ -140,30 +233,85 @@ async fn read_headers<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Par
     Ok(hdrs)
 }
 
+/// Incrementally read `exact_len` bytes into `out` without upfront `vec![0u8; exact_len]`
+/// allocation (so a peer declaring a huge `Content-Length` without sending bytes cannot
+/// trigger an immediate OOM).
+async fn read_incremental_exact<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    exact_len: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut remaining = exact_len;
+    let mut scratch = vec![0u8; remaining.min(BODY_READ_CHUNK_BYTES)];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let n = reader.read(&mut scratch[..want]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading HTTP body",
+            ));
+        }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    Ok(())
+}
+
+/// Incrementally read until EOF while enforcing `max_bytes`.
+async fn read_bounded_to_end<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut scratch = vec![0u8; BODY_READ_CHUNK_BYTES.min(max_bytes).max(1)];
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP body exceeds limit {max_bytes}"),
+            ));
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(out)
+}
+
 async fn read_chunked_body<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await?;
-        if n == 0 {
+        let Some(size_line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected EOF in chunked body",
             ));
-        }
+        };
         let hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if chunk_len == 0 {
-            // Drain trailing CRLF / trailer headers until empty line.
+            // Drain trailing CRLF / trailer headers until empty line (bounded).
+            let mut trailer_count = 0usize;
             loop {
-                let mut trailer = String::new();
-                let tn = reader.read_line(&mut trailer).await?;
-                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                let Some(trailer) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
                     break;
+                };
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+                trailer_count += 1;
+                if trailer_count > MAX_HEADER_COUNT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many HTTP chunked trailers",
+                    ));
                 }
             }
             break;
@@ -171,34 +319,25 @@ async fn read_chunked_body<R: AsyncBufRead + Unpin>(
         if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("chunked request body exceeds limit {max_bytes}"),
+                format!("chunked body exceeds limit {max_bytes}"),
             ));
         }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..]).await?;
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf).await?;
+        read_incremental_exact(reader, chunk_len, &mut out).await?;
+        let _ = read_bounded_line(reader, 16).await?;
     }
     Ok(out)
 }
 
-pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
-    read_http_request_stream(stream).await
-}
-
-pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-) -> io::Result<HttpRequest> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
+/// Read only the HTTP request line and headers (bounded) without allocating or reading any body.
+pub async fn read_http_request_head<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+) -> io::Result<HttpRequestHead> {
+    let Some(request_line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "empty request",
         ));
-    }
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
@@ -209,15 +348,25 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
         .to_string();
 
-    let hdrs = read_headers(&mut reader).await?;
-    let max_body = if path.starts_with("/nix-cache/nar/") {
-        MAX_NIX_NAR_BODY_BYTES
-    } else if path.starts_with("/v1/databases/") && path.ends_with("/wal") {
-        MAX_WAL_HTTP_BODY_BYTES
-    } else {
-        MAX_HTTP_BODY_BYTES
-    };
-    if hdrs.expect_continue {
+    let hdrs = read_headers(reader).await?;
+    Ok(HttpRequestHead {
+        method,
+        path,
+        auth_token: hdrs.auth_token,
+        headers: hdrs.headers,
+        content_length: hdrs.content_length,
+        chunked: hdrs.chunked,
+        expect_continue: hdrs.expect_continue,
+    })
+}
+
+/// Finish reading the HTTP body for a previously parsed `HttpRequestHead` using `max_body`.
+pub async fn read_http_request_body<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    head: HttpRequestHead,
+    max_body: usize,
+) -> io::Result<HttpRequest> {
+    if head.expect_continue {
         reader
             .get_mut()
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -225,30 +374,49 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
         reader.get_mut().flush().await?;
     }
 
-    let body = if hdrs.chunked {
-        read_chunked_body(&mut reader, max_body).await?
+    let body = if head.chunked {
+        read_chunked_body(reader, max_body).await?
     } else {
-        let content_length = hdrs.content_length.unwrap_or(0);
+        let content_length = head.content_length.unwrap_or(0);
         if content_length > max_body {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("request body {content_length} exceeds limit {max_body}"),
             ));
         }
-        let mut buf = vec![0u8; content_length];
+        let mut buf = Vec::new();
         if content_length > 0 {
-            reader.read_exact(&mut buf).await?;
+            read_incremental_exact(reader, content_length, &mut buf).await?;
         }
         buf
     };
 
     Ok(HttpRequest {
-        method,
-        path,
-        auth_token: hdrs.auth_token,
-        headers: hdrs.headers,
+        method: head.method,
+        path: head.path,
+        auth_token: head.auth_token,
+        headers: head.headers,
         body,
     })
+}
+
+pub async fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
+    read_http_request_stream(stream).await
+}
+
+pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> io::Result<HttpRequest> {
+    let mut reader = BufReader::new(stream);
+    let head = read_http_request_head(&mut reader).await?;
+    let max_body = if head.path.starts_with("/nix-cache/nar/") {
+        MAX_NIX_NAR_BODY_BYTES
+    } else if head.path.starts_with("/v1/databases/") && head.path.ends_with("/wal") {
+        MAX_WAL_HTTP_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    read_http_request_body(&mut reader, head, max_body).await
 }
 
 pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
@@ -270,6 +438,9 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -287,6 +458,52 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+fn validate_no_ctl(field: &str, value: &str) -> io::Result<()> {
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid control character in HTTP {field}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_request_target(method: &str, path: &str) -> io::Result<()> {
+    if method.is_empty()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid HTTP method: {method:?}"),
+        ));
+    }
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid HTTP request path: {path:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn http1_tls_client_config() -> io::Result<Arc<ClientConfig>> {
+    let base = crate::pg_archive::system_tls_client_config()?;
+    let mut cfg = (*base).clone();
+    // Explicitly negotiate HTTP/1.1 over ALPN so raw HTTP/1.1 framing is always valid.
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// Send a single HTTP/1.1 request over a local Unix domain socket (used for `ALAKIR_SOCK`).
 pub async fn http_request_unix(
     sock_path: &Path,
@@ -294,54 +511,21 @@ pub async fn http_request_unix(
     path: &str,
     body: Option<&[u8]>,
 ) -> io::Result<HttpResponse> {
-    let mut stream = UnixStream::connect(sock_path).await?;
-    let payload = body.unwrap_or(&[]);
-    let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    if !payload.is_empty() {
-        stream.write_all(payload).await?;
-    }
-    stream.flush().await?;
-
-    let mut reader = BufReader::new(&mut stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line).await?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "empty response from unix socket",
-        ));
-    }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status line"))?;
-    let hdrs = read_headers(&mut reader).await?;
-    let mut resp_body = Vec::new();
-    if !method.eq_ignore_ascii_case("HEAD") {
-        if let Some(len) = hdrs.content_length {
-            resp_body.resize(len, 0);
-            if len > 0 {
-                reader.read_exact(&mut resp_body).await?;
-            }
-        } else {
-            reader.read_to_end(&mut resp_body).await?;
-        }
-    }
-    Ok(HttpResponse {
-        status,
-        content_type: "application/json",
-        body: resp_body,
-        head_content_length: if method.eq_ignore_ascii_case("HEAD") {
-            hdrs.content_length.map(|n| n as u64)
-        } else {
-            None
-        },
-    })
+    validate_request_target(method, path)?;
+    let stream = tokio::time::timeout(Duration::from_secs(10), UnixStream::connect(sock_path))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "unix socket connect timed out"))??;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        http_roundtrip_stream(stream, "localhost", method, path, body, None, &[]),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "unix socket HTTP request timed out",
+        )
+    })?
 }
 
 pub async fn http_request(
@@ -367,19 +551,24 @@ pub async fn http_request_with_auth(
 /// into `(use_tls, connect_host, connect_port, host_header)`.
 pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, String)> {
     let trimmed = addr.trim().trim_end_matches('/');
-    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
+    validate_no_ctl("endpoint", trimmed)?;
+    let (use_tls, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (true, &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (false, &trimmed[7..])
     } else {
         (false, trimmed)
     };
     // Strip any trailing path if caller passed e.g. `https://example.com/v1`.
     let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b == b'@' || b == b'?' || b == b'#')
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("empty HTTP endpoint address: {addr:?}"),
+            format!("invalid HTTP endpoint authority: {addr:?}"),
         ));
     }
     let default_port = if use_tls { 443 } else { 80 };
@@ -390,6 +579,12 @@ pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, 
                 format!("malformed IPv6 endpoint: {addr:?}"),
             ));
         };
+        if ipv6.is_empty() || ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid IPv6 address in endpoint: {addr:?}"),
+            ));
+        }
         let port = if let Some(p) = tail.strip_prefix(':') {
             p.parse::<u16>().map_err(|_| {
                 io::Error::new(
@@ -407,6 +602,13 @@ pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, 
         };
         (ipv6.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
+        // Reject unbracketed IPv6 (contains additional `:`) or empty host (`:7400`).
+        if h.is_empty() || h.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid host in endpoint (bracket IPv6 literals): {addr:?}"),
+            ));
+        }
         let port = p.parse::<u16>().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -417,6 +619,12 @@ pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, 
     } else {
         (authority.to_string(), default_port)
     };
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("empty host in endpoint: {addr:?}"),
+        ));
+    }
     Ok((use_tls, host, port, authority.to_string()))
 }
 
@@ -429,6 +637,16 @@ async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     bearer_token: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<HttpResponse> {
+    validate_request_target(method, path)?;
+    validate_no_ctl("host", host_header)?;
+    if let Some(t) = bearer_token {
+        validate_no_ctl("authorization token", t)?;
+    }
+    for (k, v) in extra_headers {
+        validate_no_ctl("header name", k)?;
+        validate_no_ctl("header value", v)?;
+    }
+
     let payload = body.unwrap_or(&[]);
     let auth_line = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -448,34 +666,51 @@ async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream.flush().await?;
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bad http status: {}", status_line.trim()),
-            )
-        })?;
+    // Loop past any 1xx informational responses (e.g. 100 Continue, 103 Early Hints).
+    let (status, hdrs) = loop {
+        let Some(status_line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty HTTP response",
+            ));
+        };
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad http status: {}", status_line.trim()),
+                )
+            })?;
+        let hdrs = read_headers(&mut reader).await?;
+        if !(100..200).contains(&status) {
+            break (status, hdrs);
+        }
+    };
 
-    let hdrs = read_headers(&mut reader).await?;
     let mut resp_body = Vec::new();
-    if !method.eq_ignore_ascii_case("HEAD") {
+    if !method.eq_ignore_ascii_case("HEAD") && status != 204 && status != 304 {
         if hdrs.chunked {
-            resp_body = read_chunked_body(&mut reader, MAX_NIX_NAR_BODY_BYTES).await?;
+            resp_body = read_chunked_body(&mut reader, MAX_HTTP_RESPONSE_BYTES).await?;
         } else {
             match hdrs.content_length {
                 Some(len) => {
-                    resp_body.resize(len, 0);
+                    if len > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "HTTP response Content-Length {len} exceeds limit {MAX_HTTP_RESPONSE_BYTES}"
+                            ),
+                        ));
+                    }
                     if len > 0 {
-                        reader.read_exact(&mut resp_body).await?;
+                        read_incremental_exact(&mut reader, len, &mut resp_body).await?;
                     }
                 }
                 None => {
-                    reader.read_to_end(&mut resp_body).await?;
+                    resp_body = read_bounded_to_end(&mut reader, MAX_HTTP_RESPONSE_BYTES).await?;
                 }
             }
         }
@@ -493,35 +728,25 @@ async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     })
 }
 
-pub async fn http_request_with_headers(
-    addr: &str,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    bearer_token: Option<&str>,
-    extra_headers: &[(&str, &str)],
-) -> io::Result<HttpResponse> {
+async fn connect_http_stream(addr: &str) -> io::Result<(Box<dyn AsyncReadWriteUnpin>, String)> {
     let (use_tls, host, port, host_header) = parse_http_endpoint(addr)?;
     let connect_target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        TcpStream::connect(&connect_target),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("connect {connect_target} timed out"),
-        )
-    })??;
+    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&connect_target))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect {connect_target} timed out"),
+            )
+        })??;
     let _ = stream.set_nodelay(true);
 
     if use_tls {
-        let tls_cfg = crate::pg_archive::system_tls_client_config()?;
+        let tls_cfg = http1_tls_client_config()?;
         let server_name = ServerName::try_from(host.clone()).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -529,7 +754,7 @@ pub async fn http_request_with_headers(
             )
         })?;
         let tls_stream = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            Duration::from_secs(10),
             TlsConnector::from(tls_cfg).connect(server_name, stream),
         )
         .await
@@ -539,17 +764,92 @@ pub async fn http_request_with_headers(
                 format!("TLS handshake {connect_target} timed out"),
             )
         })??;
-        http_roundtrip_stream(
-            tls_stream,
-            &host_header,
-            method,
-            path,
-            body,
-            bearer_token,
-            extra_headers,
-        )
-        .await
+        Ok((Box::new(tls_stream), host_header))
     } else {
+        Ok((Box::new(stream), host_header))
+    }
+}
+
+pub trait AsyncReadWriteUnpin: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWriteUnpin for T {}
+
+/// Open a TLS-capable HTTP/1.1 Server-Sent Events (SSE) stream and return a buffered reader
+/// positioned right after the HTTP response headers (verifying a 2xx status).
+pub async fn open_http_sse_stream(
+    addr: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+) -> io::Result<BufReader<Box<dyn AsyncReadWriteUnpin>>> {
+    validate_request_target("GET", path)?;
+    if let Some(t) = bearer_token {
+        validate_no_ctl("authorization token", t)?;
+    }
+    let (mut stream, host_header) = connect_http_stream(addr).await?;
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: text/event-stream\r\nConnection: close\r\n"
+    );
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSE request write timed out"))??;
+
+    let mut reader = BufReader::new(stream);
+    let status = tokio::time::timeout(Duration::from_secs(15), async {
+        let Some(status_line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty SSE response",
+            ));
+        };
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad SSE status line: {}", status_line.trim()),
+                )
+            })?;
+        let _ = read_headers(&mut reader).await?;
+        Ok(status)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSE response headers timed out"))??;
+
+    if !(200..300).contains(&status) {
+        return Err(io::Error::other(format!(
+            "SSE endpoint returned HTTP {status}"
+        )));
+    }
+    Ok(reader)
+}
+
+pub async fn http_request_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<HttpResponse> {
+    let (stream, host_header) = connect_http_stream(addr).await?;
+    let io_timeout = if path.starts_with("/nix-cache/")
+        || (path.starts_with("/v1/databases/") && path.ends_with("/wal"))
+        || body.is_some_and(|b| b.len() > 1024 * 1024)
+    {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(60)
+    };
+    tokio::time::timeout(
+        io_timeout,
         http_roundtrip_stream(
             stream,
             &host_header,
@@ -558,14 +858,28 @@ pub async fn http_request_with_headers(
             body,
             bearer_token,
             extra_headers,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("HTTP request to {addr}{path} timed out"),
         )
-        .await
-    }
+    })?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_endpoint;
+    use super::{ct_eq, parse_http_endpoint, validate_request_target};
+
+    #[test]
+    fn test_ct_eq() {
+        assert!(ct_eq("secret-token-123", "secret-token-123"));
+        assert!(!ct_eq("secret-token-123", "secret-token-124"));
+        assert!(!ct_eq("short", "much-longer-secret"));
+        assert!(ct_eq("", ""));
+    }
 
     #[test]
     fn test_parse_http_endpoint_variants() {
@@ -587,7 +901,7 @@ mod tests {
             )
         );
         assert_eq!(
-            parse_http_endpoint("https://alakir.dziban.net:8443/").unwrap(),
+            parse_http_endpoint("HTTPS://alakir.dziban.net:8443/").unwrap(),
             (
                 true,
                 "alakir.dziban.net".into(),
@@ -599,5 +913,32 @@ mod tests {
             parse_http_endpoint("https://[::1]:8443").unwrap(),
             (true, "::1".into(), 8443, "[::1]:8443".into())
         );
+
+        // Malformed / injection variants must be rejected.
+        for bad in [
+            "",
+            "::1",
+            "https://:443",
+            "https://user@example.com",
+            "https://example.com?foo=bar",
+            "https://example.com#frag",
+            "https://example.com\r\nX-Injected: 1",
+            "http://[::1",
+        ] {
+            assert!(
+                parse_http_endpoint(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_request_target_rejects_crlf_and_spaces() {
+        assert!(validate_request_target("GET", "/v1/state").is_ok());
+        assert!(validate_request_target("GET", "/v1/logs?q=foo%20bar").is_ok());
+        assert!(validate_request_target("GET", "/v1/logs?q=foo bar").is_err());
+        assert!(validate_request_target("GET", "/v1/state\r\nX-Evil: 1").is_err());
+        assert!(validate_request_target("GET /evil", "/").is_err());
+        assert!(validate_request_target("POST", "relative").is_err());
     }
 }

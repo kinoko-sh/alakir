@@ -66,6 +66,7 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
     acmeEmail = ${acme_email != null ? "\"${acme_email}\"" : "null"};
     acmeStaging = ${acme_staging};
     selfSignedCerts = ${acme_email == null ? "true" : "false"};
+    allowPublicHttpApi = ${expose_public_api_port};
   };
 
   systemd.services.alakir-bootstrap = {
@@ -85,7 +86,7 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
 %{ if is_bootstrap ~}
       /run/current-system/sw/bin/alakir init \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${expose_public_api_port ? "0.0.0.0:7400" : "${private_ip}:7400"} \
         --peer-addr ${private_ip}:7401 \
         --join-token ${join_token} \
         --init-api-token ${api_token}
@@ -96,7 +97,7 @@ cat > /etc/nixos/configuration.nix <<'CFGEOF'
         --token ${join_token} \
         --role voter \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${expose_public_api_port ? "0.0.0.0:7400" : "${private_ip}:7400"} \
         --peer-addr ${private_ip}:7401; do
         echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
         sleep 3

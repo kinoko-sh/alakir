@@ -83,6 +83,7 @@
     acmeEmail = ${acme_email != null ? "\"${acme_email}\"" : "null"};
     acmeStaging = ${acme_staging};
     selfSignedCerts = ${acme_email == null ? "true" : "false"};
+    allowPublicHttpApi = ${expose_public_api_port};
   };
 
   systemd.services.alakir-bootstrap = {
@@ -103,7 +104,7 @@
 %{ if is_bootstrap ~}
       /run/current-system/sw/bin/alakir init \
         --data-dir /var/lib/alakir \
-        --addr ${private_ip}:7400 \
+        --addr ${expose_public_api_port ? "0.0.0.0:7400" : "${private_ip}:7400"} \
         --peer-addr ${private_ip}:7401 \
         --join-token "$ALAKIR_JOIN_TOKEN" \
         --init-api-token "$ALAKIR_API_TOKEN"
@@ -114,7 +115,7 @@
         --token "$ALAKIR_JOIN_TOKEN" \
         --role voter \
         --data-dir /var/lib/alakir \
-        --addr ${private_ip}:7400 \
+        --addr ${expose_public_api_port ? "0.0.0.0:7400" : "${private_ip}:7400"} \
         --peer-addr ${private_ip}:7401; do
         echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
         sleep 3

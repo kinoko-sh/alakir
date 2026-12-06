@@ -407,7 +407,7 @@ impl TelemetryHub {
         let token_ok = self
             .api_token
             .as_deref()
-            .is_none_or(|exp| req.auth_token.as_deref() == Some(exp));
+            .is_none_or(|exp| crate::http::ct_token_matches(req.auth_token.as_deref(), exp));
         if alloc_identity.is_none() && !token_ok {
             return HttpResponse::error(401, "unauthorized OTLP ingest");
         }

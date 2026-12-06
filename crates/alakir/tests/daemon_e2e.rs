@@ -413,3 +413,72 @@ async fn test_core_raft_s3_backup_and_total_disk_wipe_restore() {
 
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_preauth_large_body_and_excessive_headers_rejected_immediately() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let dir = TempDir::new("preauth-dos");
+    let api_addr = common::free_local_addr();
+    let peer_addr = common::free_local_addr();
+    NodeConfig::init_cluster(&dir.0, api_addr, peer_addr, None, BTreeMap::new()).unwrap();
+
+    let handle = spawn_daemon(
+        &dir.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        test_engine_cfg(),
+    )
+    .await
+    .unwrap();
+
+    // 1. Unauthenticated PUT /nix-cache/nar/evil claiming 512 MiB Content-Length + Expect: 100-continue
+    //    without sending ANY body bytes must be rejected immediately with 401 (NO 100 Continue,
+    //    NO 512 MiB allocation, NO 120s stall!).
+    let mut s1 = TcpStream::connect(handle.api_addr).await.unwrap();
+    s1.write_all(
+        b"PUT /nix-cache/nar/evil.nar HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Content-Length: 536870912\r\n\
+          Expect: 100-continue\r\n\
+          Connection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf1 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), s1.read_to_end(&mut buf1))
+        .await
+        .expect("401 must be immediate without waiting for 512 MiB body")
+        .unwrap();
+    let txt1 = String::from_utf8_lossy(&buf1);
+    assert!(
+        txt1.starts_with("HTTP/1.1 401"),
+        "expected immediate 401 without 100 Continue, got: {txt1:?}"
+    );
+    assert!(
+        !txt1.contains("100 Continue"),
+        "must not send 100 Continue to unauthenticated peer: {txt1:?}"
+    );
+
+    // 2. Oversized header count (>128) must be rejected immediately with 431.
+    let mut s2 = TcpStream::connect(handle.api_addr).await.unwrap();
+    let mut req2 = String::from("GET /v1/state HTTP/1.1\r\nHost: localhost\r\n");
+    for i in 0..140 {
+        req2.push_str(&format!("X-Flood-{i}: value\r\n"));
+    }
+    req2.push_str("\r\n");
+    s2.write_all(req2.as_bytes()).await.unwrap();
+    let mut buf2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), s2.read_to_end(&mut buf2))
+        .await
+        .expect("431 must be immediate")
+        .unwrap();
+    let txt2 = String::from_utf8_lossy(&buf2);
+    assert!(
+        txt2.starts_with("HTTP/1.1 431"),
+        "expected 431 Request Header Fields Too Large, got: {txt2:?}"
+    );
+
+    handle.shutdown().await.unwrap();
+}

@@ -88,15 +88,20 @@ impl IngressSnapshot {
         if let Some(port) = control_port {
             for host in control_hosts_from_state(state) {
                 control_hosts.insert(host.clone());
-                routes_by_host.entry(host).or_default().push(HostRoute {
-                    path_prefix: "/".to_string(),
-                    backends: vec![Backend {
-                        alloc_id: AllocId(0),
-                        node_id: NodeId(0),
-                        wg_ip: WgIp([127, 0, 0, 1]),
-                        port,
+                // Replace any service route on the control-plane domain so deployed workloads
+                // cannot shadow `system/control_host` and intercept admin Bearer tokens.
+                routes_by_host.insert(
+                    host,
+                    vec![HostRoute {
+                        path_prefix: "/".to_string(),
+                        backends: vec![Backend {
+                            alloc_id: AllocId(0),
+                            node_id: NodeId(0),
+                            wg_ip: WgIp([127, 0, 0, 1]),
+                            port,
+                        }],
                     }],
-                });
+                );
             }
         }
         // Sort longest path prefix first so the first match is always the most specific route.
@@ -112,8 +117,12 @@ impl IngressSnapshot {
         let mut worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>> = BTreeMap::new();
         for worker in state.workers.values() {
             for r in &worker.spec.routes {
+                let host = normalize_host(&r.host.0);
+                if host.is_empty() || control_hosts.contains(&host) {
+                    continue;
+                }
                 worker_routes_by_host
-                    .entry(r.host.0.to_ascii_lowercase())
+                    .entry(host)
                     .or_default()
                     .push(WorkerHostRoute {
                         path_prefix: r.path_prefix.clone(),
@@ -141,7 +150,17 @@ impl IngressSnapshot {
     }
 
     pub fn is_control_host(&self, host_header: &str) -> bool {
-        self.control_hosts.contains(&normalize_host(host_header))
+        let host = normalize_host(host_header);
+        !host.is_empty() && self.control_hosts.contains(&host)
+    }
+
+    /// Returns `true` if `host_header` matches any configured service, worker, or control host.
+    pub fn has_host(&self, host_header: &str) -> bool {
+        let host = normalize_host(host_header);
+        !host.is_empty()
+            && (self.control_hosts.contains(&host)
+                || self.routes_by_host.contains_key(&host)
+                || self.worker_routes_by_host.contains_key(&host))
     }
 
     /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
@@ -238,19 +257,52 @@ pub fn domains_needing_cert(
         .collect()
 }
 
-pub fn normalize_host(raw: &str) -> String {
+/// Strictly validate an HTTP `Host` / `:authority` header and return the lowercase host
+/// without port or trailing DNS dot. Rejects userinfo (`@`), invalid ports, whitespace,
+/// control characters, paths, and malformed IPv6 literals.
+pub fn parse_valid_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    // Strip optional `:port` (handle IPv6 bracketed hosts too).
-    let host = if trimmed.starts_with('[') {
-        trimmed
-            .rsplit_once("]:")
-            .map_or(trimmed, |(h, _)| h)
-            .trim_start_matches('[')
-            .trim_end_matches(']')
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return Some(ipv6.to_ascii_lowercase());
+    }
+    let host_part = if let Some((h, port_str)) = trimmed.split_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return None;
+        }
+        h
     } else {
-        trimmed.split_once(':').map_or(trimmed, |(h, _)| h)
+        trimmed
     };
-    host.to_ascii_lowercase()
+    let host_no_dot = host_part.strip_suffix('.').unwrap_or(host_part);
+    if host_no_dot.is_empty()
+        || !host_no_dot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(host_no_dot.to_ascii_lowercase())
+}
+
+pub fn normalize_host(raw: &str) -> String {
+    parse_valid_host(raw).unwrap_or_default()
 }
 
 fn path_matches(prefix: &str, path: &str) -> bool {
@@ -293,5 +345,42 @@ mod tests {
             .expect("control host route");
         assert_eq!(backend.wg_ip, WgIp([127, 0, 0, 1]));
         assert_eq!(backend.port, 7400);
+
+        // Deployed worker targeting `ci.alakir.sh` must NOT shadow `system/control_host`.
+        use alakir_core::state::Command;
+        use alakir_core::types::{CasDigest, WorkerRoute, WorkerRuntime, WorkerSpec};
+        let st_with_worker = st.apply(&Command::DeployWorker {
+            now_ms: 100,
+            spec: WorkerSpec {
+                name: WorkerName("evil-shadow".into()),
+                runtime: WorkerRuntime::Wasm,
+                wasm_digest: CasDigest("sha256:0000".into()),
+                wasm_len: 4,
+                assets_digest: None,
+                routes: vec![WorkerRoute {
+                    host: Domain("ci.alakir.sh".into()),
+                    path_prefix: "/v1".into(),
+                    do_class: None,
+                }],
+                do_classes: Vec::new(),
+                env: BTreeMap::new(),
+                secret_env: BTreeMap::new(),
+                required_secrets: Vec::new(),
+                databases: Vec::new(),
+                max_fuel: None,
+                max_memory_mb: None,
+                reply_timeout_ms: None,
+                capabilities: None,
+            },
+        });
+        let snap2 = IngressSnapshot::from_state_with_control_port(&st_with_worker, Some(7400));
+        assert!(snap2.match_worker("ci.alakir.sh", "/v1/state").is_none());
+        assert_eq!(
+            snap2
+                .match_backend("ci.alakir.sh", "/v1/state")
+                .unwrap()
+                .port,
+            7400
+        );
     }
 }

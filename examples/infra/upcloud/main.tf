@@ -320,9 +320,10 @@ resource "local_file" "node_nix" {
     is_bootstrap   = each.value.is_bootstrap
     join_delay     = each.value.join_delay
     acme_email     = var.acme_email
-    acme_staging   = var.acme_staging
-    redirect_https = var.redirect_https
-    s3_bucket      = upcloud_managed_object_storage_bucket.alakir.name
+    acme_staging           = var.acme_staging
+    redirect_https         = var.redirect_https
+    expose_public_api_port = var.expose_public_api_port
+    s3_bucket              = upcloud_managed_object_storage_bucket.alakir.name
     s3_region      = var.s3_region
     s3_endpoint    = local.s3_endpoint
   })

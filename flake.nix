@@ -940,15 +940,19 @@ REMOTE_DEPLOY
               "d /nix/var/nix/gcroots/alakir 0755 root root -"
             ];
             networking.firewall = lib.mkIf cfg.openFirewall {
-              trustedInterfaces = [ "alakir0" ] ++ cfg.privateInterfaces;
+              trustedInterfaces = [ "alakir0" ];
               allowedTCPPorts = [ 80 443 7401 ] ++ lib.optionals cfg.exposeApiPort [ 7400 ];
               allowedUDPPorts = [ 51820 ];
+              interfaces = lib.genAttrs cfg.privateInterfaces (_: {
+                allowedTCPPorts = [ 7400 7401 ];
+              });
             };
             systemd.services.alakir = {
               description = "Alakir Nix + systemd orchestrator";
               after = [ "network-online.target" ];
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
+              unitConfig.StartLimitIntervalSec = 0;
               path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux ];
               environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               serviceConfig = {

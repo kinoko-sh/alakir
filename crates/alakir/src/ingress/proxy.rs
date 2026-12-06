@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use super::IngressConfig;
-use super::router::{IngressSnapshot, MatchedWorkerRoute};
+use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
 use crate::do_backend::DoGateway;
 use crate::do_runtime::DoExecError;
@@ -169,23 +169,43 @@ async fn handle_http(
         return text_response(StatusCode::OK, key_auth.to_string());
     }
 
-    // Extract Host (HTTP/1.1 Host header or HTTP/2 :authority).
-    let host = req
+    // Extract & strictly validate Host (HTTP/1.1 Host header or HTTP/2 :authority).
+    let raw_host = req
         .headers()
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("")
         .to_string();
+    let host = if raw_host.is_empty() {
+        String::new()
+    } else if let Some(valid) = parse_valid_host(&raw_host) {
+        valid
+    } else {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "alakir: invalid Host header\n".into(),
+        );
+    };
 
-    // 2. HTTP -> HTTPS redirect (when globally enabled OR for the Raft-configured control host).
-    if (state.redirect_https || snap.is_control_host(&host)) && !is_https && !host.is_empty() {
+    // 2. HTTP -> HTTPS redirect (only for matched routes / control_host, using validated host
+    //    without `:80` or raw unvalidated authority to prevent open redirects).
+    if !is_https
+        && !host.is_empty()
+        && (snap.is_control_host(&host) || (state.redirect_https && snap.has_host(&host)))
+    {
         let pq = req
             .uri()
             .path_and_query()
             .map(|x| x.as_str())
+            .filter(|x| x.starts_with('/'))
             .unwrap_or("/");
-        let loc = format!("https://{host}{pq}");
+        let loc_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let loc = format!("https://{loc_host}{pq}");
         let mut resp = text_response(StatusCode::PERMANENT_REDIRECT, String::new());
         if let Ok(val) = HeaderValue::from_str(&loc) {
             resp.headers_mut().insert(LOCATION, val);
@@ -323,34 +343,71 @@ async fn handle_http(
 }
 
 fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
+    // Honor RFC 9110 §7.6.1 `Connection`-nominated hop-by-hop headers before removing `Connection`.
+    let nominated: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|tok| HeaderName::from_bytes(tok.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated {
+        headers.remove(name);
+    }
     headers.remove(CONNECTION);
     headers.remove(TRANSFER_ENCODING);
     headers.remove(UPGRADE);
     headers.remove(HeaderName::from_static("keep-alive"));
     headers.remove(HeaderName::from_static("proxy-connection"));
+    headers.remove(HeaderName::from_static("te"));
+    headers.remove(HeaderName::from_static("trailer"));
+    headers.remove(HeaderName::from_static("proxy-authenticate"));
+    headers.remove(HeaderName::from_static("proxy-authorization"));
 }
 
-/// Strip client-supplied trusted-proxy identity headers on inbound edge ingress requests.
+/// Strip client-supplied trusted-proxy identity, forwarding, and internal Alakir headers on
+/// inbound edge ingress requests.
 ///
-/// Prevents remote callers from spoofing headers set by authenticating reverse proxies
-/// (such as Tailscale Serve's `Tailscale-User-*` headers or OAuth2 Proxy's
-/// `X-Auth-Request-*` / `X-Forwarded-User` headers) when Edge Ingress forwards traffic
-/// to internal backends or `system/control_host` over loopback `:7400`.
+/// Normalizes `_` to `-` when matching so WSGI/CGI/Rack/PHP upstreams that fold underscores
+/// and hyphens into `HTTP_*` cannot be bypassed with underscore variants (e.g.
+/// `Tailscale_User_Login`).
 pub fn strip_untrusted_proxy_headers(headers: &mut hyper::HeaderMap) {
     let to_remove: Vec<HeaderName> = headers
         .keys()
         .filter(|name| {
-            let s = name.as_str();
-            s.starts_with("tailscale-user-")
+            let norm = name.as_str().replace('_', "-");
+            let s = norm.as_str();
+            s.starts_with("tailscale-")
+                || s.starts_with("x-auth-request-")
+                || s.starts_with("x-authentik-")
+                || s.starts_with("cf-access-")
+                || s.starts_with("x-goog-authenticated-user-")
+                || s.starts_with("x-goog-iap-")
+                || s.starts_with("x-pomerium-")
                 || matches!(
                     s,
                     "x-forwarded-user"
+                        | "x-forwarded-email"
+                        | "x-forwarded-groups"
+                        | "x-forwarded-preferred-username"
+                        | "x-forwarded-access-token"
+                        | "x-forwarded-host"
+                        | "x-forwarded-port"
+                        | "x-forwarded-prefix"
                         | "x-remote-user"
+                        | "x-remote-email"
+                        | "x-remote-groups"
                         | "remote-user"
-                        | "x-auth-request-user"
-                        | "x-auth-request-email"
-                        | "x-auth-request-groups"
+                        | "remote-email"
+                        | "remote-groups"
+                        | "remote-name"
                         | "x-webauth-user"
+                        | "x-real-ip"
+                        | "forwarded"
+                        | "true-client-ip"
+                        | "cf-connecting-ip"
+                        | "x-alakir-internal-secret"
+                        | "x-alakir-alloc"
                 )
         })
         .cloned()

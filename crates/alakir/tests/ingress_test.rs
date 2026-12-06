@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use alakir::ingress::IngressConfig;
 use alakir::ingress::proxy::{spawn_ingress, strip_untrusted_proxy_headers};
-use alakir::ingress::router::{IngressSnapshot, domains_needing_cert, normalize_host};
+use alakir::ingress::router::{
+    IngressSnapshot, domains_needing_cert, normalize_host, parse_valid_host,
+};
 use alakir::ingress::tls::{
     CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, SelfSignedIssuer,
     build_ingress_tls_config,
@@ -246,17 +248,29 @@ fn test_strip_untrusted_proxy_headers() {
     let mut headers = hyper::HeaderMap::new();
     headers.insert("tailscale-user-login", "admin@example.com".parse().unwrap());
     headers.insert("tailscale-user-name", "Admin".parse().unwrap());
+    headers.insert("tailscale-caps", r#"{"admin":true}"#.parse().unwrap());
+    headers.insert("tailscale-headers-info", "v1".parse().unwrap());
+    headers.insert("tailscale_user_login", "admin@example.com".parse().unwrap());
     headers.insert(
         "tailscale-user-profile-pic",
         "https://example.com/a.png".parse().unwrap(),
     );
     headers.insert("x-forwarded-user", "admin".parse().unwrap());
+    headers.insert("x_forwarded_user", "admin".parse().unwrap());
+    headers.insert("x-forwarded-host", "evil.example.com".parse().unwrap());
+    headers.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+    headers.insert("forwarded", "for=127.0.0.1;proto=https".parse().unwrap());
     headers.insert("x-remote-user", "admin".parse().unwrap());
     headers.insert("remote-user", "admin".parse().unwrap());
     headers.insert("x-auth-request-user", "admin".parse().unwrap());
     headers.insert("x-auth-request-email", "admin@example.com".parse().unwrap());
     headers.insert("x-auth-request-groups", "admins".parse().unwrap());
+    headers.insert("x-auth-request-access-token", "tok".parse().unwrap());
     headers.insert("x-webauth-user", "admin".parse().unwrap());
+    headers.insert("cf-access-jwt-assertion", "jwt".parse().unwrap());
+    headers.insert("x-alakir-internal-secret", "forged".parse().unwrap());
+    headers.insert("x_alakir_internal_secret", "forged".parse().unwrap());
+    headers.insert("x-alakir-alloc", "forged".parse().unwrap());
     headers.insert("authorization", "Bearer real-token".parse().unwrap());
     headers.insert("x-custom-header", "keep-me".parse().unwrap());
 
@@ -265,14 +279,26 @@ fn test_strip_untrusted_proxy_headers() {
     for stripped in [
         "tailscale-user-login",
         "tailscale-user-name",
+        "tailscale-caps",
+        "tailscale-headers-info",
+        "tailscale_user_login",
         "tailscale-user-profile-pic",
         "x-forwarded-user",
+        "x_forwarded_user",
+        "x-forwarded-host",
+        "x-real-ip",
+        "forwarded",
         "x-remote-user",
         "remote-user",
         "x-auth-request-user",
         "x-auth-request-email",
         "x-auth-request-groups",
+        "x-auth-request-access-token",
         "x-webauth-user",
+        "cf-access-jwt-assertion",
+        "x-alakir-internal-secret",
+        "x_alakir_internal_secret",
+        "x-alakir-alloc",
     ] {
         assert!(
             !headers.contains_key(stripped),
@@ -281,6 +307,36 @@ fn test_strip_untrusted_proxy_headers() {
     }
     assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
     assert_eq!(headers.get("x-custom-header").unwrap(), "keep-me");
+}
+
+#[test]
+fn test_parse_valid_host_rejects_open_redirect_and_invalid_authorities() {
+    assert_eq!(
+        parse_valid_host("Panel.Example.COM:443"),
+        Some("panel.example.com".into())
+    );
+    assert_eq!(
+        parse_valid_host("panel.example.com."),
+        Some("panel.example.com".into())
+    );
+    assert_eq!(parse_valid_host("[::1]:8080"), Some("::1".into()));
+
+    for bad in [
+        "",
+        "panel.example.com:x@evil.com",
+        "panel.example.com@evil.com",
+        "panel.example.com:99999",
+        "panel.example.com:",
+        "panel.example.com/evil",
+        "panel.example.com?a=b",
+        "panel.example.com#frag",
+        "bad host",
+        "[::1",
+        "[not-ipv6]:443",
+    ] {
+        assert_eq!(parse_valid_host(bad), None, "expected None for {bad:?}");
+        assert_eq!(normalize_host(bad), "", "expected empty for {bad:?}");
+    }
 }
 
 #[tokio::test]
@@ -369,10 +425,16 @@ async fn test_ingress_proxy_strips_spoofed_identity_headers() {
         Host: app.example.com\r\n\
         Tailscale-User-Login: evil@example.com\r\n\
         Tailscale-User-Name: Evil\r\n\
+        Tailscale-Caps: {\"admin\":true}\r\n\
+        Tailscale_User_Login: evil@example.com\r\n\
         X-Forwarded-User: evil\r\n\
         X-Auth-Request-User: evil\r\n\
-        X-Legit-Header: ok-value\r\n\
-        Connection: close\r\n\r\n";
+        X-Real-IP: 127.0.0.1\r\n\
+        Forwarded: for=127.0.0.1\r\n\
+        X-Alakir-Internal-Secret: forged\r\n\
+        Connection: close, X-Hop-Stripped\r\n\
+        X-Hop-Stripped: should-vanish\r\n\
+        X-Legit-Header: ok-value\r\n\r\n";
 
     // 1. Plain HTTP backend path.
     let mut client = TcpStream::connect(addrs.http_addr.unwrap()).await.unwrap();
@@ -385,14 +447,57 @@ async fn test_ingress_proxy_strips_spoofed_identity_headers() {
     for forbidden in [
         "tailscale-user-login",
         "tailscale-user-name",
+        "tailscale-caps",
+        "tailscale_user_login",
         "x-forwarded-user",
         "x-auth-request-user",
+        "x-real-ip",
+        "forwarded:",
+        "x-alakir-internal-secret",
+        "x-hop-stripped",
     ] {
         assert!(!captured_http.contains(forbidden), "got: {captured_http}");
     }
     assert!(
         captured_http.contains("x-legit-header: ok-value"),
         "expected legit header preserved, got: {captured_http}"
+    );
+
+    // 1b. Malformed Host header attempting open redirect on `control_host` must get 400.
+    let mut bad_host = TcpStream::connect(addrs.http_addr.unwrap()).await.unwrap();
+    bad_host
+        .write_all(
+            b"GET /ui HTTP/1.1\r\n\
+              Host: panel.example.com:x@evil.com\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut bad_resp = Vec::new();
+    bad_host.read_to_end(&mut bad_resp).await.unwrap();
+    let bad_txt = String::from_utf8_lossy(&bad_resp);
+    assert!(
+        bad_txt.starts_with("HTTP/1.1 400"),
+        "expected 400 Bad Request for malformed Host, got: {bad_txt:?}"
+    );
+
+    // 1c. HTTP `Host: panel.example.com:80` redirects to clean `https://panel.example.com/ui` (no `:80`).
+    let mut port80_host = TcpStream::connect(addrs.http_addr.unwrap()).await.unwrap();
+    port80_host
+        .write_all(
+            b"GET /ui HTTP/1.1\r\n\
+              Host: panel.example.com:80\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut port80_resp = Vec::new();
+    port80_host.read_to_end(&mut port80_resp).await.unwrap();
+    let port80_txt = String::from_utf8_lossy(&port80_resp);
+    assert!(
+        port80_txt.starts_with("HTTP/1.1 308")
+            && port80_txt.contains("location: https://panel.example.com/ui\r\n"),
+        "expected clean 308 redirect without :80, got: {port80_txt:?}"
     );
 
     // 2. HTTPS `system/control_host` -> `127.0.0.1:<port>` path.
