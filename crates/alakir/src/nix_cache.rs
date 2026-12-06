@@ -21,7 +21,7 @@ use alakir_core::nix_cache::{
 use serde::{Deserialize, Serialize};
 
 use crate::api::CacheUsage;
-use crate::crypto::{DEFAULT_NIX_SIGNING_KEY_NAME, NixSigningKey, SecretKey};
+use crate::crypto::{NixSigningKey, SecretKey, nix_base32_sha256, nix_signing_key_name};
 use crate::pg_archive::{ArchiveTarget, delete_object, get_object, head_object, put_object};
 use crate::wal::atomic_write_file;
 
@@ -96,7 +96,8 @@ impl NixBinaryCache {
                 }
             }
         }
-        let signing_key = secret_key.derive_nix_signing_key(DEFAULT_NIX_SIGNING_KEY_NAME)?;
+        let key_name = nix_signing_key_name();
+        let signing_key = secret_key.derive_nix_signing_key(&key_name)?;
         Ok(Self {
             target,
             nar_cache_dir,
@@ -268,10 +269,61 @@ impl NixBinaryCache {
                 ),
             ));
         }
-        if !info.has_signature_by(self.signing_key.key_name()) {
-            let fp = info
-                .fingerprint()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Verify the referenced NAR exists and matches FileSize / FileHash before Ed25519 signing
+        // so `/nix-cache` cannot be used as a blind signing oracle for arbitrary/unverified metadata.
+        let nar_filename = info
+            .url
+            .strip_prefix("nar/")
+            .filter(|f| is_valid_nar_filename(f))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "narinfo URL must reference nar/<valid-filename>, got {:?}",
+                        info.url
+                    ),
+                )
+            })?;
+        let nar_bytes = self.get_nar(nar_filename).await?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("referenced NAR {nar_filename} must be uploaded before narinfo"),
+            )
+        })?;
+        if let Some(expected_size) = info.file_size
+            && nar_bytes.len() as u64 != expected_size
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "narinfo FileSize ({expected_size}) does not match uploaded NAR size ({})",
+                    nar_bytes.len()
+                ),
+            ));
+        }
+        if let Some(expected_hash) = info.file_hash.as_deref() {
+            let actual_b32 = nix_base32_sha256(&nar_bytes);
+            if expected_hash != actual_b32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "narinfo FileHash ({expected_hash}) does not match uploaded NAR SHA-256 ({actual_b32})"
+                    ),
+                ));
+            }
+        }
+        let fp = info
+            .fingerprint()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let key_prefix = format!("{}:", self.signing_key.key_name());
+        // Strip any forged/invalid signature claiming our key name, and sign if no valid one exists.
+        info.sigs
+            .retain(|s| !s.starts_with(&key_prefix) || self.signing_key.verify_fingerprint(&fp, s));
+        if !info
+            .sigs
+            .iter()
+            .any(|s| s.starts_with(&key_prefix) && self.signing_key.verify_fingerprint(&fp, s))
+        {
             let sig = self.signing_key.sign_fingerprint(&fp);
             info.add_signature(sig);
         }

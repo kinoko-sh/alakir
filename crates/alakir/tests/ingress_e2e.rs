@@ -156,7 +156,7 @@ fn app_spec(store: &str) -> ServiceSpec {
 }
 
 async fn https_get(addr: std::net::SocketAddr, host: &str, path: &str, cert_pem: &[u8]) -> String {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = RootCertStore::empty();
     let mut reader = std::io::BufReader::new(cert_pem);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)

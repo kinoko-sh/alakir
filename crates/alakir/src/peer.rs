@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::tls::PEER_SERVER_NAME;
+use crate::tls::{PEER_SERVER_NAME, extract_peer_node_id};
 
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,6 +64,26 @@ pub enum PeerFrame {
     },
 }
 
+/// Inbound mTLS frame tagged with the sender's CA-verified `NodeId` extracted from its client
+/// certificate SAN (`node-<id>.alakir`).
+#[derive(Debug, Clone)]
+pub struct AuthenticatedPeerFrame {
+    pub peer_id: Option<NodeId>,
+    pub frame: PeerFrame,
+}
+
+impl PeerFrame {
+    pub fn claimed_sender(&self) -> Option<NodeId> {
+        match self {
+            PeerFrame::Raft { from, .. }
+            | PeerFrame::SafekeeperRaft { from, .. }
+            | PeerFrame::DoShardRaft { from, .. } => Some(*from),
+            PeerFrame::Heartbeat { report } => Some(report.node_id),
+            PeerFrame::ForwardCommand { .. } | PeerFrame::WakeDo { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PeerHandle {
     addr: String,
@@ -85,7 +105,7 @@ impl PeerTransport {
         bind_addr: &str,
         server_cfg: Arc<ServerConfig>,
         client_cfg: Arc<ClientConfig>,
-        inbound_tx: mpsc::Sender<PeerFrame>,
+        inbound_tx: mpsc::Sender<AuthenticatedPeerFrame>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<(Self, SocketAddr)> {
         let listener = TcpListener::bind(bind_addr).await?;
@@ -113,13 +133,29 @@ impl PeerTransport {
                             else {
                                 return;
                             };
+                            let peer_id = tls
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|certs| certs.first())
+                                .and_then(|leaf| extract_peer_node_id(leaf.as_ref()));
                             loop {
                                 tokio::select! {
                                     _ = conn_shutdown.changed() => break,
                                     frame = tokio::time::timeout(INBOUND_IDLE_TIMEOUT, read_frame(&mut tls)) => {
                                         match frame {
                                             Ok(Ok(f)) => {
-                                                if tx.send(f).await.is_err() {
+                                                if let (Some(cert_id), Some(claimed_id)) = (peer_id, f.claimed_sender())
+                                                    && cert_id != claimed_id
+                                                {
+                                                    tracing::warn!(
+                                                        cert_node_id = cert_id.0,
+                                                        claimed_node_id = claimed_id.0,
+                                                        "rejected peer mTLS frame with spoofed NodeId"
+                                                    );
+                                                    break;
+                                                }
+                                                if tx.send(AuthenticatedPeerFrame { peer_id, frame: f }).await.is_err() {
                                                     break;
                                                 }
                                             }
@@ -159,7 +195,13 @@ impl PeerTransport {
         let client_cfg = self.client_cfg.clone();
         let shutdown_rx = self.shutdown_rx.clone();
         let target_addr = addr.clone();
-        tokio::spawn(peer_writer_loop(target_addr, client_cfg, rx, shutdown_rx));
+        tokio::spawn(peer_writer_loop(
+            id,
+            target_addr,
+            client_cfg,
+            rx,
+            shutdown_rx,
+        ));
         self.peers.insert(id, PeerHandle { addr, tx });
     }
 
@@ -192,6 +234,7 @@ impl PeerTransport {
 }
 
 async fn peer_writer_loop(
+    target_id: NodeId,
     addr: String,
     client_cfg: Arc<ClientConfig>,
     mut rx: mpsc::Receiver<Vec<u8>>,
@@ -210,7 +253,7 @@ async fn peer_writer_loop(
         };
 
         if conn.is_none() {
-            conn = connect_peer(&addr, &connector).await;
+            conn = connect_peer(target_id, &addr, &connector).await;
             if conn.is_none() {
                 // Drop stale queued frames while peer is unreachable so recovery sends fresh RPCs immediately.
                 while rx.try_recv().is_ok() {}
@@ -222,7 +265,7 @@ async fn peer_writer_loop(
         {
             conn = None;
             // One immediate reconnect attempt so transient resets recover quickly.
-            if let Some(mut fresh) = connect_peer(&addr, &connector).await
+            if let Some(mut fresh) = connect_peer(target_id, &addr, &connector).await
                 && write_frame_timeout(&mut fresh, &payload).await.is_ok()
             {
                 conn = Some(fresh);
@@ -261,6 +304,7 @@ async fn write_frame_timeout<W: AsyncWriteExt + Unpin>(
 }
 
 async fn connect_peer(
+    target_id: NodeId,
     addr: &str,
     connector: &TlsConnector,
 ) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
@@ -269,7 +313,12 @@ async fn connect_peer(
         .ok()?
         .ok()?;
     configure_peer_socket(&tcp);
-    let sni = ServerName::try_from(PEER_SERVER_NAME.to_string()).ok()?;
+    // Validate the peer's per-node SAN (`node-<id>.alakir`) so a compromised peer certificate
+    // for another NodeId cannot MITM this peer link.
+    let expected_name = format!("node-{}.alakir", target_id.0);
+    let sni = ServerName::try_from(expected_name)
+        .or_else(|_| ServerName::try_from(PEER_SERVER_NAME.to_string()))
+        .ok()?;
     tokio::time::timeout(Duration::from_millis(500), connector.connect(sni, tcp))
         .await
         .ok()?

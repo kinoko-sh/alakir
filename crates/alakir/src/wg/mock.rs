@@ -12,6 +12,7 @@ pub struct MockWgState {
     pub wg_ip: Option<WgIp>,
     pub listen_port: Option<u16>,
     pub peers: BTreeMap<String, WgPeer>,
+    pub preshared_key: Option<[u8; 32]>,
 }
 
 /// In-memory WireGuard runtime for macOS dev and localhost multi-node E2E tests.
@@ -59,6 +60,10 @@ impl WgRuntime for MockWgRuntime {
     fn remove_peer(&self, pubkey: &str) -> io::Result<()> {
         self.state.lock().unwrap().peers.remove(pubkey);
         Ok(())
+    }
+
+    fn set_preshared_key(&self, psk: Option<[u8; 32]>) {
+        self.state.lock().unwrap().preshared_key = psk;
     }
 
     fn is_mesh_routable(&self) -> bool {

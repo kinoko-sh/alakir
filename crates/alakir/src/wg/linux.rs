@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::sync::RwLock;
 
 use alakir_core::diff::WgPeer;
 use alakir_core::types::WgIp;
@@ -15,12 +16,14 @@ use super::WgRuntime;
 /// Real Linux kernel WireGuard (`alakir0`) adapter talking directly over Generic Netlink.
 pub struct KernelWgRuntime {
     iface: String,
+    preshared_key: RwLock<Option<[u8; 32]>>,
 }
 
 impl KernelWgRuntime {
     pub fn new(iface: impl Into<String>) -> Self {
         Self {
             iface: iface.into(),
+            preshared_key: RwLock::new(None),
         }
     }
 
@@ -107,13 +110,22 @@ impl WgRuntime for KernelWgRuntime {
         Ok(peers)
     }
 
+    fn set_preshared_key(&self, psk: Option<[u8; 32]>) {
+        if let Ok(mut guard) = self.preshared_key.write() {
+            *guard = psk;
+        }
+    }
+
     fn upsert_peer(&self, peer: &WgPeer) -> io::Result<()> {
         let pubkey = Self::decode_key(&peer.pubkey)?;
         let endpoint: Option<SocketAddr> = peer.endpoint.parse().ok();
+        let psk = self.preshared_key.read().ok().and_then(|g| *g);
+        let zero_psk = [0u8; 32];
 
         let ip = IpAddr::V4(Ipv4Addr::from(peer.wg_ip.0));
         let mut wg_peer = Peer::from_public_key(&pubkey);
         wg_peer.endpoint = endpoint.as_ref();
+        wg_peer.preshared_key = Some(psk.as_ref().unwrap_or(&zero_psk));
         wg_peer.allowed_ips = vec![AllowedIp {
             ipaddr: &ip,
             cidr_mask: Some(32),

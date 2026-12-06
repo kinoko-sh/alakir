@@ -135,7 +135,7 @@ impl NodeConfig {
             api_addr,
             peer_addr,
             wg_port: DEFAULT_WG_PORT,
-            wg_pubkey: wg.pubkey_b64,
+            wg_pubkey: wg.pubkey_b64.clone(),
             join_token: Some(join_token),
             api_token: Some(api_token),
             binary_cache,

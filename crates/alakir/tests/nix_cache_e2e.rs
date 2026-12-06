@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use alakir::api::ApiClient;
 use alakir::config::NodeConfig;
-use alakir::crypto::{DEFAULT_NIX_SIGNING_KEY_NAME, SecretKey};
+use alakir::crypto::{DEFAULT_NIX_SIGNING_KEY_NAME, SecretKey, nix_base32_sha256};
 use alakir::daemon::spawn_daemon;
 use alakir::http::{HttpResponse, http_request_with_auth};
 use alakir::nix_cache::{
@@ -185,17 +185,34 @@ async fn nix_binary_cache_signing_auth_chunked_invalidation_and_lru() {
     // 4. Upload unsigned .narinfo -> must auto-sign with cluster Ed25519 key!
     let hash_a = "8zqqjxfrvzcx9fsjw7wppmgzkh4073rd";
     let hash_b = "0mdqa9w1p6cmli6976v4wi0sw9r4p5pr";
+    let real_file_hash = nix_base32_sha256(nar_payload);
     let raw_narinfo = format!(
         "StorePath: /nix/store/{hash_a}-alakir-0.1.0\n\
          URL: nar/{nar_name}\n\
          Compression: zstd\n\
-         FileHash: sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73\n\
+         FileHash: {real_file_hash}\n\
          FileSize: {}\n\
-         NarHash: sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73\n\
+         NarHash: {real_file_hash}\n\
          NarSize: 4096\n\
          References: {hash_a}-alakir-0.1.0\n",
         nar_payload.len()
     );
+
+    // Tampered FileHash MUST fail closed with 400 (no blind Ed25519 signing oracle!).
+    let bad_hash_narinfo = raw_narinfo.replace(
+        &real_file_hash,
+        "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+    );
+    let bad_hash_put = http_request_with_auth(
+        &api_addr,
+        "PUT",
+        &format!("/nix-cache/{hash_a}.narinfo"),
+        Some(bad_hash_narinfo.as_bytes()),
+        Some(&api_token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_hash_put.status, 400);
 
     // Mismatched hash in URL vs StorePath must fail closed with 400!
     let bad_put: HttpResponse = http_request_with_auth(

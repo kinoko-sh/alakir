@@ -8,12 +8,12 @@ use std::time::Duration;
 use alakir_core::state::Command;
 use alakir_core::types::{Domain, TlsCert};
 use instant_acme::{
-    Account, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder,
-    OrderStatus,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
+    NewAccount, NewOrder, OrderStatus,
 };
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P384_SHA384};
 use rustls::ServerConfig;
-use rustls::crypto::ring::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::sync::mpsc;
@@ -52,7 +52,8 @@ impl ClusterCertResolver {
                     Ok(plain) => plain,
                     Err(_) => continue,
                 },
-                None => tls_cert.key_encrypted.clone(),
+                // Fail closed: never treat encrypted private keys as plaintext if no SecretKey is provided.
+                None => continue,
             };
             if let Ok(ck) = parse_certified_key(&tls_cert.cert_pem, &key_pem) {
                 parsed.insert(domain.0.to_ascii_lowercase(), Arc::new(ck));
@@ -120,7 +121,7 @@ impl CertIssuer for SelfSignedIssuer {
             let mut dn = DistinguishedName::new();
             dn.push(DnType::CommonName, domain.0.clone());
             params.distinguished_name = dn;
-            let key = KeyPair::generate().map_err(io::Error::other)?;
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(io::Error::other)?;
             let cert = params.self_signed(&key).map_err(io::Error::other)?;
             Ok(TlsCert {
                 domain: Domain(domain.0.to_ascii_lowercase()),
@@ -139,6 +140,7 @@ impl CertIssuer for SelfSignedIssuer {
 pub struct AcmeHttp01Issuer {
     pub email: String,
     pub directory_url: String,
+    cached_creds_json: tokio::sync::Mutex<Option<String>>,
 }
 
 impl AcmeHttp01Issuer {
@@ -151,6 +153,7 @@ impl AcmeHttp01Issuer {
         Self {
             email,
             directory_url,
+            cached_creds_json: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -163,18 +166,33 @@ impl CertIssuer for AcmeHttp01Issuer {
         raft_tx: mpsc::Sender<Command>,
     ) -> BoxFuture<'a, io::Result<TlsCert>> {
         Box::pin(async move {
-            let contact = format!("mailto:{}", self.email);
-            let (account, _creds) = Account::create(
-                &NewAccount {
-                    contact: &[&contact],
-                    terms_of_service_agreed: true,
-                    only_return_existing: false,
-                },
-                &self.directory_url,
-                None,
-            )
-            .await
-            .map_err(|e| io::Error::other(format!("acme account create: {e}")))?;
+            let account = {
+                let cached = self.cached_creds_json.lock().await.clone();
+                if let Some(json) = cached {
+                    let creds: AccountCredentials =
+                        serde_json::from_str(&json).map_err(io::Error::other)?;
+                    Account::from_credentials(creds)
+                        .await
+                        .map_err(|e| io::Error::other(format!("acme account restore: {e}")))?
+                } else {
+                    let contact = format!("mailto:{}", self.email);
+                    let (account, creds) = Account::create(
+                        &NewAccount {
+                            contact: &[&contact],
+                            terms_of_service_agreed: true,
+                            only_return_existing: false,
+                        },
+                        &self.directory_url,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| io::Error::other(format!("acme account create: {e}")))?;
+                    if let Ok(json) = serde_json::to_string(&creds) {
+                        *self.cached_creds_json.lock().await = Some(json);
+                    }
+                    account
+                }
+            };
 
             let mut order = account
                 .new_order(&NewOrder {
@@ -253,7 +271,7 @@ impl CertIssuer for AcmeHttp01Issuer {
             let mut params =
                 CertificateParams::new(vec![domain.0.clone()]).map_err(io::Error::other)?;
             params.distinguished_name = DistinguishedName::new();
-            let key = KeyPair::generate().map_err(io::Error::other)?;
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(io::Error::other)?;
             let csr = params.serialize_request(&key).map_err(io::Error::other)?;
 
             order

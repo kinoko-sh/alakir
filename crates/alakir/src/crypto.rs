@@ -5,8 +5,11 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::digest::{SHA256, digest};
+use ring::hkdf;
 use ring::hmac;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Constant-time string equality that also hides length differences via HMAC-SHA256 verification.
 pub fn ct_eq(a: &str, b: &str) -> bool {
@@ -42,6 +45,37 @@ use crate::tls::write_secret_file;
 
 /// Default Nix binary cache signing key name (`alakir-1:<base64>`).
 pub const DEFAULT_NIX_SIGNING_KEY_NAME: &str = "alakir-1";
+
+/// Active Nix binary cache signing key name (`ALAKIR_NIX_SIGNING_KEY_NAME` or `alakir-1`),
+/// enabling clean key rotation (e.g. `alakir-2`).
+pub fn nix_signing_key_name() -> String {
+    std::env::var("ALAKIR_NIX_SIGNING_KEY_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains(':') && !s.contains(char::is_whitespace))
+        .unwrap_or_else(|| DEFAULT_NIX_SIGNING_KEY_NAME.to_string())
+}
+
+/// Encode `bytes`'s SHA-256 digest in Nix's canonical 52-char base32 format (`sha256:<b32>`).
+pub fn nix_base32_sha256(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    let hash = digest(&SHA256, bytes);
+    let h = hash.as_ref();
+    let len = (h.len() * 8).div_ceil(5); // 52 chars for 32-byte SHA-256
+    let mut out = String::with_capacity(7 + len);
+    out.push_str("sha256:");
+    for n in (0..len).rev() {
+        let b = n * 5;
+        let i = b / 8;
+        let j = b % 8;
+        let mut c = h[i] >> j;
+        if i + 1 < h.len() && j > 3 {
+            c |= h[i + 1] << (8 - j);
+        }
+        out.push(ALPHABET[(c & 0x1f) as usize] as char);
+    }
+    out
+}
 
 /// Deterministic cluster-wide Ed25519 keypair derived from [`SecretKey`] for signing
 /// Nix `.narinfo` fingerprints without distributing a second secret across cluster nodes.
@@ -86,8 +120,9 @@ impl NixSigningKey {
     }
 }
 
-/// 256-bit cluster-wide AEAD key for encrypting secrets and TLS private keys at rest in Raft.
-#[derive(Clone)]
+/// 256-bit cluster-wide master key for deriving domain-separated subkeys and encrypting
+/// secrets and TLS private keys at rest in Raft. Zeroized on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey([u8; 32]);
 
 impl SecretKey {
@@ -167,6 +202,37 @@ impl SecretKey {
             )
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aead decrypt failed"))?;
         Ok(plain.to_vec())
+    }
+
+    /// Derive a 256-bit domain-separated subkey via HKDF-SHA256.
+    pub fn derive_subkey(&self, domain: &str) -> [u8; 32] {
+        struct Len32;
+        impl hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"alakir-hkdf-v1");
+        let prk = salt.extract(&self.0);
+        let info = [domain.as_bytes()];
+        let okm = prk
+            .expand(&info, Len32)
+            .expect("32-byte HKDF-SHA256 expand never fails");
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .expect("32-byte HKDF-SHA256 fill never fails");
+        out
+    }
+
+    /// Derive the cluster's 256-bit symmetric WireGuard preshared key (PSK) for post-quantum /
+    /// Curve25519-break resistance across the `alakir0` mesh.
+    pub fn derive_wg_psk(&self) -> [u8; 32] {
+        self.derive_subkey("alakir-wg-psk-v1")
+    }
+
+    /// Derive the dedicated 256-bit HMAC key for per-allocation OTLP telemetry authentication.
+    pub fn derive_telemetry_hmac_key(&self) -> [u8; 32] {
+        self.derive_subkey("alakir-telemetry-otlp-v1")
     }
 
     /// Derive the cluster's deterministic Ed25519 Nix binary cache signing keypair using

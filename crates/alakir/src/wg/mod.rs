@@ -12,14 +12,16 @@ use alakir_core::types::WgIp;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::tls::write_secret_file;
 
 pub const DEFAULT_WG_PORT: u16 = 51820;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct WgKeypair {
     pub privkey_b64: String,
+    #[zeroize(skip)]
     pub pubkey_b64: String,
 }
 
@@ -51,6 +53,9 @@ pub trait WgRuntime: Send + Sync {
     fn list_peers(&self) -> io::Result<BTreeMap<String, WgPeer>>;
     fn upsert_peer(&self, peer: &WgPeer) -> io::Result<()>;
     fn remove_peer(&self, pubkey: &str) -> io::Result<()>;
+    /// Configure an optional cluster-wide 256-bit WireGuard preshared key (PSK) mixed into
+    /// Noise handshakes for post-quantum / Curve25519-break resistance.
+    fn set_preshared_key(&self, _psk: Option<[u8; 32]>) {}
     /// True when the WireGuard `alakir0` interface actually routes `10.100.x.y` mesh traffic
     /// (false for `MockWgRuntime`, where services/Postgres communicate over peer control hosts).
     fn is_mesh_routable(&self) -> bool {
