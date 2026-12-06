@@ -59,7 +59,7 @@ use crate::ci_github::{
     SECRET_GH_INSTALLATION_ID, SECRET_GH_TOKEN, SECRET_GH_WEBHOOK_SECRET,
 };
 use crate::config::{CacheConfig, NodeConfig};
-use crate::crypto::SecretKey;
+use crate::crypto::{SecretKey, validate_secret_name};
 use crate::discovery::{DiscoveryConfig, DiscoveryHandle, DiscoverySnapshot, spawn_discovery};
 use crate::do_backend::{DoClusterSnapshot, DoDaemonReq, DoGateway, percent_decode_segment};
 use crate::do_runtime::{DoClusterBridge, DoExecError};
@@ -4221,6 +4221,13 @@ impl DaemonCtx {
             };
             // 1. Check registered JobDefs first.
             if self.engine.state.job_defs.contains_key(&target_name) {
+                if run_req.env.contains_key("ALAKIR_CI_JOB") {
+                    let _ = reply.send(HttpResponse::error(
+                        400,
+                        "ALAKIR_CI_JOB is reserved for daemon-internal CI workflows",
+                    ));
+                    return;
+                }
                 let (tx, rx) = oneshot::channel();
                 self.propose_linearizable(
                     Command::RunJobByName {
@@ -4956,18 +4963,22 @@ impl DaemonCtx {
                     .map(|s| percent_decode_segment(s))
                     .collect::<Vec<_>>()
                     .join("/");
-                match parse_json::<SetSecretRequest>(&req.body, "secret body") {
-                    Ok(body) => {
-                        let aad = format!("secret:{name}");
-                        match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
-                            Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
-                                name: SecretName(name),
-                                encrypted_blob,
-                            }),
-                            Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
+                if let Err(msg) = validate_secret_name(&name) {
+                    HttpResponse::error(400, msg)
+                } else {
+                    match parse_json::<SetSecretRequest>(&req.body, "secret body") {
+                        Ok(body) => {
+                            let aad = format!("secret:{name}");
+                            match self.secret_key.encrypt(aad.as_bytes(), &body.value) {
+                                Ok(encrypted_blob) => self.propose_or_forward(Command::SetSecret {
+                                    name: SecretName(name),
+                                    encrypted_blob,
+                                }),
+                                Err(e) => HttpResponse::error(500, format!("encrypt failed: {e}")),
+                            }
                         }
+                        Err(resp) => resp,
                     }
-                    Err(resp) => resp,
                 }
             }
             ("DELETE", ["v1", "secrets", rest @ ..]) if !rest.is_empty() => {
@@ -5362,12 +5373,13 @@ fn validate_public_job_spec(spec: &JobSpec, allow_internal_ci: bool) -> Option<S
         }
         return Some("job spec requires non-empty store_path".to_string());
     }
-    if spec
-        .exec
-        .first()
-        .is_some_and(|e| std::path::Path::new(e).is_absolute())
+    if let Err(msg) = crate::runtime::validate_store_path(&spec.store_path.0) {
+        return Some(format!("job spec {msg}"));
+    }
+    if let Some(e) = spec.exec.first()
+        && let Err(msg) = crate::runtime::validate_relative_exec_bin(e)
     {
-        return Some("job spec exec[0] must be relative to store_path".to_string());
+        return Some(format!("job spec {msg}"));
     }
     None
 }
@@ -5387,12 +5399,15 @@ fn validate_public_service_spec(spec: &ServiceSpec) -> Option<String> {
         {
             return Some("service spec requires non-empty store_path".to_string());
         }
-    } else if spec
-        .exec
-        .first()
-        .is_some_and(|e| std::path::Path::new(e).is_absolute())
-    {
-        return Some("service spec exec[0] must be relative to store_path".to_string());
+    } else {
+        if let Err(msg) = crate::runtime::validate_store_path(&spec.store_path.0) {
+            return Some(format!("service spec {msg}"));
+        }
+        if let Some(e) = spec.exec.first()
+            && let Err(msg) = crate::runtime::validate_relative_exec_bin(e)
+        {
+            return Some(format!("service spec {msg}"));
+        }
     }
     if let Some(pre) = &spec.pre_deploy {
         return validate_public_job_spec(pre, false);

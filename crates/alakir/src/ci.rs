@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -575,16 +574,16 @@ impl NixCommandRunner for RealNixRunner {
     ) -> BoxFuture<'a, io::Result<RealiseDrvResult>> {
         Box::pin(async move {
             let nix_bin = resolve_bin("nix");
-            // Create ephemeral 0600 netrc file so `nix` authenticates cleanly to private `/nix-cache`.
-            let netrc_path = std::env::temp_dir().join(format!(
-                "alakir-ci-netrc-{}-{}.conf",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
+            // Create ephemeral 0600 netrc file inside a private 0700 directory so `nix`
+            // authenticates cleanly to private `/nix-cache` without world-readable `/tmp` races.
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::getrandom(&mut nonce);
+            let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+            let netrc_dir =
+                std::env::temp_dir().join(format!("alakir-ci-netrc-{}", std::process::id()));
+            let netrc_path = netrc_dir.join(format!("{nonce_hex}.conf"));
             if let Some(tok) = &req.api_token {
+                crate::tls::create_private_dir(&netrc_dir)?;
                 let host = req
                     .cache_url
                     .strip_prefix("http://")
@@ -597,8 +596,7 @@ impl NixCommandRunner for RealNixRunner {
                     .next()
                     .unwrap_or("127.0.0.1");
                 let content = format!("machine {host} login alakir password {tok}\n");
-                std::fs::write(&netrc_path, content.as_bytes())?;
-                std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o600))?;
+                crate::tls::write_secret_file(&netrc_path, content.as_bytes())?;
             }
 
             let mut log = Vec::new();
