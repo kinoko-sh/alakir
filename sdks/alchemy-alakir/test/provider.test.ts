@@ -43,6 +43,21 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     return { stdout, stderr, code };
   };
 
+  const waitHealth = async (host: string) => {
+    let status = 0;
+    let body = "";
+    for (let i = 0; i < 40; i++) {
+      const resp = await fetch(`http://127.0.0.1:${httpPort}/health`, {
+        headers: { Host: host },
+      });
+      status = resp.status;
+      body = await resp.text();
+      if (status === 200) return { status, body };
+      await Bun.sleep(200);
+    }
+    return { status, body };
+  };
+
   beforeAll(async () => {
     const init = Bun.spawnSync([
       ALAKIR_BIN,
@@ -96,36 +111,30 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     rmSync(join(EXAMPLE_DIR, ".alchemy"), { recursive: true, force: true });
   });
 
-  test("deploy -> live HTTP (Mini-Neon + CAS + Secret) -> idempotent plan -> destroy", async () => {
-    const stage = `test_${Date.now()}`;
+  test("deploy prod + preview CoW branch -> live HTTP (Mini-Neon + CAS + Secret + Domain DOs) -> destroy", async () => {
+    const prodStage = "prod";
+    const prodHost = "prod.notes.local";
+    const previewStage = "feat-preview";
+    const previewHost = "feat-preview.notes.local";
 
-    // 1. Deploy stack.
-    const deploy = await runAlchemy("deploy", "--yes", "--stage", stage);
-    expect(deploy.code, deploy.stderr + "\n" + deploy.stdout).toBe(0);
+    // 1. Deploy primary `prod` stage.
+    const deployProd = await runAlchemy("deploy", "--yes", "--stage", prodStage);
+    expect(deployProd.code, deployProd.stderr + "\n" + deployProd.stdout).toBe(0);
 
     // 2. Wait for live Effect service behind Alakir Edge Ingress.
-    let healthStatus = 0;
-    let healthBody = "";
-    for (let i = 0; i < 30; i++) {
-      const resp = await fetch(`http://127.0.0.1:${httpPort}/health`, {
-        headers: { Host: "notes.local" },
-      });
-      healthStatus = resp.status;
-      healthBody = await resp.text();
-      if (healthStatus === 200) break;
-      await Bun.sleep(200);
-    }
-    expect(healthStatus).toBe(200);
-    expect(JSON.parse(healthBody)).toEqual({
+    const prodHealth = await waitHealth(prodHost);
+    expect(prodHealth.status).toBe(200);
+    expect(JSON.parse(prodHealth.body)).toEqual({
       ok: true,
-      service: "notes-api",
+      stage: "prod",
+      branch: "main",
       banner: "hello-from-alakir-alchemy",
     });
 
     // 3. Exercise Mini-Neon SQL + S3 CAS + Secret + TS ObjectHost DO over ALAKIR_SOCK.
     const postRes = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
       method: "POST",
-      headers: { Host: "notes.local", "Content-Type": "application/json" },
+      headers: { Host: prodHost, "Content-Type": "application/json" },
       body: JSON.stringify({ id: 42, body: "tested via alchemy" }),
     });
     expect(postRes.status).toBe(201);
@@ -141,7 +150,7 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     expect(created.counterLsn).toBeGreaterThanOrEqual(1);
 
     const listRes = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
-      headers: { Host: "notes.local" },
+      headers: { Host: prodHost },
     });
     expect(listRes.status).toBe(200);
     const listed = (await listRes.json()) as { notes: string[][] };
@@ -155,7 +164,7 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     } | null = null;
     for (let i = 0; i < 20; i++) {
       const statsRes = await fetch(`http://127.0.0.1:${httpPort}/stats`, {
-        headers: { Host: "notes.local" },
+        headers: { Host: prodHost },
       });
       expect(statsRes.status).toBe(200);
       statsBody = (await statsRes.json()) as typeof statsBody;
@@ -171,7 +180,7 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     // natively on Alakir RF=3 DO Shards (TodoAggregate -> TodoSummaryView via host_call)!
     const createTodoRes = await fetch(`http://127.0.0.1:${httpPort}/todos`, {
       method: "POST",
-      headers: { Host: "notes.local", "Content-Type": "application/json" },
+      headers: { Host: prodHost, "Content-Type": "application/json" },
       body: JSON.stringify({ id: "t-1", title: "Ship Alchemy Domain on Alakir" }),
     });
     expect(createTodoRes.status, await createTodoRes.clone().text()).toBe(201);
@@ -186,9 +195,8 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
     expect(createdTodo.version).toBe(1);
     expect(createdTodo.events[0]?._tag).toBe("TodoCreated");
 
-    // Read TodoSummary View with read-your-writes consistency (`atLeast: version 1`).
     const summary1Res = await fetch(`http://127.0.0.1:${httpPort}/todos/t-1?minVersion=1`, {
-      headers: { Host: "notes.local" },
+      headers: { Host: prodHost },
     });
     expect(summary1Res.status, await summary1Res.clone().text()).toBe(200);
     const summary1 = (await summary1Res.json()) as {
@@ -201,10 +209,9 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
       eventsSeen: 1,
     });
 
-    // Complete the todo -> version 2, then verify typed AlreadyCompleted rejection (409).
     const complete1Res = await fetch(`http://127.0.0.1:${httpPort}/todos/t-1/complete`, {
       method: "POST",
-      headers: { Host: "notes.local" },
+      headers: { Host: prodHost },
     });
     expect(complete1Res.status, await complete1Res.clone().text()).toBe(200);
     const completed1 = (await complete1Res.json()) as { version: number };
@@ -212,15 +219,14 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
 
     const complete2Res = await fetch(`http://127.0.0.1:${httpPort}/todos/t-1/complete`, {
       method: "POST",
-      headers: { Host: "notes.local" },
+      headers: { Host: prodHost },
     });
     expect(complete2Res.status).toBe(409);
     const rejected = (await complete2Res.json()) as { error: string; todoId: string };
     expect(rejected).toEqual({ error: "AlreadyCompleted", todoId: "t-1" });
 
-    // Read TodoSummary View with `atLeast: version 2` -> completed: true, eventsSeen: 2!
     const summary2Res = await fetch(`http://127.0.0.1:${httpPort}/todos/t-1?minVersion=2`, {
-      headers: { Host: "notes.local" },
+      headers: { Host: prodHost },
     });
     expect(summary2Res.status, await summary2Res.clone().text()).toBe(200);
     const summary2 = (await summary2Res.json()) as {
@@ -233,69 +239,131 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
       eventsSeen: 2,
     });
 
-    // 4. Verify auto-derived Alakir Capability Graph.
+    // 4. Deploy preview branch stage (`feat-preview`): forks Mini-Neon CoW branch from `main`!
+    const deployPreview = await runAlchemy("deploy", "--yes", "--stage", previewStage);
+    expect(deployPreview.code, deployPreview.stderr + "\n" + deployPreview.stdout).toBe(0);
+
+    const previewHealth = await waitHealth(previewHost);
+    expect(previewHealth.status).toBe(200);
+    expect(JSON.parse(previewHealth.body)).toEqual({
+      ok: true,
+      stage: "feat-preview",
+      branch: "feat-preview",
+      banner: "hello-from-alakir-alchemy",
+    });
+
+    // Preview branch immediately inherits `prod` note 42 via zero-copy CoW fork!
+    const previewList1 = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
+      headers: { Host: previewHost },
+    });
+    expect(previewList1.status).toBe(200);
+    expect(((await previewList1.json()) as { notes: string[][] }).notes).toEqual([
+      ["42", "tested via alchemy", created.digest],
+    ]);
+
+    // Write note 99 on preview branch -> visible ONLY on preview, NOT on prod!
+    const previewPost = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
+      method: "POST",
+      headers: { Host: previewHost, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: 99, body: "only on preview branch" }),
+    });
+    expect(previewPost.status).toBe(201);
+    const createdPreview = (await previewPost.json()) as { digest: string };
+
+    const previewList2 = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
+      headers: { Host: previewHost },
+    });
+    expect(((await previewList2.json()) as { notes: string[][] }).notes).toEqual([
+      ["42", "tested via alchemy", created.digest],
+      ["99", "only on preview branch", createdPreview.digest],
+    ]);
+
+    const prodListAfterPreview = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
+      headers: { Host: prodHost },
+    });
+    expect(((await prodListAfterPreview.json()) as { notes: string[][] }).notes).toEqual([
+      ["42", "tested via alchemy", created.digest],
+    ]);
+
+    // 5. Destroy preview stage -> removes ONLY branch + preview resources; prod stays intact!
+    const destroyPreview = await runAlchemy("destroy", "--yes", "--stage", previewStage);
+    expect(destroyPreview.code, destroyPreview.stderr).toBe(0);
+
+    const branchesRes = await fetch(`${apiUrl}/v1/databases/notes/branches`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const branches = (await branchesRes.json()) as { meta: { name: string } }[];
+    expect(branches.map((b) => b.meta.name)).toEqual(["main"]);
+
+    const prodStillAlive = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
+      headers: { Host: prodHost },
+    });
+    expect(prodStillAlive.status).toBe(200);
+    expect(((await prodStillAlive.json()) as { notes: string[][] }).notes).toEqual([
+      ["42", "tested via alchemy", created.digest],
+    ]);
+
+    // 6. Verify auto-derived Alakir Capability Graph for prod.
     const graphRes = await fetch(`${apiUrl}/v1/graph`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     const graph = (await graphRes.json()) as {
       edges: { from: string; to: string; capability: string }[];
     };
+    const prodSvc = "service:notes-app-prod-api";
     expect(
       graph.edges.some(
-        (e) => e.from === "service:notes-api" && e.to === "db:notes" && e.capability === "database",
+        (e) => e.from === prodSvc && e.to === "db:notes" && e.capability === "database",
       ),
     ).toBe(true);
     expect(
       graph.edges.some(
         (e) =>
-          e.from === "service:notes-api" &&
-          e.to === "secret:alchemy-api-banner" &&
+          e.from === prodSvc &&
+          e.to === "secret:notes-app-prod-api-banner" &&
           e.capability === "secret",
       ),
     ).toBe(true);
     expect(
       graph.edges.some(
-        (e) =>
-          e.from === "service:notes-api" &&
-          e.to === "cas:cluster" &&
-          e.capability === "cas:write",
+        (e) => e.from === prodSvc && e.to === "cas:cluster" && e.capability === "cas:write",
       ),
     ).toBe(true);
     expect(
       graph.edges.some(
         (e) =>
-          e.from === "service:notes-api" &&
-          e.to === "do:notes-objects/NoteCounter" &&
+          e.from === prodSvc &&
+          e.to === "do:notes-app-prod-notes-objects/NoteCounter" &&
           e.capability === "do:call",
       ),
     ).toBe(true);
     expect(
       graph.edges.some(
         (e) =>
-          e.from === "service:notes-api" &&
-          e.to === "do:todo-domain/Object" &&
+          e.from === prodSvc &&
+          e.to === "do:notes-app-prod-todo-domain/Object" &&
           e.capability === "do:call",
       ),
     ).toBe(true);
 
-    // 5. Idempotent plan reports no changes.
-    const plan = await runAlchemy("plan", "--stage", stage);
+    // 7. Idempotent plan reports no changes.
+    const plan = await runAlchemy("plan", "--stage", prodStage);
     expect(plan.code, plan.stderr).toBe(0);
     expect(plan.stdout).toMatch(/5 no change|Plan: no changes/);
 
-    // 6. Destroy cleans up all resources.
-    const destroy = await runAlchemy("destroy", "--yes", "--stage", stage);
-    expect(destroy.code, destroy.stderr).toBe(0);
+    // 8. Destroy prod cleans up all remaining resources.
+    const destroyProd = await runAlchemy("destroy", "--yes", "--stage", prodStage);
+    expect(destroyProd.code, destroyProd.stderr).toBe(0);
 
-    const svcCheck = await fetch(`${apiUrl}/v1/services/notes-api`, {
+    const svcCheck = await fetch(`${apiUrl}/v1/services/notes-app-prod-api`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(svcCheck.status).toBe(404);
-    const workerCheck = await fetch(`${apiUrl}/v1/workers/notes-objects`, {
+    const workerCheck = await fetch(`${apiUrl}/v1/workers/notes-app-prod-notes-objects`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(workerCheck.status).toBe(404);
-    const domainWorkerCheck = await fetch(`${apiUrl}/v1/workers/todo-domain`, {
+    const domainWorkerCheck = await fetch(`${apiUrl}/v1/workers/notes-app-prod-todo-domain`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(domainWorkerCheck.status).toBe(404);
@@ -303,12 +371,12 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(dbCheck.status).toBe(404);
-    const secCheck = await fetch(`${apiUrl}/v1/secrets/alchemy-api-banner`, {
+    const secCheck = await fetch(`${apiUrl}/v1/secrets/notes-app-prod-api-banner`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(secCheck.status).toBe(404);
 
     // Keep unused import check satisfied.
     expect(typeof Alakir.providers).toBe("function");
-  }, 30_000);
+  }, 60_000);
 });

@@ -223,19 +223,18 @@ impl UnitRuntime for SystemdRuntime {
 
             let is_oneshot = matches!(alloc.kind, AllocKind::OneShot { .. });
 
-            // 3. Environment: PORT (services only), HOST, + user env.
+            // 3. Environment: PORT (services only), HOST, writable PrivateTmp HOME/XDG defaults, + user env.
             let mut env: Vec<String> = if is_oneshot {
-                let mut e = vec![format!("HOST={bind_host}")];
-                if !alloc.spec.env.contains_key("HOME") {
-                    e.push("HOME=/tmp".into());
-                }
-                if !alloc.spec.env.contains_key("XDG_CACHE_HOME") {
-                    e.push("XDG_CACHE_HOME=/tmp/.cache".into());
-                }
-                e
+                vec![format!("HOST={bind_host}")]
             } else {
                 vec![format!("PORT={}", alloc.port), format!("HOST={bind_host}")]
             };
+            if !alloc.spec.env.contains_key("HOME") {
+                env.push("HOME=/tmp".into());
+            }
+            if !alloc.spec.env.contains_key("XDG_CACHE_HOME") {
+                env.push("XDG_CACHE_HOME=/tmp/.cache".into());
+            }
             for (k, v) in &alloc.spec.env {
                 env.push(format!("{k}={v}"));
             }

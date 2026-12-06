@@ -242,6 +242,11 @@ impl CasStore {
             .unwrap_or(&self.cache_dir)
             .join("bundles");
         fs::create_dir_all(&bundles_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bundles_dir, fs::Permissions::from_mode(0o755));
+        }
         let filename = format!("{hex}.{ext}");
         let dst = bundles_dir.join(&filename);
         if dst.is_file() {

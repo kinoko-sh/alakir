@@ -270,7 +270,7 @@ export const ServiceProvider = () =>
             bundle_digest: digest,
             replicas: news.replicas ?? 1,
             routes: (news.routes ?? []).map((r) => ({
-              host: r.host,
+              host: r.host.replaceAll("{stage}", sanitizeResourceName(stage)),
               path_prefix: r.pathPrefix ?? "/",
             })),
             healthcheck: news.healthcheck

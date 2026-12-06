@@ -41,8 +41,12 @@ export const CallDo = Binding.Service<CallDo>("Alakir.CallDo");
 export const DoLive = Layer.succeed(
   CallDo,
   Effect.fn(function* (worker: Worker, className: string) {
+    const defaultWorkerName =
+      process.env.ALCHEMY_STACK_NAME && process.env.ALCHEMY_STAGE
+        ? `${process.env.ALCHEMY_STACK_NAME}-${process.env.ALCHEMY_STAGE}-${worker.LogicalId}`
+        : worker.LogicalId;
     const workerName = sanitizeResourceName(
-      (worker as { Props?: WorkerProps }).Props?.name ?? worker.LogicalId,
+      (worker as { Props?: WorkerProps }).Props?.name ?? defaultWorkerName,
     );
 
     if (!globalThis.__ALCHEMY_RUNTIME__) {
