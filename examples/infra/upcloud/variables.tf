@@ -56,3 +56,9 @@ variable "redirect_https" {
   type        = bool
   default     = false
 }
+
+variable "expose_public_api_port" {
+  description = "Allow public internet access to plaintext TCP 7400 in the UpCloud firewall (disabled by default; use https://<control_host>, Tailscale/WireGuard, or an SSH tunnel instead)."
+  type        = bool
+  default     = false
+}

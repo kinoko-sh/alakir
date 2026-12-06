@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use alakir::ingress::IngressConfig;
+use alakir::ingress::proxy::{spawn_ingress, strip_untrusted_proxy_headers};
 use alakir::ingress::router::{IngressSnapshot, domains_needing_cert, normalize_host};
 use alakir::ingress::tls::{
     CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, SelfSignedIssuer,
@@ -237,4 +239,204 @@ async fn test_dynamic_sni_cert_resolver_and_renewal_detection() {
         }
     }
     assert!(!client.is_handshaking() && !server.is_handshaking());
+}
+
+#[test]
+fn test_strip_untrusted_proxy_headers() {
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("tailscale-user-login", "admin@example.com".parse().unwrap());
+    headers.insert("tailscale-user-name", "Admin".parse().unwrap());
+    headers.insert(
+        "tailscale-user-profile-pic",
+        "https://example.com/a.png".parse().unwrap(),
+    );
+    headers.insert("x-forwarded-user", "admin".parse().unwrap());
+    headers.insert("x-remote-user", "admin".parse().unwrap());
+    headers.insert("remote-user", "admin".parse().unwrap());
+    headers.insert("x-auth-request-user", "admin".parse().unwrap());
+    headers.insert("x-auth-request-email", "admin@example.com".parse().unwrap());
+    headers.insert("x-auth-request-groups", "admins".parse().unwrap());
+    headers.insert("x-webauth-user", "admin".parse().unwrap());
+    headers.insert("authorization", "Bearer real-token".parse().unwrap());
+    headers.insert("x-custom-header", "keep-me".parse().unwrap());
+
+    strip_untrusted_proxy_headers(&mut headers);
+
+    for stripped in [
+        "tailscale-user-login",
+        "tailscale-user-name",
+        "tailscale-user-profile-pic",
+        "x-forwarded-user",
+        "x-remote-user",
+        "remote-user",
+        "x-auth-request-user",
+        "x-auth-request-email",
+        "x-auth-request-groups",
+        "x-webauth-user",
+    ] {
+        assert!(
+            !headers.contains_key(stripped),
+            "header {stripped} should be stripped"
+        );
+    }
+    assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+    assert_eq!(headers.get("x-custom-header").unwrap(), "keep-me");
+}
+
+#[tokio::test]
+async fn test_ingress_proxy_strips_spoofed_identity_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    // Spin up a local echo server standing in for an upstream backend / loopback `:7400`.
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let (captured_tx, mut captured_rx) = mpsc::channel::<String>(2);
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = captured_tx.send(raw).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let mut state = make_state_with_routes();
+    // Point `app.example.com` backend port directly at our echo server.
+    let spec = state.services[&ServiceName("web".into())].spec.clone();
+    state = state.apply(&Command::CreateAlloc {
+        id: AllocId(99),
+        service: ServiceName("web".into()),
+        generation: 1,
+        node_id: NodeId(1),
+        port: upstream_port,
+        spec,
+    });
+    state = state.apply(&Command::SetAllocDesired {
+        id: AllocId(1),
+        desired: AllocDesired::Drain { since_ms: 1 },
+    });
+    state = state.apply(&Command::ReportAlloc {
+        id: AllocId(99),
+        observed: AllocObserved::Healthy,
+    });
+    // Also configure `system/control_host` + a self-signed cert to exercise the HTTPS control_host
+    // -> `127.0.0.1:<upstream_port>` path directly.
+    state.kv.insert(
+        "system/control_host".into(),
+        alakir_core::types::KvEntry {
+            value: b"panel.example.com".to_vec(),
+            version: 1,
+            updated_at_ms: 1,
+        },
+    );
+    let (cert_tx, _cert_rx) = mpsc::channel(4);
+    let panel_cert = SelfSignedIssuer
+        .issue(&Domain("panel.example.com".into()), 1_000_000, cert_tx)
+        .await
+        .unwrap();
+    let panel_cert_pem = panel_cert.cert_pem.clone();
+    state = state.apply(&Command::SetCert { cert: panel_cert });
+
+    let resolver = Arc::new(ClusterCertResolver::new());
+    resolver.sync_from_state(&state.certs, None);
+
+    let snap = Arc::new(IngressSnapshot::from_state_with_control_port(
+        &state,
+        Some(upstream_port),
+    ));
+    let (_snap_tx, snap_rx) = watch::channel(snap);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = IngressConfig {
+        http_addr: Some("127.0.0.1:0".into()),
+        https_addr: Some("127.0.0.1:0".into()),
+        redirect_https: false,
+        backend_host_override: Some("127.0.0.1".into()),
+        cert_issuer: None,
+        temporal_addr: None,
+    };
+    let addrs = spawn_ingress(&cfg, snap_rx, resolver, sd_rx).await.unwrap();
+
+    let spoofed_req = b"GET /v1/state HTTP/1.1\r\n\
+        Host: app.example.com\r\n\
+        Tailscale-User-Login: evil@example.com\r\n\
+        Tailscale-User-Name: Evil\r\n\
+        X-Forwarded-User: evil\r\n\
+        X-Auth-Request-User: evil\r\n\
+        X-Legit-Header: ok-value\r\n\
+        Connection: close\r\n\r\n";
+
+    // 1. Plain HTTP backend path.
+    let mut client = TcpStream::connect(addrs.http_addr.unwrap()).await.unwrap();
+    client.write_all(spoofed_req).await.unwrap();
+    let mut resp_buf = Vec::new();
+    client.read_to_end(&mut resp_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 200 OK"));
+
+    let captured_http = captured_rx.recv().await.unwrap().to_ascii_lowercase();
+    for forbidden in [
+        "tailscale-user-login",
+        "tailscale-user-name",
+        "x-forwarded-user",
+        "x-auth-request-user",
+    ] {
+        assert!(!captured_http.contains(forbidden), "got: {captured_http}");
+    }
+    assert!(
+        captured_http.contains("x-legit-header: ok-value"),
+        "expected legit header preserved, got: {captured_http}"
+    );
+
+    // 2. HTTPS `system/control_host` -> `127.0.0.1:<port>` path.
+    let mut roots = RootCertStore::empty();
+    let mut reader = std::io::BufReader::new(panel_cert_pem.as_slice());
+    for c in rustls_pemfile::certs(&mut reader).flatten() {
+        roots.add(c).unwrap();
+    }
+    let tls_cfg = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(addrs.https_addr.unwrap()).await.unwrap();
+    let sni = ServerName::try_from("panel.example.com".to_string()).unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(tls_cfg)
+        .connect(sni, tcp)
+        .await
+        .unwrap();
+    tls.write_all(
+        b"GET /v1/state HTTP/1.1\r\n\
+          Host: panel.example.com\r\n\
+          Tailscale-User-Login: evil@example.com\r\n\
+          X-Forwarded-User: evil\r\n\
+          X-Legit-Header: https-ok\r\n\
+          Connection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut tls_resp = Vec::new();
+    tls.read_to_end(&mut tls_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&tls_resp).starts_with("HTTP/1.1 200 OK"));
+
+    let captured_https = captured_rx.recv().await.unwrap().to_ascii_lowercase();
+    assert!(
+        !captured_https.contains("tailscale-user-login")
+            && !captured_https.contains("x-forwarded-user"),
+        "control_host leaked spoofed header: {captured_https}"
+    );
+    assert!(
+        captured_https.contains("x-legit-header: https-ok")
+            && captured_https.contains("x-forwarded-proto: https"),
+        "expected legit headers on control_host, got: {captured_https}"
+    );
+
+    let _ = sd_tx.send(true);
 }

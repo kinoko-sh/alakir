@@ -8,6 +8,8 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Larger body limit dedicated to Nix binary cache NAR uploads (`PUT /nix-cache/nar/...`).
@@ -361,25 +363,72 @@ pub async fn http_request_with_auth(
     http_request_with_headers(addr, method, path, body, bearer_token, &[]).await
 }
 
-pub async fn http_request_with_headers(
-    addr: &str,
+/// Parse an API endpoint address (`host:port`, `http://host[:port]`, or `https://host[:port]`)
+/// into `(use_tls, connect_host, connect_port, host_header)`.
+pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, String)> {
+    let trimmed = addr.trim().trim_end_matches('/');
+    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    // Strip any trailing path if caller passed e.g. `https://example.com/v1`.
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("empty HTTP endpoint address: {addr:?}"),
+        ));
+    }
+    let default_port = if use_tls { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("malformed IPv6 endpoint: {addr:?}"),
+            ));
+        };
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid port in endpoint: {addr:?}"),
+                )
+            })?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("malformed IPv6 endpoint: {addr:?}"),
+            ));
+        };
+        (ipv6.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid port in endpoint: {addr:?}"),
+            )
+        })?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    Ok((use_tls, host, port, authority.to_string()))
+}
+
+async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    host_header: &str,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
     bearer_token: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<HttpResponse> {
-    let addr = addr
-        .strip_prefix("http://")
-        .unwrap_or(addr)
-        .trim_end_matches('/');
-    let mut stream =
-        tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, format!("connect {addr} timed out"))
-            })??;
-    let _ = stream.set_nodelay(true);
     let payload = body.unwrap_or(&[]);
     let auth_line = bearer_token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -389,7 +438,7 @@ pub async fn http_request_with_headers(
         extra_lines.push_str(&format!("{k}: {v}\r\n"));
     }
     let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}{extra_lines}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n{auth_line}{extra_lines}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     let mut buf = Vec::with_capacity(header.len() + payload.len());
@@ -415,15 +464,19 @@ pub async fn http_request_with_headers(
     let hdrs = read_headers(&mut reader).await?;
     let mut resp_body = Vec::new();
     if !method.eq_ignore_ascii_case("HEAD") {
-        match hdrs.content_length {
-            Some(len) => {
-                resp_body.resize(len, 0);
-                if len > 0 {
-                    reader.read_exact(&mut resp_body).await?;
+        if hdrs.chunked {
+            resp_body = read_chunked_body(&mut reader, MAX_NIX_NAR_BODY_BYTES).await?;
+        } else {
+            match hdrs.content_length {
+                Some(len) => {
+                    resp_body.resize(len, 0);
+                    if len > 0 {
+                        reader.read_exact(&mut resp_body).await?;
+                    }
                 }
-            }
-            None => {
-                reader.read_to_end(&mut resp_body).await?;
+                None => {
+                    reader.read_to_end(&mut resp_body).await?;
+                }
             }
         }
     }
@@ -438,4 +491,113 @@ pub async fn http_request_with_headers(
             None
         },
     })
+}
+
+pub async fn http_request_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<HttpResponse> {
+    let (use_tls, host, port, host_header) = parse_http_endpoint(addr)?;
+    let connect_target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        TcpStream::connect(&connect_target),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect {connect_target} timed out"),
+        )
+    })??;
+    let _ = stream.set_nodelay(true);
+
+    if use_tls {
+        let tls_cfg = crate::pg_archive::system_tls_client_config()?;
+        let server_name = ServerName::try_from(host.clone()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid TLS server name {host:?}: {e}"),
+            )
+        })?;
+        let tls_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TlsConnector::from(tls_cfg).connect(server_name, stream),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("TLS handshake {connect_target} timed out"),
+            )
+        })??;
+        http_roundtrip_stream(
+            tls_stream,
+            &host_header,
+            method,
+            path,
+            body,
+            bearer_token,
+            extra_headers,
+        )
+        .await
+    } else {
+        http_roundtrip_stream(
+            stream,
+            &host_header,
+            method,
+            path,
+            body,
+            bearer_token,
+            extra_headers,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_endpoint;
+
+    #[test]
+    fn test_parse_http_endpoint_variants() {
+        assert_eq!(
+            parse_http_endpoint("127.0.0.1:7400").unwrap(),
+            (false, "127.0.0.1".into(), 7400, "127.0.0.1:7400".into())
+        );
+        assert_eq!(
+            parse_http_endpoint("http://10.20.1.5:7400/").unwrap(),
+            (false, "10.20.1.5".into(), 7400, "10.20.1.5:7400".into())
+        );
+        assert_eq!(
+            parse_http_endpoint("https://alakir.dziban.net").unwrap(),
+            (
+                true,
+                "alakir.dziban.net".into(),
+                443,
+                "alakir.dziban.net".into()
+            )
+        );
+        assert_eq!(
+            parse_http_endpoint("https://alakir.dziban.net:8443/").unwrap(),
+            (
+                true,
+                "alakir.dziban.net".into(),
+                8443,
+                "alakir.dziban.net:8443".into()
+            )
+        );
+        assert_eq!(
+            parse_http_endpoint("https://[::1]:8443").unwrap(),
+            (true, "::1".into(), 8443, "[::1]:8443".into())
+        );
+    }
 }

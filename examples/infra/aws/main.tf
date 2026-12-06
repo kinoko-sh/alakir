@@ -121,12 +121,15 @@ resource "aws_security_group" "cluster" {
     cidr_blocks = var.admin_cidrs
   }
 
-  ingress {
-    description = "Alakir Control API and UI"
-    from_port   = 7400
-    to_port     = 7400
-    protocol    = "tcp"
-    cidr_blocks = var.admin_cidrs
+  dynamic "ingress" {
+    for_each = var.expose_public_api_port ? [1] : []
+    content {
+      description = "Alakir Control API and UI (opt-in public plaintext)"
+      from_port   = 7400
+      to_port     = 7400
+      protocol    = "tcp"
+      cidr_blocks = var.admin_cidrs
+    }
   }
 
   # Intra-cluster WireGuard mesh + Raft mTLS + API forwarding

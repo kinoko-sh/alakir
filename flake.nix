@@ -825,6 +825,9 @@ REMOTE_SELF
             neonPageCacheMb = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
             neonMaxCachedLayers = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
             doMaxCachedLayers = lib.mkOption { type = lib.types.nullOr lib.types.int; default = null; };
+            allowPublicHttpApi = lib.mkOption { type = lib.types.bool; default = false; };
+            privateInterfaces = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+            exposeApiPort = lib.mkOption { type = lib.types.bool; default = true; };
             openFirewall = lib.mkOption { type = lib.types.bool; default = true; };
           };
 
@@ -834,8 +837,8 @@ REMOTE_SELF
               "d /nix/var/nix/gcroots/alakir 0755 root root -"
             ];
             networking.firewall = lib.mkIf cfg.openFirewall {
-              trustedInterfaces = [ "alakir0" ];
-              allowedTCPPorts = [ 80 443 7400 7401 ];
+              trustedInterfaces = [ "alakir0" ] ++ cfg.privateInterfaces;
+              allowedTCPPorts = [ 80 443 7401 ] ++ lib.optionals cfg.exposeApiPort [ 7400 ];
               allowedUDPPorts = [ 51820 ];
             };
             systemd.services.alakir = {
@@ -859,6 +862,7 @@ REMOTE_SELF
                   ++ lib.optionals (cfg.neonPageCacheMb != null) [ "--neon-page-cache-mb" (toString cfg.neonPageCacheMb) ]
                   ++ lib.optionals (cfg.neonMaxCachedLayers != null) [ "--neon-max-cached-layers" (toString cfg.neonMaxCachedLayers) ]
                   ++ lib.optionals (cfg.doMaxCachedLayers != null) [ "--do-max-cached-layers" (toString cfg.doMaxCachedLayers) ]
+                  ++ lib.optionals cfg.allowPublicHttpApi [ "--allow-public-http-api" ]
                 );
                 Restart = "always";
                 RestartSec = "2s";

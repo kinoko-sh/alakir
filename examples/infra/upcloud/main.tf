@@ -211,14 +211,17 @@ resource "upcloud_firewall_rules" "node" {
     destination_port_end   = "22"
   }
 
-  firewall_rule {
-    action                 = "accept"
-    comment                = "Alakir Control API and UI"
-    direction              = "in"
-    family                 = "IPv4"
-    protocol               = "tcp"
-    destination_port_start = "7400"
-    destination_port_end   = "7400"
+  dynamic "firewall_rule" {
+    for_each = var.expose_public_api_port ? [1] : []
+    content {
+      action                 = "accept"
+      comment                = "Alakir Control API and UI (opt-in public plaintext)"
+      direction              = "in"
+      family                 = "IPv4"
+      protocol               = "tcp"
+      destination_port_start = "7400"
+      destination_port_end   = "7400"
+    }
   }
 
   firewall_rule {

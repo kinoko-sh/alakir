@@ -214,6 +214,11 @@ async fn handle_http(
             .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
     }
 
+    // Strip untrusted reverse-proxy identity headers from external requests so
+    // upstream backends (including `system/control_host` on loopback `:7400`,
+    // Nix services, and Workers/DOs) can never receive spoofed identity headers.
+    strip_untrusted_proxy_headers(req.headers_mut());
+
     // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
     let (mut resp, target_service) = if let Some(worker_match) = snap.match_worker(&host, &path)
         && let Some(gw) = &state.do_gateway
@@ -323,6 +328,36 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
     headers.remove(UPGRADE);
     headers.remove(HeaderName::from_static("keep-alive"));
     headers.remove(HeaderName::from_static("proxy-connection"));
+}
+
+/// Strip client-supplied trusted-proxy identity headers on inbound edge ingress requests.
+///
+/// Prevents remote callers from spoofing headers set by authenticating reverse proxies
+/// (such as Tailscale Serve's `Tailscale-User-*` headers or OAuth2 Proxy's
+/// `X-Auth-Request-*` / `X-Forwarded-User` headers) when Edge Ingress forwards traffic
+/// to internal backends or `system/control_host` over loopback `:7400`.
+pub fn strip_untrusted_proxy_headers(headers: &mut hyper::HeaderMap) {
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            s.starts_with("tailscale-user-")
+                || matches!(
+                    s,
+                    "x-forwarded-user"
+                        | "x-remote-user"
+                        | "remote-user"
+                        | "x-auth-request-user"
+                        | "x-auth-request-email"
+                        | "x-auth-request-groups"
+                        | "x-webauth-user"
+                )
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
 }
 
 fn text_response(status: StatusCode, body: String) -> Response<ProxyBody> {

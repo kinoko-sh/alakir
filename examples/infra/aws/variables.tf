@@ -28,9 +28,15 @@ variable "ssh_public_key" {
 }
 
 variable "admin_cidrs" {
-  description = "CIDR blocks allowed to reach SSH (22) and the Alakir Control API/UI (7400)."
+  description = "CIDR blocks allowed to reach SSH (22) (and TCP 7400 if expose_public_api_port is enabled)."
   type        = list(string)
   default     = ["0.0.0.0/0"]
+}
+
+variable "expose_public_api_port" {
+  description = "Allow admin_cidrs to reach plaintext TCP 7400 directly (disabled by default; use https://<control_host>, Tailscale/WireGuard, or an SSH tunnel instead)."
+  type        = bool
+  default     = false
 }
 
 variable "alakir_flake" {

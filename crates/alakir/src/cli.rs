@@ -28,7 +28,7 @@ use crate::api::{
     StreamsListResponse, UpsertCronRequest, WorkersListResponse,
 };
 use crate::config::{CacheConfig, NodeConfig};
-use crate::daemon::spawn_daemon_with_caches;
+use crate::daemon::{DaemonApiPolicy, spawn_daemon_with_api_policy};
 use crate::discovery::DiscoveryConfig;
 use crate::do_shard::DoShardStatus;
 use crate::ingress::IngressConfig;
@@ -236,6 +236,9 @@ pub enum Commands {
         /// Maximum S3 LSM layers cached in RAM per DO Shard PageServer (default: 256).
         #[arg(long)]
         do_max_cached_layers: Option<usize>,
+        /// Allow plaintext HTTP control API requests on `:7400` from public (non-private) IPs.
+        #[arg(long)]
+        allow_public_http_api: bool,
     },
     /// Deploy a Service, Worker, or full App bundle from a JSON file or Nix flake ref (e.g. `.#alakir.<sys>.default`).
     Deploy {
@@ -1002,8 +1005,13 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             neon_page_cache_mb,
             neon_max_cached_layers,
             do_max_cached_layers,
+            allow_public_http_api,
         } => {
             let cfg = NodeConfig::load(&data_dir)?;
+            let mut api_policy = DaemonApiPolicy::from_env();
+            if allow_public_http_api {
+                api_policy.allow_public_http_api = true;
+            }
             let mut cache_cfg = CacheConfig::from_env();
             if let Some(mb) = cas_cache_mb {
                 cache_cfg.cas_disk_bytes = mb.saturating_mul(1024 * 1024);
@@ -1046,7 +1054,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 vip_bind_override: None,
                 backend_host_override: mock_runtime.then(|| "127.0.0.1".into()),
             };
-            let handle = spawn_daemon_with_caches(
+            let handle = spawn_daemon_with_api_policy(
                 &data_dir,
                 runtime,
                 wg_runtime,
@@ -1054,6 +1062,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 ingress_cfg,
                 discovery_cfg,
                 cache_cfg,
+                api_policy,
             )
             .await?;
             println!(

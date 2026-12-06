@@ -103,7 +103,7 @@
 %{ if is_bootstrap ~}
       /run/current-system/sw/bin/alakir init \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${private_ip}:7400 \
         --peer-addr ${private_ip}:7401 \
         --join-token "$ALAKIR_JOIN_TOKEN" \
         --init-api-token "$ALAKIR_API_TOKEN"
@@ -114,7 +114,7 @@
         --token "$ALAKIR_JOIN_TOKEN" \
         --role voter \
         --data-dir /var/lib/alakir \
-        --addr 0.0.0.0:7400 \
+        --addr ${private_ip}:7400 \
         --peer-addr ${private_ip}:7401; do
         echo "Waiting for bootstrap leader ${bootstrap_ip}:7400..."
         sleep 3

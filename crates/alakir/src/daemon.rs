@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -223,6 +223,81 @@ pub async fn spawn_daemon_with_ci_runner(
     .await
 }
 
+/// Network-exposure policy for the plaintext HTTP control API (`:7400`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonApiPolicy {
+    /// Allow plaintext HTTP control API requests from public (non-loopback, non-private) IPs.
+    /// Defaults to `false` so external traffic uses HTTPS (`system/control_host`), Tailscale/WireGuard,
+    /// or an SSH tunnel instead of sending Bearer tokens in cleartext over the internet.
+    pub allow_public_http_api: bool,
+}
+
+impl DaemonApiPolicy {
+    pub fn from_env() -> Self {
+        let allow_public_http_api = std::env::var("ALAKIR_ALLOW_PUBLIC_HTTP_API")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        Self {
+            allow_public_http_api,
+        }
+    }
+}
+
+/// Returns `true` if `ip` is loopback, RFC1918 private, CGNAT/Tailscale (`100.64.0.0/10`),
+/// link-local, or IPv6 ULA (`fc00::/7`) — including IPv4-mapped IPv6 addresses.
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_v4(v4);
+            }
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn is_private_or_loopback_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT / Tailscale 100.64.0.0/10
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_daemon_with_api_policy(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
+    cache_cfg: CacheConfig,
+    api_policy: DaemonApiPolicy,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_inner(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        discovery_cfg,
+        cache_cfg,
+        api_policy,
+        Arc::new(RealNixRunner),
+        Arc::new(RealGitHubClient::default()),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_daemon_with_ci_backends(
     data_dir: impl AsRef<Path>,
@@ -232,6 +307,34 @@ pub async fn spawn_daemon_with_ci_backends(
     ingress_cfg: IngressConfig,
     discovery_cfg: DiscoveryConfig,
     cache_cfg: CacheConfig,
+    ci_runner: Arc<dyn NixCommandRunner>,
+    ci_github: Arc<dyn GitHubClient>,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_inner(
+        data_dir,
+        runtime,
+        wg_runtime,
+        engine_cfg,
+        ingress_cfg,
+        discovery_cfg,
+        cache_cfg,
+        DaemonApiPolicy::from_env(),
+        ci_runner,
+        ci_github,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_daemon_inner(
+    data_dir: impl AsRef<Path>,
+    runtime: Arc<dyn UnitRuntime>,
+    wg_runtime: Arc<dyn WgRuntime>,
+    engine_cfg: EngineConfig,
+    ingress_cfg: IngressConfig,
+    discovery_cfg: DiscoveryConfig,
+    cache_cfg: CacheConfig,
+    api_policy: DaemonApiPolicy,
     ci_runner: Arc<dyn NixCommandRunner>,
     ci_github: Arc<dyn GitHubClient>,
 ) -> io::Result<DaemonHandle> {
@@ -329,6 +432,20 @@ pub async fn spawn_daemon_with_ci_backends(
     // avoiding self-deadlock when `reconcile_local_runtime` runs `nix-store --realise`).
     let listener = TcpListener::bind(&node_cfg.api_addr).await?;
     let api_addr = listener.local_addr()?;
+    let mut api_listeners = vec![listener];
+    // When `api_addr` is bound to a specific private/non-loopback IP (e.g. `10.20.1.5:7400`),
+    // also bind a companion loopback listener on the same port so local CLI calls, Edge Ingress
+    // `system/control_host`, local deploy scripts, and Tailscale Serve remain reachable via
+    // `127.0.0.1:<port>` without ever binding `:7400` on public WAN interfaces.
+    if !api_addr.ip().is_loopback() && !api_addr.ip().is_unspecified() {
+        let loopback_ip = match api_addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        let loopback_addr = SocketAddr::new(loopback_ip, api_addr.port());
+        let lo_listener = TcpListener::bind(loopback_addr).await?;
+        api_listeners.push(lo_listener);
+    }
     let (api_tx, api_rx) = mpsc::channel::<ApiCall>(64);
 
     // Advertised HTTP API address so peers can forward Mini-Neon Safekeeper & DO Shard RPCs.
@@ -425,29 +542,54 @@ pub async fn spawn_daemon_with_ci_backends(
     let otlp_addr = spawn_otlp_listener(telemetry.clone(), shutdown_rx.clone()).await?;
     spawn_journald_tailer(telemetry.clone(), shutdown_rx.clone());
     tracing::info!(node_id = node_cfg.node_id.0, otlp_addr = %otlp_addr, "alakir daemon starting");
-    {
+    for listener in api_listeners {
         let mut accept_shutdown = shutdown_rx.clone();
+        let api_tx_accept = api_tx.clone();
         let nc_accept = nix_cache.clone();
         let streams_accept = streams.clone();
         let tel_accept = telemetry.clone();
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
+        let allow_public_http_api = api_policy.allow_public_http_api;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = accept_shutdown.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((mut stream, _)) = accepted else {
+                        let Ok((mut stream, peer_addr)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             continue;
                         };
-                        let tx = api_tx.clone();
+                        let tx = api_tx_accept.clone();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
                         let tel_hub = tel_accept.clone();
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
                         tokio::spawn(async move {
+                            if !allow_public_http_api && !is_private_or_loopback_ip(peer_addr.ip()) {
+                                tracing::warn!(
+                                    peer = %peer_addr,
+                                    "rejected plaintext control API request from public IP; use https://<control_host>, private/VPN network, or --allow-public-http-api"
+                                );
+                                // Best-effort drain of the request headers before replying 403 so
+                                // HTTP clients receive the error cleanly instead of TCP RST.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    read_http_request(&mut stream),
+                                )
+                                .await;
+                                let resp = HttpResponse::error(
+                                    403,
+                                    "plaintext control API on :7400 is restricted to loopback and private networks; use https://<control_host>, Tailscale/WireGuard, SSH tunnel, or start daemon with --allow-public-http-api",
+                                );
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    write_http_response(&mut stream, &resp),
+                                )
+                                .await;
+                                return;
+                            }
                             let mut io_timeout = Duration::from_secs(10);
                             let resp = match tokio::time::timeout(
                                 Duration::from_secs(120),
@@ -5819,5 +5961,53 @@ fn decrypt_ci_github_creds_from(
         default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
             .and_then(|s| s.parse::<u64>().ok()),
         pat_token: decrypt_secret(SECRET_GH_TOKEN),
+    }
+}
+
+#[cfg(test)]
+mod api_policy_tests {
+    use std::net::IpAddr;
+
+    use super::is_private_or_loopback_ip;
+
+    #[test]
+    fn test_is_private_or_loopback_ip() {
+        for allowed in [
+            "127.0.0.1",
+            "127.0.0.42",
+            "10.0.0.1",
+            "10.20.1.5",
+            "10.200.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.1.1",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.20.1.5",
+            "::ffff:100.100.100.100",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_private_or_loopback_ip(ip), "{allowed} should be allowed");
+        }
+
+        for denied in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "145.225.68.233",
+            "172.15.255.255",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+            "::ffff:145.225.68.233",
+        ] {
+            let ip: IpAddr = denied.parse().unwrap();
+            assert!(!is_private_or_loopback_ip(ip), "{denied} should be denied");
+        }
     }
 }
