@@ -249,36 +249,6 @@ resource "upcloud_firewall_rules" "node" {
   }
 
   firewall_rule {
-    action            = "accept"
-    comment           = "DNS replies (UDP 53)"
-    direction         = "in"
-    family            = "IPv4"
-    protocol          = "udp"
-    source_port_start = "53"
-    source_port_end   = "53"
-  }
-
-  firewall_rule {
-    action            = "accept"
-    comment           = "DHCP replies (UDP 67)"
-    direction         = "in"
-    family            = "IPv4"
-    protocol          = "udp"
-    source_port_start = "67"
-    source_port_end   = "67"
-  }
-
-  firewall_rule {
-    action            = "accept"
-    comment           = "NTP replies (UDP 123)"
-    direction         = "in"
-    family            = "IPv4"
-    protocol          = "udp"
-    source_port_start = "123"
-    source_port_end   = "123"
-  }
-
-  firewall_rule {
     action    = "accept"
     comment   = "ICMP"
     direction = "in"

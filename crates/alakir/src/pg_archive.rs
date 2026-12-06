@@ -1274,11 +1274,27 @@ async fn resolve_s3_creds(target: &ArchiveTarget) -> Option<S3Credentials> {
     let is_aws = target
         .endpoint
         .as_deref()
-        .is_none_or(|ep| ep.contains("amazonaws.com"));
+        .is_none_or(is_official_aws_https_endpoint);
     if is_aws {
         return fetch_imds_v2_creds().await;
     }
     None
+}
+
+/// Only allow EC2 IMDSv2 credentials to be attached to genuine HTTPS `*.amazonaws.com` endpoints
+/// (prevents credential exfiltration via substring tricks like `http://evil.tld/amazonaws.com`).
+fn is_official_aws_https_endpoint(ep: &str) -> bool {
+    let Some(rest) = ep.trim().strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "amazonaws.com" || host.ends_with(".amazonaws.com")
 }
 
 async fn fetch_imds_v2_creds() -> Option<S3Credentials> {
@@ -1696,5 +1712,22 @@ mod tests {
         assert_eq!(merged.storage_bytes, 1_500_000_000);
         assert!((merged.request_cost_usd - 0.019).abs() < 1e-9);
         assert!((merged.projected_monthly_request_cost_usd - 0.57).abs() < 1e-9);
+    }
+
+    #[test]
+    fn official_aws_https_endpoint_rejects_substring_spoofs() {
+        assert!(is_official_aws_https_endpoint(
+            "https://s3.eu-north-1.amazonaws.com"
+        ));
+        assert!(is_official_aws_https_endpoint("https://amazonaws.com"));
+        assert!(!is_official_aws_https_endpoint(
+            "http://s3.eu-north-1.amazonaws.com"
+        ));
+        assert!(!is_official_aws_https_endpoint(
+            "https://evil.tld/amazonaws.com"
+        ));
+        assert!(!is_official_aws_https_endpoint(
+            "https://amazonaws.com.evil.tld"
+        ));
     }
 }

@@ -5,6 +5,9 @@
 # This workflow is kept strictly for on-demand Kinoko DST cloud runs (`workflow_dispatch`).
 name: Kinoko DST
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -79,6 +82,10 @@ jobs:
 
           echo "enabled=true" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "$DISPATCH_WORKLOAD" ] && [ "$DISPATCH_WORKLOAD" != "all" ]; then
+            case "$DISPATCH_WORKLOAD" in
+              chubby|postgres|durable-objects|temporal|ci) ;;
+              *) echo "invalid workload: $DISPATCH_WORKLOAD" >&2; exit 1 ;;
+            esac
             printf 'workloads=["%s"]\n' "$DISPATCH_WORKLOAD" >> "$GITHUB_OUTPUT"
             [ "$DISPATCH_WORKLOAD" = "durable-objects" ] && echo "build_wasm=true" >> "$GITHUB_OUTPUT" || echo "build_wasm=false" >> "$GITHUB_OUTPUT"
             [ "$DISPATCH_WORKLOAD" = "temporal" ] && echo "build_temporal=true" >> "$GITHUB_OUTPUT" || echo "build_temporal=false" >> "$GITHUB_OUTPUT"
@@ -162,9 +169,11 @@ jobs:
           path: /tmp/kinoko-bin
 
       - name: Stage workload binaries
+        env:
+          WORKLOAD: ${{ matrix.workload }}
         run: |
           set -euo pipefail
-          w="${{ matrix.workload }}"
+          w="$WORKLOAD"
           cp /tmp/kinoko-bin/alakir "kinoko/${w}/alakir"
           chmod +x "kinoko/${w}/alakir"
           if [ "$w" = "durable-objects" ]; then
@@ -188,4 +197,5 @@ jobs:
           KINOKO_API_KEY: ${{ secrets.KINOKO_API_KEY }}
           KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
           KINOKO_MINUTES: ${{ inputs.kinoko_minutes || vars.KINOKO_MINUTES || '10' }}
-        run: ./kinoko/ci-run.sh "${{ matrix.workload }}"
+          WORKLOAD: ${{ matrix.workload }}
+        run: ./kinoko/ci-run.sh "$WORKLOAD"
