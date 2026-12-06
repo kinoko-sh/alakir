@@ -1,8 +1,10 @@
 # Deploy a 3-Node Alakir Cluster on AWS (NixOS + Real S3)
 
-Declarative OpenTofu / Terraform example that provisions a production-shaped **3-AZ, 3-node NixOS Graviton (`arm64`) Alakir cluster** on AWS:
+> **Alpha Software:** Alakir is in active alpha with fast-moving changes and no stability guarantees. See [CHANGELOG.md](../../../CHANGELOG.md) and [docs/operations/upgrades.md](../../../docs/operations/upgrades.md) before upgrading.
 
-- **Official NixOS 25.11 `arm64` AMI** (`427812963091`) configured via `github:MarceColl/alakir#nixosModules.alakir`.
+Declarative OpenTofu / Terraform example that provisions a **3-AZ, 3-node NixOS Graviton (`arm64`) Alakir cluster** on AWS:
+
+- **Official NixOS 25.11 `arm64` AMI** (`427812963091`) configured via `github:kinoko-sh/alakir#nixosModules.alakir`.
 - **Zero-touch 3-node Raft + kernel WireGuard (`alakir0`) bootstrap** across 3 Availability Zones (`10.20.{1,2,3}.10`).
 - **Real AWS S3 bucket + least-privilege EC2 IMDSv2 IAM instance profile** (zero static AWS keys) for Managed Postgres Level 2 (Mini-Neon).
 - **Automatic Let's Encrypt ACME HTTP-01 TLS** when `acme_email` is set (otherwise self-signed certs).
@@ -50,7 +52,7 @@ Open `$(tofu output -raw ui_url)` in your browser (enter `ALAKIR_TOKEN`) to insp
 ```bash
 BUCKET=$(tofu output -raw neon_s3_bucket)
 ssh root@$(tofu output -json node_public_ips | jq -r '."node-1"') \
-  "ALAKIR_TOKEN=$ALAKIR_TOKEN alakir db create myapp --separated \
+  "ALAKIR_TOKEN=$ALAKIR_TOKEN alakir db create myapp \
     --archive s3://$BUCKET/myapp --archive-region eu-north-1"
 ```
 

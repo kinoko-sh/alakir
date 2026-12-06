@@ -2,6 +2,7 @@
   "name": "@alchemy.run/alakir",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "exports": {
     ".": {
