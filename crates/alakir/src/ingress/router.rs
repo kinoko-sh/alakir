@@ -144,6 +144,13 @@ impl IngressSnapshot {
         self.control_hosts.contains(&normalize_host(host_header))
     }
 
+    pub fn has_host(&self, host_header: &str) -> bool {
+        let host = normalize_host(host_header);
+        self.control_hosts.contains(&host)
+            || self.routes_by_host.contains_key(&host)
+            || self.worker_routes_by_host.contains_key(&host)
+    }
+
     /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
     pub fn match_worker(&self, host_header: &str, path: &str) -> Option<MatchedWorkerRoute> {
         let host = normalize_host(host_header);

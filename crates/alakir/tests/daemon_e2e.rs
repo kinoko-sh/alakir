@@ -72,6 +72,50 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     assert_eq!(ver.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(ver.node_id, cfg.node_id);
 
+    // 0b. node.json MUST be mode 0600, and unauthenticated oversized Content-Length MUST return 401
+    // immediately without reading/allocating a 512 MiB body!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.0.join("node.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "node.json must be 0600");
+    }
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        raw.write_all(
+            b"PUT /nix-cache/nar/fake.nar.zst HTTP/1.1\r\nHost: localhost\r\nContent-Length: 536870912\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        raw.flush().await.unwrap();
+        let mut resp_bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), raw.read_to_end(&mut resp_bytes))
+            .await
+            .expect("daemon must reject unauthenticated 512MiB upload immediately")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 401"),
+            "expected 401, got: {resp_str}"
+        );
+    }
+    // 0c. SecretName path traversal MUST be rejected with 400.
+    let bad_secret = alakir::http::http_request_with_auth(
+        &addr,
+        "PUT",
+        "/v1/secrets/..%2Fescape",
+        Some(br#"{"value":[1,2,3]}"#),
+        Some(&api_token),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_secret.status, 400);
+
     // 1. Wait for self-election and auto-registration.
     wait_until(&addr, &api_token, Duration::from_secs(5), |st| {
         st.is_leader && st.state.nodes.len() == 1

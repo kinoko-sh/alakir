@@ -664,6 +664,7 @@
 /* ===================== STATE & UTILITIES ===================== */
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const escJs = s => esc(JSON.stringify(String(s ?? '')).slice(1, -1).replace(/'/g, "\\'").replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'));
 const fmtBytes = b => {
   if (!b || b < 0) return '0 B';
   if (b < 1024) return `${b} B`;
@@ -1008,7 +1009,7 @@ function renderSidebar() {
     const ok = (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0;
     const dotCls = a.failedWfs > 0 ? 'dot-warn' : (ok ? 'dot-ok' : 'dot-bad');
     const meta = a.failedWfs > 0 ? `<span class="nav-meta alert">${a.failedWfs} err</span>` : `<span class="nav-meta">${a.service ? `${a.healthyAllocs}/${a.targetReplicas}` : 'ok'}</span>`;
-    appHtml += `<div class="nav-item ${isSel && activeSub==='app-overview'?'':''}" onclick="nav('app-overview','${esc(a.name)}')"><span class="nav-left"><span class="dot ${dotCls}"></span><span class="nav-name">${isSel ? `<strong>${esc(a.name)}</strong>` : esc(a.name)}</span></span>${meta}</div>`;
+    appHtml += `<div class="nav-item ${isSel && activeSub==='app-overview'?'':''}" onclick="nav('app-overview','${escJs(a.name)}')"><span class="nav-left"><span class="dot ${dotCls}"></span><span class="nav-name">${isSel ? `<strong>${esc(a.name)}</strong>` : esc(a.name)}</span></span>${meta}</div>`;
     if (isSel) {
       const brCnt = a.dbs.reduce((acc, d) => acc + Object.keys(d.branches || {}).length, 0);
       const subs = [
@@ -1021,7 +1022,7 @@ function renderSidebar() {
         ['app-secrets', 'Secrets & Env', ''],
       ];
       for (const [p, lbl, cnt] of subs) {
-        appHtml += `<div class="nav-sub ${activeSub===p?'active':''}" onclick="nav('${p}','${esc(a.name)}')"><span>${lbl}</span><span class="nav-meta">${cnt}</span></div>`;
+        appHtml += `<div class="nav-sub ${activeSub===p?'active':''}" onclick="nav('${p}','${escJs(a.name)}')"><span>${lbl}</span><span class="nav-meta">${cnt}</span></div>`;
       }
     }
   }
@@ -1062,50 +1063,50 @@ function renderMain() {
   } else if (S.page === 'app-overview' && a) {
     const url = a.routes[0]?.host || '';
     setTop(`<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> ${esc(a.name)} ${url ? `<span class="sub">${esc(url)}</span>` : ''}`,
-      `${a.service ? `<button class="btn" onclick="nav('app-logs','${esc(a.name)}')">Search Logs</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">Deploy</button>`);
+      `${a.service ? `<button class="btn" onclick="nav('app-logs','${escJs(a.name)}')">Search Logs</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">Deploy</button>`);
     m.innerHTML = renderAppOverview(a);
   } else if (S.page === 'app-deploys' && a) {
-    setTop(`<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> <a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Deployments`,
-      `${a.service ? `<button class="btn" onclick="nav('app-logs','${esc(a.name)}')">Search All Logs</button><button class="btn" onclick="rollbackSvc('${esc(a.name)}')">Rollback</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">New Deploy</button>`);
+    setTop(`<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> <a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Deployments`,
+      `${a.service ? `<button class="btn" onclick="nav('app-logs','${escJs(a.name)}')">Search All Logs</button><button class="btn" onclick="rollbackSvc('${escJs(a.name)}')">Rollback</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">New Deploy</button>`);
     m.innerHTML = renderAppDeploys(a);
   } else if (S.page === 'app-logs' && a) {
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Log Explorer`,
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Log Explorer`,
       `<button class="btn" onclick="fetchLogs()">Refresh</button><button class="btn ${S.logs.live?'btn-ink':''}" onclick="toggleLiveLogs()">${S.logs.live?'● Live Tail ON':'Live Tail'}</button>`);
     m.innerHTML = renderAppLogs(a);
   } else if (S.page === 'app-workflows' && a) {
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Workflows`,
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Workflows`,
       `<span class="mono mut" style="font-size:11.5px">gRPC :7233 · ns: ${esc(a.name)}</span>`);
     m.innerHTML = renderAppWorkflows(a);
   } else if (S.page === 'app-wf-detail' && a) {
     const wfName = S.detail.wfName || S.detail.wfId || '';
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-workflows','${esc(a.name)}')">Workflows</a> <span class="sep">/</span> ${esc(wfName)}`,
-      `<button class="btn" onclick="loadWorkflowDetail()">Refresh</button><button class="btn" onclick="evictDoObj('_temporal','${esc(S.detail.wfCls||'Workflow')}','${esc(S.detail.wfId)}')">Evict to S3</button>`);
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-workflows','${escJs(a.name)}')">Workflows</a> <span class="sep">/</span> ${esc(wfName)}`,
+      `<button class="btn" onclick="loadWorkflowDetail()">Refresh</button><button class="btn" onclick="evictDoObj('_temporal','${escJs(S.detail.wfCls||'Workflow')}','${escJs(S.detail.wfId)}')">Evict to S3</button>`);
     m.innerHTML = renderWfDetail(a);
   } else if (S.page === 'app-dbs' && a) {
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Databases`,
-      `<button class="btn btn-ink" onclick="openCreateBranchModal('${esc(a.dbs[0]?.spec?.name || a.name)}')">+ New Branch</button>`);
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Databases`,
+      `<button class="btn btn-ink" onclick="openCreateBranchModal('${escJs(a.dbs[0]?.spec?.name || a.name)}')">+ New Branch</button>`);
     m.innerHTML = renderAppDbs(a);
   } else if (S.page === 'app-db-detail' && a) {
     const dbN = S.detail.dbName, brN = S.detail.branch;
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dbs','${esc(a.name)}')">Databases</a> <span class="sep">/</span> ${esc(dbN)} / ${esc(brN)}`,
-      `<button class="btn" onclick="copyDbUrl('${esc(dbN)}','${esc(brN)}')">Copy psql URL</button><button class="btn" onclick="openCreateBranchModal('${esc(dbN)}','${esc(brN)}')">Fork Branch</button>`);
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dbs','${escJs(a.name)}')">Databases</a> <span class="sep">/</span> ${esc(dbN)} / ${esc(brN)}`,
+      `<button class="btn" onclick="copyDbUrl('${escJs(dbN)}','${escJs(brN)}')">Copy psql URL</button><button class="btn" onclick="openCreateBranchModal('${escJs(dbN)}','${escJs(brN)}')">Fork Branch</button>`);
     m.innerHTML = renderDbBranchDetail(a, dbN, brN);
   } else if (S.page === 'app-dos' && a) {
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Durable Objects`,
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Durable Objects`,
       `<span class="mono mut" style="font-size:11.5px">${a.dos.length} objects</span>`);
     m.innerHTML = renderAppDos(a);
   } else if (S.page === 'app-do-detail' && a) {
     const { doCls, doId } = S.detail;
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dos','${esc(a.name)}')">Durable Objects</a> <span class="sep">/</span> ${esc(doCls)} / ${esc(doId)}`,
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dos','${escJs(a.name)}')">Durable Objects</a> <span class="sep">/</span> ${esc(doCls)} / ${esc(doId)}`,
       `<button class="btn" onclick="toggleForkBar()">Fork &amp; Modify</button><button class="btn btn-ink" onclick="commitDoState()">Commit State</button>`);
     m.innerHTML = renderDoDetail(a);
   } else if (S.page === 'app-secrets' && a) {
-    setTop(`<a onclick="nav('app-overview','${esc(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Secrets &amp; Env`,
+    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Secrets &amp; Env`,
       `<button class="btn btn-ink" onclick="openSetSecretModal()">+ Set Secret</button>`);
     m.innerHTML = renderAppSecrets(a);
   } else if (S.page === 'sys-ci') {
     setTop(`<span class="mut" style="font-weight:500">System</span> <span class="sep">/</span> CI Pipelines`,
-      `<button class="btn" onclick="fetchCi()">Refresh</button>${S.ci.pubkey ? `<button class="btn" onclick="copyText('${esc(S.ci.pubkey)}','Nix cache pubkey')">Copy Cache Key</button>` : ''}<button class="btn btn-ink" onclick="openTriggerCiModal()">+ Trigger Run</button>`);
+      `<button class="btn" onclick="fetchCi()">Refresh</button>${S.ci.pubkey ? `<button class="btn" onclick="copyText('${escJs(S.ci.pubkey)}','Nix cache pubkey')">Copy Cache Key</button>` : ''}<button class="btn btn-ink" onclick="openTriggerCiModal()">+ Trigger Run</button>`);
     const prevDag = m.querySelector('.ci-dag-wrap');
     const dagScroll = prevDag ? { l: prevDag.scrollLeft, t: prevDag.scrollTop } : null;
     m.innerHTML = renderSysCi();
@@ -1157,7 +1158,7 @@ function renderAppsHome() {
     const classes = [...new Set(a.dos.map(o => o.cls))];
     const gen = a.service ? `gen ${a.service.generation}` : (a.worker ? `gen ${a.worker.generation}` : '—');
     return `
-      <div class="app-card" onclick="nav('app-overview','${esc(a.name)}')">
+      <div class="app-card" onclick="nav('app-overview','${escJs(a.name)}')">
         <div class="app-top">
           <div>
             <div class="app-name-row">
@@ -1205,39 +1206,39 @@ function renderAppOverview(a) {
 
   const attn = [];
   if (a.service && a.healthyAllocs < a.targetReplicas) {
-    attn.push(`<div class="attn-row" onclick="nav('app-deploys','${esc(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">DEGRADED</span>Only ${a.healthyAllocs}/${a.targetReplicas} instances healthy on gen ${a.service.generation}</div><span class="mono" style="color:var(--accent);font-size:12px">Inspect deploys →</span></div>`);
+    attn.push(`<div class="attn-row" onclick="nav('app-deploys','${escJs(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">DEGRADED</span>Only ${a.healthyAllocs}/${a.targetReplicas} instances healthy on gen ${a.service.generation}</div><span class="mono" style="color:var(--accent);font-size:12px">Inspect deploys →</span></div>`);
   }
   if (a.failedWfs > 0) {
-    attn.push(`<div class="attn-row" onclick="S.wfStatus='Failed';nav('app-workflows','${esc(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">${a.failedWfs} FAILED</span>Workflow executions failed in namespace <code>${esc(a.name)}</code></div><span class="mono" style="color:var(--accent);font-size:12px">Filter failed →</span></div>`);
+    attn.push(`<div class="attn-row" onclick="S.wfStatus='Failed';nav('app-workflows','${escJs(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">${a.failedWfs} FAILED</span>Workflow executions failed in namespace <code>${esc(a.name)}</code></div><span class="mono" style="color:var(--accent);font-size:12px">Filter failed →</span></div>`);
   }
 
   return `
     <div class="spark-grid-5">
-      <div class="spark-card clickable" onclick="nav('app-deploys','${esc(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
         <div class="spark-top"><span class="spark-lbl">Instances</span><span class="spark-delta ok">${a.service ? `gen ${a.service.generation}` : 'worker'}</span></div>
         <div class="spark-val">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas}` : (a.worker ? 'Wasm' : '—')}</div>
         ${sparkLine(cpuSeries.map(() => a.healthyAllocs), '#157a3c', 'rgba(21,122,60,0.08)')}
         <div class="spark-sub">${a.service ? 'systemd + cgroups' : 'Wasmtime sandbox'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-deploys','${esc(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
         <div class="spark-top"><span class="spark-lbl">CPU (Total)</span><span class="spark-delta">${a.allocs.length} allocs</span></div>
         <div class="spark-val">${curCpu.toFixed(1)}%</div>
         ${sparkLine(cpuSeries, '#10263a', 'rgba(16,38,58,0.08)')}
         <div class="spark-sub">${cpuLim ? `limit ${cpuLim.toFixed(1)} vCPU` : 'local node metrics'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-deploys','${esc(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
         <div class="spark-top"><span class="spark-lbl">Memory (Total)</span><span class="spark-delta">cgroups</span></div>
         <div class="spark-val">${fmtBytes(curMem)}</div>
         ${sparkLine(memSeries, '#1b4fd8', 'rgba(27,79,216,0.08)')}
         <div class="spark-sub">${memLim ? `limit ${memLim} MiB` : 'resident RSS'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-workflows','${esc(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-workflows','${escJs(a.name)}')">
         <div class="spark-top"><span class="spark-lbl">Workflows</span><span class="spark-delta ${a.failedWfs?'bad':'ok'}">${a.failedWfs?`${a.failedWfs} failed`:`${a.schedules.length} crons`}</span></div>
         <div class="spark-val">${a.workflows.length}</div>
         ${sparkBars(S.hist.wfCount, '#157a3c')}
         <div class="spark-sub">${a.schedules.length} armed schedules · :7233</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-dos','${esc(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-dos','${escJs(a.name)}')">
         <div class="spark-top"><span class="spark-lbl">Durable Objects</span><span class="spark-delta">${alarms} alarms</span></div>
         <div class="spark-val">${a.dos.length}</div>
         ${sparkLine(S.hist.doCount, '#6d3eb5', 'rgba(109,62,181,0.10)')}
@@ -1286,7 +1287,7 @@ function renderAppOverview(a) {
           <rect x="632" y="84" width="94" height="14" rx="2" fill="#fdfcfa"/><text x="679" y="94" text-anchor="middle" fill="${a.failedWfs?'#b42318':'#6c7c8c'}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">gRPC :7233</text>
           <rect x="632" y="136" width="94" height="14" rx="2" fill="#fdfcfa"/><text x="679" y="146" text-anchor="middle" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">DO RPC</text>
 
-          <g class="topo-node" onclick="nav('app-deploys','${esc(a.name)}')">
+          <g class="topo-node" onclick="nav('app-deploys','${escJs(a.name)}')">
             <rect class="node-box" x="12" y="30" width="230" height="56" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="12" y="30" width="4" height="56" fill="#157a3c"/>
             <text x="26" y="48" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">HTTP ENTRYPOINT · ACME</text>
@@ -1294,7 +1295,7 @@ function renderAppOverview(a) {
             <text x="26" y="79" fill="#157a3c" font-family="ui-monospace, Menlo, monospace" font-size="10">${a.routes.length ? `${a.routes.length} route(s)` : 'internal mesh'}</text>
           </g>
 
-          <g class="topo-node" onclick="S.wfSub='scheds';nav('app-workflows','${esc(a.name)}')">
+          <g class="topo-node" onclick="S.wfSub='scheds';nav('app-workflows','${escJs(a.name)}')">
             <rect class="node-box" x="12" y="110" width="230" height="56" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="12" y="110" width="4" height="56" fill="#1b4fd8"/>
             <text x="26" y="128" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">SCHEDULES · UTC CRON</text>
@@ -1302,7 +1303,7 @@ function renderAppOverview(a) {
             <text x="26" y="159" fill="#3b4f63" font-family="ui-monospace, Menlo, monospace" font-size="10">durable DO alarms</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-deploys','${esc(a.name)}')">
+          <g class="topo-node" onclick="nav('app-deploys','${escJs(a.name)}')">
             <rect class="node-box" x="350" y="56" width="266" height="86" rx="3" fill="url(#svg-stone-app)" stroke="#10263a" stroke-width="1.8"/>
             <rect x="350" y="56" width="266" height="4" fill="#10263a"/>
             <text x="366" y="77" fill="#525a63" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">${a.service ? `NIX + SYSTEMD · GEN ${a.service.generation}` : (a.worker ? `WASM WORKER · GEN ${a.worker.generation}` : 'APP NAMESPACE')}</text>
@@ -1311,21 +1312,21 @@ function renderAppOverview(a) {
             <text x="366" y="131" fill="#3b4f63" font-family="ui-monospace, Menlo, monospace" font-size="10">${curCpu.toFixed(1)}% CPU · ${fmtBytes(curMem)}</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-dbs','${esc(a.name)}')">
+          <g class="topo-node" onclick="nav('app-dbs','${escJs(a.name)}')">
             <rect class="node-box" x="740" y="8" width="308" height="52" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="740" y="8" width="4" height="52" fill="#1b4fd8"/>
             <text x="754" y="25" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">POSTGRES · DATABASE_URL</text>
             <text x="754" y="42" fill="#10263a" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">${a.dbs.length ? `${esc(a.dbs[0].spec.name)} · ${brCnt} branches` : 'No database bound'}</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-workflows','${esc(a.name)}')">
+          <g class="topo-node" onclick="nav('app-workflows','${escJs(a.name)}')">
             <rect class="node-box" x="740" y="73" width="308" height="52" rx="3" fill="${a.failedWfs?'url(#svg-bad-dither)':'#fdfcfa'}" stroke="${a.failedWfs?'#b42318':'#b9b4a6'}" stroke-width="1.2"/>
             <rect x="740" y="73" width="4" height="52" fill="${a.failedWfs?'#b42318':'#157a3c'}"/>
             <text x="754" y="90" fill="${a.failedWfs?'#b42318':'#6c7c8c'}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">TEMPORAL · NS: ${esc(a.name)}</text>
             <text x="754" y="107" fill="#10263a" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">${a.workflows.length} runs · ${a.schedules.length} crons · ${a.taskQueues.length} queues</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-dos','${esc(a.name)}')">
+          <g class="topo-node" onclick="nav('app-dos','${escJs(a.name)}')">
             <rect class="node-box" x="740" y="138" width="308" height="52" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="740" y="138" width="4" height="52" fill="#6d3eb5"/>
             <text x="754" y="155" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">DURABLE OBJECTS · S3</text>
@@ -1350,7 +1351,7 @@ function renderAppDeploys(a) {
     const m = S.metrics?.allocs?.[al.id];
     const cpu = S.cpuPct[al.id];
     return `
-      <tr class="clickable" onclick="S.logs.alloc='${al.id}';nav('app-logs','${esc(a.name)}')">
+      <tr class="clickable" onclick="S.logs.alloc='${al.id}';nav('app-logs','${escJs(a.name)}')">
         <td class="mono"><strong>alloc-${al.id}</strong></td>
         <td class="mono">node-${al.node_id}</td>
         <td class="num">gen ${al.generation}</td>
@@ -1370,7 +1371,7 @@ function renderAppDeploys(a) {
     </div>
 
     ${svc ? `<div class="panel">
-      <div class="panel-head"><div class="panel-title">Running Instances</div><button class="btn btn-sm" onclick="S.logs.alloc='all';nav('app-logs','${esc(a.name)}')">Search logs across all instances →</button></div>
+      <div class="panel-head"><div class="panel-title">Running Instances</div><button class="btn btn-sm" onclick="S.logs.alloc='all';nav('app-logs','${escJs(a.name)}')">Search logs across all instances →</button></div>
       <div class="table-wrap"><table>
         <thead><tr><th>Instance</th><th>Host</th><th>Release</th><th>Memory</th><th>CPU</th><th>Health</th><th style="text-align:right">Logs</th></tr></thead>
         <tbody>${allocRows || '<tr><td colspan="7" class="mut">No running allocations.</td></tr>'}</tbody>
@@ -1380,7 +1381,7 @@ function renderAppDeploys(a) {
     <div class="panel">
       <div class="toolbar">
         <div class="toolbar-left"><input class="search-input" type="text" value="${esc(S.depQ)}" placeholder="Filter releases by generation or Nix path…" oninput="S.depQ=this.value;renderMain()" /></div>
-        <div class="toolbar-right">${svc ? `<button class="btn btn-sm btn-danger" onclick="deleteSvc('${esc(svc.name)}')">Delete Service</button>` : ''}</div>
+        <div class="toolbar-right">${svc ? `<button class="btn btn-sm btn-danger" onclick="deleteSvc('${escJs(svc.name)}')">Delete Service</button>` : ''}</div>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Release</th><th>Nix Store Closure</th><th>Replicas</th><th>Status</th><th style="text-align:right">Action</th></tr></thead>
@@ -1390,7 +1391,7 @@ function renderAppDeploys(a) {
             <td class="mono" style="font-size:11.5px">${esc(h.spec.store_path)}</td>
             <td class="num">${h.spec.replicas}</td>
             <td><span class="badge ${h.live?'b-ok':'b-mut'}">${h.live?'LIVE':'PREV'}</span></td>
-            <td style="text-align:right">${h.live ? '<span class="mut mono">—</span>' : `<button class="btn btn-xs" onclick="rollbackSvc('${esc(a.name)}',${h.generation})">Rollback</button>`}</td>
+            <td style="text-align:right">${h.live ? '<span class="mut mono">—</span>' : `<button class="btn btn-xs" onclick="rollbackSvc('${escJs(a.name)}',${h.generation})">Rollback</button>`}</td>
           </tr>`).join('') : '<tr><td colspan="5" class="mut">No Nix service releases for this app.</td></tr>'}</tbody>
       </table></div>
     </div>`;
@@ -1494,7 +1495,7 @@ function renderAppWorkflows(a) {
             const sum = S.wfSummaries[o.key];
             const st = sum ? sum.status : (o.alarms_len > 0 ? 'Active' : 'Stored');
             const b = st==='Failed'?'b-bad':st==='Completed'?'b-ok':st==='Running'?'b-run':'b-mut';
-            return `<tr class="clickable" onclick="openWfDetail('Workflow','${esc(o.id)}','${esc(o.name)}')">
+            return `<tr class="clickable" onclick="openWfDetail('Workflow','${escJs(o.id)}','${escJs(o.name)}')">
               <td class="mono"><strong>${esc(o.name)}</strong>${sum?.type ? `<div class="mut" style="font-size:11px">${esc(sum.type)}</div>` : ''}</td>
               <td><span class="badge ${b}">${esc(st.toUpperCase())}</span></td>
               <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">hibernated</span>'}</td>
@@ -1520,7 +1521,7 @@ function renderAppWorkflows(a) {
         <div class="table-wrap"><table>
           <thead><tr><th>Schedule ID</th><th>Owner</th><th>Armed Alarms</th><th>LSN / S3</th><th style="text-align:right">Inspect</th></tr></thead>
           <tbody>${a.schedules.length ? a.schedules.map(o => `
-            <tr class="clickable" onclick="openWfDetail('Schedule','${esc(o.id)}','${esc(o.name)}')">
+            <tr class="clickable" onclick="openWfDetail('Schedule','${escJs(o.id)}','${escJs(o.name)}')">
               <td class="mono"><strong>${esc(o.name)}</strong></td>
               <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">hibernated</span>'}</td>
               <td class="num"><span class="badge ${o.alarms_len?'b-ok':'b-mut'}">${o.alarms_len ? 'ARMED' : 'IDLE'}</span></td>
@@ -1536,7 +1537,7 @@ function renderAppWorkflows(a) {
         <div class="table-wrap"><table>
           <thead><tr><th>Queue</th><th>Owner</th><th>Inbox</th><th>LSN / S3</th><th style="text-align:right">Inspect</th></tr></thead>
           <tbody>${a.taskQueues.length ? a.taskQueues.map(o => `
-            <tr class="clickable" onclick="openWfDetail('TaskQueue','${esc(o.id)}','${esc(o.name)}')">
+            <tr class="clickable" onclick="openWfDetail('TaskQueue','${escJs(o.id)}','${escJs(o.name)}')">
               <td class="mono"><strong>${esc(o.name)}</strong></td>
               <td class="mono">${o.owner ? `node-${o.owner}` : '<span class="mut">idle</span>'}</td>
               <td class="num">${o.inbox_len || 0}</td>
@@ -1653,7 +1654,7 @@ function renderWfDetail(a) {
         ? `<div class="g-dia" style="left:${left.toFixed(1)}%"></div>`
         : `<div class="g-bar ${barCls}" style="left:${left.toFixed(1)}%;width:${Math.min(100-left, width).toFixed(1)}%">${width > 12 ? esc(sp.label) : ''}</div>`;
       return `
-        <div class="g-row ${isSel ? (sp.status==='Failed'?'selected-bad':'selected') : ''}" onclick="S.wfDetail.spanId='${esc(sp.id)}';renderMain()">
+        <div class="g-row ${isSel ? (sp.status==='Failed'?'selected-bad':'selected') : ''}" onclick="S.wfDetail.spanId='${escJs(sp.id)}';renderMain()">
           <div><div class="g-name">${esc(sp.label)}</div><div class="g-sub">${esc(sp.status)} ${sp.detail ? '· '+esc(sp.detail) : ''}</div></div>
           <div class="g-track">${track}</div>
           <div class="g-dur">${sp.status==='Signal' ? `+${fmtDur(sp.startRel)}` : fmtDur(sp.endRel - sp.startRel)}</div>
@@ -1697,7 +1698,7 @@ function renderWfDetail(a) {
               <div class="kv-row"><span class="kv-k">kind</span><span class="kv-v">${esc(sel?.kind)}</span></div>
               <div class="kv-row"><span class="kv-k">duration</span><span class="kv-v">${fmtDur((sel?.endRel||0)-(sel?.startRel||0))}</span></div>
               <div class="kv-row"><span class="kv-k">detail</span><span class="kv-v">${esc(sel?.detail || '—')}</span></div>
-              ${sel?.childKey ? `<div style="margin:10px 0"><button class="btn btn-sm btn-ink" onclick="openWfDetail('Workflow','${esc(sel.childKey)}','${esc(sel.childKey.split('/').slice(1).join('/'))}')">↗ Inspect Child Workflow</button></div>` : ''}
+              ${sel?.childKey ? `<div style="margin:10px 0"><button class="btn btn-sm btn-ink" onclick="openWfDetail('Workflow','${escJs(sel.childKey)}','${escJs(sel.childKey.split('/').slice(1).join('/'))}')">↗ Inspect Child Workflow</button></div>` : ''}
               ${sel?.input != null ? `<div class="mono mut" style="font-size:10.5px;margin:10px 0 4px">INPUT PAYLOAD</div><pre class="code-block">${esc(JSON.stringify(sel.input, null, 2))}</pre>` : ''}
               ${sel?.output != null ? `<div class="mono mut" style="font-size:10.5px;margin:10px 0 4px">OUTPUT / ERROR</div><pre class="code-block">${esc(JSON.stringify(sel.output, null, 2))}</pre>` : ''}
             </div>
@@ -1744,20 +1745,20 @@ function renderAppDbs(a) {
             <button class="fpill ${S.dbStatus==='IDLE'?'active':''}" onclick="S.dbStatus='IDLE';renderMain()">Hibernated<span class="n">${rows.length-activeCnt}</span></button>
           </div>
         </div>
-        <div class="toolbar-right">${a.dbs.length ? `<button class="btn btn-sm btn-ink" onclick="openCreateBranchModal('${esc(a.dbs[0].spec.name)}')">+ New Branch</button>` : `<button class="btn btn-sm btn-ink" onclick="openCreateDbModal('${esc(a.name)}')">+ Create Database</button>`}</div>
+        <div class="toolbar-right">${a.dbs.length ? `<button class="btn btn-sm btn-ink" onclick="openCreateBranchModal('${escJs(a.dbs[0].spec.name)}')">+ New Branch</button>` : `<button class="btn btn-sm btn-ink" onclick="openCreateDbModal('${escJs(a.name)}')">+ Create Database</button>`}</div>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Database / Branch</th><th>Parent</th><th>State</th><th>LSN (WAL / S3)</th><th>Compute</th><th style="text-align:right">Actions</th></tr></thead>
         <tbody>${pageRows.length ? pageRows.map(r => `
-          <tr class="clickable" onclick="openDbBranch('${esc(r.db)}','${esc(r.name)}')">
+          <tr class="clickable" onclick="openDbBranch('${escJs(r.db)}','${escJs(r.name)}')">
             <td class="mono"><strong>${esc(r.name)}</strong> <span class="mut">/ ${esc(r.db)}</span></td>
             <td class="mono">${r.parent ? `${esc(r.parent)} @ ${r.fork_lsn}` : '—'}</td>
             <td><span class="badge ${r.compute_state==='Active'?'b-ok':'b-mut'}">${esc(r.compute_state || 'Idle')}</span></td>
             <td class="num">${r.committed_lsn} / ${r.disk_consistent_lsn}</td>
             <td class="mono">${r.active_compute ? `node-${r.active_compute}` : 'idle'}</td>
             <td style="text-align:right" onclick="event.stopPropagation()">
-              <button class="btn btn-xs" onclick="openDbBranch('${esc(r.db)}','${esc(r.name)}')">SQL →</button>
-              ${r.name !== 'main' ? `<button class="btn btn-xs btn-danger" onclick="delBranch('${esc(r.db)}','${esc(r.name)}')">Delete</button>` : ''}
+              <button class="btn btn-xs" onclick="openDbBranch('${escJs(r.db)}','${escJs(r.name)}')">SQL →</button>
+              ${r.name !== 'main' ? `<button class="btn btn-xs btn-danger" onclick="delBranch('${escJs(r.db)}','${escJs(r.name)}')">Delete</button>` : ''}
             </td>
           </tr>`).join('') : '<tr><td colspan="6" class="mut">No Postgres branches for this app.</td></tr>'}</tbody>
       </table></div>
@@ -1794,8 +1795,8 @@ function renderDbBranchDetail(a, dbName, branch) {
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Committed LSN</span></div><div class="spark-val">${br?.committed_lsn ?? 0}</div><div class="spark-sub">S3 disk LSN ${br?.disk_consistent_lsn ?? 0}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Maintenance</span></div>
         <div style="display:flex;gap:6px;margin-top:6px">
-          <button class="btn btn-xs" onclick="branchAct('${esc(dbName)}','${esc(branch)}','${br?.compute_state==='Active'?'suspend':'wake'}')">${br?.compute_state==='Active'?'Suspend':'Wake'}</button>
-          <button class="btn btn-xs" onclick="compactBranch('${esc(dbName)}','${esc(branch)}')">Compact</button>
+          <button class="btn btn-xs" onclick="branchAct('${escJs(dbName)}','${escJs(branch)}','${br?.compute_state==='Active'?'suspend':'wake'}')">${br?.compute_state==='Active'?'Suspend':'Wake'}</button>
+          <button class="btn btn-xs" onclick="compactBranch('${escJs(dbName)}','${escJs(branch)}')">Compact</button>
         </div>
       </div>
     </div>
@@ -1885,23 +1886,23 @@ function renderAppDos(a) {
     <div class="panel">
       <div class="toolbar">
         <div class="toolbar-left">
-          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${totalAll} objects by ID…" oninput="onDoSearchInput('${esc(a.name)}', this.value)" />
-          <select onchange="S.doClass=this.value;S.doPage=1;fetchDoPage('${esc(a.name)}')">
+          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${totalAll} objects by ID…" oninput="onDoSearchInput('${escJs(a.name)}', this.value)" />
+          <select onchange="S.doClass=this.value;S.doPage=1;fetchDoPage('${escJs(a.name)}')">
             <option value="ALL">All classes (${classes.length})</option>
             ${classes.map(c => `<option value="${esc(c)}" ${S.doClass===c?'selected':''}>${esc(c)}</option>`).join('')}
           </select>
           <div class="filter-pills">
-            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';S.doPage=1;fetchDoPage('${esc(a.name)}')">All<span class="n">${totalAll}</span></button>
-            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';S.doPage=1;fetchDoPage('${esc(a.name)}')">Active<span class="n">${activeCnt}</span></button>
-            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';S.doPage=1;fetchDoPage('${esc(a.name)}')">Alarms<span class="n">${alarmsCnt}</span></button>
-            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';S.doPage=1;fetchDoPage('${esc(a.name)}')">Hibernated<span class="n">${hibCnt}</span></button>
+            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';S.doPage=1;fetchDoPage('${escJs(a.name)}')">All<span class="n">${totalAll}</span></button>
+            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Active<span class="n">${activeCnt}</span></button>
+            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Alarms<span class="n">${alarmsCnt}</span></button>
+            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Hibernated<span class="n">${hibCnt}</span></button>
           </div>
         </div>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Class</th><th>Object ID</th><th>Version</th><th>Alarms</th><th>State</th><th style="text-align:right">Inspect</th></tr></thead>
         <tbody>${pageRows.length ? pageRows.map(o => `
-          <tr class="clickable" onclick="openDoExplorer('${esc(o.worker)}','${esc(o.cls)}','${esc(o.id)}',${o.committed_lsn||1})">
+          <tr class="clickable" onclick="openDoExplorer('${escJs(o.worker)}','${escJs(o.cls)}','${escJs(o.id)}',${o.committed_lsn||1})">
             <td class="mono">${esc(o.cls)}</td>
             <td class="mono"><strong>${esc(o.id)}</strong></td>
             <td class="num">LSN ${o.committed_lsn}</td>
@@ -1910,7 +1911,7 @@ function renderAppDos(a) {
             <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">State Explorer →</span></td>
           </tr>`).join('') : `<tr><td colspan="6" class="mut">${S.doList.loading ? 'Loading objects…' : (S.doList.error ? esc(S.doList.error) : 'No Durable Objects matching filter.')}</td></tr>`}</tbody>
       </table></div>
-      <div class="pager"><span>Showing ${pageRows.length} of ${filteredTotal} objects (page ${S.doPage} / ${pages})</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;fetchDoPage('${esc(a.name)}')">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;fetchDoPage('${esc(a.name)}')">Next →</button></div></div>
+      <div class="pager"><span>Showing ${pageRows.length} of ${filteredTotal} objects (page ${S.doPage} / ${pages})</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;fetchDoPage('${escJs(a.name)}')">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;fetchDoPage('${escJs(a.name)}')">Next →</button></div></div>
     </div>`;
 }
 
@@ -2013,9 +2014,14 @@ async function loadDoExplorer(atLsn = null) {
 function setByPath(obj, path, val) {
   const copy = structuredClone(obj);
   const parts = path.split('.');
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+  if (parts.some(p => forbidden.has(p))) return copy;
   let cur = copy;
-  for (let i = 0; i < parts.length - 1; i++) cur = cur[parts[i]];
-  cur[parts[parts.length - 1]] = val;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (cur == null || !Object.prototype.hasOwnProperty.call(cur, parts[i])) return copy;
+    cur = cur[parts[i]];
+  }
+  if (cur != null) cur[parts[parts.length - 1]] = val;
   return copy;
 }
 
@@ -2044,7 +2050,7 @@ function buildStateRows(val, prefix = '', depth = 0) {
     if (isContainer) {
       const summary = Array.isArray(v) ? `${v.length} items` : `{ ${Object.keys(v).length} fields }`;
       html += `<tr>
-        <td><div class="tree-key" style="padding-left:${pad}px"><span class="tree-toggle" onclick="S.doExp.collapsed['${esc(path)}']=!S.doExp.collapsed['${esc(path)}'];renderMain()">${collapsed?'+':'−'}</span>${esc(Array.isArray(val)?`[${k}]`:k)}</div></td>
+        <td><div class="tree-key" style="padding-left:${pad}px"><span class="tree-toggle" onclick="S.doExp.collapsed['${escJs(path)}']=!S.doExp.collapsed['${escJs(path)}'];renderMain()">${collapsed?'+':'−'}</span>${esc(Array.isArray(val)?`[${k}]`:k)}</div></td>
         <td><span class="badge b-type">${esc(typeLbl)}</span></td>
         <td class="val-mut">${esc(summary)}</td>
         <td class="num val-mut">${fmtBytes(byteSize)}</td>
@@ -2058,12 +2064,12 @@ function buildStateRows(val, prefix = '', depth = 0) {
         <td><div class="tree-key" style="padding-left:${pad+21}px">${esc(Array.isArray(val)?`[${k}]`:k)}${isDirty?' <span class="badge b-warn" style="font-size:9px;padding:0 4px">EDITED</span>':''}</div></td>
         <td><span class="badge b-type">${esc(typeLbl)}</span></td>
         <td>${isDirty
-          ? `<input class="inline-edit" value="${esc(shownVal)}" oninput="S.doExp.dirty['${esc(path)}']=this.value" />`
+          ? `<input class="inline-edit" value="${esc(shownVal)}" oninput="S.doExp.dirty['${escJs(path)}']=this.value" />`
           : `<span class="${valCls}">${esc(shownVal)}</span>`}</td>
         <td class="num val-mut">${fmtBytes(byteSize)}</td>
         <td style="text-align:right">${isDirty
-          ? `<button class="btn btn-xs" onclick="delete S.doExp.dirty['${esc(path)}'];renderMain()">Reset</button>`
-          : `<button class="btn btn-xs" onclick="S.doExp.dirty['${esc(path)}']=${esc(JSON.stringify(JSON.stringify(v)))};renderMain()">Edit</button>`}</td>
+          ? `<button class="btn btn-xs" onclick="delete S.doExp.dirty['${escJs(path)}'];renderMain()">Reset</button>`
+          : `<button class="btn btn-xs" onclick="S.doExp.dirty['${escJs(path)}']=${escJs(JSON.stringify(JSON.stringify(v)))};renderMain()">Edit</button>`}</td>
       </tr>`;
     }
   }
@@ -2145,7 +2151,7 @@ function renderDoDetail(a) {
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Armed Alarms</span><span class="spark-delta ${meta?.owner?'ok':''}">${meta?.owner?'ACTIVE':'IDLE'}</span></div><div class="spark-val">${meta?.alarms_len ?? 0}</div><div class="spark-sub" style="margin-top:8px">${meta?.owner ? `owner node-${meta.owner}` : 'hibernated in S3'}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Actions</span></div>
         <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
-          <button class="btn btn-xs" onclick="evictDoObj('${esc(doWorker)}','${esc(doCls)}','${esc(doId)}')">Evict to S3</button>
+          <button class="btn btn-xs" onclick="evictDoObj('${escJs(doWorker)}','${escJs(doCls)}','${escJs(doId)}')">Evict to S3</button>
           <button class="btn btn-xs" onclick="loadDoExplorer()">Reload Latest</button>
         </div>
       </div>
@@ -2246,7 +2252,7 @@ function renderAppSecrets(a) {
       <div class="panel" style="margin-bottom:0">
         <div class="panel-head"><div class="panel-title">Cluster Encrypted Secrets</div><button class="btn btn-xs btn-ink" onclick="openSetSecretModal()">+ Set Secret</button></div>
         <div class="table-wrap"><table><thead><tr><th>Secret</th><th style="text-align:right">Action</th></tr></thead>
-          <tbody>${secrets.length ? secrets.map(n => `<tr><td class="mono"><strong>${esc(n)}</strong></td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delSecret('${esc(n)}')">Delete</button></td></tr>`).join('') : '<tr><td colspan="2" class="mut">No secrets configured.</td></tr>'}</tbody>
+          <tbody>${secrets.length ? secrets.map(n => `<tr><td class="mono"><strong>${esc(n)}</strong></td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delSecret('${escJs(n)}')">Delete</button></td></tr>`).join('') : '<tr><td colspan="2" class="mut">No secrets configured.</td></tr>'}</tbody>
         </table></div>
       </div>
     </div>`;
@@ -2431,7 +2437,7 @@ function renderSysKv() {
         </div>
         <div class="table-wrap"><table>
           <thead><tr><th>Key</th><th>Ver</th><th>Value</th><th style="text-align:right">Del</th></tr></thead>
-          <tbody>${kvs.length ? kvs.map(([k, e]) => `<tr><td class="mono"><strong>${esc(k)}</strong></td><td class="num">v${e.version}</td><td class="mono" style="font-size:11.5px">${esc(String(e.value||'').slice(0,80))}</td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delKv('${esc(k)}',${e.version})">×</button></td></tr>`).join('') : '<tr><td colspan="4" class="mut">No KV entries.</td></tr>'}</tbody>
+          <tbody>${kvs.length ? kvs.map(([k, e]) => `<tr><td class="mono"><strong>${esc(k)}</strong></td><td class="num">v${e.version}</td><td class="mono" style="font-size:11.5px">${esc(String(e.value||'').slice(0,80))}</td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delKv('${escJs(k)}',${e.version})">×</button></td></tr>`).join('') : '<tr><td colspan="4" class="mut">No KV entries.</td></tr>'}</tbody>
         </table></div>
       </div>
       <div class="panel" style="margin-bottom:0">
@@ -2491,8 +2497,8 @@ function renderSysStorage() {
             <td class="num">gen ${w.generation}</td>
             <td class="mono">${esc((w.spec?.do_classes||[]).map(c=>c.name||c).join(', ') || 'stateless')}</td>
             <td style="text-align:right">
-              <button class="btn btn-xs" onclick="rollbackWorker('${esc(w.name)}')">Rollback</button>
-              <button class="btn btn-xs btn-danger" onclick="delWorker('${esc(w.name)}')">Delete</button>
+              <button class="btn btn-xs" onclick="rollbackWorker('${escJs(w.name)}')">Rollback</button>
+              <button class="btn btn-xs btn-danger" onclick="delWorker('${escJs(w.name)}')">Delete</button>
             </td>
           </tr>`).join('') : '<tr><td colspan="4" class="mut">No Wasm workers deployed.</td></tr>'}</tbody>
       </table></div>
@@ -3014,7 +3020,7 @@ function ciRenderCachedTray(g) {
       ${S.ci.showCachedTray ? `
         <div class="ci-cache-chips">
           ${cached.map(n => `
-            <span class="ci-cache-chip ${S.ci.selectedNodeId === n.id ? 'selected' : ''}" onclick="selectCiNode('${esc(n.id)}')">
+            <span class="ci-cache-chip ${S.ci.selectedNodeId === n.id ? 'selected' : ''}" onclick="selectCiNode('${escJs(n.id)}')">
               <span class="dot" style="background:var(--cache)"></span>${esc(n.label)}
             </span>`).join('')}
         </div>` : ''}
@@ -3144,7 +3150,7 @@ function ciRenderDagSvg(run, g) {
 
     return `
       <g class="ci-dag-node ${isSel ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
-         onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+         onclick="selectCiNode('${escJs(n.id)}')" onmouseenter="ciHoverNode('${escJs(n.id)}')" onmouseleave="ciHoverNode(null)">
         ${critBox}
         <rect class="n-card" x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="3"
               fill="${fill}" stroke="${isSel ? '#10263a' : (n.status === 'Failed' ? '#b42318' : (n.status === 'Running' ? '#1b4fd8' : '#c5c0b4'))}" stroke-width="${isSel ? 2 : 1.2}"/>
@@ -3230,7 +3236,7 @@ function ciRenderWaterfall(g) {
             const workerTxt = n.worker_node != null ? `node-${n.worker_node}` : '—';
             return `
               <div class="ci-wf-row ${isSel ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
-                   onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+                   onclick="selectCiNode('${escJs(n.id)}')" onmouseenter="ciHoverNode('${escJs(n.id)}')" onmouseleave="ciHoverNode(null)">
                 <div style="min-width:0">
                   <div style="display:flex;align-items:center;gap:6px">
                     <span class="dot" style="background:${CI_ST_COLOR[n.status] || '#6c7c8c'}"></span>
@@ -3271,7 +3277,7 @@ function ciRenderTable(run, g) {
         return `
           <tr class="clickable ${dim ? 'dimmed' : ''}" data-ci-id="${esc(n.id)}"
               style="${isSel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel)' : ''}"
-              onclick="selectCiNode('${esc(n.id)}')" onmouseenter="ciHoverNode('${esc(n.id)}')" onmouseleave="ciHoverNode(null)">
+              onclick="selectCiNode('${escJs(n.id)}')" onmouseenter="ciHoverNode('${escJs(n.id)}')" onmouseleave="ciHoverNode(null)">
             <td><span class="badge ${k.type === 'effect' ? 'b-warn' : (k.type === 'shared' ? 'b-mut' : 'b-type')}">${k.short}</span></td>
             <td>
               <div class="mono" style="font-size:12px"><strong>${esc(n.label)}</strong></div>
@@ -3281,8 +3287,8 @@ function ciRenderTable(run, g) {
             <td class="mono mut">${n.worker_node != null ? `node-${n.worker_node}` : '—'}</td>
             <td class="num mut">${n.status === 'Cached' ? '⚡ 0ms' : fmtDur(t?.durMs)}</td>
             <td class="num" style="white-space:nowrap" onclick="event.stopPropagation()">
-              ${n.log_digest ? `<button class="btn btn-xs" onclick="selectCiNode('${esc(n.id)}')">Logs</button>` : ''}
-              <button class="btn btn-xs" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">Invalidate</button>
+              ${n.log_digest ? `<button class="btn btn-xs" onclick="selectCiNode('${escJs(n.id)}')">Logs</button>` : ''}
+              <button class="btn btn-xs" onclick="invalidateCiRun('${escJs(run.repo)}','${escJs(run.run_id)}',['${escJs(n.id)}'],false)">Invalidate</button>
             </td>
           </tr>`;
       }).join('')}</tbody>
@@ -3350,7 +3356,7 @@ function ciRenderInspector(run, g) {
             <span class="badge ${k.type === 'effect' ? 'b-warn' : (k.type === 'shared' ? 'b-mut' : 'b-type')}">${k.label}</span>
           </div>
         </div>
-        <button class="btn btn-xs btn-danger" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',['${esc(n.id)}'],false)">
+        <button class="btn btn-xs btn-danger" onclick="invalidateCiRun('${escJs(run.repo)}','${escJs(run.run_id)}',['${escJs(n.id)}'],false)">
           Invalidate (+${desc.length})
         </button>
       </div>
@@ -3364,28 +3370,28 @@ function ciRenderInspector(run, g) {
           <div class="kv-row"><span class="kv-k">Worker / System</span><span class="kv-v">${n.worker_node != null ? `node-${n.worker_node}` : '—'}${k.sys ? ` · ${esc(k.sys)}` : ''}</span></div>
           <div class="kv-row"><span class="kv-k">Duration</span><span class="kv-v">${n.status === 'Cached' ? '⚡ 0ms (cache hit)' : fmtDur(t?.durMs)}</span></div>
           <div class="kv-row"><span class="kv-k">Attempts</span><span class="kv-v">${n.attempts}${jobId ? ` · JobRun #${jobId}` : ''}${n.force_rebuild ? ' · force' : ''}</span></div>
-          ${hashes.length ? `<div class="kv-row"><span class="kv-k">Store Hash</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(hashes[0])}" onclick="copyText('${esc(hashes[0])}','store hash')">${esc(hashes[0].slice(0, 18))}…${hashes.length > 1 ? ` (+${hashes.length - 1})` : ''}</span></div>` : ''}
-          ${drvPath ? `<div class="kv-row"><span class="kv-k">Derivation</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(drvPath)}" onclick="copyText('${esc(drvPath)}','drv path')">${esc(drvPath.split('/').pop())}</span></div>` : ''}
+          ${hashes.length ? `<div class="kv-row"><span class="kv-k">Store Hash</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(hashes[0])}" onclick="copyText('${escJs(hashes[0])}','store hash')">${esc(hashes[0].slice(0, 18))}…${hashes.length > 1 ? ` (+${hashes.length - 1})` : ''}</span></div>` : ''}
+          ${drvPath ? `<div class="kv-row"><span class="kv-k">Derivation</span><span class="kv-v" style="cursor:pointer" title="Click to copy ${esc(drvPath)}" onclick="copyText('${escJs(drvPath)}','drv path')">${esc(drvPath.split('/').pop())}</span></div>` : ''}
           <div class="kv-row"><span class="kv-k">Invalidation Blast</span><span class="kv-v">${desc.length + 1} node(s) (${k.type === 'effect' ? 'impure' : 'prunes /nix-cache'})</span></div>
         </div>
 
         <div style="margin-bottom:9px">
           <div class="mono mut" style="font-size:10px;text-transform:uppercase;margin-bottom:3px">Upstream Deps (${deps.length})</div>
           <div>${deps.length ? deps.map(dn => `
-            <span class="ci-dep-pill" onclick="selectCiNode('${esc(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
+            <span class="ci-dep-pill" onclick="selectCiNode('${escJs(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
             : '<span class="mut mono" style="font-size:11px">none (root)</span>'}</div>
         </div>
 
         <div style="margin-bottom:10px">
           <div class="mono mut" style="font-size:10px;text-transform:uppercase;margin-bottom:3px">Downstream Dependents (${desc.length})</div>
           <div>${desc.length ? desc.map(dn => `
-            <span class="ci-dep-pill" onclick="selectCiNode('${esc(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
+            <span class="ci-dep-pill" onclick="selectCiNode('${escJs(dn.id)}')"><span class="dot" style="background:${CI_ST_COLOR[dn.status] || '#6c7c8c'}"></span>${esc(dn.label)}</span>`).join('')
             : '<span class="mut mono" style="font-size:11px">none (leaf)</span>'}</div>
         </div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
           <span class="mono mut" style="font-size:10px;text-transform:uppercase">CAS Build Log</span>
-          ${hasLog ? `<button class="btn btn-xs" onclick="S.ci.logKey=null;loadCiNodeLog('${esc(run.repo)}','${esc(run.run_id)}','${esc(n.id)}')">Reload</button>` : '<span class="mono mut" style="font-size:10px">no CAS log</span>'}
+          ${hasLog ? `<button class="btn btn-xs" onclick="S.ci.logKey=null;loadCiNodeLog('${escJs(run.repo)}','${escJs(run.run_id)}','${escJs(n.id)}')">Reload</button>` : '<span class="mono mut" style="font-size:10px">no CAS log</span>'}
         </div>
         <pre class="ci-log-box">${ciFormatLogHtml(logBody)}</pre>
       </div>
@@ -3428,7 +3434,7 @@ function renderSysCi() {
     <!-- Repo selector + compact history toggle -->
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-        ${repos.map(r => `<button class="btn btn-sm ${selRepoObj?.repo === r.repo ? 'btn-ink' : ''}" onclick="selectCiRepo('${esc(r.repo)}')">${esc(r.repo)} <span class="mono" style="opacity:.7;margin-left:4px">(${(r.recent_runs || []).length})</span></button>`).join('')}
+        ${repos.map(r => `<button class="btn btn-sm ${selRepoObj?.repo === r.repo ? 'btn-ink' : ''}" onclick="selectCiRepo('${escJs(r.repo)}')">${esc(r.repo)} <span class="mono" style="opacity:.7;margin-left:4px">(${(r.recent_runs || []).length})</span></button>`).join('')}
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="mono mut" style="font-size:11px">${totalRuns} runs · ${activeRuns} active · cache: ${esc((S.ci.pubkey || 'alakir-1:…').slice(0, 18))}…</span>
@@ -3443,7 +3449,7 @@ function renderSysCi() {
         const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
         const refShort = (r.git_ref || '').replace('refs/heads/', '');
         return `
-          <div class="ci-run-pill st-${esc(r.status)} ${sel ? 'active' : ''}" onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')">
+          <div class="ci-run-pill st-${esc(r.status)} ${sel ? 'active' : ''}" onclick="selectCiRun('${escJs(selRepoObj.repo)}','${escJs(r.run_id)}')">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px">
               <span class="mono" style="font-weight:700;font-size:12px">${esc(r.run_id)}</span>
               ${ciStatusBadge(r.status)}
@@ -3465,7 +3471,7 @@ function renderSysCi() {
           <tbody>${recentRuns.map(r => {
             const sel = run && run.run_id === r.run_id && run.repo === selRepoObj.repo;
             const dur = r.finished_at_ms ? fmtDur(r.finished_at_ms - r.created_at_ms) : fmtDur(Date.now() - r.created_at_ms);
-            return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel)' : ''}" onclick="selectCiRun('${esc(selRepoObj.repo)}','${esc(r.run_id)}')">
+            return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel)' : ''}" onclick="selectCiRun('${escJs(selRepoObj.repo)}','${escJs(r.run_id)}')">
               <td class="mono"><strong>${esc(r.run_id)}</strong></td>
               <td>${ciStatusBadge(r.status)}</td>
               <td class="mono" style="font-size:11.5px">${esc((r.git_rev || '').slice(0, 8) || r.flake_ref)} <span class="mut">${esc(r.git_ref || '')}</span></td>
@@ -3516,9 +3522,9 @@ function renderSysCi() {
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${run.eval_log_digest ? `<button class="btn btn-sm ${S.ci.selectedNodeId === 'eval' ? 'btn-on' : ''}" onclick="selectCiNode('eval')">Eval Log</button>` : ''}
-            ${isRunActive ? `<button class="btn btn-sm" onclick="cancelCiRun('${esc(run.repo)}','${esc(run.run_id)}')">Cancel</button>` : ''}
-            <button class="btn btn-sm" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],false)">Retry Failed</button>
-            <button class="btn btn-sm btn-ink" onclick="invalidateCiRun('${esc(run.repo)}','${esc(run.run_id)}',[],true)">Invalidate All</button>
+            ${isRunActive ? `<button class="btn btn-sm" onclick="cancelCiRun('${escJs(run.repo)}','${escJs(run.run_id)}')">Cancel</button>` : ''}
+            <button class="btn btn-sm" onclick="invalidateCiRun('${escJs(run.repo)}','${escJs(run.run_id)}',[],false)">Retry Failed</button>
+            <button class="btn btn-sm btn-ink" onclick="invalidateCiRun('${escJs(run.repo)}','${escJs(run.run_id)}',[],true)">Invalidate All</button>
           </div>
         </div>
       </div>
@@ -3624,7 +3630,7 @@ async function submitDb() {
 function openCreateBranchModal(db, parent = 'main') {
   openModal(`Create Branch on ${db}`,
     `<div class="field"><label>New Branch Name</label><input id="mBrN" type="text" placeholder="preview-pr-42" /></div><div class="field"><label>Parent Branch</label><input id="mBrP" type="text" value="${esc(parent)}" /></div>`,
-    `<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-ink" onclick="submitBranch('${esc(db)}')">Create Branch</button>`);
+    `<button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-ink" onclick="submitBranch('${escJs(db)}')">Create Branch</button>`);
 }
 async function submitBranch(db) {
   const name = $('mBrN').value.trim(), parent = $('mBrP').value.trim() || 'main'; if (!name) return;
@@ -4052,7 +4058,7 @@ function renderSysTelemetry() {
     const rows = filteredLogs.map(lg => {
       const ts = lg.ts_ns ? new Date(lg.ts_ns / 1e6).toISOString().slice(11, 23) : '—';
       const traceBtn = lg.trace_id
-        ? `<button class="btn btn-xs" title="Open trace waterfall ${esc(lg.trace_id)}" onclick="loadTraceDetail('${esc(lg.trace_id)}',{focusSpan:${lg.span_id ? `'${esc(lg.span_id)}'` : 'null'}})">${esc(lg.trace_id.slice(0, 10))} ↗</button>`
+        ? `<button class="btn btn-xs" title="Open trace waterfall ${esc(lg.trace_id)}" onclick="loadTraceDetail('${escJs(lg.trace_id)}',{focusSpan:${lg.span_id ? `'${escJs(lg.span_id)}'` : 'null'}})">${esc(lg.trace_id.slice(0, 10))} ↗</button>`
         : `<span class="mut mono">—</span>`;
       const attrsPreview = lg.attrs && Object.keys(lg.attrs).length
         ? `<div class="mono mut" style="font-size:10.5px;margin-top:2px">${Object.entries(lg.attrs).slice(0, 5).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' · ')}</div>`
@@ -4115,7 +4121,7 @@ function renderSysTelemetry() {
       const sel = t.selectedTraceId === tr.trace_id;
       const pct = Math.max(4, Math.min(100, ((tr.duration_ms || 0) / maxTraceMs) * 100));
       const ts = tr.start_ns ? fmtAgo(Math.floor(tr.start_ns / 1e6)) : '—';
-      return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="loadTraceDetail('${esc(tr.trace_id)}')">
+      return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="loadTraceDetail('${escJs(tr.trace_id)}')">
         <td class="mono" style="font-size:11.5px">${esc(tr.trace_id.slice(0, 14))}…</td>
         <td>${tr.has_error ? '<span class="badge b-bad">ERROR</span>' : '<span class="badge b-ok">OK</span>'}</td>
         <td style="white-space:nowrap">
@@ -4173,7 +4179,7 @@ function renderSysTelemetry() {
         }).join('') : '';
 
         return `
-          <div class="tel-wf-row ${sel ? 'selected' : ''} ${isErr ? 'is-err' : ''}" onclick="S.tel.selectedSpanId='${esc(sp.span_id)}';renderMain()">
+          <div class="tel-wf-row ${sel ? 'selected' : ''} ${isErr ? 'is-err' : ''}" onclick="S.tel.selectedSpanId='${escJs(sp.span_id)}';renderMain()">
             <div class="tel-wf-grid">
               <div class="tel-wf-label" style="padding-left:${depth * 14}px">
                 ${depth > 0 ? '<span class="mono mut" style="font-size:10px">└</span>' : ''}
@@ -4224,7 +4230,7 @@ function renderSysTelemetry() {
               <div style="margin-top:12px">
                 <div class="section-title" style="margin-bottom:6px">Async Span Links</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  ${links.map(lk => `<button class="btn btn-xs" onclick="loadTraceDetail('${esc(lk.trace_id)}',{focusSpan:'${esc(lk.span_id)}'})">↗ ${esc(lk.trace_id.slice(0, 12))}…</button>`).join('')}
+                  ${links.map(lk => `<button class="btn btn-xs" onclick="loadTraceDetail('${escJs(lk.trace_id)}',{focusSpan:'${escJs(lk.span_id)}'})">↗ ${esc(lk.trace_id.slice(0, 12))}…</button>`).join('')}
                 </div>
               </div>` : ''}
             <div style="margin-top:12px">
@@ -4246,7 +4252,7 @@ function renderSysTelemetry() {
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <span class="panel-title">Execution Waterfall</span>
                 <span class="mono mut" style="font-size:11.5px">${esc(d.trace_id)}</span>
-                <button class="btn btn-xs" onclick="copyText('${esc(d.trace_id)}','Trace ID')">Copy ID</button>
+                <button class="btn btn-xs" onclick="copyText('${escJs(d.trace_id)}','Trace ID')">Copy ID</button>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 ${uniqNodes.map(n => `<span class="badge b-type">${esc(n)}</span>`).join('')}
@@ -4362,7 +4368,7 @@ function renderSysStreams() {
 
   const rows = list.map(s => {
     const sel = s.name === S.stView.selected;
-    return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="S.stView.selected='${esc(s.name)}';S.stView.partition=0;fetchStreamsView()">
+    return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="S.stView.selected='${escJs(s.name)}';S.stView.partition=0;fetchStreamsView()">
       <td class="mono"><strong>${esc(s.name)}</strong></td>
       <td>${s.mode === 'durable' ? '<span class="badge b-run">DURABLE</span>' : '<span class="badge b-cache">LOCAL</span>'}</td>
       <td class="num">${s.mode === 'local' ? '1 / node' : s.partitions}</td>

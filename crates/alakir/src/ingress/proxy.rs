@@ -7,7 +7,7 @@ use std::sync::Arc;
 use alakir_core::do_shard::ObjectKey;
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
     CONNECTION, HOST, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, UPGRADE,
@@ -100,6 +100,10 @@ pub async fn spawn_ingress_with_do(
     })
 }
 
+const MAX_INGRESS_WORKER_BODY_BYTES: usize = 16 * 1024 * 1024;
+const INGRESS_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const INGRESS_MAX_CONNS: usize = 2048;
+
 async fn spawn_listener(
     addr: &str,
     fd_offset: i32,
@@ -112,17 +116,27 @@ async fn spawn_listener(
 
     tokio::spawn(async move {
         let builder = AutoBuilder::new(TokioExecutor::new());
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(INGRESS_MAX_CONNS));
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, remote)) = accepted else { continue };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else { continue };
                     let state = state.clone();
                     let acceptor = tls_acceptor.clone();
                     let builder = builder.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Some(acceptor) = acceptor {
-                            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
+                            let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                                INGRESS_TLS_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
                             serve_conn(tls_stream, remote, state, true, builder).await;
                         } else {
                             serve_conn(stream, remote, state, false, builder).await;
@@ -169,22 +183,43 @@ async fn handle_http(
         return text_response(StatusCode::OK, key_auth.to_string());
     }
 
-    // Extract Host (HTTP/1.1 Host header or HTTP/2 :authority).
-    let host = req
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))
-        .unwrap_or("")
-        .to_string();
+    // Extract Host (HTTP/1.1 Host header or HTTP/2 :authority) and reject mismatches (RFC 9113 §8.3.1).
+    let hdr_host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
+    let uri_auth = req.uri().authority().map(|a| a.as_str());
+    if let (Some(h), Some(a)) = (hdr_host, uri_auth)
+        && !h.eq_ignore_ascii_case(a)
+    {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "alakir: mismatched Host and :authority\n".into(),
+        );
+    }
+    let host = hdr_host.or(uri_auth).unwrap_or("").to_string();
 
-    // 2. HTTP -> HTTPS redirect (when globally enabled OR for the Raft-configured control host).
-    if (state.redirect_https || snap.is_control_host(&host)) && !is_https && !host.is_empty() {
-        let pq = req
+    // Reject path traversal segments (`..` or percent-encoded `%2e%2e`) before route matching.
+    if has_dot_dot_segment(&path) {
+        return text_response(StatusCode::BAD_REQUEST, "alakir: invalid path\n".into());
+    }
+
+    // 2. HTTP -> HTTPS redirect (only for valid, configured hosts to prevent open redirects).
+    if (state.redirect_https || snap.is_control_host(&host))
+        && !is_https
+        && !host.is_empty()
+        && is_safe_redirect_host(&host)
+        && snap.has_host(&host)
+    {
+        let raw_pq = req
             .uri()
             .path_and_query()
             .map(|x| x.as_str())
             .unwrap_or("/");
+        let pq = if raw_pq.starts_with("//") {
+            format!("/{}", raw_pq.trim_start_matches('/'))
+        } else if raw_pq.starts_with('/') {
+            raw_pq.to_string()
+        } else {
+            format!("/{raw_pq}")
+        };
         let loc = format!("https://{host}{pq}");
         let mut resp = text_response(StatusCode::PERMANENT_REDIRECT, String::new());
         if let Ok(val) = HeaderValue::from_str(&loc) {
@@ -269,10 +304,10 @@ async fn handle_http(
                         strip_hop_by_hop(resp.headers_mut());
                         resp.map(|b| b.boxed())
                     }
-                    Err(e) => text_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("alakir: upstream error: {e}\n"),
-                    ),
+                    Err(e) => {
+                        tracing::warn!(host = %host, path = %path, error = %e, "ingress upstream error");
+                        text_response(StatusCode::BAD_GATEWAY, "alakir: upstream error\n".into())
+                    }
                 }
             }
             Err(_) => text_response(StatusCode::BAD_GATEWAY, "alakir: bad upstream uri\n".into()),
@@ -322,12 +357,43 @@ async fn handle_http(
     resp
 }
 
+fn has_dot_dot_segment(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    path.split('/').any(|seg| seg == "..")
+}
+
+fn is_safe_redirect_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.bytes().any(|b| {
+            matches!(b, b'@' | b'?' | b'#' | b'/' | b'\\')
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+        })
+}
+
 fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
+    // Strip any header names nominated in the `Connection` header (RFC 9110 §7.6.1).
+    let nominated: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|tok| HeaderName::from_bytes(tok.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated {
+        headers.remove(name);
+    }
     headers.remove(CONNECTION);
     headers.remove(TRANSFER_ENCODING);
     headers.remove(UPGRADE);
     headers.remove(HeaderName::from_static("keep-alive"));
     headers.remove(HeaderName::from_static("proxy-connection"));
+    headers.remove(HeaderName::from_static("te"));
+    headers.remove(HeaderName::from_static("trailers"));
+    headers.remove(HeaderName::from_static("proxy-authorization"));
 }
 
 /// Strip client-supplied trusted-proxy identity headers on inbound edge ingress requests.
@@ -386,9 +452,17 @@ async fn handle_worker_http(
             headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
         }
     }
-    let body = match req.into_body().collect().await {
+    let body = match Limited::new(req.into_body(), MAX_INGRESS_WORKER_BODY_BYTES)
+        .collect()
+        .await
+    {
         Ok(c) => c.to_bytes().to_vec(),
-        Err(e) => return text_response(StatusCode::BAD_REQUEST, format!("body read error: {e}\n")),
+        Err(_) => {
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "alakir: request body too large\n".into(),
+            );
+        }
     };
 
     match matched {

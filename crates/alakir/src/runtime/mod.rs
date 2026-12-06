@@ -116,6 +116,54 @@ pub fn resolve_bin(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
+/// Validate that a non-empty Nix `StorePath` strictly lives under `/nix/store/` with a single
+/// safe path segment (no `..`, no `/`, no NUL/control chars, no leading `-`).
+pub fn validate_store_path(store_path: &str) -> Result<(), &'static str> {
+    let Some(entry) = store_path.strip_prefix("/nix/store/") else {
+        return Err("store_path must start with /nix/store/");
+    };
+    if entry.is_empty()
+        || entry == "."
+        || entry == ".."
+        || entry.starts_with('-')
+        || entry.contains('/')
+        || entry.contains('\\')
+        || entry
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("store_path must be a single valid /nix/store/<entry> path");
+    }
+    Ok(())
+}
+
+/// Validate that a relative `exec[0]` path contains only normal path segments (no leading `/`,
+/// no `..`, no `.`, no NUL/control chars).
+pub fn validate_relative_exec_bin(rel_bin: &str) -> Result<(), &'static str> {
+    if rel_bin.is_empty()
+        || rel_bin
+            .bytes()
+            .any(|b| b == 0 || b == b'\\' || b.is_ascii_control())
+    {
+        return Err("exec[0] contains forbidden characters");
+    }
+    let p = std::path::Path::new(rel_bin);
+    if p.is_absolute() {
+        return Err("exec[0] must be relative to store_path");
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return Err("exec[0] must not contain '.', '..', or root path components"),
+        }
+    }
+    if !has_normal {
+        return Err("exec[0] must name a binary relative to store_path");
+    }
+    Ok(())
+}
+
 /// Resolve the executable path and expanded argv for `alloc`, supporting both Nix store paths
 /// (`store_path != ""`) and CAS-bundled host runtimes (`store_path == ""`, `$ALAKIR_BUNDLE`).
 pub fn resolve_exec_argv(alloc: &Alloc) -> io::Result<(String, Vec<String>)> {
@@ -125,15 +173,30 @@ pub fn resolve_exec_argv(alloc: &Alloc) -> io::Result<(String, Vec<String>)> {
             "service spec has empty exec",
         ));
     };
-    let bin_path = if std::path::Path::new(rel_bin).is_absolute() {
-        rel_bin.clone()
-    } else if alloc.spec.store_path.0.is_empty() {
-        resolve_bin(rel_bin).to_string_lossy().into_owned()
+    let bin_path = if alloc.spec.store_path.0.is_empty() {
+        if alloc.is_internal_ci() && std::path::Path::new(rel_bin).is_absolute() {
+            rel_bin.clone()
+        } else {
+            validate_relative_exec_bin(rel_bin)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            resolve_bin(rel_bin).to_string_lossy().into_owned()
+        }
     } else {
-        std::path::Path::new(&alloc.spec.store_path.0)
-            .join(rel_bin)
-            .to_string_lossy()
-            .into_owned()
+        validate_store_path(&alloc.spec.store_path.0)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        validate_relative_exec_bin(rel_bin)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let base = std::path::Path::new(&alloc.spec.store_path.0);
+        let joined = base.join(rel_bin);
+        if let (Ok(canon_base), Ok(canon_bin)) = (base.canonicalize(), joined.canonicalize())
+            && !canon_bin.starts_with(&canon_base)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resolved exec[0] escapes store_path",
+            ));
+        }
+        joined.to_string_lossy().into_owned()
     };
     let bundle_path = alloc.spec.env.get("ALAKIR_BUNDLE").map(String::as_str);
     let mut argv = vec![bin_path.clone()];
@@ -446,5 +509,19 @@ mod disk_metrics_tests {
         assert_eq!(cas_cat.cap_bytes, Some(512 * 1024 * 1024));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_store_path_and_exec_bin_blocks_traversal() {
+        assert!(validate_store_path("/nix/store/abc123-my-app-1.0").is_ok());
+        assert!(validate_store_path("/bin").is_err());
+        assert!(validate_store_path("/nix/store/../bin").is_err());
+        assert!(validate_store_path("/nix/store/a/b").is_err());
+        assert!(validate_store_path("/nix/store/-flag").is_err());
+
+        assert!(validate_relative_exec_bin("bin/server").is_ok());
+        assert!(validate_relative_exec_bin("/bin/sh").is_err());
+        assert!(validate_relative_exec_bin("../../../bin/sh").is_err());
+        assert!(validate_relative_exec_bin("./bin/sh").is_err());
     }
 }
