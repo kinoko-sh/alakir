@@ -130,6 +130,7 @@ cargo build --target wasm32-unknown-unknown --release
 alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --time 30s --seed 20261207
 
 # Fuzz for 5 minutes across 4 parallel workers with a 6-minute hard wall-clock ceiling
+# (continues for the full duration to uncover every violated property; add --fail-fast to stop on the first bug)
 alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --time 5m --time-limit 6m --workers 4
 
 # Save a failing report and replay it deterministically later

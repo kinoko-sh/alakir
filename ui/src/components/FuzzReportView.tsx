@@ -80,13 +80,25 @@ export function FuzzReportView({
   wasmHint?: string;
 }) {
   const { copy } = useToast();
-  const ce = report.counterexample ?? null;
+  const counterexamples =
+    report.counterexamples && report.counterexamples.length > 0
+      ? report.counterexamples
+      : report.counterexample
+        ? [report.counterexample]
+        : [];
+  const [ceIdx, setCeIdx] = useState(0);
+  const safeCeIdx = Math.min(ceIdx, Math.max(0, counterexamples.length - 1));
+  const ce = counterexamples[safeCeIdx] ?? null;
   const steps = ce?.minimized_steps ?? [];
   const [stepIdx, setStepIdx] = useState(Math.max(0, steps.length - 1));
 
   useEffect(() => {
+    setCeIdx(0);
+  }, [report.seed, report.status, counterexamples.length]);
+
+  useEffect(() => {
     setStepIdx(Math.max(0, steps.length - 1));
-  }, [report.seed, report.status, steps.length]);
+  }, [report.seed, report.status, safeCeIdx, steps.length]);
 
   const activeStep: FuzzTraceStep | null = steps[stepIdx] ?? null;
   const totalFaults =
@@ -138,7 +150,11 @@ export function FuzzReportView({
 
       {ce && (
         <Panel
-          title={`Counterexample · ${ce.property_name}`}
+          title={
+            counterexamples.length > 1
+              ? `Counterexamples (${safeCeIdx + 1}/${counterexamples.length}) · ${ce.property_name}`
+              : `Counterexample · ${ce.property_name}`
+          }
           meta={`shrunk ${ce.original_steps} -> ${steps.length} steps · seed ${ce.seed}`}
           actions={
             <div style={{ display: 'flex', gap: 6 }}>
@@ -168,6 +184,20 @@ export function FuzzReportView({
             </div>
           }
         >
+          {counterexamples.length > 1 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+              {counterexamples.map((item, idx) => (
+                <button
+                  key={item.property_id}
+                  type="button"
+                  className={`btn btn-xs${idx === safeCeIdx ? ' btn-ink' : ''}`}
+                  onClick={() => setCeIdx(idx)}
+                >
+                  #{idx + 1} {item.property_name} ({item.minimized_steps.length} steps)
+                </button>
+              ))}
+            </div>
+          )}
           <div className="fuzz-violation-banner">
             <Badge tone="bad">VIOLATION</Badge>
             <span className="mono">{ce.message}</span>

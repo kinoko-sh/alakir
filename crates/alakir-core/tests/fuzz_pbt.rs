@@ -200,6 +200,7 @@ fn fuzz_report_all_green_requires_sometimes_reached() {
         ],
         stats: FuzzStats::default(),
         counterexample: None,
+        counterexamples: Vec::new(),
     };
     assert!(!report.all_green());
     report.properties[1].status = FuzzPropertyStatus::Passed;

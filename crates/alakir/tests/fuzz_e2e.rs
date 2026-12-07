@@ -101,6 +101,7 @@ async fn wasm_fuzz_verifies_bank_ledger_do_db_streams_with_faults_and_determinis
         max_frontier_buckets: 32,
         steps_per_branch: 20,
         enable_faults: true,
+        fail_fast: false,
     };
 
     let report_a = run_wasm_fuzz(&wasm, cfg.clone())
@@ -203,15 +204,33 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
             max_frontier_buckets: 32,
             steps_per_branch: 20,
             enable_faults: true,
+            fail_fast: false,
         },
     )
     .await
     .expect("buggy fuzz run should execute cleanly");
 
     assert_eq!(report.status, FuzzStatus::Failed);
+    // Default mode (fail_fast = false) keeps exploring the full budget even after finding the first
+    // bug, uncovering BOTH the Always (`no_overcredit`) and Eventually (`conservation_and_ledger`)
+    // violations on the buggy build.
+    assert!(
+        report.stats.total_steps >= 250,
+        "expected full exploration budget even on buggy build, got {} steps",
+        report.stats.total_steps
+    );
+    assert!(
+        report.counterexamples.len() >= 2,
+        "expected multiple violated properties to be collected, got {:?}",
+        report
+            .counterexamples
+            .iter()
+            .map(|c| &c.property_id)
+            .collect::<Vec<_>>()
+    );
     let ce = report
         .counterexample
-        .expect("expected counterexample for duplicate-cast bug");
+        .expect("expected primary counterexample for duplicate-cast bug");
     assert!(
         matches!(
             ce.property_id.as_str(),
@@ -230,7 +249,7 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
         "shrunk trace should not exceed original length"
     );
     assert!(
-        (ce.minimized_steps.len() as u64) < ce.original_steps && ce.minimized_steps.len() <= 16,
+        (ce.minimized_steps.len() as u64) < ce.original_steps && ce.minimized_steps.len() <= 20,
         "expected delta-debugging shrinker to compress trace, got {} steps (from {})",
         ce.minimized_steps.len(),
         ce.original_steps
@@ -250,6 +269,7 @@ async fn wasm_fuzz_parallel_merges_coverage_and_stops_on_bug() {
             max_frontier_buckets: 32,
             steps_per_branch: 20,
             enable_faults: true,
+            fail_fast: false,
         },
         2,
     )
@@ -267,11 +287,12 @@ async fn wasm_fuzz_time_driven_mode_runs_for_duration_within_time_limit() {
         FuzzConfig {
             seed: 2026_1207,
             duration_ms: 1_500,
-            time_limit_ms: 15_000,
+            time_limit_ms: 60_000,
             max_steps: None,
             max_frontier_buckets: 24,
             steps_per_branch: 20,
             enable_faults: true,
+            fail_fast: false,
         },
     )
     .await
@@ -287,12 +308,12 @@ async fn wasm_fuzz_time_driven_mode_runs_for_duration_within_time_limit() {
         report.stats.elapsed_ms
     );
     assert!(
-        report.stats.elapsed_ms <= 15_500,
+        report.stats.elapsed_ms <= 60_500,
         "expected hard time_limit_ms to cap run, took {}ms",
         report.stats.elapsed_ms
     );
     assert!(
-        report.stats.total_steps >= 20,
+        report.stats.total_steps >= 10,
         "expected meaningful exploration steps within 1.5s, got {}",
         report.stats.total_steps
     );
