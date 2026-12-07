@@ -8,6 +8,10 @@ import {
 import { Panel, useToast } from './components/Primitives';
 import { Shell, useTopbar } from './components/Shell';
 import { AllAppsPage } from './pages/AllAppsPage';
+import { AppDeploysPage } from './pages/AppDeploysPage';
+import { AppLogsPage } from './pages/AppLogsPage';
+import { AppOverviewPage } from './pages/AppOverviewPage';
+import { AppSecretsPage } from './pages/AppSecretsPage';
 import { boolParam, enumParam, intParam, rawStrParam, strParam } from './lib/search';
 
 export interface AppsSearch {
@@ -164,7 +168,7 @@ const appOverviewRoute = createRoute({
   validateSearch: (s: Record<string, unknown>): AppOverviewSearch => ({
     svc: strParam(s.svc),
   }),
-  component: () => <RoutePlaceholder title="App Overview" />,
+  component: AppOverviewPage,
 });
 
 const appDeploysRoute = createRoute({
@@ -174,7 +178,7 @@ const appDeploysRoute = createRoute({
     svc: strParam(s.svc),
     gen: intParam(s.gen, 1),
   }),
-  component: () => <RoutePlaceholder title="Deployments" />,
+  component: AppDeploysPage,
 });
 
 const appLogsRoute = createRoute({
@@ -186,7 +190,7 @@ const appLogsRoute = createRoute({
     q: strParam(s.q),
     live: boolParam(s.live),
   }),
-  component: () => <RoutePlaceholder title="App Logs" />,
+  component: AppLogsPage,
 });
 
 const appSecretsRoute = createRoute({
@@ -196,7 +200,7 @@ const appSecretsRoute = createRoute({
     q: strParam(s.q),
     secret: strParam(s.secret),
   }),
-  component: () => <RoutePlaceholder title="Secrets & Env" />,
+  component: AppSecretsPage,
 });
 
 const appDatabasesRoute = createRoute({

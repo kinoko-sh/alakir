@@ -1,8 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useClusterState, useDoShards, useMetrics } from '../api/queries';
 import { allDoObjects, buildAppGroups, buildApps, shortComponentLabel } from '../lib/apps';
 import { useMetricsHistory } from '../lib/metricsHistory';
+import { CreateDbModal, DeployServiceModal } from '../components/ActionModals';
 import { Badge, EmptyState, StatCard } from '../components/Primitives';
 import { useTopbar } from '../components/Shell';
 
@@ -11,6 +12,8 @@ export function AllAppsPage() {
   const search = useSearch({ from: '/apps' });
   const showInternal = !!search.internal;
   const query = search.q ?? '';
+  const [deployOpen, setDeployOpen] = useState(false);
+  const [dbOpen, setDbOpen] = useState(false);
 
   const stateQuery = useClusterState();
   const metricsQuery = useMetrics();
@@ -66,6 +69,12 @@ export function AllAppsPage() {
           }}
         >
           {showInternal ? 'Hide Internal Apps' : 'Show Internal Apps'}
+        </button>
+        <button type="button" className="btn" onClick={() => setDeployOpen(true)}>
+          + Deploy Service
+        </button>
+        <button type="button" className="btn btn-ink" onClick={() => setDbOpen(true)}>
+          + New Database
         </button>
       </>
     ),
@@ -277,6 +286,8 @@ export function AllAppsPage() {
           })}
         </div>
       )}
+      {deployOpen && <DeployServiceModal onClose={() => setDeployOpen(false)} />}
+      {dbOpen && <CreateDbModal onClose={() => setDbOpen(false)} />}
     </>
   );
 }
