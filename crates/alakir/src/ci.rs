@@ -17,8 +17,8 @@ use std::time::Duration;
 use alakir_core::ci::{
     CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiIndexState, CiNodeKind,
     CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, CiRunSummary, CiWorkflowEnvCtx,
-    EvaluatedTarget, ImpureEffectSpec, RawDerivation, attach_impure_effects, build_ci_dag,
-    check_run_status_and_conclusion, format_check_external_id,
+    EvaluatedTarget, FuzzSuiteSpec, ImpureEffectSpec, RawDerivation, attach_fuzz_suites,
+    attach_impure_effects, build_ci_dag, check_run_status_and_conclusion, format_check_external_id,
 };
 use alakir_core::do_shard::ObjectKey;
 use alakir_core::types::{Alloc, CasDigest, Node, NodeId, NodeStatus, Resources};
@@ -688,11 +688,13 @@ pub fn configured_ci_job_resources() -> Resources {
 
 /// Shared pure DAG planner: filters evaluated targets to cluster architectures, prunes
 /// `/nix-cache` + upstream (`cache.nixos.org`) cached cut-points, and attaches impure effects.
+#[allow(clippy::too_many_arguments)]
 async fn plan_dag_from_eval<F, Fut>(
     runner: &dyn NixCommandRunner,
     eval: EvalOutput,
     allowed_systems: &[String],
     requested_effects: &[ImpureEffectSpec],
+    requested_fuzz_suites: &[FuzzSuiteSpec],
     git_ref: Option<&str>,
     no_cache: bool,
     mut missing_in_cache: F,
@@ -784,10 +786,51 @@ where
         dag = build_ci_dag(&targets, &eval.drvs, &cached_hashes, no_cache);
     }
 
+    attach_fuzz_suites(&mut dag, requested_fuzz_suites);
+
     let mut all_effects = eval.effects;
     all_effects.extend(requested_effects.iter().cloned());
     attach_impure_effects(&mut dag, &all_effects, git_ref);
     dag
+}
+
+async fn execute_fuzz_request(
+    wasm_path: &str,
+    steps: u64,
+    seed: u64,
+    time_limit_s: u64,
+) -> Result<(bool, Vec<u8>, Vec<u8>, Option<String>), String> {
+    let wasm_bytes = tokio::fs::read(wasm_path)
+        .await
+        .map_err(|e| format!("read fuzz wasm '{wasm_path}': {e}"))?;
+    let report = crate::fuzz::run_wasm_fuzz(
+        &wasm_bytes,
+        crate::fuzz::FuzzConfig {
+            seed,
+            max_steps: steps.max(1),
+            time_limit_ms: time_limit_s.max(1).saturating_mul(1000),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let report_json =
+        serde_json::to_vec_pretty(&report).map_err(|e| format!("serialize FuzzReport: {e}"))?;
+    let log = crate::fuzz::format_fuzz_report(&report, wasm_path, false);
+    let error = if report.all_green() {
+        None
+    } else if let Some(ce) = &report.counterexample {
+        Some(format!(
+            "Property `{}` violated: {} (shrunk {} -> {} steps, seed={})",
+            ce.property_id,
+            ce.message,
+            ce.original_steps,
+            ce.minimized_steps.len(),
+            ce.seed
+        ))
+    } else {
+        Some("one or more fuzz properties failed or were unreached".into())
+    };
+    Ok((report.all_green(), report_json, log.into_bytes(), error))
 }
 
 async fn missing_hashes_via_http(
@@ -886,6 +929,7 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
             requested_attrs,
             allowed_systems,
             requested_effects,
+            requested_fuzz_suites,
             git_ref,
             no_cache,
         } => match runner
@@ -910,6 +954,7 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
                     eval,
                     &allowed_systems,
                     &requested_effects,
+                    &requested_fuzz_suites,
                     git_ref.as_deref(),
                     no_cache,
                     |hashes| missing_hashes_via_http(api_addr_ref, api_tok_ref, hashes),
@@ -983,6 +1028,32 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
                 }
             }
         }
+        CiExecRequest::RunFuzz {
+            wasm_path,
+            steps,
+            seed,
+            time_limit_s,
+        } => match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
+            Ok((succeeded, report_json, log_bytes, error)) => {
+                let report_digest = alloc_sock_cas_put(&sock, &report_json).await.ok();
+                let log_digest = alloc_sock_cas_put(&sock, &log_bytes).await.ok();
+                CiExecResult::RunFuzz {
+                    succeeded,
+                    report_digest,
+                    log_digest,
+                    error,
+                }
+            }
+            Err(msg) => {
+                let log_digest = alloc_sock_cas_put(&sock, msg.as_bytes()).await.ok();
+                CiExecResult::RunFuzz {
+                    succeeded: false,
+                    report_digest: None,
+                    log_digest,
+                    error: Some(msg),
+                }
+            }
+        },
     };
 
     let res_bytes = serde_json::to_vec(&exec_result)
@@ -1310,6 +1381,30 @@ impl CiController {
         }
     }
 
+    /// Fetch the structured `FuzzReport` JSON artifact for a `CiNodeKind::Fuzz` node from S3 CAS.
+    pub async fn get_fuzz_report(
+        &self,
+        repo: &str,
+        run_id: &str,
+        node_id: &str,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(run) = self.get_run(repo, run_id).await? else {
+            return Ok(None);
+        };
+        let digest = run.nodes.get(node_id).and_then(|n| match &n.kind {
+            CiNodeKind::Fuzz { report_digest, .. } => report_digest.clone(),
+            _ => None,
+        });
+        let Some(d) = digest else {
+            return Ok(None);
+        };
+        match self.cas.get(&d).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// List all known CI repositories and their recent run summaries via `_ci/Index/default`.
     pub async fn list_repos(&self) -> io::Result<Vec<CiRepoState>> {
         let key = Self::index_key();
@@ -1396,6 +1491,7 @@ impl CiController {
             now_ms,
         );
         init_state.requested_effects = req.effects;
+        init_state.requested_fuzz_suites = req.fuzz_suites;
         init_state.installation_id = req.installation_id.or(creds.default_installation_id);
         init_state.workflow.env_ctx = self.build_env_ctx(&req.attrs, &creds);
         let stored: CiRunState = self
@@ -1471,6 +1567,7 @@ impl CiController {
                             flake_ref,
                             attrs: Vec::new(),
                             effects: Vec::new(),
+                            fuzz_suites: Vec::new(),
                             git_rev: Some(git_rev),
                             git_ref,
                             trigger: Some(trigger),
@@ -1642,6 +1739,7 @@ impl CiController {
                 requested_attrs,
                 allowed_systems,
                 requested_effects,
+                requested_fuzz_suites,
                 git_ref,
                 no_cache,
             } => match self
@@ -1666,6 +1764,7 @@ impl CiController {
                         eval,
                         &allowed_systems,
                         &requested_effects,
+                        &requested_fuzz_suites,
                         git_ref.as_deref(),
                         no_cache,
                         move |hashes| {
@@ -1743,6 +1842,32 @@ impl CiController {
                     }
                 }
             }
+            CiExecRequest::RunFuzz {
+                wasm_path,
+                steps,
+                seed,
+                time_limit_s,
+            } => match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
+                Ok((succeeded, report_json, log_bytes, error)) => {
+                    let report_digest = self.cas.put(&report_json).await.ok();
+                    let log_digest = self.cas.put(&log_bytes).await.ok();
+                    CiExecResult::RunFuzz {
+                        succeeded,
+                        report_digest,
+                        log_digest,
+                        error,
+                    }
+                }
+                Err(msg) => {
+                    let log_digest = self.cas.put(msg.as_bytes()).await.ok();
+                    CiExecResult::RunFuzz {
+                        succeeded: false,
+                        report_digest: None,
+                        log_digest,
+                        error: Some(msg),
+                    }
+                }
+            },
         };
 
         let res_bytes =

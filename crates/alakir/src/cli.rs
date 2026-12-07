@@ -346,6 +346,26 @@ pub enum Commands {
         #[command(subcommand)]
         action: CiCommand,
     },
+    /// Run Kinoko-style in-memory model checking & fuzzing on a Wasm module exporting `alakir_fuzz_*`.
+    Fuzz {
+        /// Path to a compiled `.wasm` module exporting `alakir_fuzz_spec`/`observe`/`action`.
+        wasm: PathBuf,
+        /// Maximum exploration steps.
+        #[arg(long, default_value_t = 1000)]
+        steps: u64,
+        /// Deterministic RNG seed (also used for exact counterexample replay).
+        #[arg(long, default_value_t = 0x5EED_FA22)]
+        seed: u64,
+        /// Wall-clock time limit in seconds.
+        #[arg(long, default_value_t = 15)]
+        time_s: u64,
+        /// Disable fault injection (pure interleavings only).
+        #[arg(long)]
+        no_faults: bool,
+        /// Emit canonical `FuzzReport` JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Roll a service back to a previous generation.
     Rollback {
         service: String,
@@ -1380,6 +1400,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                             flake_ref,
                             attrs,
                             effects: Vec::new(),
+                            fuzz_suites: Vec::new(),
                             git_rev: None,
                             git_ref: None,
                             trigger: Some("cli".into()),
@@ -2435,6 +2456,51 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 "wireguard PSK {}",
                 if enable { "enabled" } else { "disabled" }
             );
+            Ok(())
+        }
+        Commands::Fuzz {
+            wasm,
+            steps,
+            seed,
+            time_s,
+            no_faults,
+            json,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to read wasm '{}': {e}", wasm.display()),
+                )
+            })?;
+            let report = crate::fuzz::run_wasm_fuzz(
+                &wasm_bytes,
+                crate::fuzz::FuzzConfig {
+                    seed,
+                    max_steps: steps,
+                    time_limit_ms: time_s.saturating_mul(1000),
+                    enable_faults: !no_faults,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(io::Error::other)?
+                );
+            } else {
+                use std::io::IsTerminal;
+                let color =
+                    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+                print!(
+                    "{}",
+                    crate::fuzz::format_fuzz_report(&report, &wasm.display().to_string(), color)
+                );
+            }
+            if !report.all_green() {
+                return Err(io::Error::other("fuzz run failed"));
+            }
             Ok(())
         }
         Commands::CiExec { input_digest } => crate::ci::run_ci_exec_cli(&input_digest).await,

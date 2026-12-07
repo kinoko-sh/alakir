@@ -2,8 +2,9 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../api/client';
-import type { CiRunState, NixCachePubkeyResponse } from '../api/generated';
+import type { CiRunState, FuzzReport, NixCachePubkeyResponse } from '../api/generated';
 import { queryKeys, useCiRepos } from '../api/queries';
+import { FuzzReportView } from '../components/FuzzReportView';
 import {
   analyzeCiDag,
   ciKindInfo,
@@ -12,6 +13,7 @@ import {
   sortCiReposDesc,
   sortCiRunsDesc,
 } from '../lib/ciDag';
+import { buildMockCiFuzzRun, MOCK_FUZZ_FAIL_REPORT, MOCK_FUZZ_PASS_REPORT } from '../lib/fuzzMock';
 import { fmtDurationMs, fmtRelMs } from '../lib/format';
 import { Badge, CodeBlock, EmptyState, Modal, Panel, StatCard, useToast } from '../components/Primitives';
 import { useTopbar } from '../components/Shell';
@@ -157,6 +159,9 @@ export function SysCiPage() {
             Copy Cache Key
           </button>
         )}
+        <Link to="/system/ci/fuzz-mock" className="btn">
+          Fuzz UI Preview
+        </Link>
         <button type="button" className="btn btn-ink" onClick={() => setTriggerOpen(true)}>
           + Trigger Run
         </button>
@@ -331,6 +336,20 @@ export function SysCiRunPage() {
   const dag = useMemo(() => (run ? analyzeCiDag(run) : null), [run]);
   const selectedNodeId = search.node ?? (run ? pickDefaultCiNode(run) : null);
   const selectedNode = selectedNodeId && run ? run.nodes[selectedNodeId] : null;
+  const selectedFuzzKind =
+    selectedNode && 'Fuzz' in selectedNode.kind ? selectedNode.kind.Fuzz : null;
+
+  const fuzzReportQuery = useQuery({
+    queryKey: ['ci', 'fuzz', owner, repo, runId, selectedNodeId],
+    enabled: !!selectedNodeId && !!selectedFuzzKind?.report_digest,
+    queryFn: ({ signal }) =>
+      apiFetch<FuzzReport>(
+        'GET',
+        `/v1/ci/runs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(runId)}/fuzz/${encodeURIComponent(selectedNodeId!)}`,
+        undefined,
+        signal,
+      ),
+  });
 
   const logQuery = useQuery({
     queryKey: ['ci', 'log', owner, repo, runId, selectedNodeId],
@@ -470,7 +489,11 @@ export function SysCiRunPage() {
           sub={`${dag.counts.Running} running · ${dag.counts.Failed} failed`}
         />
         <StatCard label="Wall Time" value={fmtDurationMs(dag.wallMs)} sub={`critical path ${fmtDurationMs(dag.critMs)}`} />
-        <StatCard label="CD Effects" value={dag.counts.effects} sub="post-build deployments" />
+        <StatCard
+          label="Fuzz & Effects"
+          value={`${dag.counts.fuzz} / ${dag.counts.effects}`}
+          sub="model fuzzers · post-build deploys"
+        />
       </div>
 
       <div className="tabs">
@@ -478,6 +501,7 @@ export function SysCiRunPage() {
           [
             ['dag', 'Nix DAG'],
             ['waterfall', 'Waterfall'],
+            ...(dag.counts.fuzz > 0 ? ([['fuzz', 'Fuzz Report']] as const) : []),
             ['logs', 'Node Logs'],
           ] as const
         ).map(([t, lbl]) => (
@@ -492,6 +516,22 @@ export function SysCiRunPage() {
         ))}
       </div>
 
+      {tab === 'fuzz' ? (
+        fuzzReportQuery.data ? (
+          <FuzzReportView
+            report={fuzzReportQuery.data}
+            wasmHint={selectedFuzzKind?.wasm_rel_path ?? selectedFuzzKind?.wasm_source ?? 'app.wasm'}
+          />
+        ) : (
+          <EmptyState>
+            {fuzzReportQuery.isLoading
+              ? 'Loading CAS FuzzReport…'
+              : selectedFuzzKind
+                ? 'No FuzzReport artifact recorded yet for this node.'
+                : 'Select a FUZZ node in the DAG to inspect its FuzzReport.'}
+          </EmptyState>
+        )
+      ) : (
       <div className="ci-split">
         {tab === 'waterfall' ? (
           <Panel title="Execution Waterfall" meta={`wall ${fmtDurationMs(dag.wallMs)}`}>
@@ -693,6 +733,23 @@ export function SysCiRunPage() {
                     </pre>
                   </div>
                 )}
+                {selectedFuzzKind && (
+                  <div style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ink"
+                      style={{ width: '100%' }}
+                      onClick={() =>
+                        void navigate({
+                          search: (prev) => ({ ...prev, tab: 'fuzz', node: selectedNode.id }),
+                          replace: true,
+                        })
+                      }
+                    >
+                      Open Fuzz Report Inspector →
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <div className="mut">Select a node in the DAG or waterfall to inspect.</div>
@@ -700,6 +757,160 @@ export function SysCiRunPage() {
           </div>
         </Panel>
       </div>
+      )}
     </>
+  );
+}
+
+export function SysCiFuzzMockPage() {
+  const [variant, setVariant] = useState<'fail' | 'pass'>('fail');
+  const run = useMemo(() => buildMockCiFuzzRun(variant), [variant]);
+  const dag = useMemo(() => analyzeCiDag(run), [run]);
+  const report = variant === 'fail' ? MOCK_FUZZ_FAIL_REPORT : MOCK_FUZZ_PASS_REPORT;
+
+  const actions = useMemo(
+    () => (
+      <div style={{ display: 'flex', gap: 6 }}>
+        <button
+          type="button"
+          className={`btn${variant === 'fail' ? ' btn-ink' : ''}`}
+          onClick={() => setVariant('fail')}
+        >
+          Failing Counterexample
+        </button>
+        <button
+          type="button"
+          className={`btn${variant === 'pass' ? ' btn-ink' : ''}`}
+          onClick={() => setVariant('pass')}
+        >
+          Passing Run
+        </button>
+      </div>
+    ),
+    [variant],
+  );
+
+  useTopbar(
+    <>
+      <span className="mut" style={{ fontWeight: 500 }}>
+        System
+      </span>
+      <span className="sep">/</span>
+      <Link to="/system/ci">CI Pipelines</Link>
+      <span className="sep">/</span>
+      <span>Fuzz Stage UI Preview</span>
+    </>,
+    actions,
+  );
+
+  const colGroups = new Map<number, typeof dag.nodes>();
+  for (const n of dag.nodes) {
+    const c = dag.col.get(n.id) ?? 0;
+    const list = colGroups.get(c) ?? [];
+    list.push(n);
+    colGroups.set(c, list);
+  }
+  const cols = [...colGroups.keys()].sort((a, b) => a - b);
+  const nodeW = 190;
+  const nodeH = 54;
+  const colGap = 52;
+  const rowGap = 14;
+  const padX = 20;
+  const padY = 38;
+  const pos = new Map<string, { x: number; y: number }>();
+  let maxRows = 1;
+  cols.forEach((c, ci) => {
+    const list = (colGroups.get(c) ?? []).sort((a, b) => a.label.localeCompare(b.label));
+    maxRows = Math.max(maxRows, list.length);
+    list.forEach((n, ri) => {
+      pos.set(n.id, { x: padX + ci * (nodeW + colGap), y: padY + ri * (nodeH + rowGap) });
+    });
+  });
+  const svgW = Math.max(600, padX * 2 + cols.length * (nodeW + colGap));
+  const svgH = Math.max(180, padY + maxRows * (nodeH + rowGap) + 18);
+
+  return (
+    <div className="fuzz-stack">
+      <Panel
+        title={`Mock CI Pipeline · ${run.repo} #${run.run_id}`}
+        meta="FUZZ STAGE gates CD EFFECTS using O(1) CoW Mini-Neon + DO + Streams sim"
+      >
+        <div className="ci-dag-wrap">
+          <svg width={svgW} height={svgH} style={{ display: 'block' }}>
+            {cols.map((c, ci) => (
+              <text
+                key={c}
+                x={padX + ci * (nodeW + colGap)}
+                y={22}
+                fill="#6c7c8c"
+                fontFamily="ui-monospace, Menlo, monospace"
+                fontSize="10"
+                fontWeight="700"
+              >
+                {dag.stageTitle(c)}
+              </text>
+            ))}
+            {dag.nodes.flatMap((n) =>
+              (n.deps ?? []).map((dep) => {
+                const from = pos.get(dep);
+                const to = pos.get(n.id);
+                if (!from || !to) return null;
+                const x1 = from.x + nodeW;
+                const y1 = from.y + nodeH / 2;
+                const x2 = to.x;
+                const y2 = to.y + nodeH / 2;
+                const mx = (x1 + x2) / 2;
+                return (
+                  <path
+                    key={`${dep}->${n.id}`}
+                    d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                    fill="none"
+                    stroke="#b9b4a6"
+                    strokeWidth={1.4}
+                  />
+                );
+              }),
+            )}
+            {dag.nodes.map((n) => {
+              const p = pos.get(n.id)!;
+              const info = ciKindInfo(n);
+              const isFuzz = info.type === 'fuzz';
+              const stripe =
+                n.status === 'Passed'
+                  ? '#157a3c'
+                  : n.status === 'Cached'
+                    ? '#0f766e'
+                    : n.status === 'Failed'
+                      ? '#b42318'
+                      : '#9a9384';
+              return (
+                <g key={n.id} transform={`translate(${p.x},${p.y})`}>
+                  <rect
+                    width={nodeW}
+                    height={nodeH}
+                    rx={3}
+                    fill="#fdfcfa"
+                    stroke={isFuzz ? '#10263a' : '#d8d4c8'}
+                    strokeWidth={isFuzz ? 2 : 1.2}
+                  />
+                  <rect width={4} height={nodeH} rx={1} fill={stripe} />
+                  <text x={12} y={17} fill="#6c7c8c" fontFamily="ui-monospace, Menlo, monospace" fontSize="9">
+                    {info.short} · {n.status.toUpperCase()}
+                  </text>
+                  <text x={12} y={34} fill="#10263a" fontSize="11.5" fontWeight="700">
+                    {n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label}
+                  </text>
+                  <text x={12} y={47} fill="#6c7c8c" fontFamily="ui-monospace, Menlo, monospace" fontSize="9.5">
+                    {isFuzz ? `seed ${report.seed}` : n.worker_node ? `node-${n.worker_node}` : 'gated'}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+      </Panel>
+
+      <FuzzReportView report={report} wasmHint="lib/ledger.wasm" />
+    </div>
   );
 }

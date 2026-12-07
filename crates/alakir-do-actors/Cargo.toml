@@ -8,6 +8,10 @@ description = "Reference Elm-Wasm Durable Objects (BankAccount + Workflow + Edge
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Intentional duplicate-credit bug used in `fuzz_e2e` to prove bug detection & trace shrinking.
+buggy-fuzz = []
+
 [dependencies]
 alakir-sdk = { path = "../alakir-sdk" }
 serde = { version = "1", features = ["derive"] }

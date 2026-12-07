@@ -2913,6 +2913,17 @@ impl DaemonCtx {
                             Err(e) => HttpResponse::error(503, format!("get CI log failed: {e}")),
                         }
                     }
+                    ("GET", ["v1", "ci", "runs", owner, repo, run_id, "fuzz", node_id]) => {
+                        let full_repo = format!("{owner}/{repo}");
+                        let decoded_node = percent_decode_segment(node_id);
+                        match ci.get_fuzz_report(&full_repo, run_id, &decoded_node).await {
+                            Ok(Some(bytes)) => HttpResponse::bytes(200, "application/json", bytes),
+                            Ok(None) => HttpResponse::error(404, "CI fuzz report not found"),
+                            Err(e) => {
+                                HttpResponse::error(503, format!("get CI fuzz report failed: {e}"))
+                            }
+                        }
+                    }
                     ("POST", ["v1", "ci", "runs", owner, repo, run_id, "invalidate"]) => {
                         let full_repo = format!("{owner}/{repo}");
                         let parsed = if body.is_empty() {

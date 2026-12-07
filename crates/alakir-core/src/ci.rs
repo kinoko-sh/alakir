@@ -161,6 +161,41 @@ fn default_effect_system() -> String {
     "x86_64-linux".to_string()
 }
 
+#[cfg(feature = "serde")]
+fn default_fuzz_steps() -> u64 {
+    2_000
+}
+
+#[cfg(feature = "serde")]
+fn default_fuzz_time_limit_s() -> u64 {
+    30
+}
+
+/// Specification for a dedicated Wasm fuzzing stage executed inside Alakir CI (`_ci/Run`)
+/// using the in-memory branchable DO + Mini-Neon + Streams simulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct FuzzSuiteSpec {
+    pub name: String,
+    /// Prerequisite target attrs/labels (if empty, depends on `wasm_source` if it matches a pure node).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub needs: Vec<String>,
+    /// Either a direct `.wasm` path or a pure Nix target attr name whose output contains the `.wasm`.
+    pub wasm_source: String,
+    /// Optional relative `.wasm` path inside a Nix output directory (e.g. `"lib/app.wasm"`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub wasm_rel_path: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default = "default_fuzz_steps"))]
+    pub steps: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seed: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default = "default_fuzz_time_limit_s"))]
+    pub time_limit_s: u64,
+    #[cfg_attr(feature = "serde", serde(default = "default_effect_system"))]
+    pub system: String,
+}
+
 /// Specification for an impure post-build CD effect dispatched as an Alakir `JobRun`
 /// once its pure Nix prerequisites succeed (never cached in `/nix-cache`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,24 +264,48 @@ pub enum CiNodeKind {
         )]
         concurrency_group: Option<String>,
     },
+    /// Dedicated in-Alakir Wasm model-checking / fuzzing stage.
+    /// Stores the full [`crate::fuzz::FuzzReport`] in S3 CAS and keeps only its 32-byte digest here.
+    Fuzz {
+        name: String,
+        wasm_source: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        wasm_rel_path: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default = "default_fuzz_steps"))]
+        steps: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        seed: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(default = "default_fuzz_time_limit_s"))]
+        time_limit_s: u64,
+        #[cfg_attr(feature = "serde", serde(default = "default_effect_system"))]
+        system: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        report_digest: Option<CasDigest>,
+    },
 }
 
 impl CiNodeKind {
     pub fn system(&self) -> &str {
         match self {
-            Self::PureNix { system, .. } | Self::ImpureEffect { system, .. } => system,
+            Self::PureNix { system, .. }
+            | Self::ImpureEffect { system, .. }
+            | Self::Fuzz { system, .. } => system,
         }
     }
 
     pub fn output_hashes(&self) -> &[String] {
         match self {
             Self::PureNix { output_hashes, .. } => output_hashes,
-            Self::ImpureEffect { .. } => &[],
+            Self::ImpureEffect { .. } | Self::Fuzz { .. } => &[],
         }
     }
 
     pub fn is_impure(&self) -> bool {
         matches!(self, Self::ImpureEffect { .. })
+    }
+
+    pub fn is_fuzz(&self) -> bool {
+        matches!(self, Self::Fuzz { .. })
     }
 }
 
@@ -490,10 +549,66 @@ pub fn ref_matches_filter(filter: Option<&str>, git_ref: Option<&str>) -> bool {
     }
 }
 
+/// Attach sandboxed Wasm [`FuzzSuiteSpec`] stages to a pure Nix DAG.
+///
+/// Fuzz stages run on every ref (including pull requests) because they execute pure zero-import
+/// Wasm models against an in-memory simulator with no cluster secrets.
+pub fn attach_fuzz_suites(nodes: &mut BTreeMap<String, CiDagNode>, suites: &[FuzzSuiteSpec]) {
+    for suite in suites {
+        let id = format!("fuzz:{}", suite.name);
+        let mut matched = BTreeSet::new();
+        let dep_queries: Vec<&str> = if suite.needs.is_empty() {
+            vec![suite.wasm_source.as_str()]
+        } else {
+            suite.needs.iter().map(String::as_str).collect()
+        };
+        for need in dep_queries {
+            for n in nodes.values() {
+                let attr_match = match &n.kind {
+                    CiNodeKind::PureNix { attr, .. } => attr.as_deref() == Some(need),
+                    CiNodeKind::ImpureEffect { name, .. } | CiNodeKind::Fuzz { name, .. } => {
+                        name == need
+                    }
+                };
+                if n.id == need || n.label == need || attr_match {
+                    matched.insert(n.id.clone());
+                }
+            }
+        }
+        nodes.insert(
+            id.clone(),
+            CiDagNode {
+                id,
+                label: format!("fuzz:{}", suite.name),
+                kind: CiNodeKind::Fuzz {
+                    name: suite.name.clone(),
+                    wasm_source: suite.wasm_source.clone(),
+                    wasm_rel_path: suite.wasm_rel_path.clone(),
+                    steps: suite.steps.max(1),
+                    seed: suite.seed,
+                    time_limit_s: suite.time_limit_s.max(1),
+                    system: suite.system.clone(),
+                    report_digest: None,
+                },
+                deps: matched.into_iter().collect(),
+                status: CiNodeStatus::Queued,
+                worker_node: None,
+                attempts: 0,
+                force_rebuild: true,
+                started_at_ms: None,
+                finished_at_ms: None,
+                log_digest: None,
+                error: None,
+                github_check_id: None,
+            },
+        );
+    }
+}
+
 /// Attach impure post-build CD `effects` to a pure Nix DAG.
 ///
 /// Effects are NEVER cached (`status = Queued`, `force_rebuild = true`), only attach when
-/// `only_ref` matches `git_ref`, and depend on either `effect.needs` or all pure target nodes.
+/// `only_ref` matches `git_ref`, and depend on either `effect.needs` or all pure target + fuzz nodes.
 pub fn attach_impure_effects(
     nodes: &mut BTreeMap<String, CiDagNode>,
     effects: &[ImpureEffectSpec],
@@ -505,7 +620,7 @@ pub fn attach_impure_effects(
         return;
     }
     let all_pure_targets: Vec<String> = {
-        let targets: Vec<String> = nodes
+        let mut targets: Vec<String> = nodes
             .values()
             .filter(|n| {
                 matches!(
@@ -513,20 +628,24 @@ pub fn attach_impure_effects(
                     CiNodeKind::PureNix {
                         is_shared_dep: false,
                         ..
-                    }
+                    } | CiNodeKind::Fuzz { .. }
                 )
             })
             .map(|n| n.id.clone())
             .collect();
         if targets.is_empty() {
-            nodes
+            targets = nodes
                 .values()
-                .filter(|n| matches!(&n.kind, CiNodeKind::PureNix { .. }))
+                .filter(|n| {
+                    matches!(
+                        &n.kind,
+                        CiNodeKind::PureNix { .. } | CiNodeKind::Fuzz { .. }
+                    )
+                })
                 .map(|n| n.id.clone())
-                .collect()
-        } else {
-            targets
+                .collect();
         }
+        targets
     };
 
     for eff in effects {
@@ -542,7 +661,9 @@ pub fn attach_impure_effects(
                 for n in nodes.values() {
                     let attr_match = match &n.kind {
                         CiNodeKind::PureNix { attr, .. } => attr.as_deref() == Some(need.as_str()),
-                        CiNodeKind::ImpureEffect { name, .. } => name == need,
+                        CiNodeKind::ImpureEffect { name, .. } | CiNodeKind::Fuzz { name, .. } => {
+                            name == need
+                        }
                     };
                     if &n.id == need || &n.label == need || attr_match {
                         matched.insert(n.id.clone());
@@ -770,6 +891,8 @@ pub struct CiRunState {
     pub requested_attrs: Vec<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub requested_effects: Vec<ImpureEffectSpec>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub requested_fuzz_suites: Vec<FuzzSuiteSpec>,
     pub git_rev: Option<String>,
     pub git_ref: Option<String>,
     pub trigger: String,
@@ -1006,6 +1129,7 @@ impl CiRunState {
             flake_ref,
             requested_attrs,
             requested_effects: Vec::new(),
+            requested_fuzz_suites: Vec::new(),
             git_rev,
             git_ref,
             trigger,
@@ -1043,6 +1167,13 @@ impl CiRunState {
             if let Some(d) = &node.log_digest {
                 out.insert(d.clone());
             }
+            if let CiNodeKind::Fuzz {
+                report_digest: Some(d),
+                ..
+            } = &node.kind
+            {
+                out.insert(d.clone());
+            }
         }
         for d in self.job_outputs.values() {
             out.insert(d.clone());
@@ -1073,6 +1204,14 @@ impl CiRunState {
             } = &mut node.kind
         {
             *slot = Some(job_run_id);
+        }
+    }
+
+    pub fn set_fuzz_report_digest(&mut self, node_id: &str, digest: CasDigest) {
+        if let Some(node) = self.nodes.get_mut(node_id)
+            && let CiNodeKind::Fuzz { report_digest, .. } = &mut node.kind
+        {
+            *report_digest = Some(digest);
         }
     }
 

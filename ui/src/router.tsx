@@ -8,7 +8,7 @@ import { AppLogsPage } from './pages/AppLogsPage';
 import { AppOverviewPage } from './pages/AppOverviewPage';
 import { AppSecretsPage } from './pages/AppSecretsPage';
 import { AppWorkflowDetailPage, AppWorkflowsPage } from './pages/AppWorkflowsPage';
-import { SysCiPage, SysCiRunPage } from './pages/SysCiPage';
+import { SysCiFuzzMockPage, SysCiPage, SysCiRunPage } from './pages/SysCiPage';
 import { SysClusterPage } from './pages/SysClusterPage';
 import { SysCostPage } from './pages/SysCostPage';
 import { SysKvPage } from './pages/SysKvPage';
@@ -72,7 +72,7 @@ export interface SysCiSearch {
   repo?: string;
 }
 export interface SysCiRunSearch {
-  tab?: 'dag' | 'waterfall' | 'logs';
+  tab?: 'dag' | 'waterfall' | 'fuzz' | 'logs';
   node?: string;
 }
 export interface SysTelemetrySearch {
@@ -252,11 +252,17 @@ const sysCiRoute = createRoute({
   component: SysCiPage,
 });
 
+const sysCiFuzzMockRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/system/ci/fuzz-mock',
+  component: SysCiFuzzMockPage,
+});
+
 const sysCiRunRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/system/ci/$owner/$repo/runs/$runId',
   validateSearch: (s: Record<string, unknown>): SysCiRunSearch => ({
-    tab: enumParam(s.tab, ['dag', 'waterfall', 'logs'] as const),
+    tab: enumParam(s.tab, ['dag', 'waterfall', 'fuzz', 'logs'] as const),
     node: strParam(s.node),
   }),
   component: SysCiRunPage,
@@ -364,6 +370,7 @@ const routeTree = rootRoute.addChildren([
   appDosRoute,
   appDoDetailRoute,
   sysCiRoute,
+  sysCiFuzzMockRoute,
   sysCiRunRoute,
   sysTelemetryRoute,
   sysTelemetryTraceRoute,

@@ -8,6 +8,7 @@ pub mod cron;
 pub mod diff;
 pub mod do_shard;
 pub mod engine;
+pub mod fuzz;
 pub mod nix_cache;
 pub mod pack;
 pub mod pageserver;

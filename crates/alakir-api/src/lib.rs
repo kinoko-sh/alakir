@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 
 use alakir_core::capabilities::Capabilities;
-use alakir_core::ci::{CiRunState, ImpureEffectSpec};
+use alakir_core::ci::{CiRunState, FuzzSuiteSpec, ImpureEffectSpec};
 use alakir_core::diff::{Backend, ServiceEndpoint};
 use alakir_core::do_shard::{ObjectKey, StepCommit};
+pub use alakir_core::fuzz::FuzzReport;
 use alakir_core::safekeeper::Lsn;
 use alakir_core::state::ClusterState;
 use alakir_core::streams::{StreamMode, StreamSpec};
@@ -1134,6 +1135,8 @@ pub struct StartCiRunRequest {
     #[serde(default)]
     pub effects: Vec<ImpureEffectSpec>,
     #[serde(default)]
+    pub fuzz_suites: Vec<FuzzSuiteSpec>,
+    #[serde(default)]
     pub git_rev: Option<String>,
     #[serde(default)]
     pub git_ref: Option<String>,
@@ -1479,6 +1482,7 @@ pub mod ts_export {
             .register::<InvalidateCiRunResponse>()
             .register::<CiRepoState>()
             .register::<CiRunState>()
+            .register::<FuzzReport>()
             .register::<NixCacheMissingRequest>()
             .register::<NixCacheMissingResponse>()
             .register::<NixCacheInvalidateRequest>()
@@ -1516,6 +1520,7 @@ mod tests {
             "export type StreamReadResponse",
             "export type CiRepoState",
             "export type CiRunState",
+            "export type FuzzReport",
             "export type NixCachePubkeyResponse",
         ] {
             assert!(

@@ -315,3 +315,17 @@ To write a compliant Alakir SDK in a new language:
 4. Wrap `StepContext` in a `Ctx` helper exposing `now_ms()`, `uuid_v4()`, `random_u64()`, `env(key)`, and `log(level, msg)`.
 5. Expose ergonomic typed wrappers for `State` serialization and `Actor::update(&mut state, msg, ctx) -> Vec<Cmd>` / `Actor::view(&state, req, ctx) -> Option<HttpResponse>`.
 6. Verify determinism by running the actor's `update` pure function in unit/property tests without a Wasm host at all.
+
+---
+
+## 10. Optional Fuzz Model Extension (`alakir_fuzz_*`)
+
+Any Wasm module targeting `wasm32-unknown-unknown` may optionally export three additional pure functions (using the same `alakir_alloc` + `(out_ptr << 32) | out_len` CBOR convention and **zero host imports**) to run Kinoko-style model checking inside `alakir fuzz` and Alakir CI (`_ci/Run` Fuzz stages):
+
+| Export | Signature | Description |
+|---|---|---|
+| `alakir_fuzz_spec` | `() -> packed: u64` | Returns CBOR `FuzzModelSpec`: initial Mini-Neon databases + seed SQL, Streams, watched DO/SQL/Stream `observe` queries, finite action parameter domains, and declared `Always` / `Sometimes` / `Eventually` properties. |
+| `alakir_fuzz_observe` | `(ptr: u32, len: u32) -> packed: u64` | Accepts CBOR `ObserveInput` (host-gathered DO state bytes, SQL query rows, stream records, `in_flight` summary, `now_ms`, `is_quiescent`) and returns CBOR `ObserveOutput` (`obs_json`, UCB1 `steering_key`, `summary`, and `PropertyEval` list). |
+| `alakir_fuzz_action` | `(ptr: u32, len: u32) -> packed: u64` | Accepts CBOR `ActionInput` (`name`, `args_json`, `obs_json`, `now_ms`) and returns CBOR `ActionOutput` (`enabled`, `injects: list<WorldInject>`). |
+
+Because Alakir gathers all declared DO, Mini-Neon SQL, and Stream observations on the host before invoking `alakir_fuzz_observe`, fuzz models remain 100% deterministic, sandboxed, and language-agnostic.
