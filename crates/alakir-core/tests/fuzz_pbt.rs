@@ -100,9 +100,12 @@ fn fuzz_suites_attach_on_prs_and_gate_impure_effects() {
             needs: vec![],
             wasm_source: "packages.x86_64-linux.app-wasm".into(),
             wasm_rel_path: Some("lib/app.wasm".into()),
-            steps: 1000,
+            time: Some("5m".into()),
+            time_limit: Some("6m".into()),
+            time_s: 0,
+            steps: 0,
             seed: Some(42),
-            time_limit_s: 20,
+            time_limit_s: 0,
             system: "x86_64-linux".into(),
         }],
     );
@@ -112,6 +115,15 @@ fn fuzz_suites_attach_on_prs_and_gate_impure_effects() {
         .expect("fuzz node attached");
     assert!(fuzz_node.kind.is_fuzz());
     assert_eq!(fuzz_node.deps.len(), 1);
+    assert!(matches!(
+        &fuzz_node.kind,
+        CiNodeKind::Fuzz {
+            time_s: 300,
+            time_limit_s: 360,
+            steps: 0,
+            ..
+        }
+    ));
 
     // On main, impure CD effects with empty `needs` wait on both pure targets AND fuzz suites.
     attach_impure_effects(
@@ -193,4 +205,45 @@ fn fuzz_report_all_green_requires_sometimes_reached() {
     report.properties[1].status = FuzzPropertyStatus::Passed;
     report.properties[1].hits = 3;
     assert!(report.all_green());
+}
+
+#[test]
+fn duration_parser_and_time_budget_resolution() {
+    use alakir_core::fuzz::{format_duration_ms, parse_duration_ms, resolve_time_budget_ms};
+
+    assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+    assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+    assert_eq!(parse_duration_ms("30").unwrap(), 30_000);
+    assert_eq!(parse_duration_ms("5m").unwrap(), 300_000);
+    assert_eq!(parse_duration_ms("5m30s").unwrap(), 330_000);
+    assert_eq!(parse_duration_ms("1h30m").unwrap(), 5_400_000);
+    assert_eq!(parse_duration_ms("2m15s500ms").unwrap(), 135_500);
+    assert!(parse_duration_ms("").is_err());
+    assert!(parse_duration_ms("0s").is_err());
+    assert!(parse_duration_ms("0").is_err());
+    assert!(parse_duration_ms("5x").is_err());
+    assert!(parse_duration_ms("-5s").is_err());
+
+    assert_eq!(format_duration_ms(850), "850ms");
+    assert_eq!(format_duration_ms(6_500), "6.5s");
+    assert_eq!(format_duration_ms(302_000), "5m02s");
+    assert_eq!(format_duration_ms(3_900_000), "1h05m");
+
+    // Only `time` -> adds settling/shrinking headroom (clamped 10s..60s).
+    assert_eq!(
+        resolve_time_budget_ms(Some(300_000), None),
+        (300_000, 360_000)
+    );
+    assert_eq!(resolve_time_budget_ms(Some(15_000), None), (15_000, 25_000));
+    // Only `time_limit` -> reserves 20% headroom for settling.
+    assert_eq!(resolve_time_budget_ms(None, Some(30_000)), (24_000, 30_000));
+    // Both set -> hard limit caps fuzz time.
+    assert_eq!(
+        resolve_time_budget_ms(Some(300_000), Some(180_000)),
+        (180_000, 180_000)
+    );
+    assert_eq!(
+        resolve_time_budget_ms(Some(300_000), Some(330_000)),
+        (300_000, 330_000)
+    );
 }

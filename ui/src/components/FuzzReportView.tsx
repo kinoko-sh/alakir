@@ -96,7 +96,7 @@ export function FuzzReportView({
     report.stats.clock_jumps +
     report.stats.evictions;
 
-  const replayCmd = `alakir fuzz ${wasmHint} --seed ${report.seed} --steps ${Math.max(report.stats.total_steps, 1)}`;
+  const replayCmd = `alakir fuzz ${wasmHint} --seed ${report.seed} --max-steps ${Math.max(report.stats.total_steps, 1)}`;
   const passedProps = report.properties.filter((p) => p.status === 'Passed').length;
   const buckets = report.stats.top_buckets ?? [];
   const maxVisits = Math.max(1, ...buckets.map((b) => b.visits));

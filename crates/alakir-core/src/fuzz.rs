@@ -413,3 +413,119 @@ impl DeterministicRng {
         (self.next_u64() % denominator) < numerator
     }
 }
+
+/// Default fuzzing duration (15 seconds) when neither `time` nor `time_limit` is specified.
+pub const DEFAULT_FUZZ_TIME_MS: u64 = 15_000;
+
+/// Parse a human-friendly duration string into milliseconds.
+///
+/// Supports compound units (`"500ms"`, `"30s"`, `"5m"`, `"1h30m"`, `"5m30s"`) as well as bare
+/// integer seconds (`"30"` -> `30_000`). Rejects empty, zero, or malformed inputs.
+pub fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration cannot be empty".into());
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = s
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}': integer overflow"))?;
+        if secs == 0 {
+            return Err(format!("duration must be greater than zero (got '{raw}')"));
+        }
+        return secs
+            .checked_mul(1_000)
+            .ok_or_else(|| format!("invalid duration '{raw}': overflow"));
+    }
+
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!(
+                "invalid duration '{raw}': expected digits before '{}'",
+                &s[i..]
+            ));
+        }
+        let value: u64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}': integer overflow"))?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult: u64 = match &s[unit_start..i] {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            other => {
+                return Err(format!(
+                    "invalid duration '{raw}': unknown unit '{other}' (expected ms, s, m, h)"
+                ));
+            }
+        };
+        let part = value
+            .checked_mul(mult)
+            .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?;
+    }
+
+    if total == 0 {
+        return Err(format!("duration must be greater than zero (got '{raw}')"));
+    }
+    Ok(total)
+}
+
+/// Format milliseconds cleanly for CLI output (`850ms`, `6.5s`, `5m02s`, `1h05m`).
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    if ms < 60_000 {
+        return format!("{:.1}s", (ms as f64) / 1_000.0);
+    }
+    let total_s = ms / 1_000;
+    if total_s < 3_600 {
+        let m = total_s / 60;
+        let s = total_s % 60;
+        return format!("{m}m{s:02}s");
+    }
+    let h = total_s / 3_600;
+    let m = (total_s % 3_600) / 60;
+    format!("{h}h{m:02}m")
+}
+
+/// Resolve `(fuzz_time_ms, time_limit_ms)` from optional target fuzzing duration and hard wall-clock
+/// limit (which bounds settling + counterexample shrinking).
+///
+/// - Neither set: 15s fuzzing, 25s hard limit.
+/// - Only `time_ms`: adds settling/shrinking grace (`clamp(time/5, 10s, 60s)`).
+/// - Only `time_limit_ms`: reserves ~20% (clamped to `1s..=60s`, at most half) for settling.
+/// - Both set: hard `time_limit_ms` always caps `time_ms`.
+pub fn resolve_time_budget_ms(time_ms: Option<u64>, time_limit_ms: Option<u64>) -> (u64, u64) {
+    match (time_ms.filter(|&v| v > 0), time_limit_ms.filter(|&v| v > 0)) {
+        (Some(t), Some(limit)) => (t.min(limit), limit),
+        (Some(t), None) => {
+            let grace = (t / 5).clamp(10_000, 60_000);
+            (t, t.saturating_add(grace))
+        }
+        (None, Some(limit)) => {
+            let grace = (limit / 5).clamp(1_000, 60_000).min(limit / 2);
+            (limit.saturating_sub(grace).max(1), limit)
+        }
+        (None, None) => {
+            let t = DEFAULT_FUZZ_TIME_MS;
+            let grace = (t / 5).clamp(10_000, 60_000);
+            (t, t.saturating_add(grace))
+        }
+    }
+}

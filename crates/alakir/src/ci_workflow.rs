@@ -52,6 +52,9 @@ pub enum CiExecRequest {
     },
     RunFuzz {
         wasm_path: String,
+        #[serde(default)]
+        time_s: u64,
+        #[serde(default)]
         steps: u64,
         seed: u64,
         time_limit_s: u64,
@@ -579,6 +582,7 @@ fn wf_start_fuzz_stage(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &m
     let CiNodeKind::Fuzz {
         wasm_source,
         wasm_rel_path,
+        time_s,
         steps,
         seed,
         time_limit_s,
@@ -613,6 +617,7 @@ fn wf_start_fuzz_stage(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &m
     );
     let exec_req = CiExecRequest::RunFuzz {
         wasm_path,
+        time_s: *time_s,
         steps: *steps,
         seed: chosen_seed,
         time_limit_s: *time_limit_s,

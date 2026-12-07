@@ -881,6 +881,7 @@ async fn ensure_wasm_store_path_realised(
 
 async fn execute_fuzz_request(
     wasm_path: &str,
+    time_s: u64,
     steps: u64,
     seed: u64,
     time_limit_s: u64,
@@ -888,12 +889,17 @@ async fn execute_fuzz_request(
     let wasm_bytes = tokio::fs::read(wasm_path)
         .await
         .map_err(|e| format!("read fuzz wasm '{wasm_path}': {e}"))?;
+    let (duration_ms, time_limit_ms) = alakir_core::fuzz::resolve_time_budget_ms(
+        (time_s > 0).then(|| time_s.saturating_mul(1_000)),
+        (time_limit_s > 0).then(|| time_limit_s.saturating_mul(1_000)),
+    );
     let report = crate::fuzz::run_wasm_fuzz(
         &wasm_bytes,
         crate::fuzz::FuzzConfig {
             seed,
-            max_steps: steps.max(1),
-            time_limit_ms: time_limit_s.max(1).saturating_mul(1000),
+            duration_ms,
+            time_limit_ms,
+            max_steps: (steps > 0).then_some(steps),
             ..Default::default()
         },
     )
@@ -1115,6 +1121,7 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
         }
         CiExecRequest::RunFuzz {
             wasm_path,
+            time_s,
             steps,
             seed,
             time_limit_s,
@@ -1128,7 +1135,7 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
                 local_api_token.as_deref(),
             )
             .await;
-            match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
+            match execute_fuzz_request(&wasm_path, time_s, steps, seed, time_limit_s).await {
                 Ok((succeeded, report_json, log_bytes, error)) => {
                     let report_digest = alloc_sock_cas_put(&sock, &report_json).await.ok();
                     let log_digest = alloc_sock_cas_put(&sock, &log_bytes).await.ok();
@@ -2035,11 +2042,12 @@ impl CiController {
             }
             CiExecRequest::RunFuzz {
                 wasm_path,
+                time_s,
                 steps,
                 seed,
                 time_limit_s,
                 ..
-            } => match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
+            } => match execute_fuzz_request(&wasm_path, time_s, steps, seed, time_limit_s).await {
                 Ok((succeeded, report_json, log_bytes, error)) => {
                     let report_digest = self.cas.put(&report_json).await.ok();
                     let log_digest = self.cas.put(&log_bytes).await.ok();

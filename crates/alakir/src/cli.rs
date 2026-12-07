@@ -350,15 +350,21 @@ pub enum Commands {
     Fuzz {
         /// Path to a compiled `.wasm` module exporting `alakir_fuzz_spec`/`observe`/`action`.
         wasm: PathBuf,
-        /// Maximum exploration steps per worker.
-        #[arg(long, default_value_t = 1000)]
-        steps: u64,
+        /// Target fuzzing duration (e.g. `15s`, `5m`, `1h30m`).
+        #[arg(long, alias = "for", value_name = "DURATION")]
+        time: Option<String>,
+        /// Hard wall-clock time limit including settling & shrinking (e.g. `30s`, `6m`).
+        #[arg(long, value_name = "DURATION")]
+        time_limit: Option<String>,
+        /// Deprecated alias for `--time-limit` in seconds.
+        #[arg(long, hide = true)]
+        time_s: Option<u64>,
+        /// Optional deterministic step ceiling per worker (omit for pure time-driven fuzzing).
+        #[arg(long, alias = "steps")]
+        max_steps: Option<u64>,
         /// Deterministic RNG seed (also used for exact counterexample replay).
         #[arg(long, default_value_t = 0x5EED_FA22)]
         seed: u64,
-        /// Wall-clock time limit in seconds.
-        #[arg(long, default_value_t = 15)]
-        time_s: u64,
         /// Number of parallel worker seeds (`seed + 0..workers`); stops immediately on first counterexample.
         #[arg(long, default_value_t = 1)]
         workers: usize,
@@ -368,7 +374,7 @@ pub enum Commands {
         /// Save the full `FuzzReport` JSON (including minimized counterexample) to this file.
         #[arg(long)]
         save_trace: Option<PathBuf>,
-        /// Replay the exact `seed` and `steps` from a previously saved `FuzzReport` JSON file.
+        /// Replay the exact `seed` and step count from a previously saved `FuzzReport` JSON file.
         #[arg(long)]
         replay: Option<PathBuf>,
         /// Emit canonical `FuzzReport` JSON on stdout.
@@ -2469,9 +2475,11 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         }
         Commands::Fuzz {
             wasm,
-            steps,
-            seed,
+            time,
+            time_limit,
             time_s,
+            max_steps,
+            seed,
             workers,
             no_faults,
             save_trace,
@@ -2484,7 +2492,22 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     format!("failed to read wasm '{}': {e}", wasm.display()),
                 )
             })?;
-            let (effective_seed, effective_steps, effective_workers) =
+            let parsed_time_ms = time
+                .as_deref()
+                .map(alakir_core::fuzz::parse_duration_ms)
+                .transpose()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let parsed_limit_ms = match (time_limit.as_deref(), time_s) {
+                (Some(raw), _) => Some(
+                    alakir_core::fuzz::parse_duration_ms(raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                ),
+                (None, Some(s)) if s > 0 => Some(s.saturating_mul(1_000)),
+                _ => None,
+            };
+            let (mut duration_ms, mut time_limit_ms) =
+                alakir_core::fuzz::resolve_time_budget_ms(parsed_time_ms, parsed_limit_ms);
+            let (effective_seed, effective_max_steps, effective_workers) =
                 if let Some(replay_path) = &replay {
                     let raw = std::fs::read(replay_path).map_err(|e| {
                         io::Error::new(
@@ -2497,16 +2520,27 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     })?;
                     let saved: alakir_core::fuzz::FuzzReport =
                         serde_json::from_slice(&raw).map_err(io::Error::other)?;
-                    (saved.seed, saved.stats.total_steps.max(steps), 1)
+                    // Give replay generous wall-clock headroom unless explicitly bounded by user.
+                    if parsed_time_ms.is_none() && parsed_limit_ms.is_none() {
+                        duration_ms = 600_000;
+                        time_limit_ms = 660_000;
+                    }
+                    let replay_steps = saved.stats.total_steps.max(1);
+                    (
+                        saved.seed,
+                        Some(max_steps.map_or(replay_steps, |s| s.max(replay_steps))),
+                        1,
+                    )
                 } else {
-                    (seed, steps, workers.max(1))
+                    (seed, max_steps.filter(|&s| s > 0), workers.max(1))
                 };
             let report = crate::fuzz::run_wasm_fuzz_parallel(
                 &wasm_bytes,
                 crate::fuzz::FuzzConfig {
                     seed: effective_seed,
-                    max_steps: effective_steps,
-                    time_limit_ms: time_s.saturating_mul(1000),
+                    duration_ms,
+                    time_limit_ms,
+                    max_steps: effective_max_steps,
                     enable_faults: !no_faults,
                     ..Default::default()
                 },
