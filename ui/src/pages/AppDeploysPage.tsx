@@ -107,7 +107,9 @@ export function AppDeploysPage() {
   const releases = activeSvc
     ? [
         { generation: activeSvc.generation, spec: activeSvc.spec, live: true },
-        ...[...activeSvc.history].reverse().map((r) => ({ ...r, live: false })),
+        ...[...activeSvc.history]
+          .sort((a, b) => b.generation - a.generation)
+          .map((r) => ({ ...r, live: false })),
       ]
     : [];
   const filteredReleases = releases.filter(

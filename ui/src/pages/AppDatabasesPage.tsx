@@ -50,9 +50,13 @@ export function AppDatabasesPage() {
     return <EmptyState>{isLoading ? 'Loading…' : `App "${appId}" not found.`}</EmptyState>;
   }
 
-  const rows = app.dbs.flatMap((db) =>
-    Object.values(db.branches ?? {}).map((br) => ({ db: db.spec.name, ...br })),
-  );
+  const rows = app.dbs
+    .flatMap((db) => Object.values(db.branches ?? {}).map((br) => ({ db: db.spec.name, ...br })))
+    .sort((a, b) => {
+      if (a.name === 'main' && b.name !== 'main') return -1;
+      if (b.name === 'main' && a.name !== 'main') return 1;
+      return (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0) || a.name.localeCompare(b.name);
+    });
   const activeCnt = rows.filter((r) => r.compute_state === 'Active').length;
   const q = (search.q ?? '').trim().toLowerCase();
   const filtered = rows.filter(
@@ -318,7 +322,11 @@ export function AppDatabaseDetailPage() {
 
   const db = stateQuery.data?.state.databases?.[dbName];
   const br = db?.branches?.[branch];
-  const allBranches = Object.values(db?.branches ?? {});
+  const allBranches = Object.values(db?.branches ?? {}).sort((a, b) => {
+    if (a.name === 'main' && b.name !== 'main') return -1;
+    if (b.name === 'main' && a.name !== 'main') return 1;
+    return (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0) || a.name.localeCompare(b.name);
+  });
 
   const branchAct = async (act: 'suspend' | 'wake' | 'compact') => {
     try {

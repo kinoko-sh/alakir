@@ -99,7 +99,7 @@ describe('metrics history and log filtering', () => {
     };
     const all = parseAndFilterServiceLogs(raw, 'ALL', '');
     expect(all.allCount).toBe(3);
-    expect(all.matched.map((x) => x.lvl)).toEqual(['INFO', 'WARN', 'ERR']);
+    expect(all.matched.map((x) => x.lvl)).toEqual(['ERR', 'WARN', 'INFO']);
 
     const warnUp = parseAndFilterServiceLogs(raw, 'WARN', 'db');
     expect(warnUp.matched).toHaveLength(1);

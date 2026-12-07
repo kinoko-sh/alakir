@@ -22,7 +22,9 @@ export function parseAndFilterServiceLogs(
 ): { allCount: number; matched: ParsedLogLine[] } {
   const lines: ParsedLogLine[] = [];
   for (const [allocId, text] of Object.entries(raw ?? {})) {
-    for (const ln of String(text ?? '').split('\n')) {
+    const rawLines = String(text ?? '').split('\n');
+    for (let i = rawLines.length - 1; i >= 0; i--) {
+      const ln = rawLines[i];
       if (!ln.trim()) continue;
       const low = ln.toLowerCase();
       const lvl: ParsedLogLine['lvl'] =
