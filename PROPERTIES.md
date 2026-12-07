@@ -151,7 +151,6 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Monotonic consumer-group offsets & Chubby Lease partition claims (PBT + E2E + Kinoko):** Consumer-group commits are fenced and strictly monotonic (`new_offset = cur.max(req)`), reject out-of-bounds commits (`> next_offset`), never regress across owner failover (`group_regression_violation == 0`), and competing workers claim distinct partitions via `stream-cg/<stream>/<group>/<p>` leases.
 * **`Local` outage isolation & bounded non-blocking backpressure (E2E + Kinoko):** `Local` streams (`_telemetry`) execute zero Raft/Lease operations on ingest, never block callers during S3 or consensus outages, enforce `max_pending_bytes` via explicit drop accounting (`dropped_records`), serve hot RAM ring + cluster-wide SSE live tail immediately, and flush immutable `ALST\x01` segments to S3 once reachable.
 * **Capability enforcement & Raft minimalism (PBT + E2E):** Core Raft stores only tiny `StreamSpec` declarations (`ClusterState.streams`) — zero offsets or record payloads — and both Wasm (`Cmd::StreamAppend`) and Nix (`ALAKIR_SOCK /v1/streams/*`) enforce `Capabilities.streams` (`Produce` / `Consume`) fail-closed.
-
 ---
 
 ## 13. Ephemeral Sandboxes, DO `CasPin`/`CasUnpin` & `ALAKIR_SOCK` DB Branches (PBT + E2E + Kinoko)
@@ -161,3 +160,12 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Zero Core Raft writes & bounded concurrency (PBT + E2E):** Ephemeral sandboxes (`/v1/sandbox/{exec,start,<id>,<id>/http}`) perform **0** Core Raft writes, enforce per-allocation `max_concurrent` slots (`429` on exhaustion), isolate preview sessions strictly by owning `AllocId` (`404` across allocations), and automatically reap idle preview sessions and drain all sessions on allocation stop or daemon shutdown.
 * **Fail-closed capability, path & SSRF boundaries (PBT + E2E + Kinoko):** Every `exec` and `start` request is validated against `Capabilities.sandbox` before spawning (`403` when absent, exceeding memory/CPU/timeout/disk bounds, requesting `capture_layer` without `allow_capture_layer` + `CasOp::Write`, attaching an undeclared database, or requesting non-allowlisted egress). Both request validation and the Unix-socket HTTP `CONNECT` egress proxy block loopback, RFC1918, CGNAT, cloud IMDS (`169.254.169.254`), link-local/ULA IPv6, `.alakir`, and `alakir.internal` post-DNS (preventing DNS rebinding).
 * **`ALSB\x01` immutable CAS layer integrity & traversal safety (PBT + E2E + Kinoko):** `pack_dir_to_layer` / `unpack_layer_to_dir` validate magic bytes and every relative file path and symlink target against `..`/absolute/root-escape traversal fail-closed before touching disk; captured layers stored in S3 CAS mount read-only (OverlayFS on Linux) across any cluster node via a bounded local LRU `LayerCache` with RAII pins (`LayerPin`).
+
+---
+
+## 14. In-Alakir Wasm Model Checking & Fuzzing (`alakir fuzz` & `_ci/Run` Fuzz Stage)
+
+* **O(1) CoW DB branch isolation (E2E):** Forking any `InMemNeonBackend` snapshot via `PageServerCore::branch_timeline(new_branch, parent, Some(fork_lsn))` produces completely isolated sibling Mini-Neon branches without mutating parent history or leaking buffer-pool state across branches.
+* **Bounded UCB1 bandit frontier (PBT):** `BanditFrontier` strictly enforces `len() <= max_buckets`, selects every unpulled steering bucket before re-pulling any arm, and prioritizes high-reward arms while maintaining non-zero exploration.
+* **Deterministic replay & trace shrinking (E2E):** Re-running `run_wasm_fuzz` with identical `(wasm, seed, cfg)` yields bit-identical exploration stats and property hit counts; any `Always` or `Eventually` violation is shrunk via deterministic replay into a minimal reproducing `FuzzCounterexample`.
+* **CI Fuzz stage CAS minimalism & gating (PBT + E2E):** `CiNodeKind::Fuzz` runs on every ref (including pull requests, zero cluster secrets), gates downstream impure CD effects, stores full `FuzzReport` JSON strictly in S3 CAS (only a 32-byte `CasDigest` lives in `_ci/Run` DO state), and pins `report_digest` in `CiRunState::collect_cas_roots`.

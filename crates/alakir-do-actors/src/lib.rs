@@ -10,9 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_sdk::{
     Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, SqlParam, ViewCtx,
-    export_worker,
+    export_fuzz, export_worker,
 };
 use serde::{Deserialize, Serialize};
+
+pub mod fuzz_model;
+pub use fuzz_model::{BankLedgerFuzzModel, LedgerAccountActor, LedgerAccountState};
 
 /// Ephemeral in-memory state used only during multi-turn Request Worker execution (0 Raft writes).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -595,6 +598,9 @@ export_worker! {
     default: EdgeWorker,
     classes: {
         "BankAccount" => BankAccountActor,
+        "LedgerAccount" => LedgerAccountActor,
         "Workflow" => WorkflowActor,
     }
 }
+
+export_fuzz!(BankLedgerFuzzModel);

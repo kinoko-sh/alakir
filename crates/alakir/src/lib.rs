@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod do_backend;
 pub mod do_runtime;
 pub mod do_shard;
+pub mod fuzz;
 pub mod http;
 pub mod ingress;
 pub mod js_worker;

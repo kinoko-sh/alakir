@@ -59,11 +59,19 @@ export interface CiDagAnalysis {
 }
 
 export function ciKindInfo(n: CiDagNode): {
-  type: 'effect' | 'shared' | 'nix';
+  type: 'effect' | 'fuzz' | 'shared' | 'nix';
   label: string;
   short: string;
   sys: string;
 } {
+  if ('Fuzz' in n.kind && n.kind.Fuzz) {
+    return {
+      type: 'fuzz',
+      label: 'FUZZ MODEL',
+      short: 'FUZZ',
+      sys: n.kind.Fuzz.system ?? '',
+    };
+  }
   if ('ImpureEffect' in n.kind && n.kind.ImpureEffect) {
     return {
       type: 'effect',
@@ -124,6 +132,7 @@ export function analyzeCiDag(run: CiRunState, nowMs = Date.now()): CiDagAnalysis
 
   const isShared = (n: CiDagNode | undefined) =>
     !!n && 'PureNix' in n.kind && !!n.kind.PureNix?.is_shared_dep;
+  const isFuzz = (n: CiDagNode | undefined) => !!n && 'Fuzz' in n.kind;
   const isEffect = (n: CiDagNode | undefined) => !!n && 'ImpureEffect' in n.kind;
 
   const sharedMemo = new Map<string, number>();
@@ -147,15 +156,17 @@ export function analyzeCiDag(run: CiRunState, nowMs = Date.now()): CiDagAnalysis
     let d = 0;
     for (const p of byId.get(id)?.deps ?? []) {
       const pn = byId.get(p);
-      if (pn && !isShared(pn) && !isEffect(pn)) d = Math.max(d, pureDepth(p, seen) + 1);
+      if (pn && !isShared(pn) && !isFuzz(pn) && !isEffect(pn)) d = Math.max(d, pureDepth(p, seen) + 1);
     }
     pureMemo.set(id, d);
     return d;
   };
 
   let maxShared = -1;
+  let hasFuzz = false;
   for (const n of rawNodes) {
     if (isShared(n)) maxShared = Math.max(maxShared, sharedDepth(n.id));
+    if (isFuzz(n)) hasFuzz = true;
   }
   const pureBase = maxShared + 1;
   let maxPure = pureBase;
@@ -163,14 +174,16 @@ export function analyzeCiDag(run: CiRunState, nowMs = Date.now()): CiDagAnalysis
   for (const n of rawNodes) {
     if (isShared(n)) {
       col.set(n.id, sharedDepth(n.id));
-    } else if (!isEffect(n)) {
+    } else if (!isFuzz(n) && !isEffect(n)) {
       const c = pureBase + pureDepth(n.id);
       col.set(n.id, c);
       maxPure = Math.max(maxPure, c);
     }
   }
-  const effectCol = maxPure + 1;
+  const fuzzCol = hasFuzz ? maxPure + 1 : -1;
+  const effectCol = hasFuzz ? fuzzCol + 1 : maxPure + 1;
   for (const n of rawNodes) {
+    if (isFuzz(n)) col.set(n.id, fuzzCol);
     if (isEffect(n)) col.set(n.id, effectCol);
   }
 
@@ -248,15 +261,18 @@ export function analyzeCiDag(run: CiRunState, nowMs = Date.now()): CiDagAnalysis
     Queued: 0,
     Skipped: 0,
     Cancelled: 0,
+    fuzz: 0,
     effects: 0,
   };
   for (const n of rawNodes) {
     counts[n.status] = (counts[n.status] ?? 0) + 1;
+    if (isFuzz(n)) counts.fuzz++;
     if (isEffect(n)) counts.effects++;
   }
 
   const stageTitle = (c: number) => {
     if (c <= maxShared) return maxShared > 0 && c === 0 ? 'BASE DEPS' : 'SHARED DEPS';
+    if (c === fuzzCol) return 'FUZZ STAGE';
     if (c === effectCol) return 'CD EFFECTS';
     return c === pureBase ? 'BUILD & CHECKS' : `STAGE ${c - pureBase + 1}`;
   };

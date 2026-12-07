@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { analyzeCiDag, pickDefaultCiNode } from '../lib/ciDag';
+import { analyzeCiDag, ciKindInfo, pickDefaultCiNode } from '../lib/ciDag';
+import { buildMockCiFuzzRun, MOCK_FUZZ_FAIL_REPORT, MOCK_FUZZ_PASS_REPORT } from '../lib/fuzzMock';
 import { appendLogRing, buildSpanTree } from '../pages/SysTelemetryPage';
 import type { CiRunState, TelemetryLog, TelemetrySpan } from '../api/generated';
 
@@ -50,6 +51,22 @@ describe('system view pure algorithms', () => {
     expect([...dag.critNodes]).toEqual(['slow', 'deps']);
     expect(dag.critEdges.has('deps->slow')).toBe(true);
     expect(pickDefaultCiNode(run)).toBe('slow');
+  });
+
+  test('analyzeCiDag places Fuzz nodes in dedicated FUZZ STAGE between builds and CD effects', () => {
+    const run = buildMockCiFuzzRun('fail');
+    const dag = analyzeCiDag(run);
+    expect(dag.counts.fuzz).toBe(1);
+    expect(dag.counts.effects).toBe(1);
+    const buildCol = dag.col.get('drv:actors-wasm')!;
+    const fuzzCol = dag.col.get('fuzz:bank-ledger')!;
+    const effCol = dag.col.get('effect:deploy-prod')!;
+    expect(fuzzCol).toBe(buildCol + 1);
+    expect(effCol).toBe(fuzzCol + 1);
+    expect(dag.stageTitle(fuzzCol)).toBe('FUZZ STAGE');
+    expect(ciKindInfo(run.nodes['fuzz:bank-ledger']!).type).toBe('fuzz');
+    expect(MOCK_FUZZ_FAIL_REPORT.counterexample?.minimized_steps.length).toBeGreaterThan(0);
+    expect(MOCK_FUZZ_PASS_REPORT.status).toBe('Passed');
   });
 
   test('buildSpanTree nests children under parents sorted by start_ns', () => {

@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod fuzz;
+
 /// Serde helper that encodes `Vec<u8>` as raw CBOR byte strings (major type 2) in binary
 /// formats like `ciborium`, while still accepting JSON byte arrays `[u8]` for ABI v0 compat.
 pub mod bytes_serde {
@@ -906,7 +908,7 @@ pub fn decode_cbor<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
     ciborium::from_reader(raw).map_err(|e| e.to_string())
 }
 
-fn decode_actor_state<S: Default + DeserializeOwned>(raw: &[u8]) -> S {
+pub(crate) fn decode_actor_state<S: Default + DeserializeOwned>(raw: &[u8]) -> S {
     if raw.is_empty() {
         return S::default();
     }

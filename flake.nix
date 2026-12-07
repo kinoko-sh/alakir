@@ -143,6 +143,17 @@
               cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm "$out/lib/alakir_do_actors.wasm"
             '';
           });
+          doActorsBuggyWasm = craneLib.buildPackage (workspaceCommon // {
+            pname = "alakir-do-actors-buggy";
+            src = doActorsSrc;
+            cargoArtifacts = doActorsDeps;
+            cargoExtraArgs = "-p alakir-do-actors --features buggy-fuzz --target wasm32-unknown-unknown";
+            doCheck = false;
+            installPhaseCommand = ''
+              mkdir -p "$out/lib"
+              cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm "$out/lib/alakir_do_actors.wasm"
+            '';
+          });
           tsTypesDeps = craneLib.buildDepsOnly (workspaceCommon // {
             pname = "alakir-ts-types-deps";
             CARGO_PROFILE = "";
@@ -282,6 +293,7 @@
               "alakir-core__test__chubby_pbt"
               "alakir-core__test__ci_pbt"
               "alakir-core__test__do_shard_pbt"
+              "alakir-core__test__fuzz_pbt"
               "alakir-core__test__jobs_pbt"
               "alakir-core__test__mini_neon_pbt"
               "alakir-core__test__pack_pbt"
@@ -305,6 +317,7 @@
               "alakir__test__do_e2e"
               "alakir__test__do_runtime_test"
               "alakir__test__do_shard_runtime_test"
+              "alakir__test__fuzz_e2e"
               "alakir__test__temporal_e2e"
             ];
             tests-e2e-pg = [
@@ -537,6 +550,7 @@ REMOTE_DEPLOY
             cargoArtifacts
             cargoArtifactsDev
             doActorsWasm
+            doActorsBuggyWasm
             tsTypesPkg
             uiPkg
             defaultPkg
@@ -617,7 +631,10 @@ REMOTE_DEPLOY
             name = "tests-e2e-do";
             testBins = b.alakirTestBins;
             bins = b.alakirTestSuites.tests-e2e-do;
-            env.ALAKIR_DO_ACTORS_WASM = "${b.doActorsWasm}/lib/alakir_do_actors.wasm";
+            env = {
+              ALAKIR_DO_ACTORS_WASM = "${b.doActorsWasm}/lib/alakir_do_actors.wasm";
+              ALAKIR_DO_ACTORS_BUGGY_WASM = "${b.doActorsBuggyWasm}/lib/alakir_do_actors.wasm";
+            };
           };
 
           tests-e2e-pg = b.mkTestSuite {

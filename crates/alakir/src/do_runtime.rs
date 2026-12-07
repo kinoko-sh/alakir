@@ -24,6 +24,7 @@ use alakir_core::types::{
     BlobRef, CAS_SPILL_THRESHOLD_BYTES, CasDigest, DbName, DoClassSpec, NodeId, ShardId,
     StreamName, WorkerName, WorkerRuntime, WorkerSpec,
 };
+use alakir_sdk::fuzz::{ActionInput, ActionOutput, FuzzModelSpec, ObserveInput, ObserveOutput};
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
     SqlParam, StepContext, StepInput, StepOutput, ViewContext, ViewInput, ViewOutput, decode_cbor,
@@ -307,6 +308,110 @@ impl WasmActorEngine {
         let packed = func
             .call(&mut store, (in_ptr, in_len))
             .map_err(classify_wasm_err)?;
+        let out_ptr = (packed >> 32) as usize;
+        let out_len = (packed & 0xFFFF_FFFF) as usize;
+        if out_len > DEFAULT_MAX_OUTPUT_BYTES {
+            return Err(WasmExecError::InvalidOutput(format!(
+                "output {out_len} bytes exceeds limit"
+            )));
+        }
+        let mut out_bytes = vec![0u8; out_len];
+        memory
+            .read(&store, out_ptr, &mut out_bytes)
+            .map_err(|e| WasmExecError::InvalidOutput(format!("memory read failed: {e}")))?;
+        Ok(out_bytes)
+    }
+
+    /// Check whether this compiled module exports Alakir's 3-function Wasm Fuzz ABI.
+    pub fn has_fuzz_abi(&self, compiled: &CompiledModule) -> bool {
+        compiled.module.get_export("alakir_fuzz_spec").is_some()
+            && compiled.module.get_export("alakir_fuzz_observe").is_some()
+            && compiled.module.get_export("alakir_fuzz_action").is_some()
+    }
+
+    pub fn run_fuzz_spec(
+        &self,
+        compiled: &CompiledModule,
+        max_fuel: u64,
+        max_memory_mb: u32,
+    ) -> Result<FuzzModelSpec, WasmExecError> {
+        let raw_out = self.invoke_abi_noargs(
+            &compiled.module,
+            "alakir_fuzz_spec",
+            max_fuel,
+            max_memory_mb,
+        )?;
+        decode_cbor(&raw_out).map_err(WasmExecError::InvalidOutput)
+    }
+
+    pub fn run_fuzz_observe(
+        &self,
+        compiled: &CompiledModule,
+        input: &ObserveInput,
+        max_fuel: u64,
+        max_memory_mb: u32,
+    ) -> Result<ObserveOutput, WasmExecError> {
+        let raw_in = encode_cbor(input).map_err(WasmExecError::InvalidOutput)?;
+        let raw_out = self.invoke_abi(
+            &compiled.module,
+            "alakir_fuzz_observe",
+            &raw_in,
+            max_fuel,
+            max_memory_mb,
+        )?;
+        decode_cbor(&raw_out).map_err(WasmExecError::InvalidOutput)
+    }
+
+    pub fn run_fuzz_action(
+        &self,
+        compiled: &CompiledModule,
+        input: &ActionInput,
+        max_fuel: u64,
+        max_memory_mb: u32,
+    ) -> Result<ActionOutput, WasmExecError> {
+        let raw_in = encode_cbor(input).map_err(WasmExecError::InvalidOutput)?;
+        let raw_out = self.invoke_abi(
+            &compiled.module,
+            "alakir_fuzz_action",
+            &raw_in,
+            max_fuel,
+            max_memory_mb,
+        )?;
+        decode_cbor(&raw_out).map_err(WasmExecError::InvalidOutput)
+    }
+
+    fn invoke_abi_noargs(
+        &self,
+        module: &Module,
+        export_name: &str,
+        max_fuel: u64,
+        max_memory_mb: u32,
+    ) -> Result<Vec<u8>, WasmExecError> {
+        let capped_mb = max_memory_mb.clamp(1, HARD_MAX_WASM_MEMORY_MB);
+        let capped_fuel = max_fuel.clamp(1, HARD_MAX_WASM_FUEL);
+        let mem_limit = (capped_mb as usize).saturating_mul(1024 * 1024);
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(mem_limit)
+            .instances(1)
+            .memories(1)
+            .tables(HARD_MAX_WASM_TABLES)
+            .table_elements(HARD_MAX_WASM_TABLE_ELEMENTS)
+            .build();
+        let mut store = Store::new(&self.engine, WasmStoreData { limits });
+        store.limiter(|d| &mut d.limits);
+        store.set_epoch_deadline(WASM_EPOCH_DEADLINE_TICKS);
+        store
+            .set_fuel(capped_fuel)
+            .map_err(|e| WasmExecError::Trap(e.to_string()))?;
+
+        let instance = Instance::new(&mut store, module, &[]).map_err(classify_wasm_err)?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| WasmExecError::InvalidOutput("wasm module missing `memory`".into()))?;
+        let func = instance
+            .get_typed_func::<(), u64>(&mut store, export_name)
+            .map_err(|e| WasmExecError::InvalidOutput(format!("missing {export_name}: {e}")))?;
+        let packed = func.call(&mut store, ()).map_err(classify_wasm_err)?;
         let out_ptr = (packed >> 32) as usize;
         let out_len = (packed & 0xFFFF_FFFF) as usize;
         if out_len > DEFAULT_MAX_OUTPUT_BYTES {

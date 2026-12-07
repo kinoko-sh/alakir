@@ -10,7 +10,7 @@ use alakir_core::capabilities::{Capabilities, CasOp, DoCapability, DoOp};
 use alakir_core::ci::{
     CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiActiveExec, CiDagNode,
     CiDrvLeaseState, CiIndexState, CiNodeKind, CiPendingEffect, CiRepoState, CiRunState,
-    CiRunStatus, CiRunSummary, CiWorkflowEnvCtx, ImpureEffectSpec, build_effect_env,
+    CiRunStatus, CiRunSummary, CiWorkflowEnvCtx, FuzzSuiteSpec, ImpureEffectSpec, build_effect_env,
     ci_drv_lease_name, ci_effect_lease_name, parse_run_seq, resolve_effect_store_path,
 };
 use alakir_core::types::{
@@ -36,6 +36,8 @@ pub enum CiExecRequest {
         requested_attrs: Vec<String>,
         allowed_systems: Vec<String>,
         requested_effects: Vec<ImpureEffectSpec>,
+        #[serde(default)]
+        requested_fuzz_suites: Vec<FuzzSuiteSpec>,
         git_ref: Option<String>,
         no_cache: bool,
     },
@@ -47,6 +49,12 @@ pub enum CiExecRequest {
         cache_pubkey: String,
         eval_flake_ref: Option<String>,
         eval_attr: Option<String>,
+    },
+    RunFuzz {
+        wasm_path: String,
+        steps: u64,
+        seed: u64,
+        time_limit_s: u64,
     },
 }
 
@@ -64,6 +72,12 @@ pub enum CiExecResult {
         log_digest: Option<CasDigest>,
         error: Option<String>,
         built_outputs: Vec<String>,
+    },
+    RunFuzz {
+        succeeded: bool,
+        report_digest: Option<CasDigest>,
+        log_digest: Option<CasDigest>,
+        error: Option<String>,
     },
 }
 
@@ -430,6 +444,7 @@ fn wf_start_eval(st: &mut CiRunState, now_ms: u64, cmds: &mut Vec<Cmd>) {
         requested_attrs: st.requested_attrs.clone(),
         allowed_systems: st.workflow.env_ctx.allowed_systems.clone(),
         requested_effects: st.requested_effects.clone(),
+        requested_fuzz_suites: st.requested_fuzz_suites.clone(),
         git_ref: st.git_ref.clone(),
         no_cache: st.no_cache,
     };
@@ -531,6 +546,86 @@ fn wf_start_pure_nix_build(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds
             submitted_at_ms: now_ms,
             submit_attempts: 0,
             drv_lease: existing_lease,
+            is_impure: false,
+            log_header: String::new(),
+            fetching_output: false,
+            missing_output_polls: 0,
+        },
+    );
+    let id = st.workflow.alloc_cmd_id();
+    wf_emit(
+        st,
+        cmds,
+        CiPendingEffect::PutDrvReq {
+            node_id: node_id.to_string(),
+            job_name,
+        },
+        Cmd::CasPut { id, data: bytes },
+    );
+    wf_emit_summary_and_checks(st, cmds);
+    wf_schedule_poll(cmds, now_ms);
+}
+
+fn wf_start_fuzz_stage(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &mut Vec<Cmd>) {
+    if !st.claim_node(node_id, NodeId(0), now_ms) {
+        return;
+    }
+    let Some(node) = st.nodes.get(node_id).cloned() else {
+        return;
+    };
+    let CiNodeKind::Fuzz {
+        wasm_source,
+        wasm_rel_path,
+        steps,
+        seed,
+        time_limit_s,
+        ..
+    } = &node.kind
+    else {
+        return;
+    };
+    let resolved_base =
+        resolve_effect_store_path(st, wasm_source).unwrap_or_else(|| wasm_source.clone());
+    let wasm_path = match wasm_rel_path.as_deref().filter(|p| !p.is_empty()) {
+        Some(rel) => format!(
+            "{}/{}",
+            resolved_base.trim_end_matches('/'),
+            rel.trim_start_matches('/')
+        ),
+        None => resolved_base,
+    };
+    let chosen_seed = seed.unwrap_or_else(|| now_ms ^ 0x5EED_FA22);
+    let node_slug: String = node
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(32)
+        .collect();
+    let job_name = format!(
+        "ci-fuzz-{}-{}-{}-a{}",
+        st.repo.replace(['/', '.'], "-"),
+        st.run_id,
+        node_slug,
+        node.attempts
+    );
+    let exec_req = CiExecRequest::RunFuzz {
+        wasm_path,
+        steps: *steps,
+        seed: chosen_seed,
+        time_limit_s: *time_limit_s,
+    };
+    let Ok(bytes) = serde_json::to_vec(&exec_req) else {
+        return;
+    };
+    st.workflow.active_nodes.insert(
+        node_id.to_string(),
+        CiActiveExec {
+            job_name: job_name.clone(),
+            job_run_id: None,
+            input_digest: None,
+            submitted_at_ms: now_ms,
+            submit_attempts: 0,
+            drv_lease: None,
             is_impure: false,
             log_header: String::new(),
             fetching_output: false,
@@ -763,6 +858,9 @@ fn wf_advance(st: &mut CiRunState, now_ms: u64, cmds: &mut Vec<Cmd>) {
                         return;
                     }
                 }
+            }
+            CiNodeKind::Fuzz { .. } => {
+                wf_start_fuzz_stage(st, &node.id, now_ms, cmds);
             }
         }
     }
@@ -1142,16 +1240,25 @@ fn wf_handle_effect_result(
                 {
                     wf_release_drv_lease(st, dl, cmds);
                 }
-                let (succeeded, log_digest, error) =
+                let (succeeded, log_digest, error, fuzz_report_digest) =
                     match serde_json::from_slice::<CiExecResult>(&bytes) {
                         Ok(CiExecResult::RealiseDrv {
                             succeeded,
                             log_digest,
                             error,
                             ..
-                        }) => (succeeded, log_digest, error),
-                        _ => (false, None, Some("invalid RealiseDrv CAS payload".into())),
+                        }) => (succeeded, log_digest, error, None),
+                        Ok(CiExecResult::RunFuzz {
+                            succeeded,
+                            report_digest,
+                            log_digest,
+                            error,
+                        }) => (succeeded, log_digest, error, report_digest),
+                        _ => (false, None, Some("invalid CI job CAS payload".into()), None),
                     };
+                if let Some(rd) = fuzz_report_digest {
+                    st.set_fuzz_report_digest(&node_id, rd);
+                }
                 let _ = st.complete_node(&node_id, succeeded, log_digest, error, now_ms);
                 wf_emit_summary_and_checks(st, cmds);
                 wf_advance(st, now_ms, cmds);
