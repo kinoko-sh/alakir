@@ -381,6 +381,7 @@ export const router = createRouter({
   routeTree,
   basepath,
   defaultPreload: 'intent',
+  pathParamsAllowedCharacters: ['@', ':'],
 });
 
 declare module '@tanstack/react-router' {

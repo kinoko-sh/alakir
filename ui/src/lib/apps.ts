@@ -85,11 +85,11 @@ export function allDoObjects(shards: DoShardStatus[] | null | undefined): Flatte
 }
 
 export function envAppId(app: string, stage: string): string {
-  return `env:${app}/${stage}`;
+  return `${app}@${stage}`;
 }
 
 export function standaloneAppId(name: string): string {
-  return `standalone:${name}`;
+  return name;
 }
 
 export function shortComponentLabel(
@@ -316,5 +316,13 @@ export function buildAppGroups(apps: AppEntry[]): AppGroup[] {
 }
 
 export function findApp(apps: AppEntry[], appId: string): AppEntry | undefined {
-  return apps.find((a) => a.id === appId || a.groupName === appId || a.name === appId);
+  const normalized = appId.startsWith('standalone:')
+    ? appId.slice('standalone:'.length)
+    : appId.startsWith('env:')
+      ? appId.slice('env:'.length).replace('/', '@')
+      : appId;
+  return apps.find(
+    (a) =>
+      a.id === normalized || a.id === appId || a.groupName === normalized || a.name === normalized,
+  );
 }
