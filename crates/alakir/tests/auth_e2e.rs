@@ -481,7 +481,8 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
             && login_html.contains("Sign in with Passkey")
             && login_html
                 .to_ascii_lowercase()
-                .contains("content-security-policy:"),
+                .contains("content-security-policy:")
+            && login_html.contains("connect-src 'self'"),
         "got: {login_html}"
     );
     let auth_js = send_raw(
