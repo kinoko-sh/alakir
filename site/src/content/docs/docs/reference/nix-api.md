@@ -21,11 +21,15 @@ Every workload helper defaults `capabilities` to an explicit empty (deny-by-defa
   streams = [ ];
   dos = [ ];
   services = [ ];
+  jobs = [ ];
   cas = [ ];
   leases = [ ];
   egress = [ ];
+  sandbox = null;
 }
 ```
+
+See [Sandboxes](/docs/workloads/sandboxes/) for the full `capabilities.sandbox` schema (`max_concurrent`, `max_memory_mb`, `max_cpu_millicores`, `max_timeout_ms`, `max_disk_mb`, `allow_capture_layer`, `egress`, `databases`).
 
 ## `lib.mkApp`
 

@@ -16,10 +16,12 @@ Instead of bolting unrelated services together, Alakir builds a complete backend
 | Capability | What you get | Built on |
 |---|---|---|
 | **Services, Jobs & Crons** | Rolling deploys, cgroup isolation, healthchecks, automatic HTTPS, internal `.alakir` VIPs | Nix store closures · systemd · WireGuard |
+| **Ephemeral Sandboxes** | ~10–15 ms zero-Raft-write Linux execution (`exec`) & idle-reaped HTTP previews (`start`/`http`) | Namespaces · cgroup v2 · OverlayFS `ALSB\x01` CAS |
 | **Managed Postgres (Mini-Neon)** | `pgwire`-compatible SQL, O(1) copy-on-write branching, `AT LSN` time-travel, scale-to-zero | Multi-Raft WAL · 4 KiB LSM PageServer · S3 |
 | **Workers & Durable Objects** | Multi-turn edge handlers, single-writer stateful actors, alarms, S3 hibernation, static assets, plus JS Workers (`@alchemy.run/alakir`) | Pure Elm-Wasm (`wasmtime`) · JS ObjectHost · DO Shard Raft · S3 |
 | **Workflows & Temporal** | Ephemeral self-cleaning DO workflows, plus a drop-in Temporal gRPC server on `:7233` | DO Runtime · standard Temporal SDKs |
-| **Streams & Observability** | S3-backed append-only event streams (`durable` & `local`), structured cluster logs (`alakir logs -f`), distributed traces (`alakir traces`) | `ALST\x01` immutable S3 segments · `_telemetry` stream |
+| **Streams** | S3-backed append-only event logs (`durable` & `local`) with 2 KiB key bloom filters and SSE tailing | `ALST\x01` immutable S3 segments |
+| **Observability** | Cluster-wide structured logs (`alakir logs -f`), distributed trace waterfalls (`alakir traces`), S3 costs, per-node disk metrics | Built-in `_telemetry` local stream · `/ui` |
 | **Coordination & Blobs** | Chubby-style monotonic leases, atomic CAS KV, content-addressed blob storage | Core Raft · Local LRU → S3 CAS |
 | **Security & Capabilities** | Deny-by-default Capability Graph validated on deploy and enforced at runtime | Wasm `Cmd` checks · per-alloc `ALAKIR_SOCK` |
 | **Built-in CI & Nix Cache** | Distributed Nix DAG CI with work-stealing, signed `/nix-cache`, and post-build CD effects | Isolated Jobs · Chubby leases · `_ci/Run` DO |

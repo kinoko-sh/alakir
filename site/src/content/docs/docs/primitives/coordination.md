@@ -68,6 +68,8 @@ Supported HTTP/1.1 endpoints over `ALAKIR_SOCK`:
 | `POST /v1/do/<worker>/<class>/<id>/call` | Synchronous RPC to a Durable Object | `dos` (`call`) |
 | `POST /v1/do/<worker>/<class>/<id>/cast` | Durable fire-and-forget cast to a Durable Object | `dos` (`cast`) |
 | `GET /v1/do/<worker>/<class>/<id>/view?lsn=N` | Lock-free `view()` read on a Durable Object | `dos` (`call`) |
+| `GET/POST/DELETE /v1/db/<db>/branches` | Manage Mini-Neon O(1) CoW branches | `databases: ["<db>"]` |
+| `POST /v1/sandbox/{exec,start}` · `ANY /v1/sandbox/<id>/http/...` · `DELETE /v1/sandbox/<id>` | Run ephemeral sandboxes & HTTP previews ([Sandboxes](/docs/workloads/sandboxes/)) | `sandbox` |
 | `GET /v1/secrets/<name>` | Fetch an allowed cluster secret (`value_utf8`, `value_b64`) | `secrets: ["<name>"]` |
 
 Example using `curl --unix-socket`:
