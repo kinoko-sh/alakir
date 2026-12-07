@@ -151,6 +151,8 @@ fn make_spec(
         capabilities: None,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 

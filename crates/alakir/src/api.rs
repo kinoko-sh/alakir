@@ -466,6 +466,10 @@ pub struct DeployWorkerRequest {
     pub reply_timeout_ms: Option<u64>,
     #[serde(default)]
     pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +492,10 @@ pub struct WorkerView {
     pub reply_timeout_ms: Option<u64>,
     #[serde(default)]
     pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -634,6 +642,10 @@ pub struct CronDeploySpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppDeployRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     #[serde(default)]
     pub databases: Vec<PgSpec>,
     #[serde(default)]

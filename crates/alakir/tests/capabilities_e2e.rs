@@ -106,10 +106,14 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
 
     // 1. Fail-closed deploy validation: missing secret + missing database MUST fail with 400 and mutate NOTHING!
     let bad_bundle = AppDeployRequest {
+        app: None,
+        environment: None,
         databases: Vec::new(),
         streams: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("bad-svc".into()),
+            app: None,
+            environment: None,
             store_path: StorePath("/nix/store/bad".into()),
             exec: vec!["bin/bad".into()],
             replicas: 1,
@@ -153,6 +157,52 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         "failed bundle deploy must not leave partial state"
     );
 
+    // 1b. Invalid app/environment labels (XSS chars, slashes, leading `_`, env-without-app) must fail with 400!
+    for (bad_app, bad_env) in [
+        (Some("bad/app"), Some("prod")),
+        (Some("x');alert(1)//"), Some("prod")),
+        (Some("_reserved"), Some("prod")),
+        (Some(""), Some("prod")),
+        (None, Some("orphan-env")),
+        (Some("valid-app"), Some("feat/slash")),
+    ] {
+        let mut invalid_label_bundle = AppDeployRequest {
+            app: bad_app.map(String::from),
+            environment: bad_env.map(String::from),
+            ..Default::default()
+        };
+        invalid_label_bundle.services.push(ServiceSpec {
+            name: ServiceName("bad-label-svc".into()),
+            app: None,
+            environment: None,
+            store_path: StorePath("/nix/store/bad".into()),
+            exec: vec!["bin/bad".into()],
+            replicas: 1,
+            routes: Vec::new(),
+            healthcheck: None,
+            resources: Resources::new(64, 100),
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            secret_env: BTreeMap::new(),
+            databases: Vec::new(),
+            placement: BTreeMap::new(),
+            strategy: UpdateStrategy::Rolling,
+            internal_port: Some(8080),
+            pre_deploy: None,
+            capabilities: None,
+            internal_ci: false,
+            bundle_digest: None,
+        });
+        let err = client
+            .post::<AppDeployRequest, AppDeployResponse>("/v1/apps/deploy", &invalid_label_bundle)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("400"),
+            "expected 400 for ({bad_app:?}, {bad_env:?}), got: {err}"
+        );
+    }
+
     // 2. Valid unified AppBundle deploy: Database + Nix Service + Wasm Worker/Workflow + registered JobDef!
     let svc_caps = Capabilities {
         secrets: vec![SecretName("APP_TOKEN".into())],
@@ -185,10 +235,14 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     };
 
     let bundle = AppDeployRequest {
+        app: Some("demo-app".into()),
+        environment: Some("staging".into()),
         databases: vec![PgSpec::new("appdb", 1)],
         streams: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("backend".into()),
+            app: None,
+            environment: None,
             store_path: StorePath("/nix/store/backend".into()),
             exec: vec!["bin/backend".into()],
             replicas: 1,
@@ -202,13 +256,31 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             placement: BTreeMap::new(),
             strategy: UpdateStrategy::Rolling,
             internal_port: Some(8080),
-            pre_deploy: None,
+            pre_deploy: Some(JobSpec {
+                name: "backend-pre".into(),
+                app: None,
+                environment: None,
+                store_path: StorePath("/nix/store/backend".into()),
+                exec: vec!["bin/migrate".into()],
+                resources: Resources::new(64, 100),
+                env: BTreeMap::new(),
+                secrets: Vec::new(),
+                secret_env: BTreeMap::new(),
+                databases: Vec::new(),
+                placement: BTreeMap::new(),
+                max_retries: 1,
+                capabilities: None,
+                internal_ci: false,
+                bundle_digest: None,
+            }),
             capabilities: Some(svc_caps),
             internal_ci: false,
             bundle_digest: None,
         }],
         workers: vec![WorkerSpec {
             name: WorkerName("demo".into()),
+            app: None,
+            environment: None,
             runtime: Default::default(),
             wasm_digest: wasm_put.digest.clone(),
             wasm_len: wasm_bytes.len() as u64,
@@ -226,6 +298,8 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         }],
         jobs: vec![JobSpec {
             name: "import-dict".into(),
+            app: None,
+            environment: None,
             store_path: StorePath("/nix/store/import-dict".into()),
             exec: vec!["bin/import".into()],
             resources: Resources::new(64, 100),
@@ -248,6 +322,37 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     assert_eq!(dep_resp.services, 1);
     assert_eq!(dep_resp.workers, 1);
     assert_eq!(dep_resp.jobs, 1);
+
+    // Bundle-level `app` / `environment` must stamp onto every component that did not override it.
+    let st_after_bundle = common::get_state(&api_addr, &token).await;
+    let svc_rec = st_after_bundle
+        .state
+        .services
+        .get(&ServiceName("backend".into()))
+        .expect("backend service present");
+    assert_eq!(svc_rec.spec.app.as_deref(), Some("demo-app"));
+    assert_eq!(svc_rec.spec.environment.as_deref(), Some("staging"));
+    let pre_spec = svc_rec
+        .spec
+        .pre_deploy
+        .as_ref()
+        .expect("pre_deploy present");
+    assert_eq!(pre_spec.app.as_deref(), Some("demo-app"));
+    assert_eq!(pre_spec.environment.as_deref(), Some("staging"));
+    let worker_rec = st_after_bundle
+        .state
+        .workers
+        .get(&WorkerName("demo".into()))
+        .expect("demo worker present");
+    assert_eq!(worker_rec.spec.app.as_deref(), Some("demo-app"));
+    assert_eq!(worker_rec.spec.environment.as_deref(), Some("staging"));
+    let job_rec = st_after_bundle
+        .state
+        .job_defs
+        .get("import-dict")
+        .expect("import-dict job present");
+    assert_eq!(job_rec.spec.app.as_deref(), Some("demo-app"));
+    assert_eq!(job_rec.spec.environment.as_deref(), Some("staging"));
 
     // Wait for `backend` service alloc to become Healthy and have its ALAKIR_SOCK spawned!
     let _ = wait_until(&api_addr, &token, Duration::from_secs(6), |st| {
@@ -525,6 +630,8 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     let svc_get: serde_json::Value = client.get("/v1/services/backend").await.unwrap();
     assert_eq!(svc_get["name"], "backend");
     assert_eq!(svc_get["generation"], 1);
+    assert_eq!(svc_get["spec"]["app"], "demo-app");
+    assert_eq!(svc_get["spec"]["environment"], "staging");
     assert!(
         client
             .get::<serde_json::Value>("/v1/services/missing")
@@ -534,6 +641,8 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
 
     let worker_get: serde_json::Value = client.get("/v1/workers/demo").await.unwrap();
     assert_eq!(worker_get["name"], "demo");
+    assert_eq!(worker_get["app"], "demo-app");
+    assert_eq!(worker_get["environment"], "staging");
     assert!(
         client
             .get::<serde_json::Value>("/v1/workers/missing")
@@ -543,6 +652,8 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
 
     let job_get: serde_json::Value = client.get("/v1/jobs/defs/import-dict").await.unwrap();
     assert_eq!(job_get["name"], "import-dict");
+    assert_eq!(job_get["spec"]["app"], "demo-app");
+    assert_eq!(job_get["spec"]["environment"], "staging");
     assert!(
         client
             .get::<serde_json::Value>("/v1/jobs/defs/missing")

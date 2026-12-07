@@ -32,6 +32,8 @@ fn make_state_with_routes() -> ClusterState {
 
     let spec_root = ServiceSpec {
         name: ServiceName("web".into()),
+        app: None,
+        environment: None,
         store_path: StorePath("/nix/store/web".into()),
         exec: vec!["bin/web".into()],
         replicas: 1,
@@ -55,6 +57,8 @@ fn make_state_with_routes() -> ClusterState {
     };
     let spec_api = ServiceSpec {
         name: ServiceName("api".into()),
+        app: None,
+        environment: None,
         store_path: StorePath("/nix/store/api".into()),
         exec: vec!["bin/api".into()],
         replicas: 2,

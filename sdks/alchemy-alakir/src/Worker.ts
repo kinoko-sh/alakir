@@ -47,6 +47,8 @@ export interface WorkerAttributes {
   readonly runtime: "wasm" | "js";
   readonly generation: number;
   readonly digest: string;
+  readonly app?: string;
+  readonly environment?: string;
 }
 
 export type Worker = Resource<
@@ -80,6 +82,8 @@ interface WorkerViewResp {
   readonly runtime?: "wasm" | "js";
   readonly generation: number;
   readonly wasm_digest: string;
+  readonly app?: string | null;
+  readonly environment?: string | null;
 }
 
 export const WorkerProvider = () =>
@@ -93,6 +97,8 @@ export const WorkerProvider = () =>
 
       const resolveName = (id: string, props?: WorkerProps) =>
         sanitizeResourceName(props?.name ?? `${stack.name}-${stage}-${id}`);
+      const appLabel = sanitizeResourceName(stack.name);
+      const envLabel = sanitizeResourceName(stage);
 
       const buildArtifact = Effect.fn(function* (props: WorkerProps) {
         if (props.wasm) {
@@ -153,6 +159,8 @@ export const WorkerProvider = () =>
                     runtime: v.runtime ?? "wasm",
                     generation: v.generation,
                     digest: v.wasm_digest,
+                    ...(v.app ? { app: v.app } : {}),
+                    ...(v.environment ? { environment: v.environment } : {}),
                   }
                 : undefined,
             ),
@@ -172,6 +180,9 @@ export const WorkerProvider = () =>
           if (oldName !== newName) return { action: "replace" as const };
           if (!output) return { action: "update" as const };
           if (!deepEqual(olds, news)) return { action: "update" as const };
+          if (output.app !== appLabel || output.environment !== envLabel) {
+            return { action: "update" as const };
+          }
           const { bytes } = yield* buildArtifact(news as WorkerProps);
           const nextDigest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
           if (output.digest !== nextDigest) return { action: "update" as const };
@@ -218,6 +229,8 @@ export const WorkerProvider = () =>
             do_classes: doClasses,
             env: news.env ?? {},
             capabilities: news.capabilities ?? null,
+            app: appLabel,
+            environment: envLabel,
           });
 
           const view = yield* readOne(name);
@@ -227,6 +240,8 @@ export const WorkerProvider = () =>
               runtime,
               generation: 1,
               digest,
+              app: appLabel,
+              environment: envLabel,
             }
           );
         }),

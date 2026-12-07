@@ -325,6 +325,8 @@ fn wf_build_ci_exec_job_spec(
         capabilities: Some(ci_job_capabilities()),
         internal_ci: true,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 
@@ -386,6 +388,8 @@ fn wf_build_impure_effect_job_spec(
         capabilities: None,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     };
     Ok((spec, log_header))
 }

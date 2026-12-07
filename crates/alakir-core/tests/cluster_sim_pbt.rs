@@ -564,6 +564,8 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         capabilities: None,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 

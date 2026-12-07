@@ -63,6 +63,8 @@ pub fn engine_cfg() -> EngineConfig {
 pub fn make_spec(name: &str, store: &str, replicas: u32, host: &str) -> ServiceSpec {
     ServiceSpec {
         name: ServiceName(name.into()),
+        app: None,
+        environment: None,
         store_path: StorePath(format!("/nix/store/{store}")),
         exec: vec!["bin/server".into()],
         replicas,

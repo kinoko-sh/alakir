@@ -30,6 +30,8 @@ fn job_spec(name: &str, store: &str, max_retries: u32) -> JobSpec {
         capabilities: None,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 
@@ -56,6 +58,8 @@ fn svc_spec(name: &str, store: &str, replicas: u32, pre_deploy: Option<JobSpec>)
         capabilities: None,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 

@@ -187,6 +187,8 @@ async fn test_live_udp_dns_and_l4_vip_tcp_forwarding() {
 
     let spec = ServiceSpec {
         name: ServiceName("redis".into()),
+        app: None,
+        environment: None,
         store_path: StorePath("/nix/store/redis-7".into()),
         exec: vec!["bin/redis-server".into()],
         replicas: 2,

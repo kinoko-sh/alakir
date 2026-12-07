@@ -247,6 +247,12 @@ pub enum Commands {
     /// Deploy a Service, Worker, or full App bundle from a JSON file or Nix flake ref (e.g. `.#alakir.<sys>.default`).
     Deploy {
         target: String,
+        /// Optional logical app name override for grouping workloads.
+        #[arg(long)]
+        app: Option<String>,
+        /// Optional environment / stage override (requires `app` on the bundle or `--app`).
+        #[arg(long = "env")]
+        environment: Option<String>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
         #[arg(long)]
@@ -535,6 +541,12 @@ pub enum WorkerAction {
     Deploy {
         name: String,
         wasm_file: PathBuf,
+        /// Optional logical app name for grouping.
+        #[arg(long)]
+        app: Option<String>,
+        /// Optional environment / stage label (requires `--app`).
+        #[arg(long = "env")]
+        environment: Option<String>,
         /// Route mapping `host/path` (stateless) or `host/path=ClassName` (DO class). Repeatable.
         #[arg(long = "route")]
         routes: Vec<String>,
@@ -1095,13 +1107,24 @@ pub async fn run(cli: Cli) -> io::Result<()> {
         }
         Commands::Deploy {
             target,
+            app,
+            environment,
             api,
             cache,
             wait,
             timeout,
         } => {
             let client = client_for(api);
-            deploy_unified_target(&client, &target, cache.as_deref(), wait, timeout).await
+            deploy_unified_target(
+                &client,
+                &target,
+                app,
+                environment,
+                cache.as_deref(),
+                wait,
+                timeout,
+            )
+            .await
         }
         Commands::Run {
             name,
@@ -2174,6 +2197,8 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             WorkerAction::Deploy {
                 name,
                 wasm_file,
+                app,
+                environment,
                 routes,
                 do_classes,
                 api,
@@ -2212,6 +2237,8 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     max_memory_mb: None,
                     reply_timeout_ms: None,
                     capabilities: None,
+                    app,
+                    environment,
                 };
                 let _: serde_json::Value = client.post("/v1/workers", &req).await?;
                 println!(
@@ -2225,9 +2252,15 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 let resp: WorkersListResponse = client.get("/v1/workers").await?;
                 println!("Workers ({}):", resp.workers.len());
                 for w in resp.workers {
+                    let grp = match (&w.app, &w.environment) {
+                        (Some(a), Some(e)) => format!("  [{a}/{e}]"),
+                        (Some(a), None) => format!("  [{a}]"),
+                        _ => String::new(),
+                    };
                     println!(
-                        "  {}  gen={}  wasm={}B  routes={}  classes={}",
+                        "  {}{}  gen={}  wasm={}B  routes={}  classes={}",
                         w.name.0,
+                        grp,
                         w.generation,
                         w.wasm_len,
                         w.routes.len(),
@@ -2763,6 +2796,8 @@ fn collect_named_list(
 async fn deploy_unified_target(
     client: &ApiClient,
     target: &str,
+    app_override: Option<String>,
+    env_override: Option<String>,
     cache: Option<&str>,
     wait: bool,
     timeout: u64,
@@ -2783,7 +2818,15 @@ async fn deploy_unified_target(
         || obj.contains_key("crons");
 
     if is_app_bundle {
-        let mut bundle = AppDeployRequest::default();
+        let mut bundle = AppDeployRequest {
+            app: app_override.or_else(|| obj.get("app").and_then(|v| v.as_str()).map(String::from)),
+            environment: env_override.or_else(|| {
+                obj.get("environment")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }),
+            ..AppDeployRequest::default()
+        };
         for db_obj in collect_named_list(obj.get("databases").cloned())? {
             let db: PgSpec = serde_json::from_value(serde_json::Value::Object(db_obj))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("PgSpec: {e}")))?;
@@ -2884,6 +2927,8 @@ async fn deploy_unified_target(
             max_memory_mb: w.max_memory_mb,
             reply_timeout_ms: w.reply_timeout_ms,
             capabilities: w.capabilities,
+            app: app_override.or(w.app),
+            environment: env_override.or(w.environment),
         };
         let _: serde_json::Value = client.post("/v1/workers", &req).await?;
         println!(
@@ -2894,8 +2939,14 @@ async fn deploy_unified_target(
     }
 
     // Legacy / single ServiceSpec deploy.
-    let spec: ServiceSpec =
+    let mut spec: ServiceSpec =
         serde_json::from_value(val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(a) = app_override {
+        spec.app = Some(a);
+    }
+    if let Some(e) = env_override {
+        spec.environment = Some(e);
+    }
     if from_nix {
         ensure_nix_store_path(&spec.store_path.0, Some(target), cache).await?;
     }
@@ -2955,14 +3006,19 @@ fn print_status(st: &StateResponse) {
     }
     println!("\nServices ({}):", st.state.services.len());
     for s in st.state.services.values() {
+        let grp = match (&s.spec.app, &s.spec.environment) {
+            (Some(a), Some(e)) => format!("  [{a}/{e}]"),
+            (Some(a), None) => format!("  [{a}]"),
+            _ => String::new(),
+        };
         let vip = st
             .service_endpoints
             .get(&s.name)
             .map(|ep| format!("  dns={}.alakir ({}:{})", s.name.0, ep.vip, ep.port))
             .unwrap_or_default();
         println!(
-            "  {}  gen={}  replicas={}{}  path={}",
-            s.name.0, s.generation, s.spec.replicas, vip, s.spec.store_path.0
+            "  {}{}  gen={}  replicas={}{}  path={}",
+            s.name.0, grp, s.generation, s.spec.replicas, vip, s.spec.store_path.0
         );
     }
     println!("\nAllocations ({}):", st.state.allocs.len());

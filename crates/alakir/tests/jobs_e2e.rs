@@ -20,6 +20,8 @@ use common::{TempDir, engine_cfg, make_spec, wait_until};
 fn make_job(name: &str, store: &str, max_retries: u32) -> JobSpec {
     JobSpec {
         name: name.into(),
+        app: None,
+        environment: None,
         store_path: StorePath(format!("/nix/store/{store}")),
         exec: vec!["bin/run".into()],
         resources: Resources::new(64, 100),

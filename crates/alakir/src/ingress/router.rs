@@ -383,6 +383,8 @@ mod tests {
                 max_memory_mb: None,
                 reply_timeout_ms: None,
                 capabilities: None,
+                app: None,
+                environment: None,
             },
         });
         let snap2 = IngressSnapshot::from_state_with_control_port(&st_with_worker, Some(7400));
