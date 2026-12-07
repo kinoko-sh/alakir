@@ -491,6 +491,23 @@ impl Actor for WorkflowActor {
                         vec![Cmd::acquire_lease(10, lease_name, holder, ttl_ms)],
                     );
                 }
+                if req.path.ends_with("/run-job") {
+                    let job = req
+                        .query
+                        .get("job")
+                        .cloned()
+                        .unwrap_or_else(|| "import-dict".into());
+                    let mut env = BTreeMap::new();
+                    if let Some(v) = req.query.get("mode") {
+                        env.insert("RUN_MODE".into(), v.clone());
+                    }
+                    if let Some(v) = req.query.get("ci_job") {
+                        env.insert("ALAKIR_CI_JOB".into(), v.clone());
+                    }
+                    state.status = "running-job".into();
+                    state.pending_reply_req = Some(req.id);
+                    return (state, vec![Cmd::run_job(11, job, env)]);
+                }
                 if req.path.ends_with("/runaway") {
                     // Intentional infinite loop to verify Wasmtime fuel exhaustion containment!
                     let mut x: u64 = 1;
@@ -546,6 +563,10 @@ impl Actor for WorkflowActor {
                         format!("stream:{partition}@{offset}")
                     }
                     EffectOutput::StreamErr(e) => format!("streamerr:{e}"),
+                    EffectOutput::JobStarted { job_run_id } => {
+                        format!("job:{job_run_id}")
+                    }
+                    EffectOutput::JobErr(e) => format!("joberr:{e}"),
                 });
                 let mut cmds = Vec::new();
                 if let Some(req_id) = state.pending_reply_req.take() {

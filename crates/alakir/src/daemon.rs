@@ -4923,6 +4923,9 @@ impl DaemonCtx {
                         for w in &bundle.workers {
                             known.add_worker(w);
                         }
+                        for job in &bundle.jobs {
+                            known.add_job(job.name.clone());
+                        }
                         for svc in &bundle.services {
                             if let Err(msg) = validate_app_environment(
                                 svc.app.as_deref(),
@@ -5709,7 +5712,7 @@ async fn forward_control_lease_cmd(
             generation,
             ..
         } => (
-            "/v1/leases/acquire",
+            "/v1/leases/acquire".to_string(),
             serde_json::to_value(LeaseAcquireRequest {
                 name,
                 holder,
@@ -5724,7 +5727,7 @@ async fn forward_control_lease_cmd(
             ttl_ms,
             ..
         } => (
-            "/v1/leases/renew",
+            "/v1/leases/renew".to_string(),
             serde_json::to_value(LeaseRenewRequest {
                 name,
                 holder,
@@ -5737,30 +5740,42 @@ async fn forward_control_lease_cmd(
             holder,
             fence_token,
         } => (
-            "/v1/leases/release",
+            "/v1/leases/release".to_string(),
             serde_json::to_value(LeaseReleaseRequest {
                 name,
                 holder,
                 fence_token,
             }),
         ),
+        Command::RunJobByName {
+            name, env_override, ..
+        } => (
+            format!(
+                "/v1/jobs/run/{}",
+                crate::do_backend::percent_encode_segment(&name)
+            ),
+            serde_json::to_value(RunJobByNameRequest { env: env_override }),
+        ),
         _ => return HttpResponse::error(503, "not cluster leader"),
     };
     let Ok(payload) = payload else {
-        return HttpResponse::error(500, "failed to encode lease request");
+        return HttpResponse::error(500, "failed to encode control request");
     };
     let mut last_err = "no reachable cluster leader".to_string();
     for addr in peers {
         let client = crate::api::ApiClient::new(addr).with_token(api_token.clone());
         match tokio::time::timeout(
             Duration::from_millis(1500),
-            client.post::<serde_json::Value, serde_json::Value>(path, &payload),
+            client.post::<serde_json::Value, serde_json::Value>(&path, &payload),
         )
         .await
         {
             Ok(Ok(val)) => return HttpResponse::json(200, &val),
+            Ok(Err(e)) if e.to_string().contains("HTTP 403:") => {
+                return HttpResponse::error(403, e.to_string());
+            }
             Ok(Err(e)) if e.to_string().contains("HTTP 409:") => {
-                return HttpResponse::error(409, "lease conflict");
+                return HttpResponse::error(409, e.to_string());
             }
             Ok(Err(e)) if e.to_string().contains("HTTP 410:") => {
                 let s = e.to_string();

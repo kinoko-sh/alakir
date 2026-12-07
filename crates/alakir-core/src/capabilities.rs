@@ -332,6 +332,9 @@ pub struct Capabilities {
     /// Allowed Alakir Streams (`"events"` or `{ stream = "events", ops = ["produce"] }`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub streams: Vec<StreamCapability>,
+    /// Registered one-shot Job definition names this workload may trigger (`"*"` or exact name).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub jobs: Vec<String>,
 }
 
 impl Capabilities {
@@ -365,6 +368,10 @@ impl Capabilities {
 
     pub fn allows_stream(&self, stream: &StreamName, op: StreamOp) -> bool {
         self.streams.iter().any(|cap| cap.matches(stream, op))
+    }
+
+    pub fn allows_job(&self, job_name: &str) -> bool {
+        self.jobs.iter().any(|pat| pat == "*" || pat == job_name)
     }
 
     pub fn allows_lease(&self, lease_name: &str) -> bool {
@@ -455,6 +462,7 @@ pub struct KnownResources {
     pub databases: BTreeSet<DbName>,
     pub services: BTreeSet<ServiceName>,
     pub streams: BTreeSet<StreamName>,
+    pub jobs: BTreeSet<String>,
     /// Map of `worker_name -> exported DO/Workflow class names`.
     pub worker_classes: BTreeMap<WorkerName, BTreeSet<String>>,
 }
@@ -467,6 +475,7 @@ impl KnownResources {
         kr.services.extend(state.services.keys().cloned());
         kr.streams.extend(state.streams.keys().cloned());
         kr.streams.insert(StreamName(TELEMETRY_STREAM.to_string()));
+        kr.jobs.extend(state.job_defs.keys().cloned());
         for (wname, w) in &state.workers {
             let classes = w
                 .spec
@@ -504,6 +513,10 @@ impl KnownResources {
 
     pub fn add_stream(&mut self, stream: StreamName) {
         self.streams.insert(stream);
+    }
+
+    pub fn add_job(&mut self, job: String) {
+        self.jobs.insert(job);
     }
 
     pub fn add_worker(&mut self, spec: &WorkerSpec) {
@@ -629,6 +642,14 @@ fn validate_capabilities_inner(
             errs.push(format!(
                 "{workload_label}: capability references missing stream '{}'",
                 st_cap.stream.0
+            ));
+        }
+    }
+    for job_name in &caps.jobs {
+        if job_name != "*" && !known.jobs.contains(job_name) {
+            errs.push(format!(
+                "{workload_label}: capability references missing job '{}'",
+                job_name
             ));
         }
     }
@@ -1024,6 +1045,15 @@ fn record_workload_edges(
                     capability: cap_label.to_string(),
                 });
             }
+        }
+        for job_name in &c.jobs {
+            let to = format!("job:{job_name}");
+            ensure_node(to.clone(), GraphNodeKind::JobDef, job_name.clone());
+            edges.insert(GraphEdge {
+                from: from.to_string(),
+                to,
+                capability: "job:run".to_string(),
+            });
         }
     } else {
         for sec in fallback_secrets {

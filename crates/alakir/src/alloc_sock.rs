@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::api::{
     DoCallRequest, DoCallResponse, DoViewResponse, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, SqlQueryRequest,
+    LeaseRenewRequest, RunJobByNameRequest, SqlQueryRequest,
 };
 use crate::cas::CasStore;
 use crate::do_backend::{DoDaemonReq, DoGateway, percent_decode_segment};
@@ -343,6 +343,18 @@ fn check_stream(
     Ok(())
 }
 
+fn check_job(ctx: &AllocSockContext, job_name: &str) -> Result<(), HttpResponse> {
+    if let Some(caps) = &ctx.capabilities
+        && !caps.allows_job(job_name)
+    {
+        return Err(HttpResponse::error(
+            403,
+            format!("capability denied: job '{job_name}' not declared in capabilities.jobs"),
+        ));
+    }
+    Ok(())
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -453,6 +465,42 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
                 .handle_http_data(&req, &segs, query_str)
                 .await
                 .unwrap_or_else(|| HttpResponse::error(404, "unknown stream route"))
+        }
+
+        // ── Registered One-Shot Jobs ──
+        ("POST", ["v1", "jobs", "run", raw_name]) => {
+            let name = percent_decode_segment(raw_name);
+            if let Err(resp) = check_job(ctx, &name) {
+                return resp;
+            }
+            let body = if req.body.is_empty() {
+                RunJobByNameRequest::default()
+            } else {
+                match serde_json::from_slice::<RunJobByNameRequest>(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return HttpResponse::error(
+                            400,
+                            format!("invalid RunJobByNameRequest: {e}"),
+                        );
+                    }
+                }
+            };
+            if body.env.contains_key("ALAKIR_CI_JOB") {
+                return HttpResponse::error(
+                    403,
+                    "ALAKIR_CI_JOB env var is reserved for internal CI workers",
+                );
+            }
+            propose_control(
+                ctx,
+                Command::RunJobByName {
+                    name,
+                    env_override: body.env,
+                    now_ms: now_ms(),
+                },
+            )
+            .await
         }
 
         // ── Distributed Leases ──

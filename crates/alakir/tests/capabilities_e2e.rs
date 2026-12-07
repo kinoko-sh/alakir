@@ -215,6 +215,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         services: Vec::new(),
         cas: vec![CasOp::Read],
         leases: vec!["svc/*".into()],
+        jobs: vec!["import-dict".into()],
         egress: Vec::new(),
         ..Default::default()
     };
@@ -225,6 +226,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         services: vec![ServiceName("backend".into())],
         cas: vec![CasOp::Read],
         leases: vec!["wf/*".into()],
+        jobs: vec!["import-dict".into()],
         egress: vec!["allowed.example".into()],
         ..Default::default()
     };
@@ -378,6 +380,12 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             .iter()
             .any(|e| e.from == "job:import-dict" && e.to == "db:appdb")
     );
+    assert!(graph.edges.iter().any(|e| {
+        e.from == "worker:demo" && e.to == "job:import-dict" && e.capability == "job:run"
+    }));
+    assert!(graph.edges.iter().any(|e| {
+        e.from == "service:backend" && e.to == "job:import-dict" && e.capability == "job:run"
+    }));
     let dot_raw = client.get_raw("/v1/graph?format=dot").await.unwrap();
     assert!(String::from_utf8_lossy(&dot_raw).contains("digraph alakir_capabilities"));
 
@@ -521,6 +529,42 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     .unwrap();
     assert_eq!(do_cast_denied.status, 403);
 
+    // 4g. Jobs via ALAKIR_SOCK: `import-dict` allowed (200), `other-job` denied (403),
+    // and reserved `ALAKIR_CI_JOB` env override rejected (403)!
+    let sock_job_ok = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/jobs/run/import-dict",
+        Some(br#"{"env":{"FROM_SOCK":"1"}}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sock_job_ok.status,
+        200,
+        "body: {}",
+        String::from_utf8_lossy(&sock_job_ok.body)
+    );
+    let sock_job_denied = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/jobs/run/other-job",
+        Some(br#"{"env":{}}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sock_job_denied.status, 403);
+
+    let sock_job_reserved = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/jobs/run/import-dict",
+        Some(br#"{"env":{"ALAKIR_CI_JOB":"1"}}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sock_job_reserved.status, 403);
+
     // 5. Verify Wasm actor `Cmd::AcquireLease` + deny-by-default capability enforcement!
     // 5a. Allowed lease (`wf/lock-1`) succeeds with monotonic fence_token!
     let mut lease_req = SdkHttpRequest::post(0, "/lease", b"");
@@ -585,6 +629,66 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     assert!(
         denied_fetch_body.contains("err:capability denied"),
         "expected forbidden Wasm egress to be denied, got: {denied_fetch_body}"
+    );
+
+    // 5d. Wasm `Cmd::RunJob`: declared job (`import-dict`) succeeds, undeclared (`secret-job`) denied,
+    // and reserved `ALAKIR_CI_JOB` rejected!
+    let mut job_ok_req = SdkHttpRequest::post(0, "/run-job", b"");
+    job_ok_req.query.insert("job".into(), "import-dict".into());
+    job_ok_req.query.insert("mode".into(), "wasm".into());
+    let job_ok_res: DoHttpCallResponse = client
+        .post(
+            "/v1/do/demo/Workflow/wf-job-ok/http",
+            &DoHttpCallRequest {
+                request: job_ok_req,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+    let job_ok_body = String::from_utf8_lossy(&job_ok_res.response.body);
+    assert!(
+        job_ok_body.contains("\"fetch_result\":\"job:"),
+        "expected Wasm Cmd::RunJob to succeed, got: {job_ok_body}"
+    );
+
+    let mut job_denied_req = SdkHttpRequest::post(0, "/run-job", b"");
+    job_denied_req
+        .query
+        .insert("job".into(), "secret-job".into());
+    let job_denied_res: DoHttpCallResponse = client
+        .post(
+            "/v1/do/demo/Workflow/wf-job-denied/http",
+            &DoHttpCallRequest {
+                request: job_denied_req,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+    let job_denied_body = String::from_utf8_lossy(&job_denied_res.response.body);
+    assert!(
+        job_denied_body.contains("joberr:capability denied"),
+        "expected forbidden Wasm Cmd::RunJob to be denied, got: {job_denied_body}"
+    );
+
+    let mut job_ci_req = SdkHttpRequest::post(0, "/run-job", b"");
+    job_ci_req.query.insert("job".into(), "import-dict".into());
+    job_ci_req.query.insert("ci_job".into(), "1".into());
+    let job_ci_res: DoHttpCallResponse = client
+        .post(
+            "/v1/do/demo/Workflow/wf-job-ci/http",
+            &DoHttpCallRequest {
+                request: job_ci_req,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+    let job_ci_body = String::from_utf8_lossy(&job_ci_res.response.body);
+    assert!(
+        job_ci_body.contains("joberr:ALAKIR_CI_JOB"),
+        "expected ALAKIR_CI_JOB env override to be rejected, got: {job_ci_body}"
     );
 
     // 6. Unified `POST /v1/run/{name}` (Definition vs Deployment):

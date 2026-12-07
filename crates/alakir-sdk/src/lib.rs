@@ -460,6 +460,10 @@ pub enum EffectOutput {
         offset: u64,
     },
     StreamErr(String),
+    JobStarted {
+        job_run_id: u64,
+    },
+    JobErr(String),
 }
 
 /// Inbound message delivered to `Actor::update`.
@@ -606,6 +610,13 @@ pub enum Cmd {
         tags: BTreeMap<String, String>,
         #[serde(default, with = "bytes_serde")]
         payload: Vec<u8>,
+    },
+    /// Trigger a registered one-shot Job by name (`EffectOutput::JobStarted` / `JobErr`).
+    RunJob {
+        id: u64,
+        job: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
     },
     SetAlarm {
         fire_at_ms: u64,
@@ -788,6 +799,14 @@ impl Cmd {
             name: name.into(),
             holder: holder.into(),
             fence_token,
+        }
+    }
+
+    pub fn run_job(id: u64, job: impl Into<String>, env: BTreeMap<String, String>) -> Self {
+        Self::RunJob {
+            id,
+            job: job.into(),
+            env,
         }
     }
 

@@ -378,7 +378,8 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
             | Cmd::AcquireLease { .. }
             | Cmd::RenewLease { .. }
             | Cmd::ReleaseLease { .. }
-            | Cmd::StreamAppend { .. }) => {
+            | Cmd::StreamAppend { .. }
+            | Cmd::RunJob { .. }) => {
                 if let Ok(payload) = encode_cbor(&ext) {
                     out.new_effects.push(EffectKind::External {
                         payload: BlobRef::Inline(payload),
@@ -584,6 +585,14 @@ pub trait DoClusterBridge: Send + Sync {
         _payload: Vec<u8>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async { EffectOutput::StreamErr("streams not configured on bridge".into()) })
+    }
+
+    fn exec_run_job<'a>(
+        &'a self,
+        _job: String,
+        _env: BTreeMap<String, String>,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async { EffectOutput::JobErr("jobs not configured on bridge".into()) })
     }
 
     fn telemetry(&self) -> Option<&Arc<TelemetryHub>> {
@@ -1494,6 +1503,18 @@ impl DoRuntime {
                             }));
                         }
                     }
+                    Cmd::RunJob { id, job, env } => {
+                        let rt = self.clone();
+                        let wt = worker_trace.clone();
+                        if let Err(reason) = rt.check_job_cap(worker, &job) {
+                            inflight.spawn(async move { (id, EffectOutput::JobErr(reason)) });
+                        } else {
+                            inflight.spawn(ACTIVE_TRACE.scope(wt, async move {
+                                let out = rt.bridge.exec_run_job(job, env).await;
+                                (id, out)
+                            }));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1590,6 +1611,15 @@ impl DoRuntime {
             Some(caps) if !caps.allows_stream(stream, op) => Err(format!(
                 "capability denied: stream '{}' ({op:?}) not declared in capabilities.streams",
                 stream.0
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_job_cap(&self, worker: &WorkerName, job: &str) -> Result<(), String> {
+        match self.worker_capabilities(worker) {
+            Some(caps) if !caps.allows_job(job) => Err(format!(
+                "capability denied: job '{job}' not declared in capabilities.jobs"
             )),
             _ => Ok(()),
         }
@@ -2744,6 +2774,13 @@ impl DoRuntime {
                                         .await
                                 }
                             };
+                        (id, false, res)
+                    }
+                    Cmd::RunJob { id, job, env } => {
+                        let res = match self.check_job_cap(&src_key.worker, &job) {
+                            Err(reason) => EffectOutput::JobErr(reason),
+                            Ok(()) => self.bridge.exec_run_job(job, env).await,
+                        };
                         (id, false, res)
                     }
                     _ => return false,

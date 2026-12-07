@@ -1121,6 +1121,55 @@ impl DoClusterBridge for DaemonDoBridge {
         })
     }
 
+    fn exec_run_job<'a>(
+        &'a self,
+        job: String,
+        env: BTreeMap<String, String>,
+    ) -> BoxFuture<'a, EffectOutput> {
+        Box::pin(async move {
+            if env.contains_key("ALAKIR_CI_JOB") {
+                return EffectOutput::JobErr(
+                    "ALAKIR_CI_JOB env var is reserved for internal CI workers".into(),
+                );
+            }
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (tx, rx) = oneshot::channel();
+            if self
+                .req_tx
+                .send(DoDaemonReq::ProposeControl {
+                    cmd: alakir_core::state::Command::RunJobByName {
+                        name: job.clone(),
+                        env_override: env,
+                        now_ms,
+                    },
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return EffectOutput::JobErr("daemon shutting down".into());
+            }
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(resp)) if resp.status == 200 => {
+                    let run_id = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                        .ok()
+                        .and_then(|v| v.get("job_run_id").and_then(|x| x.as_u64()))
+                        .unwrap_or(0);
+                    EffectOutput::JobStarted { job_run_id: run_id }
+                }
+                Ok(Ok(resp)) => EffectOutput::JobErr(format!(
+                    "run job '{job}' HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                )),
+                _ => EffectOutput::JobErr(format!("run job '{job}' timed out")),
+            }
+        })
+    }
+
     fn telemetry(&self) -> Option<&Arc<TelemetryHub>> {
         Some(&self.telemetry)
     }
