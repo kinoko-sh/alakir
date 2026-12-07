@@ -2,6 +2,7 @@
 //! `/__alakir_auth/*` gateway).
 
 pub mod gateway;
+pub mod oidc;
 pub mod store;
 pub mod ui;
 pub mod webauthn;

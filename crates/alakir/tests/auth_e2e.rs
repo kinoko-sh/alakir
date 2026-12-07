@@ -706,3 +706,372 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn oidc_pkce_jwks_flow_and_no_email_autolink_ato_e2e() {
+    use alakir::auth::oidc::{Jwk, JwkSet, OidcClient};
+    use alakir::auth::{AuthGateway, AuthStore};
+    use alakir::crypto::SecretKey;
+    use alakir::ingress::proxy::spawn_ingress_with_auth;
+    use alakir::ingress::router::IngressSnapshot;
+    use alakir::ingress::tls::ClusterCertResolver;
+    use alakir::neon_compute::{NeonCompute, NeonComputeBackend};
+    use alakir::runtime::BoxFuture;
+    use alakir_core::auth::{OidcProviderSpec, SignupPolicy};
+    use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, WalEntry};
+    use alakir_core::state::{ClusterState, Command};
+    use alakir_core::types::{
+        AllocId, AllocObserved, BranchName, NodeId, NodeRole, SecretEntry, SecretName,
+    };
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex, watch};
+
+    // Tiny in-memory Mini-Neon backend for testing AuthGateway + OIDC in isolation.
+    struct MemNeonBackend {
+        lsn: Mutex<u64>,
+        pages: Mutex<HashMap<PageId, Vec<u8>>>,
+    }
+    impl NeonComputeBackend for MemNeonBackend {
+        fn ensure_awake<'a>(
+            &'a self,
+            _db: &'a DbName,
+            _branch: &'a BranchName,
+        ) -> BoxFuture<'a, std::io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn fence_token<'a>(
+            &'a self,
+            _db: &'a DbName,
+            _branch: &'a BranchName,
+        ) -> BoxFuture<'a, std::io::Result<u64>> {
+            Box::pin(async { Ok(1) })
+        }
+        fn committed_lsn<'a>(
+            &'a self,
+            _db: &'a DbName,
+            _branch: &'a BranchName,
+        ) -> BoxFuture<'a, std::io::Result<Lsn>> {
+            Box::pin(async { Ok(*self.lsn.lock().await) })
+        }
+        fn get_page<'a>(
+            &'a self,
+            _db: &'a DbName,
+            _branch: &'a BranchName,
+            page_id: PageId,
+            _lsn: Option<Lsn>,
+        ) -> BoxFuture<'a, std::io::Result<(Lsn, Vec<u8>)>> {
+            Box::pin(async move {
+                let lsn = *self.lsn.lock().await;
+                let pages = self.pages.lock().await;
+                Ok((
+                    lsn,
+                    pages
+                        .get(&page_id)
+                        .cloned()
+                        .unwrap_or_else(|| vec![0u8; alakir_core::safekeeper::PAGE_SIZE]),
+                ))
+            })
+        }
+        fn append_wal<'a>(
+            &'a self,
+            _db: &'a DbName,
+            _branch: &'a BranchName,
+            entry: WalEntry,
+        ) -> BoxFuture<'a, Result<CommittedWalEntry, String>> {
+            Box::pin(async move {
+                let mut lsn = self.lsn.lock().await;
+                *lsn += 1;
+                let mut pages = self.pages.lock().await;
+                for rec in &entry.records {
+                    if let alakir_core::safekeeper::WalRecord::PageImage { page_id, data } = rec {
+                        pages.insert(*page_id, data.clone());
+                    }
+                }
+                Ok(CommittedWalEntry {
+                    lsn: *lsn,
+                    fence_token: entry.fence_token,
+                    tx_id: entry.tx_id,
+                    records: entry.records,
+                })
+            })
+        }
+    }
+
+    // Spawn mock OIDC IdP (ES256 JWKS + discovery + PKCE-verifying /token).
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp = Arc::new(
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap(),
+    );
+    let pub_bytes = kp.public_key().as_ref().to_vec();
+    let idp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_port = idp_listener.local_addr().unwrap().port();
+    let issuer = format!("http://127.0.0.1:{idp_port}");
+    let next_sub = Arc::new(Mutex::new((
+        "oidc-sub-1".to_string(),
+        "bob@corp.test".to_string(),
+        String::new(), // nonce populated from /authorize query
+    )));
+    let idp_state = next_sub.clone();
+    let idp_issuer = issuer.clone();
+    let idp_kp = kp.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = idp_listener.accept().await else {
+                break;
+            };
+            let st = idp_state.clone();
+            let iss = idp_issuer.clone();
+            let kp = idp_kp.clone();
+            let pb = pub_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let body = if path == "/.well-known/openid-configuration" {
+                    serde_json::json!({
+                        "issuer": iss,
+                        "authorization_endpoint": format!("{iss}/authorize"),
+                        "token_endpoint": format!("{iss}/token"),
+                        "jwks_uri": format!("{iss}/jwks"),
+                    })
+                    .to_string()
+                } else if path == "/jwks" {
+                    serde_json::to_string(&JwkSet {
+                        keys: vec![Jwk {
+                            kty: "EC".into(),
+                            kid: Some("mock-k1".into()),
+                            key_use: Some("sig".into()),
+                            alg: Some("ES256".into()),
+                            crv: Some("P-256".into()),
+                            x: Some(URL_SAFE_NO_PAD.encode(&pb[1..33])),
+                            y: Some(URL_SAFE_NO_PAD.encode(&pb[33..65])),
+                            n: None,
+                            e: None,
+                        }],
+                    })
+                    .unwrap()
+                } else if path == "/token" {
+                    let (sub, email, nonce) = st.lock().await.clone();
+                    let now = alakir::auth::now_secs();
+                    let h = URL_SAFE_NO_PAD
+                        .encode(br#"{"alg":"ES256","kid":"mock-k1"}"#);
+                    let p = URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&serde_json::json!({
+                            "iss": iss,
+                            "sub": sub,
+                            "aud": "test-client",
+                            "exp": now + 600,
+                            "iat": now,
+                            "nonce": nonce,
+                            "email": email,
+                            "email_verified": true,
+                        }))
+                        .unwrap(),
+                    );
+                    let inp = format!("{h}.{p}");
+                    let rng = SystemRandom::new();
+                    let sig = kp.sign(&rng, inp.as_bytes()).unwrap();
+                    let jwt = format!("{inp}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+                    serde_json::json!({ "id_token": jwt }).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let sk = Arc::new(SecretKey::generate().unwrap());
+    let mut realm = AuthRealmSpec::default_cluster();
+    realm.name = RealmName("oidc-app".into());
+    realm.enforce_ui = false;
+    realm.signup = SignupPolicy::Domains {
+        domains: vec!["corp.test".into()],
+    };
+    let sec_name = SecretName("auth/oidc-app/mock".into());
+    realm.oidc.push(OidcProviderSpec {
+        id: "mock".into(),
+        issuer: issuer.clone(),
+        client_id: "test-client".into(),
+        client_secret: sec_name.clone(),
+        display_name: Some("Mock IdP".into()),
+    });
+
+    let mut state = ClusterState::new();
+    state = state.apply(&Command::AddNode {
+        id: NodeId(1),
+        role: NodeRole::Voter,
+        wg_pubkey: "k1".into(),
+        control_addr: "127.0.0.1:7401".into(),
+        labels: BTreeMap::new(),
+        capacity: Resources::new(1024, 1000),
+    });
+    state.auth_realms.insert(realm.name.clone(), realm.clone());
+    state.secrets.insert(
+        sec_name.clone(),
+        SecretEntry {
+            ciphertext: sk.encrypt(sec_name.0.as_bytes(), b"super-secret").unwrap(),
+            version: 1,
+        },
+    );
+    let svc = ServiceSpec {
+        name: ServiceName("oidc-web".into()),
+        app: None,
+        environment: None,
+        store_path: StorePath("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-oidc".into()),
+        bundle_digest: None,
+        exec: vec!["bin/web".into()],
+        replicas: 1,
+        routes: vec![Route {
+            host: Domain("oidc.test".into()),
+            path_prefix: "/".into(),
+            auth: Some(RouteAuth {
+                realm: RealmName("oidc-app".into()),
+                mode: AuthMode::Required,
+                roles: vec![],
+            }),
+        }],
+        healthcheck: None,
+        resources: Resources::new(64, 100),
+        env: BTreeMap::new(),
+        secrets: vec![],
+        secret_env: BTreeMap::new(),
+        databases: vec![],
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: Some(8080),
+        pre_deploy: None,
+        capabilities: None,
+        internal_ci: false,
+    };
+    state = state.apply(&Command::DeployService { spec: svc.clone() });
+    state = state.apply(&Command::CreateAlloc {
+        id: AllocId(1),
+        service: ServiceName("oidc-web".into()),
+        generation: 1,
+        node_id: NodeId(1),
+        port: 9999,
+        spec: svc,
+    });
+    state = state.apply(&Command::ReportAlloc {
+        id: AllocId(1),
+        observed: AllocObserved::Healthy,
+    });
+
+    let compute = Arc::new(NeonCompute::new(Arc::new(MemNeonBackend {
+        lsn: Mutex::new(0),
+        pages: Mutex::new(HashMap::new()),
+    })));
+    let store = Arc::new(AuthStore::new(compute));
+    let (_snap_tx, snap_rx) = watch::channel(Arc::new(IngressSnapshot::from_state(&state)));
+    let gw = Arc::new(AuthGateway::with_oidc_client(
+        store.clone(),
+        sk.clone(),
+        snap_rx.clone(),
+        Arc::new(OidcClient::new_insecure_for_local_tests()),
+    ));
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let addrs = spawn_ingress_with_auth(
+        &IngressConfig {
+            http_addr: Some("127.0.0.1:0".into()),
+            https_addr: None,
+            backend_host_override: Some("127.0.0.1".into()),
+            redirect_https: false,
+            cert_issuer: None,
+            temporal_addr: None,
+        },
+        snap_rx,
+        Arc::new(ClusterCertResolver::new()),
+        None,
+        Some(sk.clone()),
+        Some(gw),
+        None,
+        sd_rx,
+    )
+    .await
+    .unwrap();
+    let addr = addrs.http_addr.unwrap();
+
+    // 1. Start OIDC flow -> 302 to IdP with state, nonce, PKCE S256, and sealed tx cookie.
+    let start = send_raw(
+        addr,
+        "GET /__alakir_auth/oidc/mock/start?next=%2Fapp HTTP/1.1\r\nHost: oidc.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(start.starts_with("HTTP/1.1 302"), "got: {start}");
+    let tx_cookie = extract_set_cookie(&start, COOKIE_TX).unwrap();
+    let loc = start
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+        .unwrap();
+    let loc_query = loc.split_once('?').unwrap().1.trim();
+    let qmap = alakir::do_backend::parse_query_string(loc_query);
+    let oidc_state = qmap["state"].clone();
+    let oidc_nonce = qmap["nonce"].clone();
+    assert_eq!(qmap["code_challenge_method"], "S256");
+
+    // 2. Callback with matching state + nonce -> creates user (domain corp.test allowed!) & sets cookies!
+    next_sub.lock().await.2 = oidc_nonce.clone();
+    let cb_ok = send_raw(
+        addr,
+        &format!(
+            "GET /__alakir_auth/oidc/mock/callback?code=authcode1&state={oidc_state} HTTP/1.1\r\n\
+             Host: oidc.test\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        cb_ok.starts_with("HTTP/1.1 302")
+            && cb_ok.contains("location: /app")
+            && extract_set_cookie(&cb_ok, COOKIE_ACCESS_TOKEN).is_some(),
+        "got: {cb_ok}"
+    );
+
+    // 3. Account Takeover test: a DIFFERENT `(provider, sub)` claiming the SAME email `bob@corp.test`
+    //    MUST NOT auto-link -> rejected with 409 Conflict!
+    let start2 = send_raw(
+        addr,
+        "GET /__alakir_auth/oidc/mock/start HTTP/1.1\r\nHost: oidc.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let tx2 = extract_set_cookie(&start2, COOKIE_TX).unwrap();
+    let loc2 = start2
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+        .unwrap();
+    let q2 = alakir::do_backend::parse_query_string(loc2.split_once('?').unwrap().1.trim());
+    *next_sub.lock().await = (
+        "attacker-different-sub".into(),
+        "bob@corp.test".into(),
+        q2["nonce"].clone(),
+    );
+    let cb_ato = send_raw(
+        addr,
+        &format!(
+            "GET /__alakir_auth/oidc/mock/callback?code=authcode2&state={} HTTP/1.1\r\n\
+             Host: oidc.test\r\n\
+             Cookie: {COOKIE_TX}={tx2}\r\n\
+             Connection: close\r\n\r\n",
+            q2["state"]
+        ),
+    )
+    .await;
+    assert!(cb_ato.starts_with("HTTP/1.1 409"), "expected 409 ATO block, got: {cb_ato}");
+
+    let _ = sd_tx.send(true);
+}

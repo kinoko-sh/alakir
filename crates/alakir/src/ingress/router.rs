@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alakir_core::auth::{AuthMode, AuthRealmSpec, RealmName, RouteAuth};
+use alakir_core::auth::{AuthMode, AuthRealmSpec, RealmName, RouteAuth, realm_secret_allowed};
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{AllocId, Domain, NodeId, ServiceName, WgIp, WorkerName};
+use alakir_core::types::{AllocId, Domain, NodeId, SecretEntry, SecretName, ServiceName, WgIp, WorkerName};
 
 /// Reserved Raft CAS-KV key exposing Alakir's own control plane (`/ui`, `/v1/*`,
 /// `/v1/ci/webhooks/github`, `/nix-cache/*`) over automatic ACME HTTPS ingress.
@@ -66,6 +66,7 @@ pub struct IngressSnapshot {
     control_hosts: BTreeSet<String>,
     auth_realms: BTreeMap<RealmName, AuthRealmSpec>,
     host_realms: BTreeMap<String, RealmName>,
+    oidc_client_secrets: BTreeMap<SecretName, SecretEntry>,
     pub acme_challenges: BTreeMap<String, String>,
     rr: AtomicUsize,
 }
@@ -181,6 +182,17 @@ impl IngressSnapshot {
             .map(|(id, a)| (*id, a.service.clone()))
             .collect();
 
+        let mut oidc_client_secrets = BTreeMap::new();
+        for realm in state.auth_realms.values() {
+            for p in &realm.oidc {
+                if realm_secret_allowed(&realm.name, &p.client_secret)
+                    && let Some(entry) = state.secrets.get(&p.client_secret)
+                {
+                    oidc_client_secrets.insert(p.client_secret.clone(), entry.clone());
+                }
+            }
+        }
+
         Self {
             routes_by_host,
             worker_routes_by_host,
@@ -188,6 +200,7 @@ impl IngressSnapshot {
             control_hosts,
             auth_realms: state.auth_realms.clone(),
             host_realms,
+            oidc_client_secrets,
             acme_challenges: state.acme_challenges.clone(),
             rr: AtomicUsize::new(0),
         }
@@ -305,6 +318,13 @@ impl IngressSnapshot {
         let host = normalize_host(host_header);
         let realm = self.host_realms.get(&host)?;
         self.auth_realms.get(realm)
+    }
+
+    pub fn oidc_client_secret(&self, realm: &RealmName, name: &SecretName) -> Option<&SecretEntry> {
+        if !realm_secret_allowed(realm, name) {
+            return None;
+        }
+        self.oidc_client_secrets.get(name)
     }
 
     pub fn acme_challenge(&self, token: &str) -> Option<&str> {

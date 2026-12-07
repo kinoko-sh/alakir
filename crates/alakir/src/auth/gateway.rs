@@ -15,7 +15,8 @@ use std::time::Instant;
 
 use alakir_core::auth::{
     AccessClaims, AuthRealmSpec, COOKIE_ACCESS_TOKEN, COOKIE_REFRESH_TOKEN, COOKIE_TX,
-    SignupPolicy, TokenCheck, canonicalize_email, rp_id_matches_host, validate_next_path,
+    SignupPolicy, TokenCheck, canonicalize_email, email_matches_domains, rp_id_matches_host,
+    validate_next_path,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,11 +30,12 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::oidc::{self, OidcClient};
 use super::store::{AuthPasskeyRecord, AuthStore, AuthUserRecord, RefreshOutcome};
 use super::ui;
 use super::webauthn::{self, COSE_ALG_EDDSA, COSE_ALG_ES256};
 use super::{build_host_cookie, clear_host_cookie, now_secs, random_token_b64url};
-use crate::crypto::SecretKey;
+use crate::crypto::{SecretKey, ct_eq};
 use crate::ingress::router::IngressSnapshot;
 
 type AuthBody = BoxBody<Bytes, hyper::Error>;
@@ -97,11 +99,24 @@ struct PasskeyLoginFinishReq {
     signature: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OidcTxPayload {
+    provider: String,
+    state: String,
+    nonce: String,
+    code_verifier: String,
+    next: String,
+    invite_token: Option<String>,
+    link_user_id: Option<String>,
+    exp: u64,
+}
+
 /// First-party Edge Auth HTTP handler mounted at `/__alakir_auth/*`.
 pub struct AuthGateway {
     pub store: Arc<AuthStore>,
     pub secret_key: Arc<SecretKey>,
     snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
+    oidc: Arc<OidcClient>,
     rate_buckets: Mutex<HashMap<(IpAddr, String), RateBucket>>,
 }
 
@@ -111,10 +126,20 @@ impl AuthGateway {
         secret_key: Arc<SecretKey>,
         snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
     ) -> Self {
+        Self::with_oidc_client(store, secret_key, snapshot_rx, Arc::new(OidcClient::new()))
+    }
+
+    pub fn with_oidc_client(
+        store: Arc<AuthStore>,
+        secret_key: Arc<SecretKey>,
+        snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
+        oidc: Arc<OidcClient>,
+    ) -> Self {
         Self {
             store,
             secret_key,
             snapshot_rx,
+            oidc,
             rate_buckets: Mutex::new(HashMap::new()),
         }
     }
@@ -246,6 +271,31 @@ impl AuthGateway {
             (Method::POST, "/passkey/login/finish") => {
                 self.handle_passkey_login_finish(req, &realm, host, is_https)
                     .await
+            }
+            (Method::GET, p) if p.starts_with("/oidc/") => {
+                let rest = &p["/oidc/".len()..];
+                if let Some((provider_id, action)) = rest.split_once('/') {
+                    match action {
+                        "start" => {
+                            self.handle_oidc_start(&req, &realm, provider_id, host, is_https)
+                                .await
+                        }
+                        "callback" => {
+                            self.handle_oidc_callback(
+                                &req,
+                                &snap,
+                                &realm,
+                                provider_id,
+                                host,
+                                is_https,
+                            )
+                            .await
+                        }
+                        _ => auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown oidc endpoint"}"#),
+                    }
+                } else {
+                    auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown oidc endpoint"}"#)
+                }
             }
             _ => auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown auth endpoint"}"#),
         }
@@ -1190,6 +1240,459 @@ impl AuthGateway {
                 );
                 append_cookies(&mut resp, &[at, rt, clear_host_cookie(COOKIE_TX)]);
                 resp
+            }
+            Err(_) => auth_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"failed to issue session"}"#,
+            ),
+        }
+    }
+
+    async fn handle_oidc_start(
+        &self,
+        req: &Request<Incoming>,
+        realm: &AuthRealmSpec,
+        provider_id: &str,
+        host: &str,
+        is_https: bool,
+    ) -> Response<AuthBody> {
+        let Some(provider) = realm.oidc.iter().find(|p| p.id == provider_id) else {
+            return auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown OIDC provider"}"#);
+        };
+        let disc = match self
+            .oidc
+            .discover(&realm.name.0, &provider.id, &provider.issuer)
+            .await
+        {
+            Ok(d) => d,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::BAD_GATEWAY,
+                    r#"{"error":"OIDC discovery failed"}"#,
+                );
+            }
+        };
+
+        let now = now_secs();
+        let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
+        let next = query
+            .get("next")
+            .and_then(|n| validate_next_path(n))
+            .unwrap_or("/")
+            .to_string();
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+
+        let invite_token = if query.get("mode").map(String::as_str) == Some("invite")
+            && let Some(sealed) = extract_cookie(req.headers(), COOKIE_TX)
+            && let Ok(plain) =
+                tx_key.open(format!("{}|{}|invite", realm.name.0, host).as_bytes(), &sealed)
+            && let Ok(inv) = serde_json::from_slice::<InviteTxPayload>(&plain)
+            && inv.exp > now
+        {
+            Some(inv.token)
+        } else {
+            None
+        };
+
+        // If user is already signed in and explicitly requests `?mode=link`, bind link_user_id.
+        let link_user_id = if query.get("mode").map(String::as_str) == Some("link")
+            && let Some(at) = extract_cookie(req.headers(), COOKIE_ACCESS_TOKEN)
+            && let TokenCheck::Valid(c) = self
+                .secret_key
+                .derive_auth_token_key(&realm.name.0, realm.key_version)
+                .verify_access_token(&at, &realm.name.0, now)
+            && c.epoch >= realm.revocation_epoch
+        {
+            Some(c.sub)
+        } else {
+            None
+        };
+
+        let (Ok(state), Ok(nonce), Ok(code_verifier)) = (
+            random_token_b64url(24),
+            random_token_b64url(24),
+            random_token_b64url(32),
+        ) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
+        };
+        let code_challenge = oidc::pkce_s256_challenge(&code_verifier);
+
+        let tx = OidcTxPayload {
+            provider: provider.id.clone(),
+            state: state.clone(),
+            nonce: nonce.clone(),
+            code_verifier,
+            next,
+            invite_token,
+            link_user_id,
+            exp: now.saturating_add(300),
+        };
+        let Ok(tx_bytes) = serde_json::to_vec(&tx) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"encode"}"#);
+        };
+        let aad = format!("{}|{}|oidc", realm.name.0, host);
+        let Ok(sealed_tx) = tx_key.seal(aad.as_bytes(), &tx_bytes) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"seal"}"#);
+        };
+
+        let scheme = if is_https { "https" } else { "http" };
+        let redirect_uri = format!(
+            "{scheme}://{host}/__alakir_auth/oidc/{}/callback",
+            url_encode(&provider.id)
+        );
+        let sep = if disc.authorization_endpoint.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let auth_url = format!(
+            "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+            disc.authorization_endpoint,
+            url_encode(&provider.client_id),
+            url_encode(&redirect_uri),
+            url_encode(&state),
+            url_encode(&nonce),
+            url_encode(&code_challenge),
+        );
+        auth_redirect(
+            StatusCode::FOUND,
+            &auth_url,
+            &[build_host_cookie(COOKIE_TX, &sealed_tx, 300)],
+        )
+    }
+
+    async fn handle_oidc_callback(
+        &self,
+        req: &Request<Incoming>,
+        snap: &IngressSnapshot,
+        realm: &AuthRealmSpec,
+        provider_id: &str,
+        host: &str,
+        is_https: bool,
+    ) -> Response<AuthBody> {
+        let Some(provider) = realm.oidc.iter().find(|p| p.id == provider_id) else {
+            return auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown OIDC provider"}"#);
+        };
+        let now = now_secs();
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+        let aad = format!("{}|{}|oidc", realm.name.0, host);
+        let Some(sealed) = extract_cookie(req.headers(), COOKIE_TX) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"missing OIDC transaction cookie"}"#,
+            );
+        };
+        let Ok(plain) = tx_key.open(aad.as_bytes(), &sealed) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid OIDC transaction cookie"}"#,
+            );
+        };
+        let Ok(tx) = serde_json::from_slice::<OidcTxPayload>(&plain) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"corrupt OIDC transaction cookie"}"#,
+            );
+        };
+        if tx.exp <= now || tx.provider != provider.id {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"OIDC transaction expired or mismatched"}"#,
+            );
+        }
+
+        let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
+        let (Some(code), Some(state)) = (query.get("code"), query.get("state")) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"OIDC callback missing code or state"}"#,
+            );
+        };
+        if !ct_eq(state, &tx.state) {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"OIDC state mismatch"}"#,
+            );
+        }
+
+        // Resolve client secret strictly from realm-scoped encrypted secret entry.
+        let Some(secret_entry) = snap.oidc_client_secret(&realm.name, &provider.client_secret)
+        else {
+            return auth_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"OIDC client secret unavailable"}"#,
+            );
+        };
+        let Ok(secret_bytes) = self
+            .secret_key
+            .decrypt(provider.client_secret.0.as_bytes(), &secret_entry.ciphertext)
+        else {
+            return auth_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"OIDC client secret decrypt failed"}"#,
+            );
+        };
+        let Ok(client_secret) = String::from_utf8(secret_bytes) else {
+            return auth_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"error":"OIDC client secret is not UTF-8"}"#,
+            );
+        };
+
+        let disc = match self
+            .oidc
+            .discover(&realm.name.0, &provider.id, &provider.issuer)
+            .await
+        {
+            Ok(d) => d,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::BAD_GATEWAY,
+                    r#"{"error":"OIDC discovery failed"}"#,
+                );
+            }
+        };
+        let scheme = if is_https { "https" } else { "http" };
+        let redirect_uri = format!(
+            "{scheme}://{host}/__alakir_auth/oidc/{}/callback",
+            url_encode(&provider.id)
+        );
+        let id_token = match self
+            .oidc
+            .exchange_code(
+                &disc.token_endpoint,
+                &provider.client_id,
+                client_secret.trim(),
+                code,
+                &tx.code_verifier,
+                &redirect_uri,
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::BAD_GATEWAY,
+                    r#"{"error":"OIDC code exchange failed"}"#,
+                );
+            }
+        };
+        let verified = match self
+            .oidc
+            .verify_id_token_with_jwks(
+                &realm.name.0,
+                &provider.id,
+                &disc.jwks_uri,
+                &id_token,
+                &provider.issuer,
+                &provider.client_id,
+                &tx.nonce,
+                now,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":"OIDC ID token verification failed"}"#,
+                );
+            }
+        };
+
+        // Strict identity resolution — NEVER auto-link `(provider, sub)` to an existing user
+        // solely by email on an unauthenticated login (prevents cross-provider / pre-ATO).
+        let user = match self
+            .store
+            .get_identity(&realm.name.0, &provider.id, &verified.sub)
+            .await
+        {
+            Ok(Some(ident)) => match self
+                .store
+                .get_user_by_id(&realm.name.0, &ident.user_id)
+                .await
+            {
+                Ok(Some(u)) if !u.disabled => u,
+                Ok(_) => {
+                    return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
+                }
+                Err(_) => {
+                    return auth_json(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"error":"auth store unavailable"}"#,
+                    );
+                }
+            },
+            Ok(None) => {
+                if let Some(link_uid) = &tx.link_user_id {
+                    let u = match self.store.get_user_by_id(&realm.name.0, link_uid).await {
+                        Ok(Some(u)) if !u.disabled => u,
+                        Ok(_) => {
+                            return auth_json(
+                                StatusCode::FORBIDDEN,
+                                r#"{"error":"account unavailable"}"#,
+                            );
+                        }
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":"auth store unavailable"}"#,
+                            );
+                        }
+                    };
+                    let _ = self
+                        .store
+                        .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
+                        .await;
+                    u
+                } else if let Some(inv_tok) = &tx.invite_token {
+                    let Some(email) = verified
+                        .email
+                        .as_deref()
+                        .filter(|_| verified.email_verified)
+                        .and_then(canonicalize_email)
+                    else {
+                        return auth_json(
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"verified email required to accept invite"}"#,
+                        );
+                    };
+                    let Some(peeked) = self
+                        .store
+                        .peek_invite(&realm.name.0, inv_tok, now)
+                        .await
+                        .ok()
+                        .flatten()
+                    else {
+                        return auth_json(
+                            StatusCode::GONE,
+                            r#"{"error":"invite invalid or expired"}"#,
+                        );
+                    };
+                    if peeked.email != email {
+                        return auth_json(
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"OIDC email does not match invite"}"#,
+                        );
+                    }
+                    let Some(inv) = self
+                        .store
+                        .consume_invite(&realm.name.0, inv_tok, now)
+                        .await
+                        .ok()
+                        .flatten()
+                    else {
+                        return auth_json(
+                            StatusCode::GONE,
+                            r#"{"error":"invite already consumed"}"#,
+                        );
+                    };
+                    let u = match self
+                        .store
+                        .get_user_by_email(&realm.name.0, &inv.email)
+                        .await
+                    {
+                        Ok(Some(existing)) => existing,
+                        Ok(None) => match self
+                            .store
+                            .create_user(&realm.name.0, &inv.email, &inv.roles)
+                            .await
+                        {
+                            Ok(u) => u,
+                            Err(_) => {
+                                return auth_json(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    r#"{"error":"failed to create user"}"#,
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":"auth store unavailable"}"#,
+                            );
+                        }
+                    };
+                    if u.disabled {
+                        return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
+                    }
+                    let _ = self
+                        .store
+                        .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
+                        .await;
+                    u
+                } else {
+                    let Some(email) = verified
+                        .email
+                        .as_deref()
+                        .filter(|_| verified.email_verified)
+                        .and_then(canonicalize_email)
+                    else {
+                        return auth_json(
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"verified email required for signup"}"#,
+                        );
+                    };
+                    let allowed = match &realm.signup {
+                        SignupPolicy::Open => true,
+                        SignupPolicy::Domains { domains } => email_matches_domains(&email, domains),
+                        SignupPolicy::InviteOnly => false,
+                    };
+                    if !allowed {
+                        return auth_json(
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"signup not permitted for this email"}"#,
+                        );
+                    }
+                    // Prevent unauthenticated email auto-linking ATO!
+                    match self.store.get_user_by_email(&realm.name.0, &email).await {
+                        Ok(Some(_)) => {
+                            return auth_json(
+                                StatusCode::CONFLICT,
+                                r#"{"error":"account with this email already exists; sign in with an existing method to link"}"#,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":"auth store unavailable"}"#,
+                            );
+                        }
+                    }
+                    let u = match self.store.create_user(&realm.name.0, &email, &[]).await {
+                        Ok(u) => u,
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::CONFLICT,
+                                r#"{"error":"account creation conflict"}"#,
+                            );
+                        }
+                    };
+                    let _ = self
+                        .store
+                        .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
+                        .await;
+                    u
+                }
+            }
+            Err(_) => {
+                return auth_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"auth store unavailable"}"#,
+                );
+            }
+        };
+
+        let method = format!("oidc:{}", provider.id);
+        match self.issue_session_cookies(realm, &user, &method).await {
+            Ok((at, rt)) => {
+                let safe_next = validate_next_path(&tx.next).unwrap_or("/");
+                auth_redirect(
+                    StatusCode::FOUND,
+                    safe_next,
+                    &[at, rt, clear_host_cookie(COOKIE_TX)],
+                )
             }
             Err(_) => auth_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
