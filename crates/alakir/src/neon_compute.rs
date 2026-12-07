@@ -89,15 +89,7 @@ pub trait NeonComputeBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<CommittedWalEntry, String>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    #[serde(default)]
-    pub col_oids: Vec<u32>,
-    pub rows: Vec<Vec<Option<String>>>,
-    pub command_tag: String,
-    pub lsn: Lsn,
-}
+pub use alakir_api::QueryResult;
 
 #[derive(Debug, Clone)]
 struct SavepointState {

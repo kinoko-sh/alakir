@@ -11,7 +11,8 @@ use std::io;
 use std::pin::Pin;
 
 use alakir_core::types::{Alloc, AllocId, Resources, SecretName};
-use serde::{Deserialize, Serialize};
+
+pub use alakir_api::{HostMetrics, UnitMetrics};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnitState {
@@ -19,28 +20,6 @@ pub enum UnitState {
     Succeeded,
     Failed(String),
     Inactive,
-}
-
-/// Live cgroup v2 + systemd resource counters for a running allocation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitMetrics {
-    pub pid: u32,
-    pub memory_bytes: u64,
-    pub memory_peak_bytes: u64,
-    pub cpu_usage_ns: u64,
-    pub tasks: u64,
-    pub restarts: u32,
-    pub started_at_ms: u64,
-}
-
-/// Live host-level OS resource counters (from `/proc` on Linux).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct HostMetrics {
-    pub mem_total_bytes: u64,
-    pub mem_used_bytes: u64,
-    pub load_avg: [f64; 3],
-    pub uptime_secs: u64,
-    pub cpu_cores: u32,
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

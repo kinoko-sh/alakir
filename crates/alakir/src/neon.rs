@@ -22,7 +22,6 @@ use alakir_core::safekeeper::{
     WalEntry, WalHorizon,
 };
 use alakir_core::types::{BranchName, Database, DbName, NodeId};
-use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::peer::{PeerFrame, PeerTransport};
@@ -34,22 +33,7 @@ pub type LinearizableStatusRx = oneshot::Receiver<Result<NeonBranchStatus, Strin
 pub type ReadStatusErr = (Option<NodeId>, String);
 type SafekeeperWalStore = GenericWalStore<SafekeeperCmd, WalHorizon>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NeonBranchStatus {
-    pub db: String,
-    pub branch: String,
-    pub parent: Option<String>,
-    pub fork_lsn: Lsn,
-    pub committed_lsn: Lsn,
-    pub disk_consistent_lsn: Lsn,
-    pub flushed_to_s3_lsn: Lsn,
-    pub max_fence_token: u64,
-    pub safekeeper_leader: Option<NodeId>,
-    pub is_safekeeper_leader: bool,
-    pub delta_layers: usize,
-    pub image_layers: usize,
-    pub buffered_wal: usize,
-}
+pub use alakir_api::NeonBranchStatus;
 
 #[derive(Debug, Clone)]
 pub enum SafekeeperAppendResult {

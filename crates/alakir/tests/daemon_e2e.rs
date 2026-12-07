@@ -68,6 +68,22 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     assert_eq!(ui.status, 200);
     assert!(String::from_utf8_lossy(&ui.body).contains("ALAKIR"));
 
+    // Deep-link SPA fallback returns 200 HTML; missing /ui/assets/* returns 404.
+    let deep = http_request(
+        &addr,
+        "GET",
+        "/ui/system/ci/kinoko-sh/alakir/runs/42?node=build",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(deep.status, 200);
+    assert!(String::from_utf8_lossy(&deep.body).contains("ALAKIR"));
+    let missing_asset = http_request(&addr, "GET", "/ui/assets/does-not-exist.js", None)
+        .await
+        .unwrap();
+    assert_eq!(missing_asset.status, 404);
+
     let ver: VersionResponse = cli.get("/v1/version").await.unwrap();
     assert_eq!(ver.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(ver.node_id, cfg.node_id);

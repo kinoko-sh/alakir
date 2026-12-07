@@ -114,6 +114,7 @@ pub fn diff_wg(
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Backend {
     pub alloc_id: AllocId,
     pub node_id: NodeId,
@@ -128,6 +129,7 @@ pub struct RoutingTable {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ServiceEndpoint {
     pub name: ServiceName,
     pub vip: WgIp,

@@ -64,52 +64,9 @@ pub fn host_nix_system() -> &'static str {
 
 // ── Public HTTP API DTOs ──────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StartCiRunRequest {
-    pub repo: String,
-    pub flake_ref: String,
-    #[serde(default)]
-    pub attrs: Vec<String>,
-    #[serde(default)]
-    pub effects: Vec<ImpureEffectSpec>,
-    #[serde(default)]
-    pub git_rev: Option<String>,
-    #[serde(default)]
-    pub git_ref: Option<String>,
-    #[serde(default)]
-    pub trigger: Option<String>,
-    #[serde(default)]
-    pub installation_id: Option<u64>,
-    #[serde(default)]
-    pub no_cache: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CiWebhookResponse {
-    pub action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InvalidateCiRunRequest {
-    #[serde(default)]
-    pub node_ids: Vec<String>,
-    #[serde(default)]
-    pub all: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InvalidateCiRunResponse {
-    pub invalidated_hashes: usize,
-    pub run: CiRunState,
-}
+pub use alakir_api::{
+    CiWebhookResponse, InvalidateCiRunRequest, InvalidateCiRunResponse, StartCiRunRequest,
+};
 
 // ── Nix Command Runner Trait (Real Nix CLI + Mock for E2E Tests) ──────────────
 

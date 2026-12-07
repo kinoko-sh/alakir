@@ -144,88 +144,10 @@ pub fn current_trace() -> Option<TraceContext> {
     ACTIVE_TRACE.try_with(Clone::clone).ok()
 }
 
-/// Causal link across asynchronous handoffs (`CastDo`, `SetAlarm`, Temporal activities).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpanLink {
-    pub trace_id: String,
-    pub span_id: String,
-}
-
-/// Unified distributed trace span stored in `_telemetry`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelemetrySpan {
-    pub trace_id: String,
-    pub span_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<SpanLink>,
-    pub service: String,
-    pub node_id: u64,
-    pub kind: String,
-    pub name: String,
-    pub start_ns: u64,
-    pub end_ns: u64,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub attrs: BTreeMap<String, serde_json::Value>,
-}
-
-/// Unified structured log entry stored in `_telemetry` (auto-correlated with active trace/span).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelemetryLog {
-    pub ts_ns: u64,
-    pub level: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span_id: Option<String>,
-    pub service: String,
-    pub node_id: u64,
-    pub source: String,
-    pub body: String,
-    #[serde(default)]
-    pub attrs: BTreeMap<String, serde_json::Value>,
-}
-
-/// Response for `GET /v1/telemetry/logs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelemetryLogsResponse {
-    pub logs: Vec<TelemetryLog>,
-}
-
-/// Compact summary row returned by `GET /v1/telemetry/traces`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceSummary {
-    pub trace_id: String,
-    pub root_name: String,
-    pub root_service: String,
-    pub start_ns: u64,
-    pub end_ns: u64,
-    pub duration_ms: f64,
-    pub span_count: usize,
-    pub has_error: bool,
-    pub services: Vec<String>,
-}
-
-/// Response for `GET /v1/telemetry/traces`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelemetryTracesResponse {
-    pub traces: Vec<TraceSummary>,
-}
-
-/// Full stitched waterfall + correlated logs returned by `GET /v1/telemetry/traces/<trace_id>`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceDetailResponse {
-    pub trace_id: String,
-    pub start_ns: u64,
-    pub end_ns: u64,
-    pub duration_ms: f64,
-    pub spans: Vec<TelemetrySpan>,
-    pub logs: Vec<TelemetryLog>,
-}
+pub use alakir_api::{
+    SpanLink, TelemetryLog, TelemetryLogsResponse, TelemetrySpan, TelemetryTracesResponse,
+    TraceDetailResponse, TraceSummary,
+};
 
 /// Per-node observability hub writing non-blocking spans & logs into `_telemetry`.
 pub struct TelemetryHub {

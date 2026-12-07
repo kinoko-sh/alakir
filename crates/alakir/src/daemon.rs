@@ -4829,8 +4829,10 @@ impl DaemonCtx {
         }
 
         let resp = match (req.method.as_str(), segs.as_slice()) {
-            ("GET", [""] | ["ui"]) => HttpResponse::html(200, include_str!("ui.html")),
-            ("HEAD", [""] | ["ui"]) => HttpResponse::html(200, ""),
+            ("GET", [""]) => crate::ui::serve(&[], false),
+            ("HEAD", [""]) => crate::ui::serve(&[], true),
+            ("GET", ["ui", rest @ ..]) => crate::ui::serve(rest, false),
+            ("HEAD", ["ui", rest @ ..]) => crate::ui::serve(rest, true),
             ("GET", ["v1", "metrics"]) => {
                 let mut allocs = BTreeMap::new();
                 for alloc in self

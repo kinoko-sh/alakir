@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 default = []
 serde = ["dep:serde"]
+ts = ["serde", "dep:specta"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
+specta = { version = "=2.0.0-rc.28", features = ["derive"], optional = true }

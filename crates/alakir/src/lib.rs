@@ -32,5 +32,6 @@ pub mod streams;
 pub mod telemetry;
 pub mod temporal_grpc;
 pub mod tls;
+pub mod ui;
 pub mod wal;
 pub mod wg;

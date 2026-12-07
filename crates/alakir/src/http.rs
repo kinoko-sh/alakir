@@ -81,6 +81,8 @@ pub struct HttpResponse {
     pub head_content_length: Option<u64>,
     /// Optional additional HTTP response headers (e.g. proxied sandbox preview responses).
     pub extra_headers: Vec<(String, String)>,
+    /// Optional `Cache-Control` header value (e.g. `immutable` for hashed UI assets).
+    pub cache_control: Option<&'static str>,
 }
 
 impl HttpResponse {
@@ -92,6 +94,7 @@ impl HttpResponse {
             body,
             head_content_length: None,
             extra_headers: Vec::new(),
+            cache_control: None,
         }
     }
 
@@ -102,6 +105,7 @@ impl HttpResponse {
             body: body.into(),
             head_content_length: None,
             extra_headers: Vec::new(),
+            cache_control: None,
         }
     }
 
@@ -112,6 +116,7 @@ impl HttpResponse {
             body: body.into(),
             head_content_length: None,
             extra_headers: Vec::new(),
+            cache_control: None,
         }
     }
 
@@ -122,6 +127,7 @@ impl HttpResponse {
             body,
             head_content_length: None,
             extra_headers: Vec::new(),
+            cache_control: None,
         }
     }
 
@@ -132,7 +138,13 @@ impl HttpResponse {
             body: Vec::new(),
             head_content_length: Some(content_length),
             extra_headers: Vec::new(),
+            cache_control: None,
         }
+    }
+
+    pub fn with_cache_control(mut self, value: &'static str) -> Self {
+        self.cache_control = Some(value);
+        self
     }
 
     pub fn error(status: u16, msg: impl Into<String>) -> Self {
@@ -458,7 +470,7 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
     };
     let content_len = resp.head_content_length.unwrap_or(resp.body.len() as u64);
     let security_headers = if resp.content_type.starts_with("text/html") {
-        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
+        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
     } else {
         "X-Content-Type-Options: nosniff\r\n"
     };
@@ -481,9 +493,13 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
     } else {
         format!("Content-Type: {}\r\n", resp.content_type)
     };
+    let cache_header = resp
+        .cache_control
+        .map(|v| format!("Cache-Control: {v}\r\n"))
+        .unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {} {}\r\n{}Content-Length: {}\r\n{}{}Connection: close\r\n\r\n",
-        resp.status, reason, ct_line, content_len, security_headers, extra
+        "HTTP/1.1 {} {}\r\n{}Content-Length: {}\r\n{}{}{}Connection: close\r\n\r\n",
+        resp.status, reason, ct_line, content_len, security_headers, cache_header, extra
     );
     let mut buf = Vec::with_capacity(header.len() + resp.body.len());
     buf.extend_from_slice(header.as_bytes());
@@ -776,6 +792,7 @@ async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
             None
         },
         extra_headers: hdrs.headers.into_iter().collect(),
+        cache_control: None,
     })
 }
 
@@ -1040,5 +1057,7 @@ mod tests {
         assert!(out.contains("X-Frame-Options: DENY"));
         assert!(out.contains("X-Content-Type-Options: nosniff"));
         assert!(out.contains("Content-Security-Policy:"));
+        assert!(out.contains("script-src 'self';"));
+        assert!(!out.contains("script-src 'self' 'unsafe-inline'"));
     }
 }
