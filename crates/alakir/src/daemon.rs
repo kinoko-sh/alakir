@@ -3371,6 +3371,9 @@ impl DaemonCtx {
             let key = segs[2..].join("/");
             match req.method.as_str() {
                 "GET" => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     self.read_linearizable(ReadTarget::Kv(key), reply);
                 }
                 "PUT" => {
@@ -4610,6 +4613,9 @@ impl DaemonCtx {
                     }
                 }
                 ("GET", _) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     let name = segs[2..].join("/");
                     self.read_linearizable(ReadTarget::Lease(name), reply);
                 }
