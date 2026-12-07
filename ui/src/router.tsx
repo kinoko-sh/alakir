@@ -8,10 +8,13 @@ import {
 import { Panel, useToast } from './components/Primitives';
 import { Shell, useTopbar } from './components/Shell';
 import { AllAppsPage } from './pages/AllAppsPage';
+import { AppDatabaseDetailPage, AppDatabasesPage } from './pages/AppDatabasesPage';
 import { AppDeploysPage } from './pages/AppDeploysPage';
+import { AppDoDetailPage, AppDosPage } from './pages/AppDosPage';
 import { AppLogsPage } from './pages/AppLogsPage';
 import { AppOverviewPage } from './pages/AppOverviewPage';
 import { AppSecretsPage } from './pages/AppSecretsPage';
+import { AppWorkflowDetailPage, AppWorkflowsPage } from './pages/AppWorkflowsPage';
 import { boolParam, enumParam, intParam, rawStrParam, strParam } from './lib/search';
 
 export interface AppsSearch {
@@ -209,7 +212,7 @@ const appDatabasesRoute = createRoute({
   validateSearch: (s: Record<string, unknown>): AppDatabasesSearch => ({
     q: strParam(s.q),
   }),
-  component: () => <RoutePlaceholder title="Databases" />,
+  component: AppDatabasesPage,
 });
 
 const appDatabaseDetailRoute = createRoute({
@@ -220,7 +223,7 @@ const appDatabaseDetailRoute = createRoute({
     tab: enumParam(s.tab, ['branches', 'sql'] as const),
     sql: rawStrParam(s.sql),
   }),
-  component: () => <RoutePlaceholder title="Database Detail" />,
+  component: AppDatabaseDetailPage,
 });
 
 const appWorkflowsRoute = createRoute({
@@ -232,7 +235,7 @@ const appWorkflowsRoute = createRoute({
     q: strParam(s.q),
     page: intParam(s.page, 1),
   }),
-  component: () => <RoutePlaceholder title="Workflows" />,
+  component: AppWorkflowsPage,
 });
 
 const appWorkflowDetailRoute = createRoute({
@@ -242,7 +245,7 @@ const appWorkflowDetailRoute = createRoute({
     tab: enumParam(s.tab, ['timeline', 'state', 'history'] as const),
     step: strParam(s.step),
   }),
-  component: () => <RoutePlaceholder title="Workflow Detail" />,
+  component: AppWorkflowDetailPage,
 });
 
 const appDosRoute = createRoute({
@@ -255,7 +258,7 @@ const appDosRoute = createRoute({
     q: strParam(s.q),
     page: intParam(s.page, 1),
   }),
-  component: () => <RoutePlaceholder title="Durable Objects" />,
+  component: AppDosPage,
 });
 
 const appDoDetailRoute = createRoute({
@@ -266,7 +269,7 @@ const appDoDetailRoute = createRoute({
     lsn: intParam(s.lsn, 0),
     path: strParam(s.path),
   }),
-  component: () => <RoutePlaceholder title="Durable Object Inspector" />,
+  component: AppDoDetailPage,
 });
 
 const sysCiRoute = createRoute({
