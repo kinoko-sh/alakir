@@ -30,7 +30,8 @@ Alakir enforces a strict separation between **coordination state**, **immutable 
 | **Active Allocations, Routes & Crons** | Core Raft | `allocs` (by ref, not full spec copy), active `jobs`, `crons`, active routes | Active scheduling state only; prune terminal jobs & avoid duplicating full specs per alloc. |
 | **App KV** | **Mini-Neon / System DO** (target) | None (or strictly capped tiny coordination pointers) | General tenant KV must not contend with Core Raft scheduling. |
 | **Durable Object State** | **DO Shard PageServer → S3** | Shard range map (`do_shards`) only | 4 KiB page diffs; dormant DOs evict from RAM (`O(active DOs)`). Large cold blobs (e.g. story bodies) use **CAS** (`CasDigest` in DO state). |
-| **DO Inbox / Outbox Payloads** | **DO Shard Raft → S3 CAS spill** (target) | Metadata + inline payload if `<= 16 KiB`, else `CasDigest` | Prevents large LLM prompts/responses from bloating shard Raft WAL/snapshots. |
+| **DO Inbox / Outbox Payloads & CAS Pins** | **DO Shard Raft → S3 CAS spill** | Metadata + inline payload if `<= 16 KiB`, else `CasDigest`; per-DO `cas_pins` (`Cmd::CasPin`/`CasUnpin`) | Prevents large payloads from bloating shard Raft; `cas_pins` survive DO hibernation and clear on `PurgeDestroyed`. |
+| **Ephemeral Sandbox Layers & State** | **S3 CAS (`ALSB\x01`) + node-local LRU / tmpfs** | **None (0 Core Raft writes)** | Captured read-only layers live in S3 CAS; active runs & preview sessions are node-local and reaped on timeout/idle/alloc-stop. |
 | **Managed Postgres Data** | **Safekeeper Raft → PageServer → S3** | `databases` metadata & branch tree (`PgBranch`) | `WalHorizon` snapshot is 40 B; WAL compacts aggressively once flushed to S3 `ALKR\x01` layers. |
 | **Native Binaries & Dependencies** | **Nix Store** (`/nix/store/...`) | `StorePath` string in Definition | Pinned via systemd `gcroots` while active, unpinned on stop. |
 
@@ -52,7 +53,7 @@ Before adding **any** field to `ClusterState`, `Command`, `ShardState`, or `Shar
   2. **Root set:** All `CasDigest`s reachable from:
      - `ClusterState` (active workload definitions, revision histories, asset manifests),
      - Active DO shard `inbox`/`outbox` spilled payloads, and
-     - Per-DO `cas_pins` (for actor-created immutable blobs via `Cmd::CasPut`).
+     - Per-DO `cas_pins` (`ShardState.cas_pins`, explicitly managed via `Cmd::CasPin` / `Cmd::CasUnpin`; survives DO hibernation and clears on `PurgeDestroyed`).
   3. **Sweep:** Periodic leader background pass lists `cas/sha256/`, skips roots and objects within the grace window, and deletes unreachable objects.
 
 ### Built-in Signed Nix Binary Cache (`nix-cache/`)

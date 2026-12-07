@@ -1,0 +1,70 @@
+x-alakir-sandbox: &alakir-sandbox
+  build:
+    context: ../..
+    dockerfile: kinoko/sandbox/Dockerfile
+  image: alakir-sandbox:local
+  pull_policy: never
+
+services:
+  s3:
+    <<: *alakir-sandbox
+    container_name: s3
+    entrypoint: ["python3", "/usr/local/bin/s3_server.py"]
+    environment:
+      S3_DATA_DIR: /data/s3
+      S3_PORT: "9090"
+
+  n1:
+    <<: *alakir-sandbox
+    container_name: n1
+    environment:
+      NODE_NAME: n1
+      BOOTSTRAP: "1"
+      JOIN_TOKEN: kinoko-sandbox-join-0001
+      API_TOKEN: kinoko-sandbox-api-0001
+      ALAKIR_CAS_S3_TARGET: "s3://cas/cluster"
+      ALAKIR_CAS_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_SANDBOX_CACHE_MB: "128"
+
+  n2:
+    <<: *alakir-sandbox
+    container_name: n2
+    environment:
+      NODE_NAME: n2
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-sandbox-join-0001
+      API_TOKEN: kinoko-sandbox-api-0001
+      ALAKIR_CAS_S3_TARGET: "s3://cas/cluster"
+      ALAKIR_CAS_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_SANDBOX_CACHE_MB: "128"
+
+  n3:
+    <<: *alakir-sandbox
+    container_name: n3
+    environment:
+      NODE_NAME: n3
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-sandbox-join-0001
+      API_TOKEN: kinoko-sandbox-api-0001
+      ALAKIR_CAS_S3_TARGET: "s3://cas/cluster"
+      ALAKIR_CAS_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_SANDBOX_CACHE_MB: "128"
+
+  client:
+    <<: *alakir-sandbox
+    container_name: client
+    entrypoint: ["python3", "/usr/local/bin/driver.py"]
+    environment:
+      ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      S3_ENDPOINT: "http://s3:9090"
+      API_TOKEN: kinoko-sandbox-api-0001
+    volumes:
+      - /hook:/hook

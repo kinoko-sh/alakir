@@ -32,9 +32,10 @@ Every Alakir primitive is available to **every** workload type — a native Nix 
 | **Clock & Entropy** | Current wall time, deterministic UUID/random | `ctx.now_ms()`, `ctx.uuid_v4()`, `ctx.random_u64()` *(host-supplied on `StepInput`, 100% DST-pure)* | Standard OS syscalls |
 | **Logging & Tracing** | Structured logs, W3C `traceparent` waterfalls, OTLP/HTTP | `ctx.log(...)` + automatic host spans → `_telemetry` | `journald` tailer + auto-injected `OTEL_EXPORTER_OTLP_*` (`x-alakir-alloc`) → `_telemetry` |
 | **Streams** | `append`, `read`, SSE `tail`, consumer groups | `Cmd::StreamAppend` | `ALAKIR_SOCK` `/v1/streams/...` |
-| **CAS** | `put(bytes) -> digest`, `get(digest)`, `head(digest)` | `Cmd::CasPut`, `Cmd::CasGet`, `Cmd::ReadAsset` | `ALAKIR_SOCK` `/v1/cas/...` |
+| **CAS** | `put(bytes) -> digest`, `get(digest)`, `head(digest)`, GC `pin`/`unpin` | `Cmd::CasPut`, `Cmd::CasGet`, `Cmd::CasPin`, `Cmd::CasUnpin`, `Cmd::ReadAsset` | `ALAKIR_SOCK` `/v1/cas/...` |
 | **Leases** | `acquire` (with optional monotonic `generation` HWM), `renew`, `release` (monotonic `fence_token`) | `Cmd::AcquireLease`, `Cmd::RenewLease`, `Cmd::ReleaseLease` | `ALAKIR_SOCK` `/v1/leases/...` |
-| **Databases** | Parameterized SQL / `pgwire` | `Cmd::QueryDb { id, db, sql, params }` | `DATABASE_URL` + `ALAKIR_SOCK` |
+| **Databases** | Parameterized SQL / `pgwire` + O(1) CoW branches | `Cmd::QueryDb { id, db, sql, params }` | `DATABASE_URL` + `ALAKIR_SOCK` `/v1/db/<db>/{sql,branches}` |
+| **Ephemeral Sandboxes** | Fast isolated `exec` (ALSB CAS layers, diffs, timeout) & idle-reaped HTTP previews (`start`/`http`/`DELETE`) | — *(native Linux runtime)* | `ALAKIR_SOCK` `/v1/sandbox/{exec,start,<id>,<id>/http}` |
 | **Durable Objects** | Elixir-style sync **`call`** & async **`cast`** | `Cmd::CallDo { id, target, payload, timeout_ms }`, `Cmd::CastDo { target, payload }`, `Cmd::ReplyCall` | `ALAKIR_SOCK` `/v1/do/...` |
 | **Services** | Internal HTTP/TCP (`<svc>.alakir`) | `Cmd::HttpFetch` (with configurable `timeout_ms`) | `<svc>.alakir` DNS/VIP |
 | **Jobs** | Trigger registered one-shot Jobs by name with `env` overrides | `Cmd::RunJob { id, job, env }` (`EffectOutput::JobStarted`) | `ALAKIR_SOCK` `POST /v1/jobs/run/<name>` |
@@ -64,6 +65,11 @@ capabilities = {
   cas       = [ "read" "write" ];
   leases    = [ "billing/*" ];
   egress    = [ "gateway.ai.cloudflare.com" "api.typesafe.ai" ];
+  sandbox   = {
+    max_concurrent = 4; max_memory_mb = 512; max_cpu_millicores = 2000;
+    max_timeout_ms = 30000; max_disk_mb = 256; allow_capture_layer = true;
+    egress = [ "registry.npmjs.org" ]; databases = [ "dictionary" ];
+  };
 };
 ```
 
