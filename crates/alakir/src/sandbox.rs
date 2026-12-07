@@ -187,7 +187,33 @@ pub fn unpack_layer_to_dir(bytes: &[u8], dst: &Path) -> io::Result<u64> {
             }
         }
     }
+    ensure_readable_tree(dst);
     Ok(total_bytes)
+}
+
+/// Ensure a directory tree (unpacked CAS layer or inline-file lowerdir) is traversable and
+/// readable by unprivileged sandbox processes (`UID 65534`), even when the daemon runs under
+/// a restrictive systemd `UMask` (e.g. `0077`) or when an `ALSB` layer omits explicit `Dir` entries.
+fn ensure_readable_tree(root: &Path) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    if ft.is_dir() {
+        let cur = meta.permissions().mode() & 0o777;
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(cur | 0o555));
+        if let Ok(rd) = fs::read_dir(root) {
+            for ent in rd.flatten() {
+                ensure_readable_tree(&ent.path());
+            }
+        }
+    } else if ft.is_file() {
+        let cur = meta.permissions().mode() & 0o777;
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(cur | 0o444));
+    }
 }
 
 #[derive(Default)]
@@ -230,11 +256,13 @@ impl Drop for LayerPin {
 impl LayerCache {
     pub fn new(dir: PathBuf, max_bytes: u64, cas: Arc<CasStore>) -> Self {
         let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         let mut st = LayerLruState::default();
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
                 if name.len() == 64 && ent.path().is_dir() {
+                    ensure_readable_tree(&ent.path());
                     let sz = dir_disk_bytes(&ent.path());
                     st.tick += 1;
                     st.total_bytes = st.total_bytes.saturating_add(sz);
@@ -580,6 +608,7 @@ fn materialize_inline_files(
         }
         fs::write(&p, &raw)?;
     }
+    ensure_readable_tree(dir);
     Ok(())
 }
 
@@ -786,6 +815,7 @@ impl OverlayMount {
         fs::create_dir_all(&lower_base).ok()?;
         fs::create_dir_all(&scratch).ok()?;
         fs::create_dir_all(&merged).ok()?;
+        let _ = fs::set_permissions(&merged, fs::Permissions::from_mode(0o755));
         // Materialize inline input files into the topmost read-only lowerdir (`lower_base`) so
         // `upper` starts completely empty, unmodified inline files stay out of diffs, and deleting
         // an inline file produces a clean OverlayFS whiteout in `upper`.
@@ -2260,5 +2290,64 @@ mod tests {
             p2,
             "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"
         );
+    }
+
+    #[test]
+    fn unpack_layer_and_inline_files_make_implicit_dirs_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "alakir-sb-perms-{}-{}",
+            std::process::id(),
+            super::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Build an ALSB layer containing ONLY a nested file entry (no explicit Dir entry)
+        // with restrictive 0o600 mode, mirroring layers packed from flat file maps.
+        let entries = vec![super::LayerEntry::File {
+            path: "src/nested/checkout.ts".into(),
+            mode: 0o600,
+            data: b"export const ok = true;\n".to_vec(),
+        }];
+        let mut blob = super::LAYER_MAGIC.to_vec();
+        ciborium::into_writer(&entries, &mut blob).unwrap();
+
+        let unpacked = tmp.join("layer");
+        super::unpack_layer_to_dir(&blob, &unpacked).unwrap();
+        let src_mode = std::fs::metadata(unpacked.join("src"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let nested_mode = std::fs::metadata(unpacked.join("src/nested"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let file_mode = std::fs::metadata(unpacked.join("src/nested/checkout.ts"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(src_mode & 0o555, 0o555, "implicit parent dir must be o+rx");
+        assert_eq!(nested_mode & 0o555, 0o555, "nested parent dir must be o+rx");
+        assert_eq!(file_mode & 0o444, 0o444, "unpacked file must be o+r");
+
+        // Same guarantee for inline files materialized into OverlayFS lower_base.
+        let inline_dir = tmp.join("inline");
+        std::fs::create_dir_all(&inline_dir).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("app/sub/index.ts".into(), "console.log(1);\n".into());
+        super::materialize_inline_files(&inline_dir, &files, &std::collections::BTreeMap::new())
+            .unwrap();
+        let app_mode = std::fs::metadata(inline_dir.join("app/sub"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let idx_mode = std::fs::metadata(inline_dir.join("app/sub/index.ts"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(app_mode & 0o555, 0o555, "inline parent dir must be o+rx");
+        assert_eq!(idx_mode & 0o444, 0o444, "inline file must be o+r");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
