@@ -68,6 +68,7 @@ export default defineConfig({
           label: 'Security & Operations',
           items: [
             { label: 'Capabilities & Secrets', slug: 'docs/operations/capabilities-and-secrets' },
+            { label: 'Identity & Edge Auth', slug: 'docs/operations/auth' },
             { label: 'Observability', slug: 'docs/operations/observability' },
             { label: 'Cluster & Infrastructure', slug: 'docs/operations/cluster' },
             { label: 'Upgrades & Changelog', slug: 'docs/operations/upgrades' },

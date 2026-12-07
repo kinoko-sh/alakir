@@ -37,12 +37,13 @@ Alakir continuously runs full multi-node Linux clusters inside **[Kinoko](https:
 | `kinoko/durable-objects` | Cross-shard `CallDo`/`CastDo`, conservation invariants, alarms, S3 hibernation & wake, fuel-exhaustion isolation |
 | `kinoko/temporal` | 3-node failover of live Temporal workflows, long-poll wakeups, timers, and activity retries |
 | `kinoko/ci` | Nix DAG evaluation, hash-level lease work-stealing, `/nix-cache` invalidation, and `_ci/Run` crash recovery |
+| `kinoko/auth` | Multi-node Edge Auth token verification, monotonic `revocation_epoch`, header spoofing & canonical path defense, single-use invites, and `_auth` Mini-Neon failover |
 | `kinoko/global` | **Mixed-version rolling upgrades** (`origin/main` ↔ new binary) across all 5 subsystems, asserting `mixed_version_live_ops_reached`, `full_rolling_upgrade_reached`, and `rolling_rollback_reached` |
 
 Validate Kinoko workloads locally:
 
 ```bash
-for w in chubby postgres durable-objects temporal ci global; do
+for w in chubby postgres durable-objects temporal ci auth global; do
   kinoko check "kinoko/$w"
 done
 ```

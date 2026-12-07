@@ -73,8 +73,8 @@ alakir secret delete OLD_KEY
 - **Wasm Workers & DOs:** Resolved into `ctx.env("ENV_VAR")` via `secret_env` and gated by `capabilities.secrets`.
 
 :::tip[Transport, Ingress & API hardening]
-- **Control API (`:7400`):** Requires a valid Bearer token (`ALAKIR_TOKEN` / `--api-token`) and rejects plaintext requests from public IPs by default (`--allow-public-http-api` to override); access remotely via `https://<control_host>`, WireGuard/Tailscale, or SSH tunnel.
-- **Edge Ingress:** Strips untrusted `X-Forwarded-*`, `Tailscale-User-*`, and `X-Auth-Request-*` proxy headers from external requests and serves `/ui` with strict CSP and `X-Frame-Options: DENY`.
+- **Control API (`:7400`):** Requires a valid Bearer token (`ALAKIR_TOKEN` / `--api-token`) or a CSRF-hardened `_cluster` admin cookie (see [Identity & Edge Auth](/docs/operations/auth/)) and rejects plaintext requests from public IPs by default (`--allow-public-http-api` to override); access remotely via `https://<control_host>`, WireGuard/Tailscale, or SSH tunnel.
+- **Edge Ingress:** Strips untrusted `X-Forwarded-*`, `Tailscale-User-*`, `X-Auth-Request-*`, and `x-alakir-auth-*` (plus underscore variants and `__Host-alakir_*` cookies) from external requests, enforces canonical paths, and serves `/ui` with strict CSP and `X-Frame-Options: DENY`.
 - **Cluster Mesh:** Internal peer mTLS (`:7401`) negotiates TLS 1.3 with hybrid PQC (`X25519MLKEM768`) and P-384 certs, and WireGuard (`alakir0`) enables HKDF-derived 256-bit PSKs by default on fresh clusters (`alakir wg-psk --enable` after upgrading existing clusters).
-- **Workload Isolation:** On Linux, `ALAKIR_SOCK` authenticates callers by `SO_PEERCRED` + `/proc/<pid>/cgroup` matching the allocation's systemd unit, and user workloads cannot target built-in `_ci/*` or `_temporal/*` DOs.
+- **Workload Isolation:** On Linux, `ALAKIR_SOCK` authenticates callers by `SO_PEERCRED` + `/proc/<pid>/cgroup` matching the allocation's systemd unit; user workloads cannot target built-in `_ci/*` / `_temporal/*` DOs, the reserved `_auth` system database, or reserved secrets (`db/_auth/*`, `auth/_cluster/*`, `alerts/*`).
 :::

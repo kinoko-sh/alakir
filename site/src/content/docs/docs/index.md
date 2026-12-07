@@ -24,6 +24,7 @@ Instead of bolting unrelated services together, Alakir builds a complete backend
 | **Observability** | Cluster-wide structured logs (`alakir logs -f`), distributed trace waterfalls (`alakir traces`), S3 costs, per-node disk metrics | Built-in `_telemetry` local stream · `/ui` |
 | **Coordination & Blobs** | Chubby-style monotonic leases, atomic CAS KV, content-addressed blob storage | Core Raft · Local LRU → S3 CAS |
 | **Security & Capabilities** | Deny-by-default Capability Graph validated on deploy and enforced at runtime | Wasm `Cmd` checks · per-alloc `ALAKIR_SOCK` |
+| **Identity & Edge Auth** | Built-in Passkeys (WebAuthn), upstream OIDC, and trusted edge headers for `/ui` and apps | Edge Ingress · HKDF HMAC-SHA256 · `_auth` Mini-Neon DB |
 | **Built-in CI & Nix Cache** | Distributed Nix DAG CI with work-stealing, signed `/nix-cache`, and post-build CD effects | Isolated Jobs · Chubby leases · `_ci/Run` DO |
 
 ## Why build it this way?

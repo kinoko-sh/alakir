@@ -80,6 +80,20 @@ All API-backed commands accept:
 | `alakir lease acquire\|renew\|release <name>` | Acquire/renew/release fenced leases (`--holder`, `--ttl-ms`, `--token`) |
 | `alakir kv get\|set\|delete <key>` | Linearizable coordination KV (`--cas <version>`) |
 
+## Identity & Edge Auth (`alakir auth`)
+
+See [Identity & Edge Auth](/docs/operations/auth/) for the full walkthrough (bootstrapping `_cluster` Passkeys, OIDC setup, and `flake.nix` realms).
+
+| Command | Description | Key flags |
+|---|---|---|
+| `alakir auth realms` | List configured Edge Auth realms, signup policies, and revocation epochs | `--api` |
+| `alakir auth realm-upsert <name>` | Create or update a realm (`_cluster` or `<app>`) | `--signup invite\|domains\|open`, `--domains a.com,b.com`, `--passkeys`, `--enforce-ui`, `--rp-id` |
+| `alakir auth realm-delete <name>` | Delete an unused realm (fails closed if any route references it) | `--api` |
+| `alakir auth invite` | Mint a one-time invite URL for a user | `--realm`, `--email`, `--roles`, `--ttl-secs`, `--host` |
+| `alakir auth users` | List users in a realm | `--realm` |
+| `alakir auth user-update` | Enable/disable a user or replace their roles | `--realm`, `--id`, `--disable`, `--enable`, `--roles` |
+| `alakir auth revoke-all` | Bump `revocation_epoch` and revoke all active sessions in a realm | `--realm` |
+
 ## CI & Nix Cache (`alakir ci`, `alakir nix-cache`)
 
 | Command | Description |

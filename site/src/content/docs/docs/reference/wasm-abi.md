@@ -91,6 +91,8 @@ export_worker! {
 }
 ```
 
+On routes protected by [Identity & Edge Auth](/docs/operations/auth/), call `req.auth()` on `HttpRequest` to parse the verified `AuthIdentity` (`realm`, `user`, `email`, `roles`, `method`, plus `id.has_role("admin")`) from the trusted edge headers.
+
 ---
 
 ## TypeScript / Alchemy SDK (`@alchemy.run/alakir`)
