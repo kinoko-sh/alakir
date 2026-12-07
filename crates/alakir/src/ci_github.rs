@@ -178,6 +178,25 @@ pub fn parse_github_webhook(event: &str, body: &[u8]) -> io::Result<GitHubWebhoo
                     "pull_request payload missing repository.full_name",
                 ));
             };
+            let head_repo = v
+                .get("pull_request")
+                .and_then(|p| p.get("head"))
+                .and_then(|h| h.get("repo"))
+                .and_then(|r| r.get("full_name"))
+                .and_then(|s| s.as_str());
+            let allow_forks = std::env::var("ALAKIR_CI_ALLOW_FORK_PRS")
+                .ok()
+                .is_some_and(|val| matches!(val.as_str(), "1" | "true" | "yes"));
+            if let Some(hr) = head_repo
+                && !hr.eq_ignore_ascii_case(&repo)
+                && !allow_forks
+            {
+                return Ok(GitHubWebhookAction::Ignored {
+                    reason: format!(
+                        "fork pull request from {hr} ignored (set ALAKIR_CI_ALLOW_FORK_PRS=1 to opt in)"
+                    ),
+                });
+            }
             let Some(sha) = v
                 .get("pull_request")
                 .and_then(|p| p.get("head"))

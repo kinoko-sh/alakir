@@ -756,8 +756,8 @@ impl DoClusterBridge for DaemonDoBridge {
                 builder = builder.header(crate::do_runtime::INTERNAL_LOOPBACK_HEADER, hv);
             }
             if !has_host
-                && let Some(h) = orig_host
-                && let Ok(hv) = HeaderValue::from_str(&h)
+                && let Some(ref h) = orig_host
+                && let Ok(hv) = HeaderValue::from_str(h)
             {
                 builder = builder.header("host", hv);
             }
@@ -765,6 +765,15 @@ impl DoClusterBridge for DaemonDoBridge {
                 return EffectOutput::HttpErr(format!("invalid request url: {url}"));
             };
             let timeout = Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(50, 300_000));
+            // Post-DNS SSRF guard for external egress URLs (block loopback, RFC1918, cloud IMDS
+            // 169.254.169.254, CGNAT, ULA) while permitting internal `.alakir` & `alakir.internal`.
+            let is_internal_service = orig_host.is_some();
+            if !is_internal_host
+                && !is_internal_service
+                && let Err(msg) = check_external_egress_ssrf(&resolved_url).await
+            {
+                return EffectOutput::HttpErr(msg);
+            }
             let out = match tokio::time::timeout(timeout, self.http_client.request(req)).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
@@ -774,8 +783,9 @@ impl DoClusterBridge for DaemonDoBridge {
                             resp_headers.insert(k.as_str().to_string(), s.to_string());
                         }
                     }
-                    let body = match tokio::time::timeout(timeout, resp.into_body().collect()).await
-                    {
+                    let limited_body =
+                        http_body_util::Limited::new(resp.into_body(), 16 * 1024 * 1024);
+                    let body = match tokio::time::timeout(timeout, limited_body.collect()).await {
                         Ok(Ok(c)) => c.to_bytes().to_vec(),
                         Ok(Err(e)) => return EffectOutput::HttpErr(e.to_string()),
                         Err(_) => return EffectOutput::HttpErr("http fetch body timed out".into()),
@@ -1802,6 +1812,60 @@ impl DoGateway {
     }
 }
 
+/// Reject external `Cmd::HttpFetch` URLs resolving to loopback, link-local / cloud IMDS
+/// (`169.254.169.254`), RFC1918 private, CGNAT, or IPv6 ULA addresses to prevent SSRF.
+async fn check_external_egress_ssrf(url: &str) -> Result<(), String> {
+    if std::env::var("ALAKIR_ALLOW_PRIVATE_EGRESS")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    {
+        return Ok(());
+    }
+    let uri = url
+        .parse::<hyper::Uri>()
+        .map_err(|_| format!("invalid egress url: {url}"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("egress url missing host: {url}"))?;
+    let default_port = if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if is_blocked_egress_ip(ip) {
+            return Err(format!(
+                "SSRF blocked: egress to private/internal IP {ip} denied"
+            ));
+        }
+        return Ok(());
+    }
+    if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
+        for sa in addrs {
+            if is_blocked_egress_ip(sa.ip()) {
+                return Err(format!(
+                    "SSRF blocked: egress host {clean_host} resolved to private/internal IP {}",
+                    sa.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_blocked_egress_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || crate::daemon::is_private_or_loopback_ip(ip)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified() || crate::daemon::is_private_or_loopback_ip(ip)
+        }
+    }
+}
+
 /// Resolve internal `<service>.alakir` HTTP URLs directly to their deterministic cluster VIP
 /// (`alakir_core::diff::service_vip`) so Wasm `Cmd::HttpFetch` never depends on host `/etc/resolv.conf`.
 fn rewrite_alakir_service_url(url: &str) -> (String, Option<String>) {
@@ -1812,9 +1876,10 @@ fn rewrite_alakir_service_url(url: &str) -> (String, Option<String>) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    let (host, port_part) = match authority.rsplit_once(':') {
+    let authority_host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port_part) = match authority_host_port.rsplit_once(':') {
         Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
-        _ => (authority, None),
+        _ => (authority_host_port, None),
     };
     let host_lc = host.to_ascii_lowercase();
     let Some(svc_name) = host_lc.strip_suffix(".alakir") else {

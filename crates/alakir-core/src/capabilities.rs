@@ -159,6 +159,12 @@ pub struct DoCapability {
     pub ops: Vec<DoOp>,
 }
 
+/// Returns `true` for built-in system Durable Object namespaces (`_ci`, `_temporal`) that
+/// must never be granted to user workloads via wildcards or public specs.
+pub fn is_system_do_worker(worker: &str) -> bool {
+    matches!(worker, "_ci" | "_temporal")
+}
+
 impl DoCapability {
     pub fn all(class: impl Into<String>) -> Self {
         Self {
@@ -206,11 +212,15 @@ impl DoCapability {
         if !class_ok {
             return false;
         }
+        let target_is_system = is_system_do_worker(&target_worker.0);
+        let caller_is_same_system = self_worker == Some(target_worker);
         match &self.worker {
-            Some(w) => w.0 == "*" || w == target_worker,
+            Some(w) if w.0 == "*" => !target_is_system || caller_is_same_system,
+            Some(w) => w == target_worker,
             None => match self_worker {
                 Some(sw) => sw == target_worker,
-                None => true,
+                // Fail closed: non-worker workloads (Services/Jobs) must explicitly name `worker`.
+                None => false,
             },
         }
     }
@@ -547,6 +557,26 @@ pub fn validate_capabilities(
     bound_dbs: impl IntoIterator<Item = DbName>,
     known: &KnownResources,
 ) -> Vec<String> {
+    validate_capabilities_inner(
+        workload_label,
+        self_worker,
+        false,
+        caps,
+        bound_secrets,
+        bound_dbs,
+        known,
+    )
+}
+
+fn validate_capabilities_inner(
+    workload_label: &str,
+    self_worker: Option<&WorkerName>,
+    allow_system_dos: bool,
+    caps: &Capabilities,
+    bound_secrets: impl IntoIterator<Item = SecretName>,
+    bound_dbs: impl IntoIterator<Item = DbName>,
+    known: &KnownResources,
+) -> Vec<String> {
     let mut errs = Vec::new();
     for s in &caps.secrets {
         if !known.secrets.contains(s) {
@@ -573,6 +603,17 @@ pub fn validate_capabilities(
         }
     }
     for do_cap in &caps.dos {
+        if let Some(w) = &do_cap.worker
+            && is_system_do_worker(&w.0)
+            && self_worker.map(|sw| sw.0.as_str()) != Some(w.0.as_str())
+            && !allow_system_dos
+        {
+            errs.push(format!(
+                "{workload_label}: capability cannot target reserved system DO worker '{}'",
+                w.0
+            ));
+            continue;
+        }
         if !known.has_do_target(self_worker, do_cap) {
             let target = match &do_cap.worker {
                 Some(w) => format!("{}/{}", w.0, do_cap.class),
@@ -621,9 +662,10 @@ pub fn validate_service_capabilities(spec: &ServiceSpec, known: &KnownResources)
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
-    validate_capabilities(
+    validate_capabilities_inner(
         &format!("service:{}", spec.name.0),
         None,
+        spec.internal_ci,
         caps,
         bound_secrets,
         spec.databases.clone(),
@@ -641,9 +683,10 @@ pub fn validate_job_capabilities(spec: &JobSpec, known: &KnownResources) -> Vec<
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
-    validate_capabilities(
+    validate_capabilities_inner(
         &format!("job:{}", spec.name),
         None,
+        spec.internal_ci,
         caps,
         bound_secrets,
         spec.databases.clone(),
@@ -661,9 +704,10 @@ pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
-    validate_capabilities(
+    validate_capabilities_inner(
         &format!("worker:{}", spec.name.0),
         Some(&spec.name),
+        is_system_do_worker(&spec.name.0),
         caps,
         bound_secrets,
         spec.databases.clone(),
@@ -1032,5 +1076,32 @@ mod tests {
                 .allows_http_url("https://api.github.com/repos")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn system_dos_and_unscoped_service_do_caps_fail_closed() {
+        let star = DoCapability::with_worker("*", "*", vec![DoOp::Call]);
+        assert!(!star.matches(
+            Some(&WorkerName("user-app".into())),
+            &WorkerName("_ci".into()),
+            "Run",
+            DoOp::Call
+        ));
+        assert!(!star.matches(
+            None,
+            &WorkerName("_temporal".into()),
+            "Workflow",
+            DoOp::Call
+        ));
+        assert!(star.matches(
+            Some(&WorkerName("user-app".into())),
+            &WorkerName("other-app".into()),
+            "Room",
+            DoOp::Call
+        ));
+
+        // Service/Job (self_worker == None) with omitted worker fails closed.
+        let omitted = DoCapability::all("Counter");
+        assert!(!omitted.matches(None, &WorkerName("other-app".into()), "Counter", DoOp::Call));
     }
 }

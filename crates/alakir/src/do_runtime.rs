@@ -102,11 +102,30 @@ pub struct WasmActorEngine {
     compile_lock: std::sync::Mutex<()>,
 }
 
+const HARD_MAX_WASM_FUEL: u64 = 500_000_000;
+const HARD_MAX_WASM_MEMORY_MB: u32 = 512;
+const HARD_MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
+const HARD_MAX_WASM_TABLES: usize = 16;
+const HARD_MAX_WASM_TABLE_ELEMENTS: usize = 10_000;
+/// 150 epoch ticks @ 100ms = 15s hard wall-clock ceiling (blocks bulk-memory fuel bypasses).
+const WASM_EPOCH_DEADLINE_TICKS: u64 = 150;
+
 impl WasmActorEngine {
     pub fn new() -> Result<Self, WasmExecError> {
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
+        cfg.epoch_interruption(true);
         let engine = Engine::new(&cfg).map_err(|e| WasmExecError::Compile(e.to_string()))?;
+        let tick_engine = engine.clone();
+        std::thread::Builder::new()
+            .name("alakir-wasm-epoch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    tick_engine.increment_epoch();
+                }
+            })
+            .ok();
         Ok(Self {
             engine,
             cache: RwLock::new(BTreeMap::new()),
@@ -136,6 +155,12 @@ impl WasmActorEngine {
         if let Some(m) = self.cache.read().unwrap().get(digest).cloned() {
             return Ok(m);
         }
+        if wasm_bytes.len() > HARD_MAX_WASM_BYTES {
+            return Err(WasmExecError::Compile(format!(
+                "wasm module ({} bytes) exceeds maximum {HARD_MAX_WASM_BYTES} bytes",
+                wasm_bytes.len()
+            )));
+        }
         let module = Arc::new(
             Module::new(&self.engine, wasm_bytes)
                 .map_err(|e| WasmExecError::Compile(e.to_string()))?,
@@ -160,9 +185,12 @@ impl WasmActorEngine {
             .memory_size(4 * 1024 * 1024)
             .instances(1)
             .memories(1)
+            .tables(HARD_MAX_WASM_TABLES)
+            .table_elements(HARD_MAX_WASM_TABLE_ELEMENTS)
             .build();
         let mut store = Store::new(&self.engine, WasmStoreData { limits });
         store.limiter(|d| &mut d.limits);
+        store.set_epoch_deadline(WASM_EPOCH_DEADLINE_TICKS);
         store
             .set_fuel(100_000)
             .map_err(|e| WasmExecError::Trap(e.to_string()))?;
@@ -241,16 +269,21 @@ impl WasmActorEngine {
         max_fuel: u64,
         max_memory_mb: u32,
     ) -> Result<Vec<u8>, WasmExecError> {
-        let mem_limit = (max_memory_mb.max(1) as usize).saturating_mul(1024 * 1024);
+        let capped_mb = max_memory_mb.clamp(1, HARD_MAX_WASM_MEMORY_MB);
+        let capped_fuel = max_fuel.clamp(1, HARD_MAX_WASM_FUEL);
+        let mem_limit = (capped_mb as usize).saturating_mul(1024 * 1024);
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_limit)
             .instances(1)
             .memories(1)
+            .tables(HARD_MAX_WASM_TABLES)
+            .table_elements(HARD_MAX_WASM_TABLE_ELEMENTS)
             .build();
         let mut store = Store::new(&self.engine, WasmStoreData { limits });
         store.limiter(|d| &mut d.limits);
+        store.set_epoch_deadline(WASM_EPOCH_DEADLINE_TICKS);
         store
-            .set_fuel(max_fuel.max(1))
+            .set_fuel(capped_fuel)
             .map_err(|e| WasmExecError::Trap(e.to_string()))?;
 
         let instance = Instance::new(&mut store, module, &[]).map_err(classify_wasm_err)?;
@@ -1036,14 +1069,11 @@ impl DoRuntime {
                                 let from_opt = from_key.clone();
                                 let caller_worker = spec.name.clone();
                                 active_calls.push(Box::pin(async move {
-                                    let same_worker = call.target.worker == caller_worker;
-                                    if !same_worker
-                                        && let Err(reason) = self.check_do_cap(
-                                            &caller_worker,
-                                            &call.target,
-                                            DoOp::Call,
-                                        )
-                                    {
+                                    if let Err(reason) = self.check_do_cap(
+                                        &caller_worker,
+                                        &call.target,
+                                        DoOp::Call,
+                                    ) {
                                         let _ = call.reply.send(Err(reason));
                                         return;
                                     }

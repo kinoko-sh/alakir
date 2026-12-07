@@ -127,10 +127,24 @@ impl JsWorkerProcess {
             return Ok(existing.clone());
         }
 
+        let allow_unsafe = std::env::var("ALAKIR_ALLOW_UNSAFE_JS_WORKERS")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+        if !allow_unsafe {
+            return Err(WasmExecError::Compile(
+                "JS workers run unsandboxed via Bun as the daemon user and are disabled by default; \
+                 set ALAKIR_ALLOW_UNSAFE_JS_WORKERS=1 only on trusted single-tenant clusters"
+                    .into(),
+            ));
+        }
+
         let bun = resolve_bin("bun");
+        let path_env = std::env::var("PATH").unwrap_or_default();
         let mut child = Command::new(&bun)
             .arg("run")
             .arg(&self.bundle_path)
+            .env_clear()
+            .env("PATH", path_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -330,9 +344,12 @@ pub struct JsWorkerEngine {
 
 impl JsWorkerEngine {
     pub fn new() -> Self {
+        let mut nonce = [0u8; 6];
+        let _ = getrandom::getrandom(&mut nonce);
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let bundles_dir =
-            std::env::temp_dir().join(format!("alakir-js-workers-{}", std::process::id()));
-        let _ = fs::create_dir_all(&bundles_dir);
+            std::env::temp_dir().join(format!("alakir-js-workers-{}-{hex}", std::process::id()));
+        let _ = crate::tls::create_private_dir(&bundles_dir);
         Self {
             bundles_dir,
             procs: Mutex::new(BTreeMap::new()),

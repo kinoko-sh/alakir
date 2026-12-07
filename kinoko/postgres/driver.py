@@ -118,9 +118,27 @@ def http_json(node, method, path, body=None, timeout=1.5):
         return 0, {"err": str(e)}
 
 
+_PG_PASSWORD_CACHE = None
+
+
+def _get_pg_password(host):
+    global _PG_PASSWORD_CACHE
+    if _PG_PASSWORD_CACHE:
+        return _PG_PASSWORD_CACHE
+    for h in [host] + NODES:
+        status, data = http_json(h, "GET", f"/v1/databases/{DB_NAME}/url", None, 1.0)
+        if status == 200 and isinstance(data, dict):
+            url = data.get("url", "")
+            prefix = "postgres://postgres:"
+            if url.startswith(prefix) and "@" in url:
+                _PG_PASSWORD_CACHE = url[len(prefix):].split("@", 1)[0]
+                return _PG_PASSWORD_CACHE
+    return None
+
+
 def pg_connect(host, branch="main", timeout_s=2, autocommit=True):
     dbname = DB_NAME if branch == "main" else f"{DB_NAME}/{branch}"
-    conn = psycopg2.connect(
+    kwargs = dict(
         host=host,
         port=PG_PORT,
         user="postgres",
@@ -129,6 +147,10 @@ def pg_connect(host, branch="main", timeout_s=2, autocommit=True):
         sslmode="disable",
         options="",
     )
+    pw = _get_pg_password(host)
+    if pw:
+        kwargs["password"] = pw
+    conn = psycopg2.connect(**kwargs)
     conn.autocommit = autocommit
     return conn
 

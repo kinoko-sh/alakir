@@ -492,6 +492,11 @@ pub fn attach_impure_effects(
     effects: &[ImpureEffectSpec],
     git_ref: Option<&str>,
 ) {
+    // Security invariant: impure CD effects (which may inject cluster secrets) MUST NEVER
+    // execute on pull request refs (`refs/pull/*`).
+    if git_ref.is_some_and(|r| r.starts_with("refs/pull/")) {
+        return;
+    }
     let all_pure_targets: Vec<String> = {
         let targets: Vec<String> = nodes
             .values()
