@@ -14,7 +14,9 @@ use alakir_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod elm_demo;
 pub mod fuzz_model;
+pub use elm_demo::{ElmCounter, ElmCounterActor, ElmCounterState, ElmEdgeActor};
 pub use fuzz_model::{BankLedgerFuzzModel, LedgerAccountActor, LedgerAccountState};
 
 /// Ephemeral in-memory state used only during multi-turn Request Worker execution (0 Raft writes).
@@ -600,6 +602,8 @@ export_worker! {
         "BankAccount" => BankAccountActor,
         "LedgerAccount" => LedgerAccountActor,
         "Workflow" => WorkflowActor,
+        "ElmCounter" => ElmCounterActor,
+        "ElmEdge" => ElmEdgeActor,
     }
 }
 
