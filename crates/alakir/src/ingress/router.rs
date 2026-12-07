@@ -383,6 +383,7 @@ mod tests {
                 max_memory_mb: None,
                 reply_timeout_ms: None,
                 capabilities: None,
+                bindings: Default::default(),
                 app: None,
                 environment: None,
             },

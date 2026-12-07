@@ -3659,6 +3659,7 @@ impl DaemonCtx {
                             max_memory_mb: w.spec.max_memory_mb,
                             reply_timeout_ms: w.spec.reply_timeout_ms,
                             capabilities: w.spec.capabilities.clone(),
+                            bindings: w.spec.bindings.clone(),
                             app: w.spec.app.clone(),
                             environment: w.spec.environment.clone(),
                             created_at_ms: w.created_at_ms,
@@ -3688,6 +3689,7 @@ impl DaemonCtx {
                                 max_memory_mb: w.spec.max_memory_mb,
                                 reply_timeout_ms: w.spec.reply_timeout_ms,
                                 capabilities: w.spec.capabilities.clone(),
+                                bindings: w.spec.bindings.clone(),
                                 app: w.spec.app.clone(),
                                 environment: w.spec.environment.clone(),
                                 created_at_ms: w.created_at_ms,
@@ -3828,6 +3830,7 @@ impl DaemonCtx {
                                 max_memory_mb: d.max_memory_mb,
                                 reply_timeout_ms: d.reply_timeout_ms,
                                 capabilities: d.capabilities,
+                                bindings: d.bindings,
                                 app: d.app,
                                 environment: d.environment,
                             };

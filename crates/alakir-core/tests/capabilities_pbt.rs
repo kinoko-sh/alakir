@@ -77,6 +77,7 @@ fn sample_worker(name: &str, classes: Vec<DoClassSpec>, caps: Option<Capabilitie
         max_memory_mb: None,
         reply_timeout_ms: None,
         capabilities: caps,
+        bindings: Default::default(),
         app: None,
         environment: None,
     }
@@ -456,4 +457,121 @@ fn job_run_capability_fail_closed_and_graph_edge() {
     assert!(graph.edges.iter().any(|e| {
         e.from == "worker:djinn" && e.to == "job:djinn-runner" && e.capability == "job:run"
     }));
+}
+
+#[test]
+fn manifest_do_classes_merge_preserves_flake_overrides_and_contract_fails_closed() {
+    use alakir_core::capabilities::{
+        ManifestContract, ManifestDoClassContract, StreamCapability, StreamOp,
+        merge_manifest_do_classes, validate_manifest_against_spec,
+    };
+    use alakir_core::types::{DoTargetBinding, ResourceBindings, StreamName};
+
+    let manifest = ManifestContract {
+        do_classes: vec![
+            ManifestDoClassContract {
+                name: "Session".into(),
+                workflow: false,
+                idle_hibernate_ms: None,
+                max_fuel: None,
+                max_memory_mb: None,
+            },
+            ManifestDoClassContract {
+                name: "Onboarding".into(),
+                workflow: true,
+                idle_hibernate_ms: Some(15_000),
+                max_fuel: None,
+                max_memory_mb: None,
+            },
+        ],
+        secrets: vec!["SLACK_BOT_TOKEN".into()],
+        databases: vec!["main".into()],
+        jobs: vec!["runner".into()],
+        streams: vec![("events".into(), vec![StreamOp::Produce])],
+        services: vec!["morph".into()],
+        dos: vec![
+            ("Session".into(), vec![DoOp::Call, DoOp::Cast]),
+            ("Billing".into(), vec![DoOp::Call]),
+        ],
+        cas: vec![CasOp::Read, CasOp::Write],
+        leases: vec!["djinn/*".into()],
+        egress: vec!["slack.com".into()],
+    };
+
+    // Flake overrides Session limits without repeating Onboarding.
+    let mut session_override = DoClassSpec::new("Session");
+    session_override.max_fuel = 50_000_000;
+    let merged = merge_manifest_do_classes(&manifest, vec![session_override]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].name, "Session");
+    assert_eq!(merged[0].max_fuel, 50_000_000);
+    assert!(!merged[0].workflow);
+    assert_eq!(merged[1].name, "Onboarding");
+    assert!(merged[1].workflow);
+    assert_eq!(merged[1].idle_hibernate_ms, 15_000);
+
+    // Empty capabilities / bindings must fail closed for every missing need.
+    let bare = sample_worker("djinn-pr-42", merged.clone(), Some(Capabilities::default()));
+    let errs = validate_manifest_against_spec(&manifest, &bare);
+    assert!(
+        errs.len() >= 9,
+        "expected every unsatisfied need to fail closed, got: {errs:?}"
+    );
+
+    // Binding logical names to env-specific physical resources + granting matching caps succeeds!
+    let mut spec = sample_worker(
+        "djinn-pr-42",
+        merged,
+        Some(Capabilities {
+            secrets: vec![SecretName("djinn-pr-42/slack_bot_token".into())],
+            databases: vec![DbName("djinn-pr-42".into())],
+            jobs: vec!["djinn-runner-pr-42".into()],
+            streams: vec![StreamCapability::new(
+                "events-pr-42",
+                vec![StreamOp::Produce],
+            )],
+            services: vec![ServiceName("morph-pr-42".into())],
+            dos: vec![
+                DoCapability::all("Session"),
+                DoCapability::with_worker("billing-pr-42", "Billing", vec![DoOp::Call]),
+            ],
+            cas: vec![CasOp::Read, CasOp::Write],
+            leases: vec!["djinn/*".into()],
+            egress: vec!["slack.com".into()],
+            sandbox: None,
+        }),
+    );
+    spec.secret_env.insert(
+        "SLACK_BOT_TOKEN".into(),
+        SecretName("djinn-pr-42/slack_bot_token".into()),
+    );
+    spec.bindings = ResourceBindings {
+        databases: BTreeMap::from([("main".into(), DbName("djinn-pr-42".into()))]),
+        jobs: BTreeMap::from([("runner".into(), "djinn-runner-pr-42".into())]),
+        streams: BTreeMap::from([("events".into(), StreamName("events-pr-42".into()))]),
+        services: BTreeMap::from([("morph".into(), ServiceName("morph-pr-42".into()))]),
+        dos: BTreeMap::from([(
+            "Billing".into(),
+            DoTargetBinding::parse("billing-pr-42/Billing"),
+        )]),
+    };
+    let ok_errs = validate_manifest_against_spec(&manifest, &spec);
+    assert!(
+        ok_errs.is_empty(),
+        "expected clean contract, got: {ok_errs:?}"
+    );
+
+    // Binding a DO to a reserved system worker (`_ci` / `_temporal`) must be rejected.
+    let mut evil = spec.clone();
+    evil.bindings
+        .dos
+        .insert("Escape".into(), DoTargetBinding::parse("_ci/Run"));
+    let known = KnownResources::default();
+    let bind_errs = validate_worker_capabilities(&evil, &known);
+    assert!(
+        bind_errs
+            .iter()
+            .any(|e| e.contains("reserved system DO worker '_ci'")),
+        "expected system DO binding rejection, got: {bind_errs:?}"
+    );
 }

@@ -319,6 +319,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         max_memory_mb: None,
         reply_timeout_ms: None,
         capabilities: None,
+        bindings: Default::default(),
     };
 
     let slow_fetch_calls = Arc::new(AtomicUsize::new(0));
@@ -885,6 +886,7 @@ async fn do_cas_pin_unpin_gc_survival_and_cap_denial() {
         max_memory_mb: None,
         reply_timeout_ms: Some(5_000),
         capabilities: Some(caps),
+        bindings: Default::default(),
         app: None,
         environment: None,
     };
@@ -969,6 +971,158 @@ async fn do_cas_pin_unpin_gc_survival_and_cap_denial() {
     legacy.as_object_mut().unwrap().remove("cas_pins");
     let decoded: alakir_core::do_shard::ShardState = serde_json::from_value(legacy).unwrap();
     assert!(decoded.cas_pins.is_empty());
+
+    let _ = sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
+    let wasm_bytes = load_actors_wasm();
+    let engine = WasmActorEngine::new().expect("wasm engine");
+    let manifest = engine
+        .probe_manifest(&wasm_bytes)
+        .expect("probe_manifest")
+        .expect("alakir_do_actors must export alakir_manifest");
+    assert!(manifest.default_worker);
+    let class_names: Vec<&str> = manifest
+        .do_classes
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(
+        class_names.contains(&"BankAccount")
+            && class_names.contains(&"LedgerAccount")
+            && class_names.contains(&"Workflow"),
+        "expected manifest DO classes, got {class_names:?}"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "alakir-do-bindings-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let node_id = NodeId(1);
+    let mut shards_spec = BTreeMap::new();
+    for (sid, start_hash, end_hash) in initial_shard_ranges(4) {
+        shards_spec.insert(
+            sid,
+            DoShardSpec {
+                id: sid,
+                start_hash,
+                end_hash,
+                members: vec![node_id],
+            },
+        );
+    }
+    let ca = ClusterCa::generate().unwrap();
+    let cert = ca.issue_node_cert(node_id).unwrap();
+    let (in_tx, _in_rx) = mpsc::channel(16);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let (transport, _) = PeerTransport::bind(
+        "127.0.0.1:0",
+        build_mtls_server_config(&ca.cert_pem, &cert).unwrap(),
+        build_mtls_client_config(&ca.cert_pem, &cert).unwrap(),
+        in_tx,
+        sd_rx.clone(),
+    )
+    .await
+    .unwrap();
+    let transport = Arc::new(transport);
+
+    let mut mgr = DoShardManager::new(node_id, tmp.join("n1"));
+    let s3_root = tmp.join("s3");
+    mgr.reconcile_shards(&shards_spec, |sid| {
+        ArchiveTarget::file(s3_root.join(format!("shard-{}", sid.0)))
+    });
+    for _ in 0..40 {
+        mgr.tick_all(&transport);
+    }
+    let mgr = Arc::new(Mutex::new(mgr));
+
+    let cas = Arc::new(CasStore::new(
+        ArchiveTarget::file(tmp.join("cas-s3")),
+        tmp.join("cas-cache"),
+        64 * 1024 * 1024,
+    ));
+    let wasm_digest = cas.put(&wasm_bytes).await.unwrap();
+    let asset_digest = cas.put(b"<h1>hello</h1>").await.unwrap();
+    let manifest_json = serde_json::json!({
+        "/index.html": { "digest": asset_digest.0, "content_type": "text/html" }
+    });
+    let assets_digest = cas
+        .put(&serde_json::to_vec(&manifest_json).unwrap())
+        .await
+        .unwrap();
+
+    let mut caps = alakir_core::capabilities::Capabilities::default();
+    caps.databases
+        .push(alakir_core::types::DbName("dict-pr-42".into()));
+    caps.dos
+        .push(alakir_core::capabilities::DoCapability::all("BankAccount"));
+    caps.cas.push(alakir_core::capabilities::CasOp::Read);
+    caps.cas.push(alakir_core::capabilities::CasOp::Write);
+
+    let mut bindings = alakir_core::types::ResourceBindings::default();
+    bindings.databases.insert(
+        "logical_dict".into(),
+        alakir_core::types::DbName("dict-pr-42".into()),
+    );
+
+    let worker = WorkerSpec {
+        name: WorkerName("demo-pr-42".into()),
+        runtime: Default::default(),
+        wasm_digest,
+        wasm_len: wasm_bytes.len() as u64,
+        assets_digest: Some(assets_digest),
+        routes: Vec::new(),
+        do_classes: vec![DoClassSpec::new("BankAccount")],
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
+        databases: vec![alakir_core::types::DbName("dict-pr-42".into())],
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: None,
+        capabilities: Some(caps),
+        bindings,
+        app: Some("demo".into()),
+        environment: Some("pr-42".into()),
+    };
+
+    let bridge = Arc::new(LocalTestBridge {
+        node_id,
+        worker,
+        extra_workers: BTreeMap::new(),
+        shards_spec,
+        mgr,
+        cas,
+        transport,
+        slow_fetch_calls: Arc::new(AtomicUsize::new(0)),
+        detached_fetch_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let rt = Arc::new(DoRuntime::new(Arc::new(engine), bridge));
+
+    let mut req = HttpRequest::get(1, "/orchestrate");
+    req.query.insert("worker".into(), "demo-pr-42".into());
+    req.query.insert("db".into(), "logical_dict".into());
+    let resp = rt
+        .handle_stateless_worker(&WorkerName("demo-pr-42".into()), req)
+        .await
+        .expect("stateless orchestrate with logical DB binding");
+    assert_eq!(resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        body["db_rows"][0][0],
+        serde_json::json!("dict-pr-42"),
+        "logical DB name must be rewritten to physical bound DB before execution: {body}"
+    );
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);
