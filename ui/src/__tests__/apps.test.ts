@@ -1,5 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { buildAppGroups, buildApps, envAppId, parseDoKey, shortComponentLabel } from '../lib/apps';
+import {
+  buildAppGroups,
+  buildApps,
+  envAppId,
+  findApp,
+  parseDoKey,
+  shortComponentLabel,
+  standaloneAppId,
+} from '../lib/apps';
 import type { ClusterState, DoShardStatus } from '../api/generated';
 
 function emptyState(): ClusterState {
@@ -118,5 +126,47 @@ describe('apps derivation', () => {
     expect(buildApps(state, [], { showInternal: false })).toHaveLength(0);
     const withInternal = buildApps(state, [], { showInternal: true });
     expect(withInternal.map((a) => a.groupName)).toEqual(['_ci', '_temporal']);
+  });
+
+  test('produces clean URL slugs and preserves legacy appId lookup', () => {
+    expect(standaloneAppId('morphology')).toBe('morphology');
+    expect(envAppId('shop', 'prod')).toBe('shop@prod');
+
+    const state = emptyState();
+    state.services = {
+      morphology: {
+        name: 'morphology',
+        generation: 1,
+        history: [],
+        failed_attempts: 0,
+        spec: {
+          name: 'morphology',
+          store_path: '/nix/store/aaa',
+          exec: ['bin/m'],
+          replicas: 1,
+          resources: { memory_mb: 128, cpu_millicores: 250 },
+        },
+      },
+      'shop-prod': {
+        name: 'shop-prod',
+        generation: 1,
+        history: [],
+        failed_attempts: 0,
+        spec: {
+          name: 'shop-prod',
+          store_path: '/nix/store/bbb',
+          exec: ['bin/s'],
+          replicas: 1,
+          resources: { memory_mb: 128, cpu_millicores: 250 },
+          app: 'shop',
+          environment: 'prod',
+        },
+      },
+    };
+    const apps = buildApps(state, []);
+    expect(findApp(apps, 'morphology')?.id).toBe('morphology');
+    expect(findApp(apps, 'standalone:morphology')?.id).toBe('morphology');
+    expect(findApp(apps, 'shop@prod')?.id).toBe('shop@prod');
+    expect(findApp(apps, 'env:shop/prod')?.id).toBe('shop@prod');
   });
 });
