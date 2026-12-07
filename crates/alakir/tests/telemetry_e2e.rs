@@ -226,6 +226,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
 
     // 5. Push a child OTLP/HTTP protobuf span + log from `demo-svc` using its auto-injected HMAC token!
     let child_span_id = "1122334455667788";
+    let otlp_now = alakir::telemetry::now_ns();
     let trace_req = otlp::ExportTraceServiceRequest {
         resource_spans: vec![otlp::ResourceSpans {
             resource: None,
@@ -235,8 +236,8 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
                     span_id: hex_to_bytes(child_span_id),
                     parent_span_id: hex_to_bytes(&parsed_tp.span_id),
                     name: "render_greeting".into(),
-                    start_time_unix_nano: 1_700_000_000_000_000_000,
-                    end_time_unix_nano: 1_700_000_000_005_000_000,
+                    start_time_unix_nano: otlp_now,
+                    end_time_unix_nano: otlp_now + 5_000_000,
                     attributes: vec![otlp::KeyValue {
                         key: "user.id".into(),
                         value: Some(otlp::AnyValue {
@@ -291,7 +292,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
             resource: None,
             scope_logs: vec![otlp::ScopeLogs {
                 log_records: vec![otlp::LogRecord {
-                    time_unix_nano: 1_700_000_000_002_000_000,
+                    time_unix_nano: otlp_now + 2_000_000,
                     severity_number: 9,
                     severity_text: "INFO".into(),
                     body: Some(otlp::AnyValue {
@@ -310,23 +311,26 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         "expected 200 on OTLP logs, got: {ok_lg}"
     );
 
-    // 6. Query `_telemetry` by `key=<trace_id>` and verify BOTH ingress root span + OTLP child span + OTLP log stitched!
+    // 6. Query `_telemetry` by `key=<trace_id>` and verify 3-hop chain:
+    //    ingress root span -> demo-svc upstream HTTP span -> demo-svc OTLP child span + log!
     let rd: StreamReadResponse = client
         .get(&format!(
             "/v1/streams/_telemetry/read?key={resp_trace_id}&limit=50"
         ))
         .await
         .unwrap();
-    let mut saw_ingress = false;
+    let mut ingress_span_id: Option<String> = None;
+    let mut saw_upstream_span = false;
     let mut saw_child_span = false;
     let mut saw_child_log = false;
+    let mut spans_all = Vec::new();
     for r in &rd.records {
         let typ = r.tags.get("type").map(String::as_str);
         let payload = r.payload_utf8.as_deref().unwrap_or("");
         if typ == Some("span") {
             let sp: TelemetrySpan = serde_json::from_str(payload).unwrap();
-            if sp.kind == "http" && sp.service == "ingress" && sp.span_id == parsed_tp.span_id {
-                saw_ingress = true;
+            if sp.kind == "http" && sp.service == "ingress" && sp.parent_span_id.is_none() {
+                ingress_span_id = Some(sp.span_id.clone());
             }
             if sp.kind == "otlp"
                 && sp.service == "demo-svc"
@@ -335,6 +339,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
             {
                 saw_child_span = true;
             }
+            spans_all.push(sp);
         } else if typ == Some("log") {
             let lg: TelemetryLog = serde_json::from_str(payload).unwrap();
             if lg.service == "demo-svc"
@@ -345,10 +350,23 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
             }
         }
     }
-    assert!(saw_ingress, "missing ingress root span in _telemetry");
+    let root_id = ingress_span_id.expect("missing ingress root span in _telemetry");
+    for sp in &spans_all {
+        if sp.kind == "http"
+            && sp.service == "demo-svc"
+            && sp.span_id == parsed_tp.span_id
+            && sp.parent_span_id.as_deref() == Some(root_id.as_str())
+        {
+            saw_upstream_span = true;
+        }
+    }
+    assert!(
+        saw_upstream_span,
+        "missing demo-svc upstream HTTP span parented to ingress span"
+    );
     assert!(
         saw_child_span,
-        "missing OTLP child span parented to ingress span"
+        "missing OTLP child span parented to upstream HTTP span"
     );
     assert!(saw_child_log, "missing OTLP correlated log in _telemetry");
 
@@ -381,8 +399,8 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         tel_traces
             .traces
             .iter()
-            .any(|t| t.trace_id == resp_trace_id && t.span_count >= 2),
-        "expected trace {resp_trace_id} with >=2 spans in /v1/telemetry/traces"
+            .any(|t| t.trace_id == resp_trace_id && t.span_count >= 3),
+        "expected trace {resp_trace_id} with >=3 spans in /v1/telemetry/traces"
     );
 
     let detail: alakir::telemetry::TraceDetailResponse = client
@@ -390,7 +408,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         .await
         .unwrap();
     assert_eq!(detail.trace_id, resp_trace_id);
-    assert!(detail.spans.len() >= 2);
+    assert!(detail.spans.len() >= 3);
     assert!(detail.logs.iter().any(|l| l.body == "greeted user"));
 
     let _ = handle.shutdown().await;

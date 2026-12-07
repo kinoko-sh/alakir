@@ -1300,16 +1300,17 @@ impl DoRuntime {
                         timeout_ms,
                     } => {
                         let rt = self.clone();
+                        let wt = worker_trace.clone();
                         let core_target = sdk_to_core_key(&target);
                         if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Call) {
                             inflight.spawn(async move { (id, EffectOutput::DoErr(reason)) });
                         } else {
-                            inflight.spawn(async move {
+                            inflight.spawn(ACTIVE_TRACE.scope(wt, async move {
                                 let out = rt
                                     .exec_call_do_effect(None, core_target, payload, timeout_ms)
                                     .await;
                                 (id, out)
-                            });
+                            }));
                         }
                     }
                     Cmd::CastDo { target, payload } => {
@@ -1448,18 +1449,19 @@ impl DoRuntime {
                         payload,
                     } => {
                         let rt = self.clone();
+                        let wt = worker_trace.clone();
                         let sname = StreamName(stream);
                         if let Err(reason) = rt.check_stream_cap(worker, &sname, StreamOp::Produce)
                         {
                             inflight.spawn(async move { (id, EffectOutput::StreamErr(reason)) });
                         } else {
-                            inflight.spawn(async move {
+                            inflight.spawn(ACTIVE_TRACE.scope(wt, async move {
                                 let out = rt
                                     .bridge
                                     .exec_stream_append(sname, key, tags, payload)
                                     .await;
                                 (id, out)
-                            });
+                            }));
                         }
                     }
                     _ => {}
@@ -1756,6 +1758,69 @@ impl DoRuntime {
         req: HttpRequest,
         lsn: Option<Lsn>,
     ) -> Result<(Lsn, Option<HttpResponse>), DoExecError> {
+        let span_start = now_ns();
+        let (do_trace, parent_span_id) = match current_trace() {
+            Some(parent) => {
+                let ps = parent.span_id.clone();
+                (parent.child(), Some(ps))
+            }
+            None => TraceContext::from_headers_or_new(&req.headers),
+        };
+        let req_method = req.method.clone();
+        let req_path = req.path.clone();
+        let res = ACTIVE_TRACE
+            .scope(do_trace.clone(), self.handle_view_inner(key, req, lsn))
+            .await;
+        if let Some(hub) = self.bridge.telemetry() {
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "do.key".into(),
+                serde_json::json!(format!("{}/{}/{}", key.worker.0, key.class, key.id)),
+            );
+            attrs.insert("do.mode".into(), serde_json::json!("view"));
+            attrs.insert("http.method".into(), serde_json::json!(req_method));
+            attrs.insert("http.path".into(), serde_json::json!(req_path));
+            let (status, error) = match &res {
+                Ok((resolved_lsn, opt_r)) => {
+                    attrs.insert("do.lsn".into(), serde_json::json!(resolved_lsn));
+                    if let Some(r) = opt_r {
+                        attrs.insert("http.status".into(), serde_json::json!(r.status));
+                        if r.status >= 500 {
+                            ("error".to_string(), Some(format!("HTTP {}", r.status)))
+                        } else {
+                            ("ok".to_string(), None)
+                        }
+                    } else {
+                        ("ok".to_string(), None)
+                    }
+                }
+                Err(e) => ("error".to_string(), Some(e.to_string())),
+            };
+            hub.emit_span(TelemetrySpan {
+                trace_id: do_trace.trace_id,
+                span_id: do_trace.span_id,
+                parent_span_id,
+                links: Vec::new(),
+                service: key.worker.0.clone(),
+                node_id: hub.node_id.0,
+                kind: "do_rpc".to_string(),
+                name: format!("DO/{}/{} {} {}", key.class, key.id, req_method, req_path),
+                start_ns: span_start,
+                end_ns: now_ns(),
+                status,
+                error,
+                attrs,
+            });
+        }
+        res
+    }
+
+    async fn handle_view_inner(
+        &self,
+        key: &ObjectKey,
+        req: HttpRequest,
+        lsn: Option<Lsn>,
+    ) -> Result<(Lsn, Option<HttpResponse>), DoExecError> {
         let shard = self
             .bridge
             .shard_for(key)
@@ -1825,6 +1890,68 @@ impl DoRuntime {
     /// If `update` does not emit `Cmd::ReplyHttp` immediately, awaits a deferred reply from a
     /// subsequent `EffectResult` turn (up to `reply_timeout`) or returns `202 Accepted`.
     pub async fn handle_http_update(
+        &self,
+        key: &ObjectKey,
+        req: HttpRequest,
+        reply_timeout: Duration,
+    ) -> Result<(Lsn, HttpResponse), DoExecError> {
+        let span_start = now_ns();
+        let (do_trace, parent_span_id) = match current_trace() {
+            Some(parent) => {
+                let ps = parent.span_id.clone();
+                (parent.child(), Some(ps))
+            }
+            None => TraceContext::from_headers_or_new(&req.headers),
+        };
+        let req_method = req.method.clone();
+        let req_path = req.path.clone();
+        let res = ACTIVE_TRACE
+            .scope(
+                do_trace.clone(),
+                self.handle_http_update_inner(key, req, reply_timeout),
+            )
+            .await;
+        if let Some(hub) = self.bridge.telemetry() {
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "do.key".into(),
+                serde_json::json!(format!("{}/{}/{}", key.worker.0, key.class, key.id)),
+            );
+            attrs.insert("do.mode".into(), serde_json::json!("update"));
+            attrs.insert("http.method".into(), serde_json::json!(req_method));
+            attrs.insert("http.path".into(), serde_json::json!(req_path));
+            let (status, error) = match &res {
+                Ok((lsn, r)) => {
+                    attrs.insert("do.lsn".into(), serde_json::json!(lsn));
+                    attrs.insert("http.status".into(), serde_json::json!(r.status));
+                    if r.status >= 500 {
+                        ("error".to_string(), Some(format!("HTTP {}", r.status)))
+                    } else {
+                        ("ok".to_string(), None)
+                    }
+                }
+                Err(e) => ("error".to_string(), Some(e.to_string())),
+            };
+            hub.emit_span(TelemetrySpan {
+                trace_id: do_trace.trace_id,
+                span_id: do_trace.span_id,
+                parent_span_id,
+                links: Vec::new(),
+                service: key.worker.0.clone(),
+                node_id: hub.node_id.0,
+                kind: "do_rpc".to_string(),
+                name: format!("DO/{}/{} {} {}", key.class, key.id, req_method, req_path),
+                start_ns: span_start,
+                end_ns: now_ns(),
+                status,
+                error,
+                attrs,
+            });
+        }
+        res
+    }
+
+    async fn handle_http_update_inner(
         &self,
         key: &ObjectKey,
         mut req: HttpRequest,

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{AllocId, Domain, NodeId, WgIp, WorkerName};
+use alakir_core::types::{AllocId, Domain, NodeId, ServiceName, WgIp, WorkerName};
 
 /// Reserved Raft CAS-KV key exposing Alakir's own control plane (`/ui`, `/v1/*`,
 /// `/v1/ci/webhooks/github`, `/nix-cache/*`) over automatic ACME HTTPS ingress.
@@ -59,6 +59,7 @@ pub enum MatchedWorkerRoute {
 pub struct IngressSnapshot {
     routes_by_host: BTreeMap<String, Vec<HostRoute>>,
     worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>>,
+    alloc_services: BTreeMap<AllocId, ServiceName>,
     control_hosts: BTreeSet<String>,
     pub acme_challenges: BTreeMap<String, String>,
     rr: AtomicUsize,
@@ -140,13 +141,24 @@ impl IngressSnapshot {
             });
         }
 
+        let alloc_services: BTreeMap<AllocId, ServiceName> = state
+            .allocs
+            .iter()
+            .map(|(id, a)| (*id, a.service.clone()))
+            .collect();
+
         Self {
             routes_by_host,
             worker_routes_by_host,
+            alloc_services,
             control_hosts,
             acme_challenges: state.acme_challenges.clone(),
             rr: AtomicUsize::new(0),
         }
+    }
+
+    pub fn service_for_alloc(&self, alloc_id: AllocId) -> Option<&str> {
+        self.alloc_services.get(&alloc_id).map(|s| s.0.as_str())
     }
 
     pub fn is_control_host(&self, host_header: &str) -> bool {

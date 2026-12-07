@@ -809,6 +809,9 @@ pub struct StreamReadResponse {
     pub groups: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Earliest timestamp (ns) guaranteed to be covered by this node's live RAM ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_covered_since_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
