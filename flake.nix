@@ -289,6 +289,7 @@
             ];
             tests-core-storage = [
               "alakir-core__lib__alakir_core"
+              "alakir-core__test__alerts_pbt"
               "alakir-core__test__capabilities_pbt"
               "alakir-core__test__chubby_pbt"
               "alakir-core__test__ci_pbt"
@@ -330,6 +331,7 @@
             tests-e2e-cluster = [
               "alakir__lib__alakir"
               "alakir__bin__alakir"
+              "alakir__test__alerts_e2e"
               "alakir__test__capabilities_e2e"
               "alakir__test__chubby_e2e"
               "alakir__test__ci_e2e"
