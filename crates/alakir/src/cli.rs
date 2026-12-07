@@ -450,6 +450,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: DoAction,
     },
+    /// Toggle HKDF-derived WireGuard preshared keys (PSKs) across the cluster mesh (run after all nodes support PSKs).
+    WgPsk {
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
     /// Internal entrypoint invoked by isolated CI `JobSpec` systemd units.
     #[command(name = "_ci-exec", hide = true)]
     CiExec { input_digest: String },
@@ -2367,6 +2376,30 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 Ok(())
             }
         },
+        Commands::WgPsk {
+            enable,
+            disable,
+            api,
+        } => {
+            if !enable && !disable {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "specify either --enable or --disable",
+                ));
+            }
+            let client = ApiClient::new(&api).with_token(api_token);
+            let _: serde_json::Value = client
+                .post(
+                    "/v1/cluster/wg-psk",
+                    &serde_json::json!({ "enabled": enable }),
+                )
+                .await?;
+            println!(
+                "wireguard PSK {}",
+                if enable { "enabled" } else { "disabled" }
+            );
+            Ok(())
+        }
         Commands::CiExec { input_digest } => crate::ci::run_ci_exec_cli(&input_digest).await,
     }
 }

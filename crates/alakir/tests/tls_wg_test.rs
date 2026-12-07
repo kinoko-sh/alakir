@@ -1,6 +1,6 @@
 use alakir::tls::{
     ClusterCa, PEER_SERVER_NAME, build_mtls_client_config, build_mtls_server_config,
-    generate_join_token,
+    extract_peer_node_id, generate_join_token,
 };
 use alakir::wg::mock::MockWgRuntime;
 use alakir::wg::{WgKeypair, WgRuntime, wg_endpoint_from_control};
@@ -50,18 +50,46 @@ fn test_mtls_accepts_same_ca_and_rejects_foreign_ca() {
     let server_cfg = build_mtls_server_config(&ca_a.cert_pem, &node1).unwrap();
     let client_cfg = build_mtls_client_config(&ca_a.cert_pem, &node2).unwrap();
 
-    // 1. Same Cluster CA -> handshake succeeds!
-    let sni = ServerName::try_from(PEER_SERVER_NAME.to_string()).unwrap();
+    // 1. Same Cluster CA -> TLS 1.3 + hybrid PQC X25519MLKEM768 handshake succeeds!
+    let sni = ServerName::try_from("node-1.alakir".to_string()).unwrap();
     let mut client = ClientConnection::new(client_cfg, sni.clone()).unwrap();
     let mut server = ServerConnection::new(server_cfg.clone()).unwrap();
     drive_handshake(&mut client, &mut server).expect("same-CA mTLS handshake must succeed");
+    assert_eq!(
+        server.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        server.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "peer mTLS must negotiate hybrid post-quantum X25519MLKEM768"
+    );
+    let peer_leaf = server.peer_certificates().unwrap().first().unwrap();
+    assert_eq!(extract_peer_node_id(peer_leaf.as_ref()), Some(NodeId(2)));
+
+    // 1b. Wrong node SAN (connecting to node1 expecting node-2.alakir) MUST fail!
+    let wrong_sni = ServerName::try_from("node-2.alakir".to_string()).unwrap();
+    let mut wrong_client = ClientConnection::new(
+        build_mtls_client_config(&ca_a.cert_pem, &node2).unwrap(),
+        wrong_sni,
+    )
+    .unwrap();
+    let mut server_wrong = ServerConnection::new(server_cfg.clone()).unwrap();
+    assert!(
+        drive_handshake(&mut wrong_client, &mut server_wrong).is_err(),
+        "outbound mTLS must reject server cert whose SAN does not match expected node-<id>.alakir"
+    );
 
     // 2. Foreign CA -> server MUST reject client cert!
     let ca_b = ClusterCa::generate().unwrap();
     let rogue = ca_b.issue_node_cert(NodeId(99)).unwrap();
     // Rogue trusts CA A's server cert, but presents a client cert signed by CA B.
     let rogue_client_cfg = build_mtls_client_config(&ca_a.cert_pem, &rogue).unwrap();
-    let mut rogue_client = ClientConnection::new(rogue_client_cfg, sni).unwrap();
+    let mut rogue_client = ClientConnection::new(
+        rogue_client_cfg,
+        ServerName::try_from(PEER_SERVER_NAME.to_string()).unwrap(),
+    )
+    .unwrap();
     let mut server2 = ServerConnection::new(server_cfg).unwrap();
     assert!(
         drive_handshake(&mut rogue_client, &mut server2).is_err(),
