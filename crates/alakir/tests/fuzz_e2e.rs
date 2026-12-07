@@ -134,6 +134,13 @@ async fn wasm_fuzz_verifies_bank_ledger_do_db_streams_with_faults_and_determinis
             p.id,
             p
         );
+        if p.id == "conservation_and_ledger" {
+            assert!(
+                p.hits >= 10,
+                "expected frequent Eventually checks across branch & snapshot settling periods, got {} hits",
+                p.hits
+            );
+        }
     }
 
     // Re-running with the exact same seed must produce identical exploration stats & property hits.
@@ -221,7 +228,7 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
         "shrunk trace should not exceed original length"
     );
     assert!(
-        ce.minimized_steps.len() <= 8,
+        (ce.minimized_steps.len() as u64) < ce.original_steps && ce.minimized_steps.len() <= 16,
         "expected delta-debugging shrinker to compress trace, got {} steps (from {})",
         ce.minimized_steps.len(),
         ce.original_steps

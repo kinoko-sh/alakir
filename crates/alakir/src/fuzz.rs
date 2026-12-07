@@ -529,6 +529,9 @@ struct FrontierSnapshot {
     last_obs: ObserveOutput,
 }
 
+type SqlObserveCacheKey = (String, String, Lsn, String);
+type SqlObserveRows = Vec<Vec<Option<String>>>;
+
 /// Shared execution harness holding the compiled Wasm module and shared CoW Mini-Neon backend.
 struct FuzzRuntime {
     engine: WasmActorEngine,
@@ -536,6 +539,7 @@ struct FuzzRuntime {
     spec: FuzzModelSpec,
     neon_backend: Arc<InMemNeonBackend>,
     neon_compute: NeonCompute,
+    sql_observe_cache: Mutex<BTreeMap<SqlObserveCacheKey, SqlObserveRows>>,
     next_branch_id: u64,
 }
 
@@ -564,6 +568,7 @@ impl FuzzRuntime {
             spec,
             neon_backend,
             neon_compute,
+            sql_observe_cache: Mutex::new(BTreeMap::new()),
             next_branch_id: 1,
         })
     }
@@ -700,12 +705,30 @@ impl FuzzRuntime {
         let mut db_rows = BTreeMap::new();
         let br_name = BranchName(world.db_branch.clone());
         for q in &self.spec.observe.sql {
-            let res = self
-                .neon_compute
-                .execute_sql(&DbName(q.db.clone()), &br_name, &q.sql)
+            let db_name = DbName(q.db.clone());
+            let lsn = self
+                .neon_backend
+                .committed_lsn(&db_name, &br_name)
                 .await
-                .map_err(|e| format!("observe SQL '{}': {e}", q.alias))?;
-            db_rows.insert(q.alias.clone(), res.rows);
+                .unwrap_or(0);
+            let cache_key = (q.db.clone(), world.db_branch.clone(), lsn, q.sql.clone());
+            let cached = { self.sql_observe_cache.lock().await.get(&cache_key).cloned() };
+            let rows = if let Some(hit) = cached {
+                hit
+            } else {
+                let res = self
+                    .neon_compute
+                    .execute_sql(&db_name, &br_name, &q.sql)
+                    .await
+                    .map_err(|e| format!("observe SQL '{}': {e}", q.alias))?;
+                let mut cache = self.sql_observe_cache.lock().await;
+                if cache.len() >= 2048 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, res.rows.clone());
+                res.rows
+            };
+            db_rows.insert(q.alias.clone(), rows);
         }
         let mut stream_records = BTreeMap::new();
         for st in &self.spec.observe.streams {
@@ -1301,7 +1324,11 @@ impl FuzzRuntime {
             }
         }
         if target_kind == FuzzPropertyKind::Eventually {
-            let settled = self.settle_for_eventually(&mut world, &mut rng).await?;
+            let settled = if world.is_quiescent() {
+                obs
+            } else {
+                self.settle_for_eventually(&mut world, &mut rng).await?
+            };
             if let Some(ev) = settled
                 .properties
                 .iter()
@@ -1329,6 +1356,22 @@ impl FuzzRuntime {
     ) -> Vec<FuzzTraceStep> {
         let mut best_moves: Vec<FuzzMove> = original_steps.iter().map(|s| s.mv.clone()).collect();
         let mut best_trace: Vec<FuzzTraceStep> = original_steps.to_vec();
+
+        // Phase 0: binary-search shortest reproducing prefix (rapidly strips trailing settle noise).
+        let (mut lo, mut hi) = (1usize, best_moves.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if let Ok(Some((_, tr))) = self
+                .replay_reproduces(&best_moves[..mid], target_prop_id, target_kind, seed)
+                .await
+            {
+                best_moves = tr.iter().map(|s| s.mv.clone()).collect();
+                best_trace = tr;
+                hi = best_moves.len();
+            } else {
+                lo = mid + 1;
+            }
+        }
 
         // Phase 1: binary chunk removal (fast for long traces).
         let mut chunk = best_moves.len() / 2;
@@ -1358,6 +1401,152 @@ impl FuzzRuntime {
         }
         best_trace
     }
+
+    /// Run a settling period on `world`: inject zero new app actions and resolve every in-flight
+    /// `PendingCmd` into success, timeout/failure, or ambiguous (up to `fault_budget`), firing due
+    /// alarms until quiescent (or `max_settle_steps` reached). Records every settle move onto
+    /// `world.trace` and evaluates `Always`, `Sometimes`, and quiescent `Eventually` properties.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_world_to_quiescence(
+        &self,
+        world: &mut SimWorld,
+        cfg: &FuzzConfig,
+        mut fault_budget: u32,
+        max_settle_steps: usize,
+        rng: &mut DeterministicRng,
+        prop_results: &mut BTreeMap<String, FuzzPropertyResult>,
+        stats: &mut FuzzStats,
+        seen_buckets: &mut BTreeSet<String>,
+        step_counter: &mut u64,
+    ) -> Result<Option<FuzzFailure>, String> {
+        if world.is_quiescent() {
+            return Ok(None);
+        }
+        let mut obs = self.observe_world(world).await?;
+        for _ in 0..max_settle_steps {
+            if world.is_quiescent() {
+                break;
+            }
+            let Some(mv) = pick_settle_move(world, cfg, &mut fault_budget, rng) else {
+                break;
+            };
+            let (ok, diff) = self.apply_move(world, &mv, &obs.obs_json, rng).await?;
+            if !ok {
+                continue;
+            }
+            *step_counter += 1;
+            let step = *step_counter;
+            record_move_stats(stats, &mv);
+            obs = self.observe_world(world).await?;
+            seen_buckets.insert(obs.steering_key.clone());
+            world.trace.push(FuzzTraceStep {
+                step,
+                now_ms: world.now_ms,
+                branch_id: world.branch_id,
+                mv,
+                steering_key: obs.steering_key.clone(),
+                obs_summary: obs.summary.clone(),
+                state_diff: diff,
+            });
+            let (_, fail) =
+                record_property_evals(&obs, world.is_quiescent(), step, &world.trace, prop_results);
+            if fail.is_some() {
+                return Ok(fail);
+            }
+        }
+        Ok(None)
+    }
+}
+
+type FuzzFailure = (String, FuzzPropertyKind, String, Vec<FuzzTraceStep>);
+
+fn record_move_stats(stats: &mut FuzzStats, mv: &FuzzMove) {
+    stats.total_steps += 1;
+    match mv {
+        FuzzMove::Action { .. } => stats.actions_run += 1,
+        FuzzMove::CompleteCmd { .. } => stats.cmds_completed += 1,
+        FuzzMove::FailCmd { ambiguous, .. } => {
+            if *ambiguous {
+                stats.cmds_ambiguous += 1;
+            } else {
+                stats.cmds_failed += 1;
+            }
+        }
+        FuzzMove::DuplicateCmd { .. } => stats.cmds_duplicated += 1,
+        FuzzMove::AdvanceClock { .. } => stats.clock_jumps += 1,
+        FuzzMove::EvictDo { .. } => stats.evictions += 1,
+    }
+}
+
+fn record_property_evals(
+    obs: &ObserveOutput,
+    is_quiescent: bool,
+    step: u64,
+    trace: &[FuzzTraceStep],
+    prop_results: &mut BTreeMap<String, FuzzPropertyResult>,
+) -> (f64, Option<FuzzFailure>) {
+    let mut reward_delta = 0.0f64;
+    for ev in &obs.properties {
+        let Some(pr) = prop_results.get_mut(&ev.id) else {
+            continue;
+        };
+        match pr.kind {
+            FuzzPropertyKind::Always => {
+                pr.hits += 1;
+                if pr.first_hit_step.is_none() {
+                    pr.first_hit_step = Some(step);
+                }
+                if !ev.passed {
+                    pr.status = FuzzPropertyStatus::Failed;
+                    let msg = ev
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| format!("always '{}' violated", pr.name));
+                    pr.violation = Some(msg.clone());
+                    return (
+                        reward_delta,
+                        Some((pr.id.clone(), FuzzPropertyKind::Always, msg, trace.to_vec())),
+                    );
+                }
+            }
+            FuzzPropertyKind::Sometimes => {
+                if ev.passed {
+                    if pr.status == FuzzPropertyStatus::Unreached {
+                        reward_delta += 2.0;
+                        pr.first_hit_step = Some(step);
+                    }
+                    pr.status = FuzzPropertyStatus::Passed;
+                    pr.hits += 1;
+                }
+            }
+            FuzzPropertyKind::Eventually => {
+                if is_quiescent {
+                    pr.hits += 1;
+                    if pr.first_hit_step.is_none() {
+                        pr.first_hit_step = Some(step);
+                    }
+                    if !ev.passed {
+                        pr.status = FuzzPropertyStatus::Failed;
+                        let msg = ev
+                            .message
+                            .clone()
+                            .unwrap_or_else(|| format!("eventually '{}' violated", pr.name));
+                        pr.violation = Some(msg.clone());
+                        return (
+                            reward_delta,
+                            Some((
+                                pr.id.clone(),
+                                FuzzPropertyKind::Eventually,
+                                msg,
+                                trace.to_vec(),
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (reward_delta, None)
 }
 
 fn pick_action_move(spec: &FuzzModelSpec, rng: &mut DeterministicRng) -> Option<FuzzMove> {
@@ -1379,6 +1568,80 @@ fn pick_action_move(spec: &FuzzModelSpec, rng: &mut DeterministicRng) -> Option<
         name: act.name.clone(),
         args_json: serde_json::Value::Object(args).to_string(),
     })
+}
+
+fn make_cmd_fail_move(cmd_id: u64, pending: &PendingCmd, rng: &mut DeterministicRng) -> FuzzMove {
+    let ambiguous = pending.can_be_ambiguous() && rng.gen_bool(1, 2);
+    let timeout = rng.gen_bool(1, 2);
+    let error = match &pending.cmd {
+        Cmd::QueryDb { .. } => {
+            if ambiguous {
+                "connection reset after commit (ambiguous)".into()
+            } else if timeout {
+                "query timeout".into()
+            } else {
+                "40001: serialization failure".into()
+            }
+        }
+        Cmd::StreamAppend { .. } => "stream write timeout".into(),
+        Cmd::CallDo { .. } => "do call timeout".into(),
+        Cmd::HttpFetch { .. } => "http fetch timeout".into(),
+        _ => "injected transient fault".into(),
+    };
+    FuzzMove::FailCmd {
+        cmd_id,
+        kind: pending.kind_name().into(),
+        source: pending.source.timeline_id(),
+        error,
+        ambiguous,
+    }
+}
+
+/// Settling-period move picker: injects zero new app actions and drains all in-flight `PendingCmd`s
+/// into resolved outcomes (success, timeout/failure, or ambiguous) + fires due alarms until quiescent.
+fn pick_settle_move(
+    world: &SimWorld,
+    cfg: &FuzzConfig,
+    fault_budget: &mut u32,
+    rng: &mut DeterministicRng,
+) -> Option<FuzzMove> {
+    if !world.in_flight.is_empty() {
+        let ids: Vec<u64> = world.in_flight.keys().copied().collect();
+        let cmd_id = ids[rng.gen_range(ids.len())];
+        let pending = &world.in_flight[&cmd_id];
+        if cfg.enable_faults && *fault_budget > 0 && pending.can_fail() && rng.gen_bool(1, 3) {
+            *fault_budget -= 1;
+            return Some(make_cmd_fail_move(cmd_id, pending, rng));
+        }
+        return Some(FuzzMove::CompleteCmd {
+            cmd_id,
+            kind: pending.kind_name().into(),
+            source: pending.source.timeline_id(),
+            target: pending.target_label(),
+            created_at_ms: pending.created_at_ms,
+            completed_at_ms: world.now_ms,
+        });
+    }
+    if world.has_any_alarms() {
+        let next_at = world.next_alarm_ms().unwrap_or(world.now_ms + 50);
+        let delta = next_at.saturating_sub(world.now_ms).max(1);
+        let target_ms = world.now_ms.saturating_add(delta);
+        let fired: Vec<String> = world
+            .dos
+            .iter()
+            .flat_map(|(k, slot)| {
+                slot.alarms
+                    .iter()
+                    .filter(move |(_, at)| **at <= target_ms)
+                    .map(move |(tag, _)| format!("{k}:{tag}"))
+            })
+            .collect();
+        return Some(FuzzMove::AdvanceClock {
+            delta_ms: delta,
+            fired_alarms: fired,
+        });
+    }
+    None
 }
 
 fn pick_move(
@@ -1408,27 +1671,7 @@ fn pick_move(
                 });
             }
             if fault_roll < 35 && pending.can_fail() {
-                let ambiguous = pending.can_be_ambiguous() && rng.gen_bool(1, 2);
-                let error = match &pending.cmd {
-                    Cmd::QueryDb { .. } => {
-                        if ambiguous {
-                            "connection reset after commit (ambiguous)".into()
-                        } else {
-                            "40001: serialization failure".into()
-                        }
-                    }
-                    Cmd::StreamAppend { .. } => "stream write timeout".into(),
-                    Cmd::CallDo { .. } => "do call timeout".into(),
-                    Cmd::HttpFetch { .. } => "http fetch timeout".into(),
-                    _ => "injected transient fault".into(),
-                };
-                return Some(FuzzMove::FailCmd {
-                    cmd_id,
-                    kind: pending.kind_name().into(),
-                    source: pending.source.timeline_id(),
-                    error,
-                    ambiguous,
-                });
+                return Some(make_cmd_fail_move(cmd_id, pending, rng));
             }
         }
         return Some(FuzzMove::CompleteCmd {
@@ -1545,107 +1788,129 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
     let mut seen_buckets: BTreeSet<String> = BTreeSet::new();
     seen_buckets.insert(obs.steering_key.clone());
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BranchPhase {
+        Active,
+        Settling {
+            fault_budget: u32,
+            steps_left: u32,
+            switch_after: bool,
+        },
+    }
+
     let mut active_arm = obs.steering_key.clone();
     let mut branch_reward = 0.0f64;
     let mut steps_on_branch = 0u64;
-    let mut failure: Option<(String, FuzzPropertyKind, String, Vec<FuzzTraceStep>)> = None;
+    let mut settled_mid_branch = false;
+    let mut phase = BranchPhase::Active;
+    let mut failure: Option<FuzzFailure> = None;
+    let mut step_counter = 0u64;
 
-    for step in 1..=cfg.max_steps {
+    for _ in 1..=cfg.max_steps {
         if start.elapsed().as_millis() as u64 >= cfg.time_limit_ms {
             break;
         }
 
-        // Periodically consult the UCB1 bandit to branch from an interesting frontier snapshot.
-        if steps_on_branch >= cfg.steps_per_branch && !frontier.is_empty() {
-            bandit.record_reward(&active_arm, branch_reward);
-            // Before switching away, check Eventually properties on a CoW settled copy.
-            let mut settle_handles = rt.neon_backend.snapshot_handles(&world.db_branch).await;
-            if let Ok(mut settle_world) = rt
-                .fork_world(&FrontierSnapshot {
-                    world: world.clone(),
-                    db_handles: std::mem::take(&mut settle_handles),
-                    last_obs: obs.clone(),
-                })
-                .await
-                && let Ok(settled) = rt.settle_for_eventually(&mut settle_world, &mut rng).await
-            {
-                for ev in &settled.properties {
-                    if let Some(pr) = prop_results.get_mut(&ev.id)
-                        && pr.kind == FuzzPropertyKind::Eventually
+        // Transition Active -> Settling mid-branch (then continue Active post-settle) and at
+        // end-of-branch (then switch arms via UCB1 bandit once quiescent).
+        if phase == BranchPhase::Active {
+            let mid_point = (cfg.steps_per_branch / 2).max(4);
+            if !settled_mid_branch && steps_on_branch >= mid_point && !world.is_quiescent() {
+                settled_mid_branch = true;
+                phase = BranchPhase::Settling {
+                    fault_budget: if cfg.enable_faults {
+                        rng.gen_range(3) as u32
+                    } else {
+                        0
+                    },
+                    steps_left: 32,
+                    switch_after: false,
+                };
+            } else if steps_on_branch >= cfg.steps_per_branch {
+                if !world.is_quiescent() {
+                    phase = BranchPhase::Settling {
+                        fault_budget: if cfg.enable_faults {
+                            rng.gen_range(3) as u32
+                        } else {
+                            0
+                        },
+                        steps_left: 64,
+                        switch_after: true,
+                    };
+                } else if !frontier.is_empty() {
+                    bandit.record_reward(&active_arm, branch_reward);
+                    if let Some(next_key) = bandit.select().map(str::to_string)
+                        && let Some(snap) = frontier.get(&next_key).cloned()
                     {
-                        pr.hits += 1;
-                        if pr.first_hit_step.is_none() {
-                            pr.first_hit_step = Some(step);
-                        }
-                        if !ev.passed {
-                            pr.status = FuzzPropertyStatus::Failed;
-                            let msg = ev
-                                .message
-                                .clone()
-                                .unwrap_or_else(|| format!("eventually '{}' failed", pr.name));
-                            pr.violation = Some(msg.clone());
-                            failure = Some((
-                                pr.id.clone(),
-                                FuzzPropertyKind::Eventually,
-                                msg,
-                                world.trace.clone(),
-                            ));
-                            break;
+                        world = rt.fork_world(&snap).await?;
+                        obs = snap.last_obs;
+                        active_arm = next_key;
+                        branch_reward = 0.0;
+                        steps_on_branch = 0;
+                        settled_mid_branch = false;
+                        stats.branches_created += 1;
+                    }
+                }
+            }
+        }
+
+        // Pick next move according to Active vs Settling phase.
+        let mut applied_mv: Option<(FuzzMove, FuzzStateDiff)> = None;
+        match &mut phase {
+            BranchPhase::Settling {
+                fault_budget,
+                steps_left,
+                ..
+            } => {
+                if !world.is_quiescent() && *steps_left > 0 {
+                    *steps_left -= 1;
+                    if let Some(mv) = pick_settle_move(&world, &cfg, fault_budget, &mut rng) {
+                        let (ok, diff) = rt
+                            .apply_move(&mut world, &mv, &obs.obs_json, &mut rng)
+                            .await?;
+                        if ok {
+                            applied_mv = Some((mv, diff));
                         }
                     }
                 }
             }
-            if failure.is_some() {
-                break;
-            }
-
-            if let Some(next_key) = bandit.select().map(str::to_string)
-                && let Some(snap) = frontier.get(&next_key).cloned()
-            {
-                world = rt.fork_world(&snap).await?;
-                obs = snap.last_obs;
-                active_arm = next_key;
-                branch_reward = 0.0;
-                steps_on_branch = 0;
-                stats.branches_created += 1;
-            }
-        }
-
-        // Try up to 4 move draws in case an action's precondition (`when`) is disabled.
-        let mut applied_mv: Option<(FuzzMove, FuzzStateDiff)> = None;
-        for _ in 0..4 {
-            let Some(mv) = pick_move(&rt.spec, &world, &cfg, &mut rng) else {
-                break;
-            };
-            let (ok, diff) = rt
-                .apply_move(&mut world, &mv, &obs.obs_json, &mut rng)
-                .await?;
-            if ok {
-                applied_mv = Some((mv, diff));
-                break;
+            BranchPhase::Active => {
+                // Try up to 4 move draws in case an action's precondition (`when`) is disabled.
+                for _ in 0..4 {
+                    let Some(mv) = pick_move(&rt.spec, &world, &cfg, &mut rng) else {
+                        break;
+                    };
+                    let (ok, diff) = rt
+                        .apply_move(&mut world, &mv, &obs.obs_json, &mut rng)
+                        .await?;
+                    if ok {
+                        applied_mv = Some((mv, diff));
+                        break;
+                    }
+                }
             }
         }
         let Some((mv, diff)) = applied_mv else {
-            // Quiescent & no enabled action -> force branch switch next iteration.
-            steps_on_branch = cfg.steps_per_branch;
+            // Quiescent or no enabled move -> transition out of Settling or force branch end.
+            match phase {
+                BranchPhase::Settling { switch_after, .. } => {
+                    phase = BranchPhase::Active;
+                    if switch_after {
+                        steps_on_branch = cfg.steps_per_branch;
+                    }
+                }
+                BranchPhase::Active => {
+                    steps_on_branch = cfg.steps_per_branch;
+                }
+            }
             continue;
         };
 
-        stats.total_steps += 1;
-        steps_on_branch += 1;
-        match &mv {
-            FuzzMove::Action { .. } => stats.actions_run += 1,
-            FuzzMove::CompleteCmd { .. } => stats.cmds_completed += 1,
-            FuzzMove::FailCmd { ambiguous, .. } => {
-                if *ambiguous {
-                    stats.cmds_ambiguous += 1;
-                } else {
-                    stats.cmds_failed += 1;
-                }
-            }
-            FuzzMove::DuplicateCmd { .. } => stats.cmds_duplicated += 1,
-            FuzzMove::AdvanceClock { .. } => stats.clock_jumps += 1,
-            FuzzMove::EvictDo { .. } => stats.evictions += 1,
+        step_counter += 1;
+        let step = step_counter;
+        record_move_stats(&mut stats, &mv);
+        if phase == BranchPhase::Active {
+            steps_on_branch += 1;
         }
 
         obs = rt.observe_world(&world).await?;
@@ -1680,96 +1945,103 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
         }
 
         // Evaluate Always / Sometimes / Eventually properties.
-        for ev in &obs.properties {
-            let Some(pr) = prop_results.get_mut(&ev.id) else {
-                continue;
-            };
-            match pr.kind {
-                FuzzPropertyKind::Always => {
-                    pr.hits += 1;
-                    if pr.first_hit_step.is_none() {
-                        pr.first_hit_step = Some(step);
-                    }
-                    if !ev.passed {
-                        pr.status = FuzzPropertyStatus::Failed;
-                        let msg = ev
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| format!("always '{}' violated", pr.name));
-                        pr.violation = Some(msg.clone());
-                        failure = Some((
-                            pr.id.clone(),
-                            FuzzPropertyKind::Always,
-                            msg,
-                            world.trace.clone(),
-                        ));
-                        break;
-                    }
-                }
-                FuzzPropertyKind::Sometimes => {
-                    if ev.passed {
-                        if pr.status == FuzzPropertyStatus::Unreached {
-                            branch_reward += 2.0;
-                            pr.first_hit_step = Some(step);
-                        }
-                        pr.status = FuzzPropertyStatus::Passed;
-                        pr.hits += 1;
-                    }
-                }
-                FuzzPropertyKind::Eventually => {
-                    if world.is_quiescent() {
-                        pr.hits += 1;
-                        if pr.first_hit_step.is_none() {
-                            pr.first_hit_step = Some(step);
-                        }
-                        if !ev.passed {
-                            pr.status = FuzzPropertyStatus::Failed;
-                            let msg = ev
-                                .message
-                                .clone()
-                                .unwrap_or_else(|| format!("eventually '{}' violated", pr.name));
-                            pr.violation = Some(msg.clone());
-                            failure = Some((
-                                pr.id.clone(),
-                                FuzzPropertyKind::Eventually,
-                                msg,
-                                world.trace.clone(),
-                            ));
-                            break;
-                        }
-                    }
+        let (reward_delta, fail) = record_property_evals(
+            &obs,
+            world.is_quiescent(),
+            step,
+            &world.trace,
+            &mut prop_results,
+        );
+        branch_reward += reward_delta;
+        if fail.is_some() {
+            failure = fail;
+            break;
+        }
+
+        // Complete settling phase immediately once quiescent (or budget exhausted).
+        if let BranchPhase::Settling {
+            steps_left,
+            switch_after,
+            ..
+        } = phase
+            && (world.is_quiescent() || steps_left == 0)
+        {
+            phase = BranchPhase::Active;
+            if switch_after && !frontier.is_empty() {
+                bandit.record_reward(&active_arm, branch_reward);
+                if let Some(next_key) = bandit.select().map(str::to_string)
+                    && let Some(snap) = frontier.get(&next_key).cloned()
+                {
+                    world = rt.fork_world(&snap).await?;
+                    obs = snap.last_obs;
+                    active_arm = next_key;
+                    branch_reward = 0.0;
+                    steps_on_branch = 0;
+                    settled_mid_branch = false;
+                    stats.branches_created += 1;
                 }
             }
         }
-        if failure.is_some() {
-            break;
-        }
     }
 
-    // Final settle check on active branch if no failure occurred yet.
+    // End-of-branch settling period on the final active branch (resolves all pending cmds into
+    // failed/timeout/success + fires alarms until quiescent).
     if failure.is_none() {
         bandit.record_reward(&active_arm, branch_reward);
-        let settled = rt.settle_for_eventually(&mut world, &mut rng).await?;
-        for ev in &settled.properties {
-            if let Some(pr) = prop_results.get_mut(&ev.id)
-                && pr.kind == FuzzPropertyKind::Eventually
-            {
-                pr.hits += 1;
-                if !ev.passed {
-                    pr.status = FuzzPropertyStatus::Failed;
-                    let msg = ev
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| format!("eventually '{}' failed", pr.name));
-                    pr.violation = Some(msg.clone());
-                    failure = Some((
-                        pr.id.clone(),
-                        FuzzPropertyKind::Eventually,
-                        msg,
-                        world.trace.clone(),
-                    ));
-                    break;
-                }
+        let fault_budget = if cfg.enable_faults {
+            rng.gen_range(3) as u32
+        } else {
+            0
+        };
+        failure = rt
+            .settle_world_to_quiescence(
+                &mut world,
+                &cfg,
+                fault_budget,
+                64,
+                &mut rng,
+                &mut prop_results,
+                &mut stats,
+                &mut seen_buckets,
+                &mut step_counter,
+            )
+            .await?;
+    }
+
+    // Settling period from each interesting non-quiescent frontier snapshot (O(1) CoW fork),
+    // ensuring `Eventually` properties hold when any discovered interesting state drains to rest.
+    if failure.is_none() {
+        let interesting_snaps: Vec<FrontierSnapshot> = frontier
+            .values()
+            .filter(|snap| !snap.world.is_quiescent())
+            .cloned()
+            .collect();
+        for snap in interesting_snaps {
+            if start.elapsed().as_millis() as u64 >= cfg.time_limit_ms {
+                break;
+            }
+            let mut snap_world = rt.fork_world(&snap).await?;
+            stats.branches_created += 1;
+            let fault_budget = if cfg.enable_faults {
+                rng.gen_range(3) as u32
+            } else {
+                0
+            };
+            failure = rt
+                .settle_world_to_quiescence(
+                    &mut snap_world,
+                    &cfg,
+                    fault_budget,
+                    64,
+                    &mut rng,
+                    &mut prop_results,
+                    &mut stats,
+                    &mut seen_buckets,
+                    &mut step_counter,
+                )
+                .await?;
+            if failure.is_some() {
+                break;
             }
         }
     }
