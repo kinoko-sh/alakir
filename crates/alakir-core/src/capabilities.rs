@@ -349,6 +349,9 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn allows_secret(&self, name: &SecretName) -> bool {
+        if crate::alerts::is_alert_secret(&name.0) {
+            return false;
+        }
         self.secrets.iter().any(|s| s == name)
     }
 
@@ -480,7 +483,13 @@ pub struct KnownResources {
 impl KnownResources {
     pub fn from_state(state: &ClusterState) -> Self {
         let mut kr = Self::default();
-        kr.secrets.extend(state.secrets.keys().cloned());
+        kr.secrets.extend(
+            state
+                .secrets
+                .keys()
+                .filter(|s| !crate::alerts::is_alert_secret(&s.0))
+                .cloned(),
+        );
         kr.databases.extend(state.databases.keys().cloned());
         kr.services.extend(state.services.keys().cloned());
         kr.streams.extend(state.streams.keys().cloned());
@@ -602,6 +611,13 @@ fn validate_capabilities_inner(
 ) -> Vec<String> {
     let mut errs = Vec::new();
     for s in &caps.secrets {
+        if crate::alerts::is_alert_secret(&s.0) {
+            errs.push(format!(
+                "{workload_label}: capability cannot reference reserved alert secret '{}'",
+                s.0
+            ));
+            continue;
+        }
         if !known.secrets.contains(s) {
             errs.push(format!(
                 "{workload_label}: capability references missing secret '{}'",
@@ -699,18 +715,32 @@ fn validate_capabilities_inner(
     errs
 }
 
+fn check_unscoped_alert_secrets(workload_label: &str, bound_secrets: &[SecretName]) -> Vec<String> {
+    bound_secrets
+        .iter()
+        .filter(|s| crate::alerts::is_alert_secret(&s.0))
+        .map(|s| {
+            format!(
+                "{workload_label}: cannot bind reserved alert secret '{}'",
+                s.0
+            )
+        })
+        .collect()
+}
+
 pub fn validate_service_capabilities(spec: &ServiceSpec, known: &KnownResources) -> Vec<String> {
-    let Some(caps) = &spec.capabilities else {
-        return Vec::new();
-    };
+    let label = format!("service:{}", spec.name.0);
     let bound_secrets: Vec<SecretName> = spec
         .secrets
         .iter()
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
+    let Some(caps) = &spec.capabilities else {
+        return check_unscoped_alert_secrets(&label, &bound_secrets);
+    };
     validate_capabilities_inner(
-        &format!("service:{}", spec.name.0),
+        &label,
         None,
         spec.internal_ci,
         caps,
@@ -721,17 +751,18 @@ pub fn validate_service_capabilities(spec: &ServiceSpec, known: &KnownResources)
 }
 
 pub fn validate_job_capabilities(spec: &JobSpec, known: &KnownResources) -> Vec<String> {
-    let Some(caps) = &spec.capabilities else {
-        return Vec::new();
-    };
+    let label = format!("job:{}", spec.name);
     let bound_secrets: Vec<SecretName> = spec
         .secrets
         .iter()
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
+    let Some(caps) = &spec.capabilities else {
+        return check_unscoped_alert_secrets(&label, &bound_secrets);
+    };
     validate_capabilities_inner(
-        &format!("job:{}", spec.name),
+        &label,
         None,
         spec.internal_ci,
         caps,
@@ -742,17 +773,18 @@ pub fn validate_job_capabilities(spec: &JobSpec, known: &KnownResources) -> Vec<
 }
 
 pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -> Vec<String> {
-    let Some(caps) = &spec.capabilities else {
-        return Vec::new();
-    };
+    let label = format!("worker:{}", spec.name.0);
     let bound_secrets: Vec<SecretName> = spec
         .required_secrets
         .iter()
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
+    let Some(caps) = &spec.capabilities else {
+        return check_unscoped_alert_secrets(&label, &bound_secrets);
+    };
     validate_capabilities_inner(
-        &format!("worker:{}", spec.name.0),
+        &label,
         Some(&spec.name),
         is_system_do_worker(&spec.name.0),
         caps,

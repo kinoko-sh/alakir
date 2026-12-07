@@ -2,6 +2,7 @@
 //!
 //! Zero I/O, zero clocks, zero external dependencies.
 
+pub mod alerts;
 pub mod capabilities;
 pub mod ci;
 pub mod cron;
