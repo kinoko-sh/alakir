@@ -35,6 +35,8 @@ fn sample_service(name: &str, caps: Option<Capabilities>) -> ServiceSpec {
         capabilities: caps,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 
@@ -53,6 +55,8 @@ fn sample_job(name: &str, caps: Option<Capabilities>) -> JobSpec {
         capabilities: caps,
         internal_ci: false,
         bundle_digest: None,
+        app: None,
+        environment: None,
     }
 }
 
@@ -73,6 +77,8 @@ fn sample_worker(name: &str, classes: Vec<DoClassSpec>, caps: Option<Capabilitie
         max_memory_mb: None,
         reply_timeout_ms: None,
         capabilities: caps,
+        app: None,
+        environment: None,
     }
 }
 

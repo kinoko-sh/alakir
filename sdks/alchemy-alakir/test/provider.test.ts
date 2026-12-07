@@ -145,6 +145,23 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
       banner: "hello-from-alakir-alchemy",
     });
 
+    // 2b. Verify first-class `app` and `environment` metadata on Service and Workers.
+    const svcInfo = (await (
+      await fetch(`${apiUrl}/v1/services/notes-app-prod-api`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { spec?: { app?: string; environment?: string } };
+    expect(svcInfo.spec?.app).toBe("notes-app");
+    expect(svcInfo.spec?.environment).toBe("prod");
+
+    const workerInfo = (await (
+      await fetch(`${apiUrl}/v1/workers/notes-app-prod-todo-domain`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { app?: string; environment?: string };
+    expect(workerInfo.app).toBe("notes-app");
+    expect(workerInfo.environment).toBe("prod");
+
     // 3. Exercise Mini-Neon SQL + S3 CAS + Secret + TS ObjectHost DO over ALAKIR_SOCK.
     const postRes = await fetch(`http://127.0.0.1:${httpPort}/notes`, {
       method: "POST",
@@ -265,6 +282,14 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
       branch: "feat-preview",
       banner: "hello-from-alakir-alchemy",
     });
+
+    const previewSvcInfo = (await (
+      await fetch(`${apiUrl}/v1/services/notes-app-feat-preview-api`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { spec?: { app?: string; environment?: string } };
+    expect(previewSvcInfo.spec?.app).toBe("notes-app");
+    expect(previewSvcInfo.spec?.environment).toBe("feat-preview");
 
     // Preview branch immediately inherits `prod` note 42 via zero-copy CoW fork!
     const previewList1 = await fetch(`http://127.0.0.1:${httpPort}/notes`, {

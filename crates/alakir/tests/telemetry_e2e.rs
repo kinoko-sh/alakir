@@ -84,6 +84,8 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
     // 2. Deploy a Nix service routed at `app.test/`.
     let spec = ServiceSpec {
         name: ServiceName("demo-svc".into()),
+        app: None,
+        environment: None,
         store_path: StorePath("/nix/store/demo-svc".into()),
         bundle_digest: None,
         exec: vec!["bin/demo-svc".into()],

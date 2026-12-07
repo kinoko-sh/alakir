@@ -11,7 +11,10 @@ use alakir_core::ci::{CiNodeKind, CiRunState, ImpureEffectSpec};
 use alakir_core::do_shard::{ObjectKey, ObjectMeta, ShardState};
 use alakir_core::raft::Snapshot;
 use alakir_core::state::{ClusterState, Command};
-use alakir_core::types::{NodeId, WorkerRuntime, WorkerSpec};
+use alakir_core::types::{
+    CasDigest, JobSpec, NodeId, Resources, ServiceName, ServiceSpec, StorePath, UpdateStrategy,
+    WorkerName, WorkerRuntime, WorkerSpec,
+};
 use alakir_sdk::Cmd;
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +175,50 @@ fn frozen_legacy_cluster_state_and_commands_deserialize_cleanly() {
     let w_cbor: WorkerSpec = from_cbor(&to_cbor(&legacy_worker));
     assert_eq!(w_json.runtime, WorkerRuntime::Wasm);
     assert_eq!(w_cbor.runtime, WorkerRuntime::Wasm);
+    assert_eq!(w_json.app, None);
+    assert_eq!(w_json.environment, None);
+    assert_eq!(w_cbor.app, None);
+    assert_eq!(w_cbor.environment, None);
+
+    // Legacy ServiceSpec & JobSpec omitting `app` and `environment` decode cleanly in JSON & CBOR.
+    let legacy_svc = serde_json::json!({
+        "name": "web",
+        "store_path": "/nix/store/aaaa-web",
+        "exec": ["bin/web"],
+        "replicas": 1,
+        "routes": [],
+        "healthcheck": null,
+        "resources": { "memory_mb": 128, "cpu_millicores": 250 },
+        "env": {},
+        "secrets": [],
+        "secret_env": {},
+        "databases": [],
+        "placement": {},
+        "strategy": "Rolling"
+    });
+    let s_json: ServiceSpec = serde_json::from_value(legacy_svc.clone()).unwrap();
+    let s_cbor: ServiceSpec = from_cbor(&to_cbor(&legacy_svc));
+    assert_eq!(s_json, s_cbor);
+    assert_eq!(s_cbor.app, None);
+    assert_eq!(s_cbor.environment, None);
+
+    let legacy_job = serde_json::json!({
+        "name": "migrate",
+        "store_path": "/nix/store/aaaa-migrate",
+        "exec": ["bin/migrate"],
+        "resources": { "memory_mb": 128, "cpu_millicores": 250 },
+        "env": {},
+        "secrets": [],
+        "secret_env": {},
+        "databases": [],
+        "placement": {},
+        "max_retries": 2
+    });
+    let j_json: JobSpec = serde_json::from_value(legacy_job.clone()).unwrap();
+    let j_cbor: JobSpec = from_cbor(&to_cbor(&legacy_job));
+    assert_eq!(j_json, j_cbor);
+    assert_eq!(j_cbor.app, None);
+    assert_eq!(j_cbor.environment, None);
 }
 
 // ── Frozen N-1 CI & SDK Wire Shapes ──
@@ -311,4 +358,113 @@ fn current_n_encodings_remain_readable_by_n_minus_1_on_rollback() {
     assert_eq!(holder, "run-6");
     assert_eq!(ttl_ms, 15_000);
     assert_eq!(now_ms, 1_000);
+}
+
+#[derive(Deserialize)]
+struct StrictPrevServiceSpec {
+    name: ServiceName,
+    replicas: u32,
+}
+
+#[derive(Deserialize)]
+struct StrictPrevJobSpec {
+    name: String,
+    max_retries: u32,
+}
+
+#[derive(Deserialize)]
+struct StrictPrevWorkerSpec {
+    name: WorkerName,
+    wasm_digest: CasDigest,
+}
+
+#[test]
+fn app_and_environment_metadata_is_wire_compatible_on_rollback() {
+    let svc = ServiceSpec {
+        name: ServiceName("notes-app-prod-api".into()),
+        app: Some("notes-app".into()),
+        environment: Some("prod".into()),
+        store_path: StorePath("/nix/store/aaaa-api".into()),
+        bundle_digest: None,
+        exec: vec!["bin/api".into()],
+        replicas: 2,
+        routes: Vec::new(),
+        healthcheck: None,
+        resources: Resources::new(128, 250),
+        env: BTreeMap::new(),
+        secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: None,
+        pre_deploy: None,
+        capabilities: None,
+        internal_ci: false,
+    };
+    let prev_svc_cbor: StrictPrevServiceSpec = from_cbor(&to_cbor(&svc));
+    let prev_svc_json: StrictPrevServiceSpec =
+        serde_json::from_slice(&serde_json::to_vec(&svc).unwrap()).unwrap();
+    assert_eq!(prev_svc_cbor.name.0, "notes-app-prod-api");
+    assert_eq!(prev_svc_cbor.replicas, 2);
+    assert_eq!(prev_svc_json.name.0, "notes-app-prod-api");
+
+    let job = JobSpec {
+        name: "migrate".into(),
+        app: Some("notes-app".into()),
+        environment: Some("prod".into()),
+        store_path: StorePath("/nix/store/aaaa-mig".into()),
+        bundle_digest: None,
+        exec: vec!["bin/migrate".into()],
+        resources: Resources::new(128, 250),
+        env: BTreeMap::new(),
+        secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        max_retries: 3,
+        capabilities: None,
+        internal_ci: false,
+    };
+    let prev_job_cbor: StrictPrevJobSpec = from_cbor(&to_cbor(&job));
+    let prev_job_json: StrictPrevJobSpec =
+        serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+    assert_eq!(prev_job_cbor.name, "migrate");
+    assert_eq!(prev_job_cbor.max_retries, 3);
+    assert_eq!(prev_job_json.name, "migrate");
+
+    let worker = WorkerSpec {
+        name: WorkerName("notes-app-prod-domain".into()),
+        app: Some("notes-app".into()),
+        environment: Some("prod".into()),
+        runtime: WorkerRuntime::Js,
+        wasm_digest: CasDigest::from_hex("a".repeat(64)).unwrap(),
+        wasm_len: 512,
+        assets_digest: None,
+        routes: Vec::new(),
+        do_classes: Vec::new(),
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
+        databases: Vec::new(),
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: None,
+        capabilities: None,
+    };
+    let prev_w_cbor: StrictPrevWorkerSpec = from_cbor(&to_cbor(&worker));
+    let prev_w_json: StrictPrevWorkerSpec =
+        serde_json::from_slice(&serde_json::to_vec(&worker).unwrap()).unwrap();
+    assert_eq!(prev_w_cbor.name.0, "notes-app-prod-domain");
+    assert_eq!(prev_w_cbor.wasm_digest, worker.wasm_digest);
+    assert_eq!(prev_w_json.name.0, "notes-app-prod-domain");
+    assert_eq!(prev_w_json.wasm_digest, worker.wasm_digest);
+
+    // When unset, `app` and `environment` must be omitted from wire encodings (`skip_serializing_if`).
+    let mut bare_svc = svc;
+    bare_svc.app = None;
+    bare_svc.environment = None;
+    let bare_json = serde_json::to_string(&bare_svc).unwrap();
+    assert!(!bare_json.contains("\"app\""));
+    assert!(!bare_json.contains("\"environment\""));
 }

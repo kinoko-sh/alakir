@@ -293,6 +293,8 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     env.insert("APP_SECRET".into(), "s3cr3t-v1".into());
     let worker = WorkerSpec {
         name: WorkerName("demo".into()),
+        app: None,
+        environment: None,
         runtime: Default::default(),
         wasm_digest: wasm_digest.clone(),
         wasm_len,

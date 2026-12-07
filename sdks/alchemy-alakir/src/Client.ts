@@ -47,12 +47,38 @@ export const makeAlakirClient = (config: AlakirClientConfig): AlakirClientShape 
   const authHeaders = (): Record<string, string> =>
     config.token ? { Authorization: `Bearer ${config.token}` } : {};
 
-  const doFetch = (method: string, path: string, body?: BodyInit, contentType?: string) =>
+  const doFetch = (
+    method: string,
+    path: string,
+    body?: string | Uint8Array,
+    contentType?: string,
+  ) =>
     Effect.tryPromise({
       try: async () => {
-        const headers: Record<string, string> = { ...authHeaders() };
-        if (contentType) headers["Content-Type"] = contentType;
-        return await fetch(`${base}${path}`, { method, headers, body });
+        const maxAttempts = 8;
+        let lastResp: Response | undefined;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const headers: Record<string, string> = { ...authHeaders() };
+          if (contentType) headers["Content-Type"] = contentType;
+          const resp = await fetch(`${base}${path}`, {
+            method,
+            headers,
+            body: body as BodyInit | undefined,
+          });
+          lastResp = resp;
+          if ((resp.status === 503 || resp.status === 409) && attempt + 1 < maxAttempts) {
+            const preview = (await resp.clone().text()).toLowerCase();
+            if (preview.includes("not leader") || preview.includes("no leader elected")) {
+              await resp.body?.cancel().catch(() => {});
+              const delayMs =
+                Math.min(1000, 100 * 2 ** attempt) + Math.floor(Math.random() * 50);
+              await new Promise((r) => setTimeout(r, delayMs));
+              continue;
+            }
+          }
+          return resp;
+        }
+        return lastResp!;
       },
       catch: (cause) =>
         new AlakirApiError({
@@ -125,7 +151,7 @@ export const makeAlakirClient = (config: AlakirClientConfig): AlakirClientShape 
       const resp = yield* doFetch(
         "POST",
         "/v1/cas",
-        bytes as unknown as BodyInit,
+        bytes,
         "application/octet-stream",
       );
       const text = yield* Effect.tryPromise({

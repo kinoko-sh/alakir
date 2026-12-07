@@ -119,6 +119,8 @@ async fn test_mock_runtime_lifecycle() {
         port: 20000,
         spec: ServiceSpec {
             name: ServiceName("api".into()),
+            app: None,
+            environment: None,
             store_path: StorePath("/nix/store/good-app".into()),
             exec: vec!["bin/app".into()],
             replicas: 1,

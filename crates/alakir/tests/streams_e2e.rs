@@ -128,6 +128,8 @@ async fn test_streams_3node_durable_local_sse_groups_and_alloc_sock_e2e() {
         streams: vec![StreamSpec::durable("orders", 2)],
         services: vec![ServiceSpec {
             name: ServiceName("producer-svc".into()),
+            app: None,
+            environment: None,
             store_path: StorePath("/nix/store/dummy-producer".into()),
             bundle_digest: None,
             exec: vec!["bin/producer".into()],

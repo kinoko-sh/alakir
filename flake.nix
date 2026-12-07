@@ -727,6 +727,8 @@ REMOTE_DEPLOY
           mkService =
             {
               name ? null,
+              app ? null,
+              environment ? null,
               package,
               exec,
               replicas ? 1,
@@ -747,6 +749,8 @@ REMOTE_DEPLOY
               capabilities ? { },
             }:
             (if name != null then { inherit name; } else { })
+            // (if app != null then { inherit app; } else { })
+            // (if environment != null then { inherit environment; } else { })
             // {
               store_path = "${package}";
               inherit
@@ -770,6 +774,8 @@ REMOTE_DEPLOY
           mkJob =
             {
               name ? null,
+              app ? null,
+              environment ? null,
               package,
               exec,
               resources ? {
@@ -785,6 +791,8 @@ REMOTE_DEPLOY
               capabilities ? { },
             }:
             (if name != null then { inherit name; } else { })
+            // (if app != null then { inherit app; } else { })
+            // (if environment != null then { inherit environment; } else { })
             // {
               store_path = "${package}";
               inherit
@@ -837,6 +845,8 @@ REMOTE_DEPLOY
           mkWorker =
             {
               name ? null,
+              app ? null,
+              environment ? null,
               wasm_path,
               assets ? null,
               routes ? [ ],
@@ -851,6 +861,8 @@ REMOTE_DEPLOY
               capabilities ? { },
             }:
             (if name != null then { inherit name; } else { })
+            // (if app != null then { inherit app; } else { })
+            // (if environment != null then { inherit environment; } else { })
             // (if assets != null then { assets_dir = "${assets}"; } else { })
             // {
               wasm_path = "${wasm_path}";
@@ -870,6 +882,8 @@ REMOTE_DEPLOY
 
           mkApp =
             {
+              app ? null,
+              environment ? null,
               databases ? { },
               streams ? { },
               services ? { },
@@ -877,7 +891,9 @@ REMOTE_DEPLOY
               jobs ? { },
               crons ? { },
             }:
-            {
+            (if app != null then { inherit app; } else { })
+            // (if environment != null then { inherit environment; } else { })
+            // {
               kind = "app";
               inherit
                 databases

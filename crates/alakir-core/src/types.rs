@@ -295,6 +295,44 @@ impl WorkerName {
     }
 }
 
+/// Validate an optional `app` or `environment` grouping label (`1..=64` ASCII bytes matching
+/// `[a-z0-9][a-z0-9._-]*`). Leading `_` is reserved for internal system apps (`_ci`, `_temporal`),
+/// and `/`, whitespace, quotes, and control characters are rejected so labels are URL-, DNS-, and UI-safe.
+pub fn is_valid_app_label(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_' || *c == b'.'
+        })
+}
+
+/// Validate an `(app, environment)` metadata pair: labels must satisfy [`is_valid_app_label`]
+/// when present, and `environment` cannot be set without `app`.
+pub fn validate_app_environment(
+    app: Option<&str>,
+    environment: Option<&str>,
+) -> Result<(), String> {
+    if let Some(a) = app {
+        if !is_valid_app_label(a) {
+            return Err(format!(
+                "invalid app label {a:?}: expected 1..=64 chars matching [a-z0-9][a-z0-9._-]*"
+            ));
+        }
+    } else if environment.is_some() {
+        return Err("environment cannot be set without app".to_string());
+    }
+    if let Some(e) = environment
+        && !is_valid_app_label(e)
+    {
+        return Err(format!(
+            "invalid environment label {e:?}: expected 1..=64 chars matching [a-z0-9][a-z0-9._-]*"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -464,6 +502,18 @@ pub struct ServiceSpec {
     /// Optional immutable S3 CAS code bundle materialized at `$ALAKIR_BUNDLE` before exec.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bundle_digest: Option<CasDigest>,
+    /// Optional logical application name grouping related services, workers, and jobs.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub app: Option<String>,
+    /// Optional environment/stage name within `app` (e.g. `"prod"`, `"staging"`, `"pr-42"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub environment: Option<String>,
 }
 
 impl ServiceSpec {
@@ -532,6 +582,18 @@ pub struct JobSpec {
     /// Optional immutable S3 CAS code bundle materialized at `$ALAKIR_BUNDLE` before exec.
     #[cfg_attr(feature = "serde", serde(default))]
     pub bundle_digest: Option<CasDigest>,
+    /// Optional logical application name grouping related services, workers, and jobs.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub app: Option<String>,
+    /// Optional environment/stage name within `app` (e.g. `"prod"`, `"staging"`, `"pr-42"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub environment: Option<String>,
 }
 
 /// Registered immutable one-shot Job definition (separated from individual `JobRun` executions).
@@ -567,6 +629,8 @@ impl JobSpec {
             capabilities: self.capabilities.clone(),
             internal_ci: self.internal_ci,
             bundle_digest: self.bundle_digest.clone(),
+            app: self.app.clone(),
+            environment: self.environment.clone(),
         }
     }
 }
@@ -1037,6 +1101,18 @@ pub struct WorkerSpec {
     /// Optional deny-by-default capability set enforced at deploy time and on every Wasm `Cmd`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub capabilities: Option<Capabilities>,
+    /// Optional logical application name grouping related services, workers, and jobs.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub app: Option<String>,
+    /// Optional environment/stage name within `app` (e.g. `"prod"`, `"staging"`, `"pr-42"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub environment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

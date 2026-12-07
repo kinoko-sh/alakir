@@ -62,6 +62,8 @@ export interface ServiceAttributes {
   readonly hosts: readonly string[];
   readonly url: string;
   readonly capabilities: AlakirCapabilities;
+  readonly app?: string;
+  readonly environment?: string;
 }
 
 export type ServiceShape = Main;
@@ -165,6 +167,8 @@ interface ServiceGetResponse {
     readonly bundle_digest?: string | null;
     readonly routes?: readonly { readonly host: string; readonly path_prefix?: string }[];
     readonly capabilities?: AlakirCapabilities | null;
+    readonly app?: string | null;
+    readonly environment?: string | null;
   };
 }
 
@@ -203,6 +207,8 @@ export const ServiceProvider = () =>
 
       const resolveName = (id: string, props?: ServiceProps) =>
         sanitizeResourceName(props?.name ?? `${stack.name}-${stage}-${id}`);
+      const appLabel = sanitizeResourceName(stack.name);
+      const envLabel = sanitizeResourceName(stage);
 
       const resolveBaseDomain = Effect.gen(function* () {
         const appDomain = decodeKvText(
@@ -282,6 +288,8 @@ export const ServiceProvider = () =>
                 hosts,
                 url: urlForHosts(hosts),
                 capabilities: view.spec.capabilities ?? {},
+                ...(view.spec.app ? { app: view.spec.app } : {}),
+                ...(view.spec.environment ? { environment: view.spec.environment } : {}),
               };
             }),
           );
@@ -304,6 +312,9 @@ export const ServiceProvider = () =>
           }
           const nextHosts = (yield* resolveRoutes(news as ServiceProps)).map((r) => r.host);
           if (!deepEqual(output.hosts ?? [], nextHosts)) {
+            return { action: "update" as const };
+          }
+          if (output.app !== appLabel || output.environment !== envLabel) {
             return { action: "update" as const };
           }
           const { bytes } = yield* bundleEntry(news as ServiceProps);
@@ -354,6 +365,8 @@ export const ServiceProvider = () =>
             internal_port: null,
             pre_deploy: null,
             capabilities: bound.capabilities,
+            app: appLabel,
+            environment: envLabel,
           };
 
           yield* session.note(`Deploying service ${name} (${digest.slice(0, 19)}...)...`);
@@ -367,6 +380,8 @@ export const ServiceProvider = () =>
               hosts,
               url: urlForHosts(hosts),
               capabilities: bound.capabilities,
+              app: appLabel,
+              environment: envLabel,
             }
           );
         }),

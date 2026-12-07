@@ -902,6 +902,8 @@ fn pbt_do_shard_range_reconcile_and_placement() {
     let outcome = rejected_st.apply_mut(&Command::DeployWorker {
         spec: WorkerSpec {
             name: WorkerName("app".into()),
+            app: None,
+            environment: None,
             runtime: Default::default(),
             wasm_digest: wasm_digest.clone(),
             wasm_len: 1024,
@@ -948,6 +950,8 @@ fn pbt_do_shard_range_reconcile_and_placement() {
     st = st.apply(&Command::DeployWorker {
         spec: WorkerSpec {
             name: WorkerName("app".into()),
+            app: None,
+            environment: None,
             runtime: Default::default(),
             wasm_digest: wasm_digest.clone(),
             wasm_len: 1024,

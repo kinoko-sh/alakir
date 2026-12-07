@@ -26,7 +26,7 @@ use alakir_core::types::{
     CronName, Database, DbName, Domain, JobRun, JobRunId, JobSpec, JobStatus, JobTrigger, NodeId,
     NodeReport, NodeRole, NodeStatus, PgComputeState, PgSpec, SecretName, ServiceName, ServiceSpec,
     ShardId, StreamName, TlsCert, WgIp, WorkerName, WorkerSpec, db_password_secret_name,
-    db_url_secret_name,
+    db_url_secret_name, validate_app_environment,
 };
 use alakir_sdk::HttpRequest as SdkHttpRequest;
 use base64::Engine as _;
@@ -1513,6 +1513,63 @@ impl DaemonCtx {
         }
     }
 
+    /// If this node is a follower and the request has not already been forwarded (`x-alakir-forwarded`),
+    /// proxy the HTTP request once to the known Raft leader's `_api_addr`. Returns `None` if forwarded
+    /// (caller must return immediately), or `Some(reply)` to handle locally.
+    fn try_forward_http_to_leader(
+        &self,
+        req: &HttpRequest,
+        reply: oneshot::Sender<HttpResponse>,
+    ) -> Option<oneshot::Sender<HttpResponse>> {
+        if self.engine.is_leader() || req.headers.contains_key("x-alakir-forwarded") {
+            return Some(reply);
+        }
+        let Some(lid) = self.engine.leader_id() else {
+            return Some(reply);
+        };
+        if lid == self.node_cfg.node_id {
+            return Some(reply);
+        }
+        let Some(leader_addr) = self
+            .engine
+            .state
+            .nodes
+            .get(&lid)
+            .and_then(|n| n.labels.get("_api_addr"))
+            .filter(|a| !a.is_empty())
+            .cloned()
+        else {
+            return Some(reply);
+        };
+        let method = req.method.clone();
+        let path = req.path.clone();
+        let body = req.body.clone();
+        let token = self.node_cfg.api_token.clone();
+        tokio::spawn(async move {
+            let resp = match crate::http::http_request_with_headers(
+                &leader_addr,
+                &method,
+                &path,
+                (!body.is_empty()).then_some(body.as_slice()),
+                token.as_deref(),
+                &[("X-Alakir-Forwarded", "1")],
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => HttpResponse::error(
+                    503,
+                    format!(
+                        "not leader (forward to leader node-{} at {leader_addr} failed: {e})",
+                        lid.0
+                    ),
+                ),
+            };
+            let _ = reply.send(resp);
+        });
+        None
+    }
+
     fn propose_linearizable(&mut self, cmd: Command, reply: oneshot::Sender<HttpResponse>) {
         if !self.engine.is_leader() {
             let _ = reply.send(HttpResponse::error(
@@ -2904,6 +2961,9 @@ impl DaemonCtx {
                     return;
                 }
                 ("POST", ["branches"]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     match parse_json::<CreateBranchRequest>(&req.body, "CreateBranchRequest") {
                         Ok(body) => {
                             let parent = BranchName(body.parent);
@@ -2933,6 +2993,9 @@ impl DaemonCtx {
                     return;
                 }
                 ("DELETE", ["branches", br]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     self.propose_linearizable(
                         Command::DeleteDbBranch {
                             db: db_name,
@@ -2943,6 +3006,9 @@ impl DaemonCtx {
                     return;
                 }
                 ("POST", ["branches", br, "suspend"]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     self.propose_linearizable(
                         Command::SetDbComputeState {
                             db: db_name,
@@ -2955,6 +3021,9 @@ impl DaemonCtx {
                     return;
                 }
                 ("POST", ["branches", br, "wake"]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     self.propose_linearizable(
                         Command::SetDbComputeState {
                             db: db_name,
@@ -3304,21 +3373,29 @@ impl DaemonCtx {
                 "GET" => {
                     self.read_linearizable(ReadTarget::Kv(key), reply);
                 }
-                "PUT" => match parse_json::<KvCasRequest>(&req.body, "KvCasRequest") {
-                    Ok(body) => self.propose_linearizable(
-                        Command::KvCas {
-                            key,
-                            expected_version: body.expected_version,
-                            value: body.value,
-                            now_ms: now_ms(),
-                        },
-                        reply,
-                    ),
-                    Err(resp) => {
-                        let _ = reply.send(resp);
+                "PUT" => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
+                    match parse_json::<KvCasRequest>(&req.body, "KvCasRequest") {
+                        Ok(body) => self.propose_linearizable(
+                            Command::KvCas {
+                                key,
+                                expected_version: body.expected_version,
+                                value: body.value,
+                                now_ms: now_ms(),
+                            },
+                            reply,
+                        ),
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                        }
                     }
-                },
+                }
                 "DELETE" => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     let expected_version = query
                         .split('&')
                         .find_map(|kv| kv.strip_prefix("expected_version="))
@@ -3503,6 +3580,8 @@ impl DaemonCtx {
                             max_memory_mb: w.spec.max_memory_mb,
                             reply_timeout_ms: w.spec.reply_timeout_ms,
                             capabilities: w.spec.capabilities.clone(),
+                            app: w.spec.app.clone(),
+                            environment: w.spec.environment.clone(),
                             created_at_ms: w.created_at_ms,
                         })
                         .collect();
@@ -3530,6 +3609,8 @@ impl DaemonCtx {
                                 max_memory_mb: w.spec.max_memory_mb,
                                 reply_timeout_ms: w.spec.reply_timeout_ms,
                                 capabilities: w.spec.capabilities.clone(),
+                                app: w.spec.app.clone(),
+                                environment: w.spec.environment.clone(),
                                 created_at_ms: w.created_at_ms,
                             },
                         ),
@@ -3538,8 +3619,17 @@ impl DaemonCtx {
                     let _ = reply.send(resp);
                 }
                 ("POST", ["v1", "workers"]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     match parse_json::<DeployWorkerRequest>(&req.body, "DeployWorkerRequest") {
                         Ok(d) => {
+                            if let Err(msg) =
+                                validate_app_environment(d.app.as_deref(), d.environment.as_deref())
+                            {
+                                let _ = reply.send(HttpResponse::error(400, msg));
+                                return;
+                            }
                             // Fail closed early if any required secret is missing.
                             let missing_secrets: Vec<String> = d
                                 .required_secrets
@@ -3659,6 +3749,8 @@ impl DaemonCtx {
                                 max_memory_mb: d.max_memory_mb,
                                 reply_timeout_ms: d.reply_timeout_ms,
                                 capabilities: d.capabilities,
+                                app: d.app,
+                                environment: d.environment,
                             };
                             let mut known = KnownResources::from_state(&self.engine.state);
                             known.add_worker(&spec);
@@ -3687,6 +3779,9 @@ impl DaemonCtx {
                     }
                 }
                 ("POST", ["v1", "workers", name, "rollback"]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     let target_generation = if req.body.is_empty() {
                         None
                     } else {
@@ -3707,6 +3802,9 @@ impl DaemonCtx {
                     );
                 }
                 ("DELETE", ["v1", "workers", name]) => {
+                    let Some(reply) = self.try_forward_http_to_leader(&req, reply) else {
+                        return;
+                    };
                     self.propose_linearizable(
                         Command::DeleteWorker {
                             name: WorkerName((*name).to_string()),
@@ -4762,7 +4860,55 @@ impl DaemonCtx {
             }
             ("POST", ["v1", "apps", "deploy"]) => {
                 match parse_json::<AppDeployRequest>(&req.body, "AppDeployRequest") {
-                    Ok(bundle) => {
+                    Ok(mut bundle) => {
+                        let mut violations = Vec::new();
+                        if let Err(msg) = validate_app_environment(
+                            bundle.app.as_deref(),
+                            bundle.environment.as_deref(),
+                        ) {
+                            violations.push(format!("bundle: {msg}"));
+                        }
+                        // Stamp bundle-level `app` / `environment` onto every workload that didn't override it.
+                        for svc in &mut bundle.services {
+                            if svc.app.is_none() {
+                                svc.app = bundle.app.clone();
+                            }
+                            if svc.environment.is_none() {
+                                svc.environment = bundle.environment.clone();
+                            }
+                            if let Some(pre) = &mut svc.pre_deploy {
+                                if pre.app.is_none() {
+                                    pre.app = svc.app.clone();
+                                }
+                                if pre.environment.is_none() {
+                                    pre.environment = svc.environment.clone();
+                                }
+                            }
+                        }
+                        for w in &mut bundle.workers {
+                            if w.app.is_none() {
+                                w.app = bundle.app.clone();
+                            }
+                            if w.environment.is_none() {
+                                w.environment = bundle.environment.clone();
+                            }
+                        }
+                        for job in &mut bundle.jobs {
+                            if job.app.is_none() {
+                                job.app = bundle.app.clone();
+                            }
+                            if job.environment.is_none() {
+                                job.environment = bundle.environment.clone();
+                            }
+                        }
+                        for c in &mut bundle.crons {
+                            if c.job.app.is_none() {
+                                c.job.app = bundle.app.clone();
+                            }
+                            if c.job.environment.is_none() {
+                                c.job.environment = bundle.environment.clone();
+                            }
+                        }
                         // 1. Validate the full cross-resource capability graph fail-closed BEFORE any mutation!
                         let mut known = KnownResources::from_state(&self.engine.state);
                         for db in &bundle.databases {
@@ -4777,23 +4923,54 @@ impl DaemonCtx {
                         for w in &bundle.workers {
                             known.add_worker(w);
                         }
-                        let mut violations = Vec::new();
                         for svc in &bundle.services {
+                            if let Err(msg) = validate_app_environment(
+                                svc.app.as_deref(),
+                                svc.environment.as_deref(),
+                            ) {
+                                violations.push(format!("service:{}: {msg}", svc.name.0));
+                            }
+                            if let Some(pre) = &svc.pre_deploy
+                                && let Err(msg) = validate_app_environment(
+                                    pre.app.as_deref(),
+                                    pre.environment.as_deref(),
+                                )
+                            {
+                                violations
+                                    .push(format!("service:{}: pre_deploy: {msg}", svc.name.0));
+                            }
                             if let Some(msg) = validate_public_service_spec(svc) {
                                 violations.push(format!("service:{}: {msg}", svc.name.0));
                             }
                             violations.extend(validate_service_capabilities(svc, &known));
                         }
                         for w in &bundle.workers {
+                            if let Err(msg) =
+                                validate_app_environment(w.app.as_deref(), w.environment.as_deref())
+                            {
+                                violations.push(format!("worker:{}: {msg}", w.name.0));
+                            }
                             violations.extend(validate_worker_capabilities(w, &known));
                         }
                         for job in &bundle.jobs {
+                            if let Err(msg) = validate_app_environment(
+                                job.app.as_deref(),
+                                job.environment.as_deref(),
+                            ) {
+                                violations.push(format!("job:{}: {msg}", job.name));
+                            }
                             if let Some(msg) = validate_public_job_spec(job, false) {
                                 violations.push(format!("job:{}: {msg}", job.name));
                             }
                             violations.extend(validate_job_capabilities(job, &known));
                         }
                         for c in &bundle.crons {
+                            if let Err(msg) = validate_app_environment(
+                                c.job.app.as_deref(),
+                                c.job.environment.as_deref(),
+                            ) {
+                                violations.push(format!("cron:{}: {msg}", c.name));
+                            }
                             if let Err(e) = CronSchedule::parse(&c.schedule) {
                                 violations.push(format!("cron:{}: invalid schedule: {e}", c.name));
                             }
@@ -4920,7 +5097,19 @@ impl DaemonCtx {
             ("POST", ["v1", "deploy"]) => {
                 match parse_json::<ServiceSpec>(&req.body, "ServiceSpec") {
                     Ok(spec) => {
-                        if let Some(msg) = validate_public_service_spec(&spec) {
+                        if let Err(msg) = validate_app_environment(
+                            spec.app.as_deref(),
+                            spec.environment.as_deref(),
+                        ) {
+                            HttpResponse::error(400, msg)
+                        } else if let Some(pre) = &spec.pre_deploy
+                            && let Err(msg) = validate_app_environment(
+                                pre.app.as_deref(),
+                                pre.environment.as_deref(),
+                            )
+                        {
+                            HttpResponse::error(400, format!("pre_deploy: {msg}"))
+                        } else if let Some(msg) = validate_public_service_spec(&spec) {
                             HttpResponse::error(403, msg)
                         } else {
                             let mut known = KnownResources::from_state(&self.engine.state);
@@ -5143,7 +5332,11 @@ impl DaemonCtx {
             ("POST", ["v1", "jobs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
                 Ok(spec) => {
                     let trusted_internal = self.is_trusted_internal_req(&req);
-                    if let Some(msg) = validate_public_job_spec(&spec, trusted_internal) {
+                    if let Err(msg) =
+                        validate_app_environment(spec.app.as_deref(), spec.environment.as_deref())
+                    {
+                        HttpResponse::error(400, msg)
+                    } else if let Some(msg) = validate_public_job_spec(&spec, trusted_internal) {
                         HttpResponse::error(403, msg)
                     } else {
                         let known = KnownResources::from_state(&self.engine.state);
@@ -5169,7 +5362,11 @@ impl DaemonCtx {
             },
             ("POST", ["v1", "jobs", "defs"]) => match parse_json::<JobSpec>(&req.body, "JobSpec") {
                 Ok(spec) => {
-                    if let Some(msg) = validate_public_job_spec(&spec, false) {
+                    if let Err(msg) =
+                        validate_app_environment(spec.app.as_deref(), spec.environment.as_deref())
+                    {
+                        HttpResponse::error(400, msg)
+                    } else if let Some(msg) = validate_public_job_spec(&spec, false) {
                         HttpResponse::error(403, msg)
                     } else {
                         let known = KnownResources::from_state(&self.engine.state);
@@ -5214,7 +5411,12 @@ impl DaemonCtx {
             ("PUT", ["v1", "crons", name]) => {
                 match parse_json::<UpsertCronRequest>(&req.body, "UpsertCronRequest") {
                     Ok(body) => {
-                        if let Some(msg) = validate_public_job_spec(&body.job, false) {
+                        if let Err(msg) = validate_app_environment(
+                            body.job.app.as_deref(),
+                            body.job.environment.as_deref(),
+                        ) {
+                            HttpResponse::error(400, msg)
+                        } else if let Some(msg) = validate_public_job_spec(&body.job, false) {
                             HttpResponse::error(403, msg)
                         } else {
                             match CronSchedule::parse(&body.schedule) {

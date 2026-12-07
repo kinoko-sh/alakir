@@ -94,13 +94,29 @@
   }
   .nav-item:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); color: var(--ink); }
   .nav-item.active { background-color: var(--surface); background-image: var(--dither-stone-sel); color: var(--ink); font-weight: 700; border-color: #9e9788; }
+  .nav-env {
+    padding: 5px 9px 5px 18px; font-size: 12.5px; color: var(--ink-2);
+    border-radius: 3px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    margin-bottom: 1px; border: 1px solid transparent; font-weight: 500;
+  }
+  .nav-env:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); color: var(--ink); }
+  .nav-env.active { color: var(--ink); font-weight: 700; }
   .nav-sub {
     padding: 5px 9px 5px 24px; font-size: 12.5px; color: var(--ink-2);
     border-radius: 3px; cursor: pointer; display: flex; justify-content: space-between;
     margin-bottom: 1px; border: 1px solid transparent;
   }
+  .nav-sub.deep { padding-left: 34px; font-size: 12px; }
   .nav-sub:hover { background-color: var(--paper); background-image: var(--dither-stone-xs); color: var(--ink); }
   .nav-sub.active { background-color: var(--surface); background-image: var(--dither-stone-sel); color: var(--ink); font-weight: 700; border-color: #9e9788; }
+  .nav-chev { font-family: var(--mono); font-size: 10px; color: var(--mut); width: 10px; flex-shrink: 0; text-align: center; }
+  .env-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .env-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 8px; border-radius: 3px; border: 1px solid var(--rule);
+    background: var(--paper); font-family: var(--mono); font-size: 11px; color: var(--ink-2); cursor: pointer;
+  }
+  .env-pill:hover { border-color: var(--ink); color: var(--ink); }
   .nav-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .nav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--mut); }
@@ -665,6 +681,7 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const escJs = s => esc(JSON.stringify(String(s ?? '')).slice(1, -1).replace(/'/g, "\\'").replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'));
+const jsStr = s => esc(JSON.stringify(String(s ?? '')).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'));
 const fmtBytes = b => {
   if (!b || b < 0) return '0 B';
   if (b < 1024) return `${b} B`;
@@ -698,12 +715,14 @@ const S = {
   connected: false,
   page: 'apps', // apps | app-overview | app-deploys | app-deploy-detail | app-logs | app-workflows | app-wf-detail | app-dbs | app-db-detail | app-dos | app-do-detail | app-secrets | sys-cluster | sys-kv | sys-storage
   app: null,
+  svc: null,
+  expandedGroups: {},
   showInternalApps: localStorage.getItem('alakir_show_internal') === '1',
   detail: {},   // current zoomed entity: { gen, wfId, wfNs, dbName, branch, doWorker, doClass, doId }
   // Filters & pagination
   wfSub: 'runs', wfQ: '', wfStatus: 'ALL', wfDef: 'ALL', wfPage: 1,
   dbQ: '', dbStatus: 'ALL', dbPage: 1,
-  doQ: '', doClass: 'ALL', doState: 'ALL', doPage: 1,
+  doQ: '', doClass: 'ALL', doState: 'ALL', doWorker: 'ALL', doPage: 1,
   depQ: '', depPage: 1,
   kvQ: '',
   // Live rolling telemetry history for sparklines
@@ -804,6 +823,40 @@ function allDoObjects() {
   return out;
 }
 
+function extractAppGroup(spec) {
+  const app = spec?.app || null;
+  const stage = spec?.environment || null;
+  return app ? { app, stage: stage || 'default' } : null;
+}
+
+function shortComponentLabel(fullName, groupName, envName) {
+  if (!fullName) return '';
+  const prefixes = [];
+  if (groupName && envName) prefixes.push(`${groupName}-${envName}-`);
+  if (groupName) prefixes.push(`${groupName}-`);
+  for (const p of prefixes) {
+    if (fullName.startsWith(p) && fullName.length > p.length) return fullName.slice(p.length);
+  }
+  return fullName;
+}
+
+function envAppId(app, stage) {
+  return `env:${encodeURIComponent(app)}/${encodeURIComponent(stage)}`;
+}
+
+function standaloneAppId(name) {
+  return `standalone:${encodeURIComponent(name)}`;
+}
+
+function selectedService(a) {
+  if (!a || !a.services.length) return null;
+  if (S.svc) {
+    const found = a.services.find(s => s.name === S.svc);
+    if (found) return found;
+  }
+  return a.services[0];
+}
+
 function buildApps() {
   const st = S.data?.state || {};
   const services = st.services || {};
@@ -812,59 +865,125 @@ function buildApps() {
   const allocs = Object.values(st.allocs || {});
   const dos = allDoObjects();
 
+  // Map worker names -> { app, stage } from explicit worker metadata, or (for legacy workers
+  // without `spec.app`) when referenced via `capabilities.dos` by exactly ONE `(app, stage)`.
+  const workerGroups = new Map();
+  for (const w of Object.values(workers)) {
+    const g = extractAppGroup(w.spec);
+    if (g) workerGroups.set(w.name, g);
+  }
+  const workerRefGroups = new Map();
+  for (const svc of Object.values(services)) {
+    const g = extractAppGroup(svc.spec);
+    if (!g) continue;
+    const key = envAppId(g.app, g.stage);
+    for (const cap of (svc.spec?.capabilities?.dos || [])) {
+      if (!cap.worker || workerGroups.has(cap.worker)) continue;
+      if (!workerRefGroups.has(cap.worker)) workerRefGroups.set(cap.worker, new Map());
+      workerRefGroups.get(cap.worker).set(key, g);
+    }
+  }
+  for (const [wName, refs] of workerRefGroups.entries()) {
+    if (refs.size === 1) {
+      workerGroups.set(wName, [...refs.values()][0]);
+    }
+  }
+
   const appsMap = new Map();
-  const ensure = name => {
-    if (!appsMap.has(name)) {
-      appsMap.set(name, {
-        name, internal: name.startsWith('_'), nativeDesc: null,
-        service: null, worker: null, dbs: [], allocs: [],
-        workflows: [], schedules: [], taskQueues: [], dos: [],
-        routes: [], healthyAllocs: 0, targetReplicas: 0, failedWfs: 0,
+  const ensure = (id, groupName = null, envName = null) => {
+    if (!appsMap.has(id)) {
+      const gn = groupName || id;
+      appsMap.set(id, {
+        id,
+        name: envName ? `${gn} / ${envName}` : gn,
+        groupName: gn,
+        envName,
+        internal: gn.startsWith('_'),
+        nativeDesc: null,
+        service: null,
+        services: [],
+        worker: null,
+        workers: [],
+        dbs: [],
+        allocs: [],
+        workflows: [],
+        schedules: [],
+        taskQueues: [],
+        dos: [],
+        routes: [],
+        healthyAllocs: 0,
+        targetReplicas: 0,
+        failedWfs: 0,
       });
     }
-    return appsMap.get(name);
+    return appsMap.get(id);
   };
+  const ensureEnv = (app, stage) => ensure(envAppId(app, stage), app, stage);
+  const ensureStandalone = (name) => ensure(standaloneAppId(name), name, null);
 
   for (const svc of Object.values(services)) {
-    const a = ensure(svc.name);
-    a.service = svc;
-    a.targetReplicas = svc.spec?.replicas || 0;
+    const g = extractAppGroup(svc.spec);
+    const a = g ? ensureEnv(g.app, g.stage) : ensureStandalone(svc.name);
+    if (!a.service) a.service = svc;
+    a.services.push(svc);
+    a.targetReplicas += svc.spec?.replicas || 0;
     a.routes.push(...(svc.spec?.routes || []));
-    a.allocs = allocs.filter(x => x.service === svc.name);
-    a.healthyAllocs = a.allocs.filter(x => fmtDes(x.desired) === 'Run' && x.observed === 'Healthy').length;
-    for (const dbName of (svc.spec?.databases || [])) {
+    const svcAllocs = allocs.filter(x => x.service === svc.name);
+    a.allocs.push(...svcAllocs);
+    a.healthyAllocs += svcAllocs.filter(x => fmtDes(x.desired) === 'Run' && x.observed === 'Healthy').length;
+    for (const dbName of [...(svc.spec?.databases || []), ...(svc.spec?.capabilities?.databases || [])]) {
       if (dbs[dbName] && !a.dbs.some(d => d.spec.name === dbName)) a.dbs.push(dbs[dbName]);
     }
   }
 
   for (const w of Object.values(workers)) {
-    const a = ensure(w.name);
-    a.worker = w;
+    const g = workerGroups.get(w.name);
+    const a = g ? ensureEnv(g.app, g.stage) : ensureStandalone(w.name);
+    if (!a.worker) a.worker = w;
+    a.workers.push(w);
     a.routes.push(...(w.spec?.routes || []));
-    for (const dbName of (w.spec?.databases || [])) {
+    for (const dbName of [...(w.spec?.databases || []), ...(w.spec?.capabilities?.databases || [])]) {
       if (dbs[dbName] && !a.dbs.some(d => d.spec.name === dbName)) a.dbs.push(dbs[dbName]);
     }
   }
 
-  // Attach orphan DBs by matching app name or own app
+  // Attach orphan DBs by matching grouped app or standalone app
   const claimedDbs = new Set([...appsMap.values()].flatMap(a => a.dbs.map(d => d.spec.name)));
   for (const db of Object.values(dbs)) {
     const n = db.spec?.name;
     if (!n || claimedDbs.has(n)) continue;
-    ensure(n).dbs.push(db);
+    const matchingEnvs = [...appsMap.values()].filter(a => a.groupName === n && a.envName !== null);
+    if (matchingEnvs.length) {
+      for (const a of matchingEnvs) a.dbs.push(db);
+    } else {
+      ensureStandalone(n).dbs.push(db);
+    }
   }
 
   // Always surface built-in native system apps when toggled on (even when DOs are hibernated on S3)
   if (S.showInternalApps) {
-    ensure('_ci').nativeDesc = 'Native CI · Index · Repo · Run';
-    ensure('_temporal').nativeDesc = 'Native Temporal · Workflow · Schedule · TaskQueue';
+    ensureStandalone('_ci').nativeDesc = 'Native CI · Index · Repo · Run';
+    ensureStandalone('_temporal').nativeDesc = 'Native Temporal · Workflow · Schedule · TaskQueue';
   }
 
-  // Attach Temporal objects by namespace & user DOs by worker name
+  // Attach Temporal objects by namespace & user DOs by worker name (mapped to its app/env)
   for (const o of dos) {
     if (o.worker === '_temporal') {
-      const appName = o.ns || 'default';
-      const targets = S.showInternalApps ? [ensure(appName), ensure('_temporal')] : [ensure(appName)];
+      const ns = o.ns || 'default';
+      let targets = [];
+      const slash = ns.indexOf('/');
+      if (slash > 0) {
+        const maybeEnv = appsMap.get(envAppId(ns.slice(0, slash), ns.slice(slash + 1)));
+        if (maybeEnv) targets = [maybeEnv];
+      }
+      if (!targets.length) {
+        const groupedMatches = [...appsMap.values()].filter(a => a.groupName === ns && a.envName !== null);
+        targets = groupedMatches.length ? groupedMatches : [ensureStandalone(ns)];
+      }
+      if (S.showInternalApps) {
+        const internalTemporal = ensureStandalone('_temporal');
+        if (!targets.includes(internalTemporal)) targets = [...targets, internalTemporal];
+      }
       for (const a of targets) {
         if (o.cls === 'Workflow') {
           const cached = S.wfSummaries[o.key];
@@ -875,19 +994,67 @@ function buildApps() {
         a.dos.push(o);
       }
     } else {
-      ensure(o.worker).dos.push(o);
+      const g = workerGroups.get(o.worker);
+      const a = g ? ensureEnv(g.app, g.stage) : ensureStandalone(o.worker);
+      a.dos.push(o);
     }
   }
 
   return [...appsMap.values()]
     .filter(a => S.showInternalApps || !a.internal)
+    .sort((a, b) => (a.internal === b.internal ? a.id.localeCompare(b.id) : (a.internal ? 1 : -1)));
+}
+
+function buildAppGroups() {
+  const envs = buildApps();
+  const map = new Map();
+  for (const e of envs) {
+    if (!map.has(e.groupName)) {
+      map.set(e.groupName, {
+        name: e.groupName,
+        internal: e.internal,
+        grouped: false,
+        envs: [],
+      });
+    }
+    const g = map.get(e.groupName);
+    if (e.envName !== null) g.grouped = true;
+    g.envs.push(e);
+  }
+  const envRank = n => (n === 'prod' || n === 'production' || n === 'main') ? 0 : (n === 'staging' ? 1 : (n ? 2 : 3));
+  for (const g of map.values()) {
+    g.envs.sort((a, b) => {
+      const ra = envRank(a.envName), rb = envRank(b.envName);
+      if (ra !== rb) return ra - rb;
+      return (a.envName || '').localeCompare(b.envName || '');
+    });
+  }
+  return [...map.values()]
     .sort((a, b) => (a.internal === b.internal ? a.name.localeCompare(b.name) : (a.internal ? 1 : -1)));
+}
+
+function toggleAppGroup(groupName, firstEnvId) {
+  const isOpen = !!S.expandedGroups[groupName];
+  if (isOpen) {
+    S.expandedGroups[groupName] = false;
+    renderSidebar();
+  } else {
+    S.expandedGroups[groupName] = true;
+    const a = currentApp();
+    const inGroup = S.page.startsWith('app-') && a && a.groupName === groupName;
+    if (inGroup) {
+      renderSidebar();
+    } else {
+      nav('app-overview', firstEnvId);
+    }
+  }
 }
 
 function toggleInternalApps() {
   S.showInternalApps = !S.showInternalApps;
   localStorage.setItem('alakir_show_internal', S.showInternalApps ? '1' : '0');
-  if (!S.showInternalApps && S.app && S.app.startsWith('_')) {
+  const cur = currentApp();
+  if (!S.showInternalApps && cur && cur.internal) {
     S.app = null;
     if (S.page.startsWith('app-')) S.page = 'apps';
   }
@@ -898,7 +1065,7 @@ function toggleInternalApps() {
 function currentApp() {
   const apps = buildApps();
   if (S.app) {
-    const found = apps.find(a => a.name === S.app);
+    const found = apps.find(a => a.id === S.app || a.name === S.app);
     if (found) return found;
   }
   return apps[0] || null;
@@ -978,9 +1145,16 @@ function nav(page, appName = null, detail = {}) {
   S.page = page;
   if (appName !== null) S.app = appName;
   if (S.app !== prevApp) {
-    S.doQ = ''; S.doClass = 'ALL'; S.doState = 'ALL'; S.doPage = 1;
+    S.svc = null;
+    S.logs.alloc = 'all';
+    S.doQ = ''; S.doClass = 'ALL'; S.doState = 'ALL'; S.doWorker = 'ALL'; S.doPage = 1;
     S.doList = { worker: null, loading: false, data: null, error: null, reqId: (S.doList?.reqId || 0) + 1 };
+    const nextA = currentApp();
+    if (nextA && nextA.envName !== null) S.expandedGroups[nextA.groupName] = true;
   }
+  if (detail.svc !== undefined) S.svc = detail.svc;
+  if (detail.doWorker !== undefined) S.doWorker = detail.doWorker;
+  if (detail.logAlloc !== undefined) S.logs.alloc = detail.logAlloc;
   S.detail = { ...S.detail, ...detail };
   renderSidebar();
   renderMain();
@@ -996,7 +1170,7 @@ function nav(page, appName = null, detail = {}) {
 
 /* ===================== SIDEBAR ===================== */
 function renderSidebar() {
-  const apps = buildApps();
+  const groups = buildAppGroups();
   const st = S.data || {};
   const nodes = Object.values(st.state?.nodes || {});
   const readyNodes = nodes.filter(n => n.status === 'Ready').length;
@@ -1004,26 +1178,48 @@ function renderSidebar() {
   const inApp = S.page.startsWith('app-');
   const activeSub = ({ 'app-deploy-detail':'app-deploys', 'app-wf-detail':'app-workflows', 'app-db-detail':'app-dbs', 'app-do-detail':'app-dos' }[S.page]) || S.page;
 
-  let appHtml = `<div class="nav-item ${S.page==='apps'?'active':''}" onclick="nav('apps')"><span class="nav-left">All Apps</span><span class="nav-meta">${apps.length}</span></div>`;
-  for (const a of apps) {
-    const isSel = inApp && S.app === a.name;
-    const ok = (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0;
-    const dotCls = a.failedWfs > 0 ? 'dot-warn' : (ok ? 'dot-ok' : 'dot-bad');
-    const meta = a.failedWfs > 0 ? `<span class="nav-meta alert">${a.failedWfs} err</span>` : `<span class="nav-meta">${a.service ? `${a.healthyAllocs}/${a.targetReplicas}` : 'ok'}</span>`;
-    appHtml += `<div class="nav-item ${isSel && activeSub==='app-overview'?'':''}" onclick="nav('app-overview','${escJs(a.name)}')"><span class="nav-left"><span class="dot ${dotCls}"></span><span class="nav-name">${isSel ? `<strong>${esc(a.name)}</strong>` : esc(a.name)}</span></span>${meta}</div>`;
-    if (isSel) {
-      const brCnt = a.dbs.reduce((acc, d) => acc + Object.keys(d.branches || {}).length, 0);
-      const subs = [
-        ['app-overview', 'Overview', ''],
-        ['app-deploys', 'Deployments', a.service ? `gen ${a.service.generation}` : (a.worker ? `gen ${a.worker.generation}` : '0')],
-        ['app-logs', 'Logs', a.service ? 'live' : '—'],
-        ['app-workflows', 'Workflows', `${a.workflows.length + a.schedules.length}`],
-        ['app-dbs', 'Databases', `${brCnt} br`],
-        ['app-dos', 'Durable Objects', `${a.dos.length}`],
-        ['app-secrets', 'Secrets & Env', ''],
-      ];
-      for (const [p, lbl, cnt] of subs) {
-        appHtml += `<div class="nav-sub ${activeSub===p?'active':''}" onclick="nav('${p}','${escJs(a.name)}')"><span>${lbl}</span><span class="nav-meta">${cnt}</span></div>`;
+  const renderEnvSubs = (a, deep) => {
+    const brCnt = a.dbs.reduce((acc, d) => acc + Object.keys(d.branches || {}).length, 0);
+    const subs = [
+      ['app-overview', 'Overview', ''],
+      ['app-deploys', 'Deployments', a.service ? `gen ${a.service.generation}` : (a.worker ? `gen ${a.worker.generation}` : '0')],
+      ['app-logs', 'Logs', a.service ? 'live' : '—'],
+      ['app-workflows', 'Workflows', `${a.workflows.length + a.schedules.length}`],
+      ['app-dbs', 'Databases', `${brCnt} br`],
+      ['app-dos', 'Durable Objects', `${a.dos.length}`],
+      ['app-secrets', 'Secrets & Env', ''],
+    ];
+    return subs.map(([p, lbl, cnt]) =>
+      `<div class="nav-sub ${deep?'deep':''} ${activeSub===p?'active':''}" onclick="nav(${jsStr(p)},${jsStr(a.id)})"><span>${lbl}</span><span class="nav-meta">${cnt}</span></div>`
+    ).join('');
+  };
+
+  let appHtml = `<div class="nav-item ${S.page==='apps'?'active':''}" onclick="nav('apps')"><span class="nav-left">All Apps</span><span class="nav-meta">${groups.length}</span></div>`;
+  for (const g of groups) {
+    if (!g.grouped) {
+      const a = g.envs[0];
+      const isSel = inApp && S.app === a.id;
+      const ok = (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0;
+      const dotCls = a.failedWfs > 0 ? 'dot-warn' : (ok ? 'dot-ok' : 'dot-bad');
+      const meta = a.failedWfs > 0 ? `<span class="nav-meta alert">${a.failedWfs} err</span>` : `<span class="nav-meta">${a.service ? `${a.healthyAllocs}/${a.targetReplicas}` : 'ok'}</span>`;
+      appHtml += `<div class="nav-item" onclick="nav('app-overview',${jsStr(a.id)})"><span class="nav-left"><span class="dot ${dotCls}"></span><span class="nav-name">${isSel ? `<strong>${esc(a.name)}</strong>` : esc(a.name)}</span></span>${meta}</div>`;
+      if (isSel) appHtml += renderEnvSubs(a, false);
+    } else {
+      const hasSel = inApp && g.envs.some(e => e.id === S.app);
+      const isExpanded = !!S.expandedGroups[g.name];
+      const allOk = g.envs.every(a => (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0);
+      const anyErr = g.envs.reduce((acc, a) => acc + a.failedWfs, 0);
+      const dotCls = anyErr > 0 ? 'dot-warn' : (allOk ? 'dot-ok' : 'dot-bad');
+      const firstId = g.envs[0].id;
+      const envMeta = `${g.envs.length} ${g.envs.length === 1 ? 'env' : 'envs'}`;
+      appHtml += `<div class="nav-item" onclick="toggleAppGroup(${jsStr(g.name)},${jsStr(firstId)})"><span class="nav-left"><span class="dot ${dotCls}"></span><span class="nav-name">${hasSel ? `<strong>${esc(g.name)}</strong>` : esc(g.name)}</span></span><span class="nav-meta">${envMeta}</span></div>`;
+      if (isExpanded) {
+        for (const a of g.envs) {
+          const isEnvSel = inApp && S.app === a.id;
+          const eMeta = a.failedWfs > 0 ? `<span class="nav-meta alert">${a.failedWfs} err</span>` : `<span class="nav-meta">${a.service ? `${a.healthyAllocs}/${a.targetReplicas}` : 'ok'}</span>`;
+          appHtml += `<div class="nav-env ${isEnvSel?'active':''}" onclick="nav('app-overview',${jsStr(a.id)})"><span class="nav-left"><span class="nav-chev">${isEnvSel?'▾':'▸'}</span><span class="nav-name">${esc(a.envName || 'default')}</span></span>${eMeta}</div>`;
+          if (isEnvSel) appHtml += renderEnvSubs(a, true);
+        }
       }
     }
   }
@@ -1058,51 +1254,54 @@ function renderMain() {
   const m = $('mount');
   const setTop = (crumb, acts = '') => { $('crumb').innerHTML = crumb; $('topActions').innerHTML = acts; };
 
+  const appCrumb = a ? (a.envName ? `<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> <a onclick="nav('app-overview',${jsStr(a.id)})">${esc(a.groupName)}</a> <span class="sep">/</span> ${esc(a.envName)}` : `<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> <a onclick="nav('app-overview',${jsStr(a.id)})">${esc(a.name)}</a>`) : '';
+
   if (S.page === 'apps') {
     setTop('Apps', `<button class="btn" onclick="toggleInternalApps()">${S.showInternalApps ? 'Hide Internal Apps' : 'Show Internal Apps'}</button><button class="btn" onclick="openDeployModal()">+ Deploy Service</button><button class="btn btn-ink" onclick="openCreateDbModal()">+ New Database</button>`);
     m.innerHTML = renderAppsHome();
   } else if (S.page === 'app-overview' && a) {
     const url = a.routes[0]?.host || '';
-    setTop(`<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> ${esc(a.name)} ${url ? `<span class="sub">${esc(url)}</span>` : ''}`,
-      `${a.service ? `<button class="btn" onclick="nav('app-logs','${escJs(a.name)}')">Search Logs</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">Deploy</button>`);
+    setTop(`${appCrumb} ${url ? `<span class="sub">${esc(url)}</span>` : ''}`,
+      `${a.service ? `<button class="btn" onclick="nav('app-logs',${jsStr(a.id)})">Search Logs</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">Deploy</button>`);
     m.innerHTML = renderAppOverview(a);
   } else if (S.page === 'app-deploys' && a) {
-    setTop(`<a onclick="nav('apps')">Apps</a> <span class="sep">/</span> <a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Deployments`,
-      `${a.service ? `<button class="btn" onclick="nav('app-logs','${escJs(a.name)}')">Search All Logs</button><button class="btn" onclick="rollbackSvc('${escJs(a.name)}')">Rollback</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">New Deploy</button>`);
+    const activeSvc = selectedService(a);
+    setTop(`${appCrumb} <span class="sep">/</span> Deployments`,
+      `${activeSvc ? `<button class="btn" onclick="nav('app-logs',${jsStr(a.id)},{svc:${jsStr(activeSvc.name)}})">Search Logs</button><button class="btn" onclick="rollbackSvc(${jsStr(activeSvc.name)})">Rollback${a.services.length > 1 ? ` ${esc(shortComponentLabel(activeSvc.name, a.groupName, a.envName))}` : ''}</button>` : ''}<button class="btn btn-ink" onclick="openDeployModal()">New Deploy</button>`);
     m.innerHTML = renderAppDeploys(a);
   } else if (S.page === 'app-logs' && a) {
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Log Explorer`,
+    setTop(`${appCrumb} <span class="sep">/</span> Log Explorer`,
       `<button class="btn" onclick="fetchLogs()">Refresh</button><button class="btn ${S.logs.live?'btn-ink':''}" onclick="toggleLiveLogs()">${S.logs.live?'● Live Tail ON':'Live Tail'}</button>`);
     m.innerHTML = renderAppLogs(a);
   } else if (S.page === 'app-workflows' && a) {
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Workflows`,
-      `<span class="mono mut" style="font-size:11.5px">gRPC :7233 · ns: ${esc(a.name)}</span>`);
+    setTop(`${appCrumb} <span class="sep">/</span> Workflows`,
+      `<span class="mono mut" style="font-size:11.5px">gRPC :7233 · ns: ${esc(a.groupName)}</span>`);
     m.innerHTML = renderAppWorkflows(a);
   } else if (S.page === 'app-wf-detail' && a) {
     const wfName = S.detail.wfName || S.detail.wfId || '';
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-workflows','${escJs(a.name)}')">Workflows</a> <span class="sep">/</span> ${esc(wfName)}`,
-      `<button class="btn" onclick="loadWorkflowDetail()">Refresh</button><button class="btn" onclick="evictDoObj('_temporal','${escJs(S.detail.wfCls||'Workflow')}','${escJs(S.detail.wfId)}')">Evict to S3</button>`);
+    setTop(`${appCrumb} <span class="sep">/</span> <a onclick="nav('app-workflows',${jsStr(a.id)})">Workflows</a> <span class="sep">/</span> ${esc(wfName)}`,
+      `<button class="btn" onclick="loadWorkflowDetail()">Refresh</button><button class="btn" onclick="evictDoObj('_temporal',${jsStr(S.detail.wfCls||'Workflow')},${jsStr(S.detail.wfId)})">Evict to S3</button>`);
     m.innerHTML = renderWfDetail(a);
   } else if (S.page === 'app-dbs' && a) {
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Databases`,
-      `<button class="btn btn-ink" onclick="openCreateBranchModal('${escJs(a.dbs[0]?.spec?.name || a.name)}')">+ New Branch</button>`);
+    setTop(`${appCrumb} <span class="sep">/</span> Databases`,
+      `<button class="btn btn-ink" onclick="openCreateBranchModal(${jsStr(a.dbs[0]?.spec?.name || a.groupName)})">+ New Branch</button>`);
     m.innerHTML = renderAppDbs(a);
   } else if (S.page === 'app-db-detail' && a) {
     const dbN = S.detail.dbName, brN = S.detail.branch;
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dbs','${escJs(a.name)}')">Databases</a> <span class="sep">/</span> ${esc(dbN)} / ${esc(brN)}`,
-      `<button class="btn" onclick="copyDbUrl('${escJs(dbN)}','${escJs(brN)}')">Copy psql URL</button><button class="btn" onclick="openCreateBranchModal('${escJs(dbN)}','${escJs(brN)}')">Fork Branch</button>`);
+    setTop(`${appCrumb} <span class="sep">/</span> <a onclick="nav('app-dbs',${jsStr(a.id)})">Databases</a> <span class="sep">/</span> ${esc(dbN)} / ${esc(brN)}`,
+      `<button class="btn" onclick="copyDbUrl(${jsStr(dbN)},${jsStr(brN)})">Copy psql URL</button><button class="btn" onclick="openCreateBranchModal(${jsStr(dbN)},${jsStr(brN)})">Fork Branch</button>`);
     m.innerHTML = renderDbBranchDetail(a, dbN, brN);
   } else if (S.page === 'app-dos' && a) {
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Durable Objects`,
-      `<span class="mono mut" style="font-size:11.5px">${a.dos.length} objects</span>`);
+    setTop(`${appCrumb} <span class="sep">/</span> Durable Objects`,
+      `<span class="mono mut" style="font-size:11.5px">${a.dos.length} objects${a.workers.length > 1 ? ` · ${a.workers.length} workers` : ''}</span>`);
     m.innerHTML = renderAppDos(a);
   } else if (S.page === 'app-do-detail' && a) {
     const { doCls, doId } = S.detail;
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> <a onclick="nav('app-dos','${escJs(a.name)}')">Durable Objects</a> <span class="sep">/</span> ${esc(doCls)} / ${esc(doId)}`,
+    setTop(`${appCrumb} <span class="sep">/</span> <a onclick="nav('app-dos',${jsStr(a.id)})">Durable Objects</a> <span class="sep">/</span> ${esc(doCls)} / ${esc(doId)}`,
       `<button class="btn" onclick="toggleForkBar()">Fork &amp; Modify</button><button class="btn btn-ink" onclick="commitDoState()">Commit State</button>`);
     m.innerHTML = renderDoDetail(a);
   } else if (S.page === 'app-secrets' && a) {
-    setTop(`<a onclick="nav('app-overview','${escJs(a.name)}')">${esc(a.name)}</a> <span class="sep">/</span> Secrets &amp; Env`,
+    setTop(`${appCrumb} <span class="sep">/</span> Secrets &amp; Env`,
       `<button class="btn btn-ink" onclick="openSetSecretModal()">+ Set Secret</button>`);
     m.innerHTML = renderAppSecrets(a);
   } else if (S.page === 'sys-ci') {
@@ -1144,118 +1343,186 @@ function renderMain() {
 
 /* ===================== VIEW 1: ALL APPS HOME ===================== */
 function renderAppsHome() {
+  const groups = buildAppGroups();
   const apps = buildApps();
-  const healthyApps = apps.filter(a => (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0).length;
+  const healthyGroups = groups.filter(g => g.envs.every(a => (!a.service || a.healthyAllocs >= a.targetReplicas) && a.failedWfs === 0)).length;
   const totalWfs = apps.reduce((x, a) => x + a.workflows.length, 0);
   const totalSched = apps.reduce((x, a) => x + a.schedules.length, 0);
   const totalDbs = Object.keys(S.data.state?.databases || {}).length;
   const totalBr = Object.values(S.data.state?.databases || {}).reduce((x, d) => x + Object.keys(d.branches || {}).length, 0);
   const totalDos = allDoObjects().length;
 
-  const cards = apps.length ? apps.map(a => {
-    const ok = !a.service || a.healthyAllocs >= a.targetReplicas;
-    const url = a.routes[0]?.host ? `https://${a.routes[0].host}` : 'internal only';
-    const brCnt = a.dbs.reduce((x, d) => x + Object.keys(d.branches || {}).length, 0);
-    const classes = [...new Set(a.dos.map(o => o.cls))];
-    const gen = a.service ? `gen ${a.service.generation}` : (a.worker ? `gen ${a.worker.generation}` : '—');
+  const cards = groups.length ? groups.map(g => {
+    const primary = g.envs[0];
+    const ok = g.envs.every(a => !a.service || a.healthyAllocs >= a.targetReplicas);
+    const failedWfs = g.envs.reduce((x, a) => x + a.failedWfs, 0);
+    const totalHealthy = g.envs.reduce((x, a) => x + a.healthyAllocs, 0);
+    const totalTarget = g.envs.reduce((x, a) => x + a.targetReplicas, 0);
+    const svcCount = g.envs.reduce((x, a) => x + a.services.length, 0);
+    const workerCount = g.envs.reduce((x, a) => x + a.workers.length, 0);
+    const allDos = g.envs.flatMap(a => a.dos);
+    const allDbs = [...new Map(g.envs.flatMap(a => a.dbs).map(d => [d.spec.name, d])).values()];
+    const brCnt = allDbs.reduce((x, d) => x + Object.keys(d.branches || {}).length, 0);
+    const classes = [...new Set(allDos.map(o => o.cls))];
+    const allWfs = g.envs.reduce((x, a) => x + a.workflows.length, 0);
+    const allScheds = g.envs.reduce((x, a) => x + a.schedules.length, 0);
+    const url = primary.routes[0]?.host ? `https://${primary.routes[0].host}` : 'internal only';
+    const gen = primary.service ? `gen ${primary.service.generation}` : (primary.worker ? `gen ${primary.worker.generation}` : '—');
+    const envPills = g.grouped ? `<div class="env-pills">${g.envs.map(e => {
+      const eOk = !e.service || e.healthyAllocs >= e.targetReplicas;
+      const comps = [...e.services.map(s => shortComponentLabel(s.name, e.groupName, e.envName)), ...e.workers.map(w => shortComponentLabel(w.name, e.groupName, e.envName))];
+      return `<span class="env-pill" onclick="event.stopPropagation();nav('app-overview',${jsStr(e.id)})"><span class="dot ${eOk?'dot-ok':'dot-bad'}"></span><strong>${esc(e.envName || 'default')}</strong><span class="mut">${esc(comps.join(' · ') || 'env')}</span></span>`;
+    }).join('')}</div>` : '';
     return `
-      <div class="app-card" onclick="nav('app-overview','${escJs(a.name)}')">
+      <div class="app-card" onclick="nav('app-overview',${jsStr(primary.id)})">
         <div class="app-top">
           <div>
             <div class="app-name-row">
-              <span class="app-name">${esc(a.name)}</span>
+              <span class="app-name">${esc(g.name)}</span>
               <span class="badge ${ok ? 'b-ok' : 'b-bad'}">${ok ? 'LIVE' : 'DEGRADED'}</span>
-              ${a.internal ? `<span class="badge">INTERNAL</span>` : ''}
-              ${a.failedWfs ? `<span class="badge b-bad">${a.failedWfs} FAILED WF</span>` : ''}
+              ${g.grouped ? `<span class="badge">${g.envs.length} ${g.envs.length === 1 ? 'ENV' : 'ENVS'}</span>` : ''}
+              ${g.internal ? `<span class="badge">INTERNAL</span>` : ''}
+              ${failedWfs ? `<span class="badge b-bad">${failedWfs} FAILED WF</span>` : ''}
             </div>
-            <div class="app-url">${esc(a.internal ? (a.nativeDesc || 'built-in system worker') : url)}</div>
+            <div class="app-url">${esc(g.internal ? (primary.nativeDesc || 'built-in system worker') : url)}</div>
+            ${envPills}
           </div>
-          <div class="app-right"><div>Release <strong>${a.internal ? 'built-in' : gen}</strong></div><div>${[a.service?'service':null, a.worker?'wasm':null, a.internal?'native':null, a.dbs.length?'db':null, (a.workflows.length+a.schedules.length)?'workflows':null].filter(Boolean).length || 1} components</div></div>
+          <div class="app-right"><div>Release <strong>${g.internal ? 'built-in' : gen}</strong></div><div>${(svcCount + workerCount + allDbs.length) || 1} components</div></div>
         </div>
         <div class="app-parts">
-          <div><div class="part-k">${a.service ? 'Web Service' : (a.internal ? 'Native Worker' : 'Wasm Worker')}</div><div class="part-v">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas} healthy` : (a.worker ? `gen ${a.worker.generation}` : (a.internal ? 'built-in' : '—'))}</div><div class="part-s">${a.service ? `${a.service.spec.resources.memory_mb} MiB cgroups` : (a.worker ? `${(a.worker.spec.do_classes||[]).length} DO classes` : (a.internal ? esc(a.nativeDesc || 'compiled into alakir') : 'no compute'))}</div></div>
-          <div><div class="part-k">Workflows &amp; Crons</div><div class="part-v">${a.schedules.length} schedules · ${a.workflows.length} runs</div><div class="part-s">${a.taskQueues.length ? `queue: ${esc(a.name)}` : 'Temporal :7233 ready'}</div></div>
-          <div><div class="part-k">Postgres Database</div><div class="part-v">${a.dbs.length ? `${esc(a.dbs[0].spec.name)} (${brCnt} br)` : '—'}</div><div class="part-s">${a.dbs.length ? `S3 copy-on-write` : 'none bound'}</div></div>
-          <div><div class="part-k">Durable Objects</div><div class="part-v">${a.dos.length} objects</div><div class="part-s">${classes.length ? esc(classes.slice(0,3).join(', ')) : 'none yet'}</div></div>
+          <div><div class="part-k">${svcCount ? 'Web Services' : (g.internal ? 'Native Worker' : 'Workers')}</div><div class="part-v">${svcCount ? `${totalHealthy} / ${totalTarget} healthy` : (workerCount ? `${workerCount} worker${workerCount===1?'':'s'}` : (g.internal ? 'built-in' : '—'))}</div><div class="part-s">${workerCount && svcCount ? `+ ${workerCount} worker${workerCount===1?'':'s'}` : (primary.service ? `${primary.service.spec.resources.memory_mb} MiB cgroups` : (primary.worker ? `${(primary.worker.spec.do_classes||[]).length} DO classes` : (g.internal ? esc(primary.nativeDesc || 'compiled into alakir') : 'no compute')))}</div></div>
+          <div><div class="part-k">Workflows &amp; Crons</div><div class="part-v">${allScheds} schedules · ${allWfs} runs</div><div class="part-s">${primary.taskQueues.length ? `queue: ${esc(g.name)}` : 'Temporal :7233 ready'}</div></div>
+          <div><div class="part-k">Postgres Database</div><div class="part-v">${allDbs.length ? `${esc(allDbs[0].spec.name)} (${brCnt} br)` : '—'}</div><div class="part-s">${allDbs.length ? `S3 copy-on-write` : 'none bound'}</div></div>
+          <div><div class="part-k">Durable Objects</div><div class="part-v">${allDos.length} objects</div><div class="part-s">${classes.length ? esc(classes.slice(0,3).join(', ')) : 'none yet'}</div></div>
         </div>
       </div>`;
   }).join('') : `<div class="panel"><div class="panel-body mut">No apps deployed yet. Click <b>+ Deploy Service</b> or point any Temporal SDK at <code>127.0.0.1:7233</code>.</div></div>`;
 
   return `
     <div class="spark-grid-4">
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Apps Healthy</span><span class="spark-delta ok">routes ok</span></div><div class="spark-val">${healthyApps} / ${apps.length}</div>${sparkLine(S.hist.hostLoad, '#157a3c', 'rgba(21,122,60,0.08)')}<div class="spark-sub">host load ${(S.metrics?.host?.load_avg?.[0] ?? 0).toFixed(2)}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Apps Healthy</span><span class="spark-delta ok">routes ok</span></div><div class="spark-val">${healthyGroups} / ${groups.length}</div>${sparkLine(S.hist.hostLoad, '#157a3c', 'rgba(21,122,60,0.08)')}<div class="spark-sub">host load ${(S.metrics?.host?.load_avg?.[0] ?? 0).toFixed(2)}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Workflows &amp; Crons</span><span class="spark-delta">:7233</span></div><div class="spark-val">${totalWfs} / ${totalSched}</div>${sparkBars(S.hist.wfCount, '#157a3c')}<div class="spark-sub">${totalWfs} runs · ${totalSched} UTC schedules</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Postgres</span><span class="spark-delta">:5433</span></div><div class="spark-val">${totalDbs} DB · ${totalBr} br</div>${sparkLine(S.hist.dbBranches, '#1b4fd8', 'rgba(27,79,216,0.08)')}<div class="spark-sub">S3-backed copy-on-write</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Durable Objects</span><span class="spark-delta">RF=3</span></div><div class="spark-val">${totalDos}</div>${sparkLine(S.hist.doCount, '#6d3eb5', 'rgba(109,62,181,0.10)')}<div class="spark-sub">across ${(S.doShards||[]).length} storage shards</div></div>
     </div>
-    <div class="section-title"><span>Your Apps</span><span>click an app to inspect metrics, topology, workflows, databases, and objects</span></div>
+    <div class="section-title"><span>Your Apps</span><span>click an app or environment pill to inspect metrics, topology, databases, and objects</span></div>
     <div class="app-list">${cards}</div>`;
 }
 
 /* ===================== VIEW 2: APP OVERVIEW (SPARKLINES + COMPACT TOPOLOGY) ===================== */
 function renderAppOverview(a) {
-  const memSeries = S.hist.svcMem[a.name] || [0, 0];
-  const cpuSeries = S.hist.svcCpu[a.name] || [0, 0];
+  const sumSeries = (histMap) => {
+    if (!a.services.length) return histMap[a.name] || [0, 0];
+    if (a.services.length === 1) return histMap[a.services[0].name] || [0, 0];
+    const all = a.services.map(s => histMap[s.name] || [0, 0]);
+    const len = Math.max(2, ...all.map(s => s.length));
+    return Array.from({ length: len }, (_, i) => all.reduce((acc, s) => acc + (s[s.length - len + i] || 0), 0));
+  };
+  const memSeries = sumSeries(S.hist.svcMem);
+  const cpuSeries = sumSeries(S.hist.svcCpu);
   const curMem = memSeries[memSeries.length - 1] || 0;
   const curCpu = cpuSeries[cpuSeries.length - 1] || 0;
-  const memLim = a.service ? (a.service.spec.resources.memory_mb * Math.max(1, a.targetReplicas)) : 0;
-  const cpuLim = a.service ? ((a.service.spec.resources.cpu_millicores / 1000) * Math.max(1, a.targetReplicas)) : 0;
+  const memLim = a.services.reduce((acc, s) => acc + (s.spec.resources.memory_mb * Math.max(1, s.spec.replicas || 1)), 0);
+  const cpuLim = a.services.reduce((acc, s) => acc + ((s.spec.resources.cpu_millicores / 1000) * Math.max(1, s.spec.replicas || 1)), 0);
   const brCnt = a.dbs.reduce((x, d) => x + Object.keys(d.branches || {}).length, 0);
   const alarms = a.dos.reduce((x, o) => x + (o.alarms_len || 0), 0);
-  const host = a.routes[0]?.host || `${a.name}.alakir.local`;
+  const host = a.routes[0]?.host || `${a.groupName}.alakir.local`;
   const classes = [...new Set(a.dos.map(o => o.cls))];
 
   const attn = [];
-  if (a.service && a.healthyAllocs < a.targetReplicas) {
-    attn.push(`<div class="attn-row" onclick="nav('app-deploys','${escJs(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">DEGRADED</span>Only ${a.healthyAllocs}/${a.targetReplicas} instances healthy on gen ${a.service.generation}</div><span class="mono" style="color:var(--accent);font-size:12px">Inspect deploys →</span></div>`);
+  const rollingSvcs = [];
+  for (const s of a.services) {
+    const sAllocs = a.allocs.filter(x => x.service === s.name);
+    const sHealthy = sAllocs.filter(x => fmtDes(x.desired) === 'Run' && x.observed === 'Healthy').length;
+    const sTarget = s.spec?.replicas || 0;
+    if (sHealthy < sTarget) {
+      attn.push(`<div class="attn-row" onclick="nav('app-deploys',${jsStr(a.id)},{svc:${jsStr(s.name)}})"><div><span class="badge b-bad" style="margin-right:8px">DEGRADED</span><strong>${esc(shortComponentLabel(s.name, a.groupName, a.envName))}</strong>: only ${sHealthy}/${sTarget} instances healthy on gen ${s.generation}</div><span class="mono" style="color:var(--accent);font-size:12px">Inspect deploys →</span></div>`);
+      rollingSvcs.push({ s, sHealthy, sTarget });
+    }
   }
   if (a.failedWfs > 0) {
-    attn.push(`<div class="attn-row" onclick="S.wfStatus='Failed';nav('app-workflows','${escJs(a.name)}')"><div><span class="badge b-bad" style="margin-right:8px">${a.failedWfs} FAILED</span>Workflow executions failed in namespace <code>${esc(a.name)}</code></div><span class="mono" style="color:var(--accent);font-size:12px">Filter failed →</span></div>`);
+    attn.push(`<div class="attn-row" onclick="S.wfStatus='Failed';nav('app-workflows',${jsStr(a.id)})"><div><span class="badge b-bad" style="margin-right:8px">${a.failedWfs} FAILED</span>Workflow executions failed in namespace <code>${esc(a.groupName)}</code></div><span class="mono" style="color:var(--accent);font-size:12px">Filter failed →</span></div>`);
   }
+
+  const componentRows = [
+    ...a.services.map(s => {
+      const sAllocs = a.allocs.filter(x => x.service === s.name);
+      const sHealthy = sAllocs.filter(x => fmtDes(x.desired) === 'Run' && x.observed === 'Healthy').length;
+      const routeStr = (s.spec?.routes || []).map(r => r.host).join(', ') || 'internal';
+      return `<tr class="clickable" onclick="nav('app-deploys',${jsStr(a.id)},{svc:${jsStr(s.name)}})">
+        <td><span class="badge b-ok">SERVICE</span></td>
+        <td class="mono"><strong>${esc(shortComponentLabel(s.name, a.groupName, a.envName))}</strong> <span class="mut" style="font-size:11px">${esc(s.name)}</span></td>
+        <td class="mono">${esc(routeStr)}</td>
+        <td class="num">gen ${s.generation} · ${sHealthy}/${s.spec?.replicas || 0}</td>
+        <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">Inspect →</span></td>
+      </tr>`;
+    }),
+    ...a.workers.map(w => {
+      const rt = (w.spec?.runtime || 'wasm').toUpperCase();
+      const wDos = a.dos.filter(o => o.worker === w.name).length;
+      const clsStr = (w.spec?.do_classes || []).map(c => c.name).join(', ') || 'stateless';
+      return `<tr class="clickable" onclick="nav('app-dos',${jsStr(a.id)},{doWorker:${jsStr(w.name)}})">
+        <td><span class="badge b-run">${esc(rt)} WORKER</span></td>
+        <td class="mono"><strong>${esc(shortComponentLabel(w.name, a.groupName, a.envName))}</strong> <span class="mut" style="font-size:11px">${esc(w.name)}</span></td>
+        <td class="mono">${esc(clsStr)}</td>
+        <td class="num">gen ${w.generation} · ${wDos} obj</td>
+        <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">Objects →</span></td>
+      </tr>`;
+    }),
+  ].join('');
 
   return `
     <div class="spark-grid-5">
-      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys',${jsStr(a.id)})">
         <div class="spark-top"><span class="spark-lbl">Instances</span><span class="spark-delta ok">${a.service ? `gen ${a.service.generation}` : 'worker'}</span></div>
-        <div class="spark-val">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas}` : (a.worker ? 'Wasm' : '—')}</div>
+        <div class="spark-val">${a.service ? `${a.healthyAllocs} / ${a.targetReplicas}` : (a.worker ? (a.worker.spec?.runtime === 'js' ? 'JS' : 'Wasm') : '—')}</div>
         ${sparkLine(cpuSeries.map(() => a.healthyAllocs), '#157a3c', 'rgba(21,122,60,0.08)')}
-        <div class="spark-sub">${a.service ? 'systemd + cgroups' : 'Wasmtime sandbox'}</div>
+        <div class="spark-sub">${a.service ? 'systemd + cgroups' : 'DO runtime'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys',${jsStr(a.id)})">
         <div class="spark-top"><span class="spark-lbl">CPU (Total)</span><span class="spark-delta">${a.allocs.length} allocs</span></div>
         <div class="spark-val">${curCpu.toFixed(1)}%</div>
         ${sparkLine(cpuSeries, '#10263a', 'rgba(16,38,58,0.08)')}
         <div class="spark-sub">${cpuLim ? `limit ${cpuLim.toFixed(1)} vCPU` : 'local node metrics'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-deploys','${escJs(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-deploys',${jsStr(a.id)})">
         <div class="spark-top"><span class="spark-lbl">Memory (Total)</span><span class="spark-delta">cgroups</span></div>
         <div class="spark-val">${fmtBytes(curMem)}</div>
         ${sparkLine(memSeries, '#1b4fd8', 'rgba(27,79,216,0.08)')}
         <div class="spark-sub">${memLim ? `limit ${memLim} MiB` : 'resident RSS'}</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-workflows','${escJs(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-workflows',${jsStr(a.id)})">
         <div class="spark-top"><span class="spark-lbl">Workflows</span><span class="spark-delta ${a.failedWfs?'bad':'ok'}">${a.failedWfs?`${a.failedWfs} failed`:`${a.schedules.length} crons`}</span></div>
         <div class="spark-val">${a.workflows.length}</div>
         ${sparkBars(S.hist.wfCount, '#157a3c')}
         <div class="spark-sub">${a.schedules.length} armed schedules · :7233</div>
       </div>
-      <div class="spark-card clickable" onclick="nav('app-dos','${escJs(a.name)}')">
+      <div class="spark-card clickable" onclick="nav('app-dos',${jsStr(a.id)})">
         <div class="spark-top"><span class="spark-lbl">Durable Objects</span><span class="spark-delta">${alarms} alarms</span></div>
         <div class="spark-val">${a.dos.length}</div>
         ${sparkLine(S.hist.doCount, '#6d3eb5', 'rgba(109,62,181,0.10)')}
-        <div class="spark-sub">${classes.length} classes · S3 backed</div>
+        <div class="spark-sub">${a.workers.length} worker${a.workers.length===1?'':'s'} · ${classes.length} classes</div>
       </div>
     </div>
 
-    ${a.service && a.targetReplicas > 0 && a.healthyAllocs < a.targetReplicas ? `
+    ${(a.services.length + a.workers.length) > 1 ? `
+    <div class="panel">
+      <div class="panel-head"><div class="panel-title">Environment Components</div><div class="panel-meta">${a.services.length} service${a.services.length===1?'':'s'} · ${a.workers.length} worker${a.workers.length===1?'':'s'}</div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Kind</th><th>Component</th><th>Route / DO Classes</th><th class="num">Status</th><th style="text-align:right">Inspect</th></tr></thead>
+        <tbody>${componentRows}</tbody>
+      </table></div>
+    </div>` : ''}
+
+    ${rollingSvcs.map(({ s, sHealthy, sTarget }) => `
       <div class="stone-rollout">
         <div>
-          <div style="font-weight:700;font-size:12.5px">Rolling out gen ${a.service.generation} (${a.healthyAllocs} / ${a.targetReplicas})</div>
-          <div class="mono" style="font-size:11px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.service.spec?.store_path || '')}</div>
+          <div style="font-weight:700;font-size:12.5px">Rolling out ${esc(shortComponentLabel(s.name, a.groupName, a.envName))} gen ${s.generation} (${sHealthy} / ${sTarget})</div>
+          <div class="mono" style="font-size:11px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.spec?.store_path || s.spec?.bundle_digest || '')}</div>
         </div>
-        <div class="stone-rollout-track"><canvas class="stone-rollout-canvas" data-progress="${Math.max(0.15, a.healthyAllocs / a.targetReplicas).toFixed(2)}"></canvas></div>
-        <div class="mono" style="text-align:right;font-size:11px;color:var(--ink-2)">converging · ${a.healthyAllocs}/${a.targetReplicas}</div>
-      </div>` : ''}
+        <div class="stone-rollout-track"><canvas class="stone-rollout-canvas" data-progress="${Math.max(0.15, sHealthy / sTarget).toFixed(2)}"></canvas></div>
+        <div class="mono" style="text-align:right;font-size:11px;color:var(--ink-2)">converging · ${sHealthy}/${sTarget}</div>
+      </div>`).join('')}
 
     <div class="panel">
       <div class="panel-head"><div class="panel-title">Connected Resources</div><div class="panel-meta">click any node to zoom in</div></div>
@@ -1288,7 +1555,7 @@ function renderAppOverview(a) {
           <rect x="632" y="84" width="94" height="14" rx="2" fill="#fdfcfa"/><text x="679" y="94" text-anchor="middle" fill="${a.failedWfs?'#b42318':'#6c7c8c'}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">gRPC :7233</text>
           <rect x="632" y="136" width="94" height="14" rx="2" fill="#fdfcfa"/><text x="679" y="146" text-anchor="middle" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">DO RPC</text>
 
-          <g class="topo-node" onclick="nav('app-deploys','${escJs(a.name)}')">
+          <g class="topo-node" onclick="nav('app-deploys',${jsStr(a.id)})">
             <rect class="node-box" x="12" y="30" width="230" height="56" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="12" y="30" width="4" height="56" fill="#157a3c"/>
             <text x="26" y="48" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">HTTP ENTRYPOINT · ACME</text>
@@ -1296,7 +1563,7 @@ function renderAppOverview(a) {
             <text x="26" y="79" fill="#157a3c" font-family="ui-monospace, Menlo, monospace" font-size="10">${a.routes.length ? `${a.routes.length} route(s)` : 'internal mesh'}</text>
           </g>
 
-          <g class="topo-node" onclick="S.wfSub='scheds';nav('app-workflows','${escJs(a.name)}')">
+          <g class="topo-node" onclick="S.wfSub='scheds';nav('app-workflows',${jsStr(a.id)})">
             <rect class="node-box" x="12" y="110" width="230" height="56" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="12" y="110" width="4" height="56" fill="#1b4fd8"/>
             <text x="26" y="128" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">SCHEDULES · UTC CRON</text>
@@ -1304,30 +1571,30 @@ function renderAppOverview(a) {
             <text x="26" y="159" fill="#3b4f63" font-family="ui-monospace, Menlo, monospace" font-size="10">durable DO alarms</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-deploys','${escJs(a.name)}')">
+          <g class="topo-node" onclick="nav('app-deploys',${jsStr(a.id)})">
             <rect class="node-box" x="350" y="56" width="266" height="86" rx="3" fill="url(#svg-stone-app)" stroke="#10263a" stroke-width="1.8"/>
             <rect x="350" y="56" width="266" height="4" fill="#10263a"/>
-            <text x="366" y="77" fill="#525a63" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">${a.service ? `NIX + SYSTEMD · GEN ${a.service.generation}` : (a.worker ? `WASM WORKER · GEN ${a.worker.generation}` : 'APP NAMESPACE')}</text>
-            <text x="366" y="98" fill="#10263a" font-family="-apple-system, sans-serif" font-size="16" font-weight="700">${esc(a.name)}</text>
+            <text x="366" y="77" fill="#525a63" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">${a.service ? `SYSTEMD · GEN ${a.service.generation}` : (a.worker ? `WORKER · GEN ${a.worker.generation}` : 'APP NAMESPACE')}</text>
+            <text x="366" y="98" fill="#10263a" font-family="-apple-system, sans-serif" font-size="15" font-weight="700">${esc(a.name)}</text>
             <text x="366" y="116" fill="#157a3c" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">■ ${a.service ? `${a.healthyAllocs}/${a.targetReplicas} healthy` : 'active'}</text>
             <text x="366" y="131" fill="#3b4f63" font-family="ui-monospace, Menlo, monospace" font-size="10">${curCpu.toFixed(1)}% CPU · ${fmtBytes(curMem)}</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-dbs','${escJs(a.name)}')">
+          <g class="topo-node" onclick="nav('app-dbs',${jsStr(a.id)})">
             <rect class="node-box" x="740" y="8" width="308" height="52" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="740" y="8" width="4" height="52" fill="#1b4fd8"/>
             <text x="754" y="25" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">POSTGRES · DATABASE_URL</text>
             <text x="754" y="42" fill="#10263a" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">${a.dbs.length ? `${esc(a.dbs[0].spec.name)} · ${brCnt} branches` : 'No database bound'}</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-workflows','${escJs(a.name)}')">
+          <g class="topo-node" onclick="nav('app-workflows',${jsStr(a.id)})">
             <rect class="node-box" x="740" y="73" width="308" height="52" rx="3" fill="${a.failedWfs?'url(#svg-bad-dither)':'#fdfcfa'}" stroke="${a.failedWfs?'#b42318':'#b9b4a6'}" stroke-width="1.2"/>
             <rect x="740" y="73" width="4" height="52" fill="${a.failedWfs?'#b42318':'#157a3c'}"/>
-            <text x="754" y="90" fill="${a.failedWfs?'#b42318':'#6c7c8c'}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">TEMPORAL · NS: ${esc(a.name)}</text>
+            <text x="754" y="90" fill="${a.failedWfs?'#b42318':'#6c7c8c'}" font-family="ui-monospace, Menlo, monospace" font-size="9.5">TEMPORAL · NS: ${esc(a.groupName)}</text>
             <text x="754" y="107" fill="#10263a" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">${a.workflows.length} runs · ${a.schedules.length} crons · ${a.taskQueues.length} queues</text>
           </g>
 
-          <g class="topo-node" onclick="nav('app-dos','${escJs(a.name)}')">
+          <g class="topo-node" onclick="nav('app-dos',${jsStr(a.id)})">
             <rect class="node-box" x="740" y="138" width="308" height="52" rx="3" fill="#fdfcfa" stroke="#b9b4a6" stroke-width="1.2"/>
             <rect x="740" y="138" width="4" height="52" fill="#6d3eb5"/>
             <text x="754" y="155" fill="#6c7c8c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">DURABLE OBJECTS · S3</text>
@@ -1343,16 +1610,21 @@ function renderAppOverview(a) {
 
 /* ===================== VIEW 3: DEPLOYMENTS ===================== */
 function renderAppDeploys(a) {
-  const svc = a.service;
-  const memSeries = S.hist.svcMem[a.name] || [0, 0];
-  const cpuSeries = S.hist.svcCpu[a.name] || [0, 0];
+  const svc = selectedService(a);
+  const svcKey = svc?.name || a.name;
+  const memSeries = S.hist.svcMem[svcKey] || [0, 0];
+  const cpuSeries = S.hist.svcCpu[svcKey] || [0, 0];
   const hist = svc ? [{ generation: svc.generation, spec: svc.spec, live: true }, ...[...(svc.history || [])].reverse()] : [];
-  const filtered = hist.filter(h => !S.depQ || `gen ${h.generation} ${h.spec.store_path}`.toLowerCase().includes(S.depQ.toLowerCase()));
-  const allocRows = a.allocs.map(al => {
+  const filtered = hist.filter(h => !S.depQ || `gen ${h.generation} ${h.spec.store_path || h.spec.bundle_digest || ''}`.toLowerCase().includes(S.depQ.toLowerCase()));
+  const multiSvc = a.services.length > 1;
+  const svcAllocs = svc ? a.allocs.filter(al => al.service === svc.name) : [];
+  const svcHealthy = svcAllocs.filter(x => fmtDes(x.desired) === 'Run' && x.observed === 'Healthy').length;
+  const svcTarget = svc?.spec?.replicas || 0;
+  const allocRows = svcAllocs.map(al => {
     const m = S.metrics?.allocs?.[al.id];
     const cpu = S.cpuPct[al.id];
     return `
-      <tr class="clickable" onclick="S.logs.alloc='${al.id}';nav('app-logs','${escJs(a.name)}')">
+      <tr class="clickable" onclick="nav('app-logs',${jsStr(a.id)},{svc:${jsStr(al.service)},logAlloc:${jsStr(String(al.id))}})">
         <td class="mono"><strong>alloc-${al.id}</strong></td>
         <td class="mono">node-${al.node_id}</td>
         <td class="num">gen ${al.generation}</td>
@@ -1363,16 +1635,21 @@ function renderAppDeploys(a) {
       </tr>`;
   }).join('');
 
+  const svcTabs = multiSvc ? `<div class="tabs">${a.services.map(s => `
+    <div class="tab ${svc?.name===s.name?'active':''}" onclick="S.svc=${jsStr(s.name)};renderMain()">${esc(shortComponentLabel(s.name, a.groupName, a.envName))} <span class="cnt">gen ${s.generation}</span></div>
+  `).join('')}</div>` : '';
+
   return `
+    ${svcTabs}
     <div class="spark-grid-4">
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Active Release</span><span class="spark-delta ok">${svc ? 'LIVE' : '—'}</span></div><div class="spark-val">${svc ? `gen ${svc.generation}` : (a.worker ? `wasm gen ${a.worker.generation}` : '—')}</div><div class="spark-sub">${hist.length} total generations</div></div>
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Running Instances</span><span class="spark-delta">cgroups</span></div><div class="spark-val">${a.healthyAllocs} / ${a.targetReplicas}</div><div class="spark-sub">${svc ? `${svc.spec.resources.memory_mb} MiB · ${svc.spec.resources.cpu_millicores}m CPU` : '—'}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Active Release</span><span class="spark-delta ok">${svc ? 'LIVE' : '—'}</span></div><div class="spark-val">${svc ? `gen ${svc.generation}` : (a.worker ? `worker gen ${a.worker.generation}` : '—')}</div><div class="spark-sub">${hist.length} total generations</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Running Instances</span><span class="spark-delta">cgroups</span></div><div class="spark-val">${svc ? `${svcHealthy} / ${svcTarget}` : '—'}</div><div class="spark-sub">${svc ? `${svc.spec.resources.memory_mb} MiB · ${svc.spec.resources.cpu_millicores}m CPU` : '—'}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Cluster CPU</span><span class="spark-delta">live</span></div><div class="spark-val">${(cpuSeries[cpuSeries.length-1]||0).toFixed(1)}%</div>${sparkLine(cpuSeries, '#10263a')}</div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Cluster Memory</span><span class="spark-delta">live</span></div><div class="spark-val">${fmtBytes(memSeries[memSeries.length-1]||0)}</div>${sparkLine(memSeries, '#1b4fd8')}</div>
     </div>
 
     ${svc ? `<div class="panel">
-      <div class="panel-head"><div class="panel-title">Running Instances</div><button class="btn btn-sm" onclick="S.logs.alloc='all';nav('app-logs','${escJs(a.name)}')">Search logs across all instances →</button></div>
+      <div class="panel-head"><div class="panel-title">Running Instances · ${esc(svc.name)}</div><button class="btn btn-sm" onclick="nav('app-logs',${jsStr(a.id)},{svc:${jsStr(svc.name)},logAlloc:'all'})">Search logs across all instances →</button></div>
       <div class="table-wrap"><table>
         <thead><tr><th>Instance</th><th>Host</th><th>Release</th><th>Memory</th><th>CPU</th><th>Health</th><th style="text-align:right">Logs</th></tr></thead>
         <tbody>${allocRows || '<tr><td colspan="7" class="mut">No running allocations.</td></tr>'}</tbody>
@@ -1381,32 +1658,48 @@ function renderAppDeploys(a) {
 
     <div class="panel">
       <div class="toolbar">
-        <div class="toolbar-left"><input class="search-input" type="text" value="${esc(S.depQ)}" placeholder="Filter releases by generation or Nix path…" oninput="S.depQ=this.value;renderMain()" /></div>
-        <div class="toolbar-right">${svc ? `<button class="btn btn-sm btn-danger" onclick="deleteSvc('${escJs(svc.name)}')">Delete Service</button>` : ''}</div>
+        <div class="toolbar-left"><input class="search-input" type="text" value="${esc(S.depQ)}" placeholder="Filter releases by generation, Nix path, or CAS digest…" oninput="S.depQ=this.value;renderMain()" /></div>
+        <div class="toolbar-right">${svc ? `<button class="btn btn-sm btn-danger" onclick="deleteSvc(${jsStr(svc.name)})">Delete Service</button>` : ''}</div>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Release</th><th>Nix Store Closure</th><th>Replicas</th><th>Status</th><th style="text-align:right">Action</th></tr></thead>
+        <thead><tr><th>Release</th><th>Artifact (Nix Store / CAS Bundle)</th><th>Replicas</th><th>Status</th><th style="text-align:right">Action</th></tr></thead>
         <tbody>${filtered.length ? filtered.map(h => `
           <tr>
             <td class="mono"><strong>gen ${h.generation}</strong></td>
-            <td class="mono" style="font-size:11.5px">${esc(h.spec.store_path)}</td>
+            <td class="mono" style="font-size:11.5px">${esc(h.spec.store_path || h.spec.bundle_digest || '—')}</td>
             <td class="num">${h.spec.replicas}</td>
             <td><span class="badge ${h.live?'b-ok':'b-mut'}">${h.live?'LIVE':'PREV'}</span></td>
-            <td style="text-align:right">${h.live ? '<span class="mut mono">—</span>' : `<button class="btn btn-xs" onclick="rollbackSvc('${escJs(a.name)}',${h.generation})">Rollback</button>`}</td>
-          </tr>`).join('') : '<tr><td colspan="5" class="mut">No Nix service releases for this app.</td></tr>'}</tbody>
+            <td style="text-align:right">${h.live ? '<span class="mut mono">—</span>' : `<button class="btn btn-xs" onclick="rollbackSvc(${jsStr(svc.name)},${h.generation})">Rollback</button>`}</td>
+          </tr>`).join('') : '<tr><td colspan="5" class="mut">No service releases for this environment.</td></tr>'}</tbody>
       </table></div>
-    </div>`;
+    </div>
+
+    ${a.workers.length ? `<div class="panel">
+      <div class="panel-head"><div class="panel-title">Deployed Workers</div><div class="panel-meta">${a.workers.length} worker${a.workers.length===1?'':'s'}</div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Worker</th><th>Runtime</th><th>Release</th><th>DO Classes</th><th>CAS Digest</th></tr></thead>
+        <tbody>${a.workers.map(w => `
+          <tr class="clickable" onclick="nav('app-dos',${jsStr(a.id)},{doWorker:${jsStr(w.name)}})">
+            <td class="mono"><strong>${esc(shortComponentLabel(w.name, a.groupName, a.envName))}</strong> <span class="mut" style="font-size:11px">${esc(w.name)}</span></td>
+            <td><span class="badge b-run">${esc((w.spec?.runtime || 'wasm').toUpperCase())}</span></td>
+            <td class="mono">gen ${w.generation}</td>
+            <td class="mono">${esc((w.spec?.do_classes || []).map(c => c.name).join(', ') || '—')}</td>
+            <td class="mono mut" style="font-size:11px">${esc((w.spec?.wasm_digest || '').slice(0, 24))}…</td>
+          </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : ''}`;
 }
 
 /* ===================== VIEW 4: LOG EXPLORER ===================== */
 async function fetchLogs() {
   const a = currentApp();
-  if (!a || !a.service) return;
+  const svc = selectedService(a);
+  if (!a || !svc) return;
   S.logs.loading = true;
   try {
     const q = new URLSearchParams({ lines: String(S.logs.lines) });
     if (S.logs.alloc !== 'all') q.set('alloc', S.logs.alloc);
-    const res = await api('GET', `/v1/logs/${encodeURIComponent(a.name)}?${q}`);
+    const res = await api('GET', `/v1/logs/${encodeURIComponent(svc.name)}?${q}`);
     S.logs.raw = res.logs || {};
   } catch (e) {
     S.logs.raw = { error: e.message };
@@ -1418,7 +1711,8 @@ async function fetchLogs() {
 function toggleLiveLogs() { S.logs.live = !S.logs.live; if (S.logs.live) fetchLogs(); renderMain(); }
 
 function renderAppLogs(a) {
-  if (!a.service) return `<div class="panel"><div class="panel-body mut">Log explorer is available for deployed Nix/systemd services.</div></div>`;
+  const svc = selectedService(a);
+  if (!svc) return `<div class="panel"><div class="panel-body mut">Log explorer is available for deployed Nix/systemd services.</div></div>`;
   const lines = [];
   for (const [allocId, text] of Object.entries(S.logs.raw || {})) {
     for (const ln of String(text || '').split('\n')) {
@@ -1434,14 +1728,19 @@ function renderAppLogs(a) {
     (S.logs.lvl === 'ALL' || (S.logs.lvl === 'ERR' && l.lvl === 'ERR') || (S.logs.lvl === 'WARN' && (l.lvl === 'WARN' || l.lvl === 'ERR'))) &&
     (!q || l.ln.toLowerCase().includes(q) || l.alloc.toLowerCase().includes(q))
   );
-  const allocOpts = `<option value="all" ${S.logs.alloc==='all'?'selected':''}>All instances (${a.allocs.length})</option>` +
-    a.allocs.map(al => `<option value="${al.id}" ${String(S.logs.alloc)===String(al.id)?'selected':''}>alloc-${al.id} (node-${al.node_id})</option>`).join('');
+  const svcAllocs = a.allocs.filter(al => al.service === svc.name);
+  const svcSelectHtml = a.services.length > 1
+    ? `<select onchange="S.svc=this.value;S.logs.alloc='all';fetchLogs()">${a.services.map(s => `<option value="${esc(s.name)}" ${svc.name===s.name?'selected':''}>${esc(shortComponentLabel(s.name, a.groupName, a.envName))}</option>`).join('')}</select>`
+    : '';
+  const allocOpts = `<option value="all" ${S.logs.alloc==='all'?'selected':''}>All instances (${svcAllocs.length})</option>` +
+    svcAllocs.map(al => `<option value="${al.id}" ${String(S.logs.alloc)===String(al.id)?'selected':''}>alloc-${al.id} (node-${al.node_id})</option>`).join('');
 
   return `
     <div class="panel">
       <div class="toolbar">
         <div class="toolbar-left">
           <input class="search-input" style="width:280px" type="text" value="${esc(S.logs.q)}" placeholder="Search logs across instances…" oninput="S.logs.q=this.value;renderMain()" />
+          ${svcSelectHtml}
           <select onchange="S.logs.alloc=this.value;fetchLogs()">${allocOpts}</select>
           <select onchange="S.logs.lvl=this.value;renderMain()">
             <option value="ALL" ${S.logs.lvl==='ALL'?'selected':''}>All levels</option>
@@ -1504,7 +1803,7 @@ function renderAppWorkflows(a) {
               <td class="num">${o.committed_lsn} / <span class="${o.flushed_to_s3_lsn>=o.committed_lsn?'ok':'warn'}">${o.flushed_to_s3_lsn}</span></td>
               <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">Timeline →</span></td>
             </tr>`;
-          }).join('') : `<tr><td colspan="6" class="mut">No workflows in namespace <code>${esc(a.name)}</code> yet. Point any Temporal SDK at <code>TEMPORAL_HOSTPORT=127.0.0.1:7233</code>.</td></tr>`}</tbody>
+          }).join('') : `<tr><td colspan="6" class="mut">No workflows in namespace <code>${esc(a.groupName)}</code> yet. Point any Temporal SDK at <code>TEMPORAL_HOSTPORT=127.0.0.1:7233</code>.</td></tr>`}</tbody>
         </table></div>
         <div class="pager">
           <span>Showing ${pageRows.length ? ((S.wfPage-1)*perPage+1) : 0}–${(S.wfPage-1)*perPage+pageRows.length} of ${filtered.length} runs</span>
@@ -1551,7 +1850,7 @@ function renderAppWorkflows(a) {
 
   return `
     <div class="spark-grid-4">
-      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Workflow Runs</span><span class="spark-delta ok">:7233</span></div><div class="spark-val">${allWfs.length}</div>${sparkBars(S.hist.wfCount, '#157a3c')}<div class="spark-sub">namespace ${esc(a.name)}</div></div>
+      <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Workflow Runs</span><span class="spark-delta ok">:7233</span></div><div class="spark-val">${allWfs.length}</div>${sparkBars(S.hist.wfCount, '#157a3c')}<div class="spark-sub">namespace ${esc(a.groupName)}</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Cron Schedules</span><span class="spark-delta ok">UTC</span></div><div class="spark-val">${a.schedules.length}</div><div class="spark-sub" style="margin-top:10px">${alarms} total armed alarms</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Task Queues</span><span class="spark-delta">long-poll</span></div><div class="spark-val">${a.taskQueues.length}</div><div class="spark-sub" style="margin-top:10px">sub-ms Notify dispatch</div></div>
       <div class="spark-card"><div class="spark-top"><span class="spark-lbl">Failed Observed</span><span class="spark-delta ${a.failedWfs?'bad':'ok'}">${a.failedWfs?'check':'clean'}</span></div><div class="spark-val">${a.failedWfs}</div><div class="spark-sub" style="margin-top:10px">click any run for Gantt trace</div></div>
@@ -1746,7 +2045,7 @@ function renderAppDbs(a) {
             <button class="fpill ${S.dbStatus==='IDLE'?'active':''}" onclick="S.dbStatus='IDLE';renderMain()">Hibernated<span class="n">${rows.length-activeCnt}</span></button>
           </div>
         </div>
-        <div class="toolbar-right">${a.dbs.length ? `<button class="btn btn-sm btn-ink" onclick="openCreateBranchModal('${escJs(a.dbs[0].spec.name)}')">+ New Branch</button>` : `<button class="btn btn-sm btn-ink" onclick="openCreateDbModal('${escJs(a.name)}')">+ Create Database</button>`}</div>
+        <div class="toolbar-right">${a.dbs.length ? `<button class="btn btn-sm btn-ink" onclick="openCreateBranchModal('${esc(a.dbs[0].spec.name)}')">+ New Branch</button>` : `<button class="btn btn-sm btn-ink" onclick="openCreateDbModal('${esc(a.groupName)}')">+ Create Database</button>`}</div>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Database / Branch</th><th>Parent</th><th>State</th><th>LSN (WAL / S3)</th><th>Compute</th><th style="text-align:right">Actions</th></tr></thead>
@@ -1827,23 +2126,60 @@ function onDoSearchInput(appName, val) {
   _doSearchTimer = setTimeout(() => fetchDoPage(appName), 180);
 }
 
-async function fetchDoPage(worker, opts = {}) {
-  if (!worker) return;
+async function fetchDoPage(appId, opts = {}) {
+  if (!appId) return;
+  const a = buildApps().find(x => x.id === appId || x.name === appId);
+  const workerNames = a
+    ? (S.doWorker && S.doWorker !== 'ALL' && a.workers.some(w => w.name === S.doWorker)
+        ? [S.doWorker]
+        : (a.workers.length ? a.workers.map(w => w.name) : (a.internal ? [a.groupName] : [])))
+    : [appId];
   const perPage = 25;
   const offset = Math.max(0, (S.doPage - 1) * perPage);
   const reqId = ++S.doList.reqId;
-  S.doList.worker = worker;
+  const cacheKey = `${appId}::${S.doWorker || 'ALL'}`;
+  S.doList.worker = cacheKey;
+  if (!workerNames.length) {
+    S.doList.loading = false;
+    S.doList.error = null;
+    S.doList.data = { total_all: 0, total: 0, active_count: 0, hibernated_count: 0, alarms_count: 0, classes: [], items: [] };
+    if (S.page === 'app-dos' && S.app === appId) renderMain();
+    return;
+  }
   S.doList.loading = true;
   if (!opts.quiet) S.doList.error = null;
-  const params = new URLSearchParams();
-  params.set('worker', worker);
-  if (S.doClass && S.doClass !== 'ALL') params.set('class', S.doClass);
-  if (S.doState && S.doState !== 'ALL') params.set('state', S.doState === 'IDLE' ? 'hibernated' : S.doState.toLowerCase());
-  if (S.doQ && S.doQ.trim()) params.set('q', S.doQ.trim());
-  params.set('offset', String(offset));
-  params.set('limit', String(perPage));
+
+  const buildParams = (wName, off, lim) => {
+    const params = new URLSearchParams();
+    params.set('worker', wName);
+    if (S.doClass && S.doClass !== 'ALL') params.set('class', S.doClass);
+    if (S.doState && S.doState !== 'ALL') params.set('state', S.doState === 'IDLE' ? 'hibernated' : S.doState.toLowerCase());
+    if (S.doQ && S.doQ.trim()) params.set('q', S.doQ.trim());
+    params.set('offset', String(off));
+    params.set('limit', String(lim));
+    return params;
+  };
+
   try {
-    const data = await api('GET', `/v1/do/objects?${params.toString()}`);
+    let data;
+    if (workerNames.length === 1) {
+      data = await api('GET', `/v1/do/objects?${buildParams(workerNames[0], offset, perPage).toString()}`);
+    } else {
+      const fetchLimit = Math.min(2000, offset + perPage);
+      const results = await Promise.all(
+        workerNames.map(w => api('GET', `/v1/do/objects?${buildParams(w, 0, fetchLimit).toString()}`))
+      );
+      const items = results.flatMap(r => r.items || []);
+      data = {
+        total_all: results.reduce((x, r) => x + (r.total_all || 0), 0),
+        total: results.reduce((x, r) => x + (r.total || 0), 0),
+        active_count: results.reduce((x, r) => x + (r.active_count || 0), 0),
+        hibernated_count: results.reduce((x, r) => x + (r.hibernated_count || 0), 0),
+        alarms_count: results.reduce((x, r) => x + (r.alarms_count || 0), 0),
+        classes: [...new Set(results.flatMap(r => r.classes || []))].sort(),
+        items: items.slice(offset, offset + perPage),
+      };
+    }
     if (reqId !== S.doList.reqId) return;
     S.doList.data = data;
     S.doList.error = null;
@@ -1853,28 +2189,36 @@ async function fetchDoPage(worker, opts = {}) {
   } finally {
     if (reqId === S.doList.reqId) {
       S.doList.loading = false;
-      if (S.page === 'app-dos' && S.app === worker) renderMain();
+      if (S.page === 'app-dos' && S.app === appId) renderMain();
     }
   }
 }
 
 function renderAppDos(a) {
   const perPage = 25;
-  const live = S.doList.worker === a.name ? S.doList.data : null;
+  const cacheKey = `${a.id}::${S.doWorker || 'ALL'}`;
+  const live = S.doList.worker === cacheKey ? S.doList.data : null;
   if (!live && !S.doList.loading && !S.doList.error) {
-    setTimeout(() => fetchDoPage(a.name), 0);
+    setTimeout(() => fetchDoPage(a.id), 0);
   }
-  const classes = live ? (live.classes || []) : [...new Set(a.dos.map(o => o.cls))].sort();
-  const totalAll = live ? (live.total_all || 0) : a.dos.length;
-  const activeCnt = live ? (live.active_count || 0) : a.dos.filter(o => o.owner).length;
-  const hibCnt = live ? (live.hibernated_count || 0) : (a.dos.length - activeCnt);
-  const alarmsCnt = live ? (live.alarms_count || 0) : a.dos.reduce((x, o) => x + (o.alarms_len || 0), 0);
-  const filteredTotal = live ? (live.total || 0) : a.dos.length;
+  const visibleDos = (S.doWorker && S.doWorker !== 'ALL') ? a.dos.filter(o => o.worker === S.doWorker) : a.dos;
+  const classes = live ? (live.classes || []) : [...new Set(visibleDos.map(o => o.cls))].sort();
+  const totalAll = live ? (live.total_all || 0) : visibleDos.length;
+  const activeCnt = live ? (live.active_count || 0) : visibleDos.filter(o => o.owner).length;
+  const hibCnt = live ? (live.hibernated_count || 0) : (visibleDos.length - activeCnt);
+  const alarmsCnt = live ? (live.alarms_count || 0) : visibleDos.reduce((x, o) => x + (o.alarms_len || 0), 0);
+  const filteredTotal = live ? (live.total || 0) : visibleDos.length;
   const pages = Math.max(1, Math.ceil(filteredTotal / perPage));
   S.doPage = Math.min(S.doPage, pages);
   const pageRows = live
     ? (live.items || []).map(o => ({ ...o, cls: o.class }))
-    : a.dos.slice((S.doPage - 1) * perPage, S.doPage * perPage);
+    : visibleDos.slice((S.doPage - 1) * perPage, S.doPage * perPage);
+
+  const workerFilterHtml = a.workers.length > 1 ? `
+          <select onchange="S.doWorker=this.value;S.doClass='ALL';S.doPage=1;fetchDoPage(${jsStr(a.id)})">
+            <option value="ALL" ${S.doWorker==='ALL'?'selected':''}>All workers (${a.workers.length})</option>
+            ${a.workers.map(w => `<option value="${esc(w.name)}" ${S.doWorker===w.name?'selected':''}>${esc(shortComponentLabel(w.name, a.groupName, a.envName))}</option>`).join('')}
+          </select>` : '';
 
   return `
     <div class="spark-grid-4">
@@ -1887,24 +2231,25 @@ function renderAppDos(a) {
     <div class="panel">
       <div class="toolbar">
         <div class="toolbar-left">
-          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${totalAll} objects by ID…" oninput="onDoSearchInput('${escJs(a.name)}', this.value)" />
-          <select onchange="S.doClass=this.value;S.doPage=1;fetchDoPage('${escJs(a.name)}')">
+          <input class="search-input" type="text" value="${esc(S.doQ)}" placeholder="Search ${totalAll} objects by ID…" oninput="onDoSearchInput(${jsStr(a.id)}, this.value)" />
+          ${workerFilterHtml}
+          <select onchange="S.doClass=this.value;S.doPage=1;fetchDoPage(${jsStr(a.id)})">
             <option value="ALL">All classes (${classes.length})</option>
             ${classes.map(c => `<option value="${esc(c)}" ${S.doClass===c?'selected':''}>${esc(c)}</option>`).join('')}
           </select>
           <div class="filter-pills">
-            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';S.doPage=1;fetchDoPage('${escJs(a.name)}')">All<span class="n">${totalAll}</span></button>
-            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Active<span class="n">${activeCnt}</span></button>
-            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Alarms<span class="n">${alarmsCnt}</span></button>
-            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';S.doPage=1;fetchDoPage('${escJs(a.name)}')">Hibernated<span class="n">${hibCnt}</span></button>
+            <button class="fpill ${S.doState==='ALL'?'active':''}" onclick="S.doState='ALL';S.doPage=1;fetchDoPage(${jsStr(a.id)})">All<span class="n">${totalAll}</span></button>
+            <button class="fpill ${S.doState==='ACTIVE'?'active':''}" onclick="S.doState='ACTIVE';S.doPage=1;fetchDoPage(${jsStr(a.id)})">Active<span class="n">${activeCnt}</span></button>
+            <button class="fpill ${S.doState==='ALARMS'?'active':''}" onclick="S.doState='ALARMS';S.doPage=1;fetchDoPage(${jsStr(a.id)})">Alarms<span class="n">${alarmsCnt}</span></button>
+            <button class="fpill ${S.doState==='IDLE'?'active':''}" onclick="S.doState='IDLE';S.doPage=1;fetchDoPage(${jsStr(a.id)})">Hibernated<span class="n">${hibCnt}</span></button>
           </div>
         </div>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Class</th><th>Object ID</th><th>Version</th><th>Alarms</th><th>State</th><th style="text-align:right">Inspect</th></tr></thead>
         <tbody>${pageRows.length ? pageRows.map(o => `
-          <tr class="clickable" onclick="openDoExplorer('${escJs(o.worker)}','${escJs(o.cls)}','${escJs(o.id)}',${o.committed_lsn||1})">
-            <td class="mono">${esc(o.cls)}</td>
+          <tr class="clickable" onclick="openDoExplorer(${jsStr(o.worker)},${jsStr(o.cls)},${jsStr(o.id)},${o.committed_lsn||1})">
+            <td class="mono">${esc(o.cls)}${a.workers.length > 1 ? ` <span class="mut" style="font-size:11px">(${esc(shortComponentLabel(o.worker, a.groupName, a.envName))})</span>` : ''}</td>
             <td class="mono"><strong>${esc(o.id)}</strong></td>
             <td class="num">LSN ${o.committed_lsn}</td>
             <td class="num">${o.alarms_len || 0}</td>
@@ -1912,7 +2257,7 @@ function renderAppDos(a) {
             <td style="text-align:right"><span class="mono" style="color:var(--accent);font-size:12px">State Explorer →</span></td>
           </tr>`).join('') : `<tr><td colspan="6" class="mut">${S.doList.loading ? 'Loading objects…' : (S.doList.error ? esc(S.doList.error) : 'No Durable Objects matching filter.')}</td></tr>`}</tbody>
       </table></div>
-      <div class="pager"><span>Showing ${pageRows.length} of ${filteredTotal} objects (page ${S.doPage} / ${pages})</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;fetchDoPage('${escJs(a.name)}')">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;fetchDoPage('${escJs(a.name)}')">Next →</button></div></div>
+      <div class="pager"><span>Showing ${pageRows.length} of ${filteredTotal} objects (page ${S.doPage} / ${pages})</span><div style="display:flex;gap:6px"><button class="btn btn-xs" ${S.doPage<=1?'disabled':''} onclick="S.doPage--;fetchDoPage(${jsStr(a.id)})">← Prev</button><button class="btn btn-xs" ${S.doPage>=pages?'disabled':''} onclick="S.doPage++;fetchDoPage(${jsStr(a.id)})">Next →</button></div></div>
     </div>`;
 }
 
@@ -2229,7 +2574,16 @@ function renderDoDetail(a) {
 
 /* ===================== VIEW 8: SECRETS & ENV ===================== */
 function renderAppSecrets(a) {
-  const env = a.service?.spec?.env || {};
+  const envRows = [];
+  const multiComp = (a.services.length + a.workers.length) > 1;
+  for (const s of a.services) {
+    const label = shortComponentLabel(s.name, a.groupName, a.envName);
+    for (const [k, v] of Object.entries(s.spec?.env || {})) envRows.push({ comp: label, k, v });
+  }
+  for (const w of a.workers) {
+    const label = shortComponentLabel(w.name, a.groupName, a.envName);
+    for (const [k, v] of Object.entries(w.spec?.env || {})) envRows.push({ comp: label, k, v });
+  }
   const secrets = Object.keys(S.data.state?.secrets || {}).sort();
   return `
     <div class="panel">
@@ -2239,21 +2593,21 @@ function renderAppSecrets(a) {
         <tbody>
           ${a.dbs.map(d => `<tr><td class="mono"><strong>DATABASE_URL</strong></td><td class="mono mut">postgresql://postgres:••••@127.0.0.1:5433/${esc(d.spec.name)}</td><td><span class="badge b-run">AUTO · Postgres</span></td></tr>`).join('')}
           <tr><td class="mono"><strong>TEMPORAL_HOSTPORT</strong></td><td class="mono">127.0.0.1:7233</td><td><span class="badge b-run">AUTO · Temporal</span></td></tr>
-          <tr><td class="mono"><strong>TEMPORAL_NAMESPACE</strong></td><td class="mono">${esc(a.name)}</td><td><span class="badge b-run">AUTO · Temporal</span></td></tr>
+          <tr><td class="mono"><strong>TEMPORAL_NAMESPACE</strong></td><td class="mono">${esc(a.groupName)}</td><td><span class="badge b-run">AUTO · Temporal</span></td></tr>
         </tbody>
       </table></div>
     </div>
     <div class="grid-2">
       <div class="panel" style="margin-bottom:0">
-        <div class="panel-head"><div class="panel-title">Service Env Vars</div><div class="panel-meta">${Object.keys(env).length} defined</div></div>
-        <div class="table-wrap"><table><thead><tr><th>Key</th><th>Value</th></tr></thead>
-          <tbody>${Object.entries(env).length ? Object.entries(env).map(([k,v]) => `<tr><td class="mono"><strong>${esc(k)}</strong></td><td class="mono">${esc(v)}</td></tr>`).join('') : '<tr><td colspan="2" class="mut">No custom env vars.</td></tr>'}</tbody>
+        <div class="panel-head"><div class="panel-title">Workload Env Vars</div><div class="panel-meta">${envRows.length} defined</div></div>
+        <div class="table-wrap"><table><thead><tr>${multiComp ? '<th>Component</th>' : ''}<th>Key</th><th>Value</th></tr></thead>
+          <tbody>${envRows.length ? envRows.map(r => `<tr>${multiComp ? `<td class="mono mut">${esc(r.comp)}</td>` : ''}<td class="mono"><strong>${esc(r.k)}</strong></td><td class="mono">${esc(r.v)}</td></tr>`).join('') : `<tr><td colspan="${multiComp?3:2}" class="mut">No custom env vars.</td></tr>`}</tbody>
         </table></div>
       </div>
       <div class="panel" style="margin-bottom:0">
         <div class="panel-head"><div class="panel-title">Cluster Encrypted Secrets</div><button class="btn btn-xs btn-ink" onclick="openSetSecretModal()">+ Set Secret</button></div>
         <div class="table-wrap"><table><thead><tr><th>Secret</th><th style="text-align:right">Action</th></tr></thead>
-          <tbody>${secrets.length ? secrets.map(n => `<tr><td class="mono"><strong>${esc(n)}</strong></td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delSecret('${escJs(n)}')">Delete</button></td></tr>`).join('') : '<tr><td colspan="2" class="mut">No secrets configured.</td></tr>'}</tbody>
+          <tbody>${secrets.length ? secrets.map(n => `<tr><td class="mono"><strong>${esc(n)}</strong></td><td style="text-align:right"><button class="btn btn-xs btn-danger" onclick="delSecret(${jsStr(n)})">Delete</button></td></tr>`).join('') : '<tr><td colspan="2" class="mut">No secrets configured.</td></tr>'}</tbody>
         </table></div>
       </div>
     </div>`;
