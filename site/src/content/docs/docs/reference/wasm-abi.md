@@ -95,31 +95,6 @@ export_worker! {
 
 ## TypeScript / Alchemy SDK (`@alchemy.run/alakir`)
 
-Alakir also ships an [Alchemy](https://alchemy.run) Infrastructure-as-Effects provider (`sdks/alchemy-alakir/`) and a JavaScript Worker runtime (`WorkerRuntime::Js` ObjectHost + `@alchemy.run/domain` support on DO shards):
+Alakir ships a full [Alchemy](https://alchemy.run) Infrastructure-as-Effects provider (`sdks/alchemy-alakir/`) supporting `Alakir.Database`, `Alakir.DatabaseBranch`, `Alakir.Secret`, `Alakir.Worker` (both `js` and `wasm`), `Alakir.Service`, capability-aware runtime bindings, TypeScript `ObjectHost` Durable Objects (`WorkerRuntime::Js`), and `@alchemy.run/domain` models.
 
-```ts
-import * as Alchemy from "alchemy";
-import * as Alakir from "@alchemy.run/alakir";
-import * as Effect from "effect/Effect";
-import Api from "./src/api.ts";
-import { ApiBanner, NotesDb, ObjectsWorker, TodoDomainWorker } from "./src/resources.ts";
-
-export default Alchemy.Stack(
-  "notes-app",
-  {
-    providers: Alakir.providers(),
-    state: Alchemy.localState(),
-  },
-  Effect.gen(function* () {
-    const db = yield* NotesDb;
-    const secret = yield* ApiBanner;
-    const objects = yield* ObjectsWorker;
-    const todoDomain = yield* TodoDomainWorker;
-    const api = yield* Api;
-
-    return { database: db.name, service: api.name, worker: objects.name };
-  }),
-);
-```
-
-See `examples/alchemy-effect/` in the repository for a full working stack.
+See the dedicated **[Alchemy (TypeScript)](/docs/alchemy/overview/)** section for setup, resource/binding reference, and examples (or inspect `examples/alchemy-effect/` in the repository).

@@ -35,4 +35,5 @@ Instead of bolting unrelated services together, Alakir builds a complete backend
 - **[Quickstart](/docs/getting-started/quickstart/)** — boot a node, open `/ui`, deploy a service, and connect with `psql`.
 - **[Architecture](/docs/getting-started/architecture/)** — see how the 5 layers compose and where every piece of state lives.
 - **[Apps & Nix Packaging](/docs/workloads/apps/)** — declare an entire app (databases, services, workers, DOs, jobs) in one `flake.nix`.
+- **[Alchemy Compatibility](/docs/alchemy/overview/)** — write and deploy your stack in TypeScript + Effect using `@alchemy.run/alakir` and `@alchemy.run/domain`.
 - **[Upgrades & Changelog](/docs/operations/upgrades/)** — rolling upgrades, WireGuard PSK cutover, and recovery runbooks.

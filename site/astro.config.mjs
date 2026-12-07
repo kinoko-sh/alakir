@@ -49,6 +49,14 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Alchemy (TypeScript)',
+          items: [
+            { label: 'Overview & Setup', slug: 'docs/alchemy/overview' },
+            { label: 'Resources & Bindings', slug: 'docs/alchemy/resources' },
+            { label: 'JS Durable Objects & Domain', slug: 'docs/alchemy/durable-objects' },
+          ],
+        },
+        {
           label: 'Security & Operations',
           items: [
             { label: 'Capabilities & Secrets', slug: 'docs/operations/capabilities-and-secrets' },
