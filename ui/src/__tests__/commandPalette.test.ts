@@ -205,5 +205,17 @@ describe('universal command palette', () => {
 
     const raft = filterPaletteItems(index.rootItems, 'raft');
     expect(raft[0].target).toEqual({ to: '/system/cluster', search: { tab: 'raft' } });
+
+    const sb = filterPaletteItems(index.rootItems, 'morph sandbox');
+    expect(sb[0].target).toEqual({
+      to: '/apps/$appId/sandboxes',
+      params: { appId: 'morphology' },
+    });
+
+    const sbExecs = filterPaletteItems(index.rootItems, 'sandbox execs');
+    expect(sbExecs[0].target).toEqual({
+      to: '/system/sandboxes',
+      search: { tab: 'execs' },
+    });
   });
 });

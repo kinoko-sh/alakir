@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use alakir_core::capabilities::{Capabilities, CasOp, DoCapability, DoOp};
 use alakir_core::ci::{
-    CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiActiveExec, CiDagNode,
-    CiDrvLeaseState, CiIndexState, CiNodeKind, CiPendingEffect, CiRepoState, CiRunState,
+    AllocateRunOutcome, CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiActiveExec,
+    CiDagNode, CiDrvLeaseState, CiIndexState, CiNodeKind, CiPendingEffect, CiRepoState, CiRunState,
     CiRunStatus, CiRunSummary, CiWorkflowEnvCtx, FuzzSuiteSpec, ImpureEffectSpec, build_effect_env,
     ci_drv_lease_name, ci_effect_lease_name, parse_run_seq, resolve_effect_store_path,
 };
@@ -106,6 +106,7 @@ pub(crate) enum CiIndexCall {
 pub(crate) enum CiRepoCall {
     AllocateRun { repo: String, summary: CiRunSummary },
     UpsertSummary { summary: CiRunSummary },
+    AllocateWebhookRun { repo: String, summary: CiRunSummary },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2002,6 +2003,15 @@ impl NativeWorker for CiNativeActor {
                                 cmds.push(Cmd::ReplyCall {
                                     call_id: *call_id,
                                     payload: Vec::new(),
+                                });
+                            }
+                            CiRepoCall::AllocateWebhookRun { repo, summary } => {
+                                let outcome: AllocateRunOutcome =
+                                    repo_state.allocate_webhook_run(&repo, summary);
+                                let reply_bytes = encode_cbor(&outcome)?;
+                                cmds.push(Cmd::ReplyCall {
+                                    call_id: *call_id,
+                                    payload: reply_bytes,
                                 });
                             }
                         }

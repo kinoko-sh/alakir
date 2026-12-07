@@ -15,10 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir_core::ci::{
-    CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode, CiIndexState, CiNodeKind,
-    CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, CiRunSummary, CiWorkflowEnvCtx,
-    EvaluatedTarget, FuzzSuiteSpec, ImpureEffectSpec, RawDerivation, attach_fuzz_suites,
-    attach_impure_effects, build_ci_dag, check_run_status_and_conclusion, format_check_external_id,
+    AllocateRunOutcome, CI_CLASS_INDEX, CI_CLASS_REPO, CI_CLASS_RUN, CI_WORKER, CiDagNode,
+    CiIndexState, CiNodeKind, CiNodeStatus, CiRepoState, CiRunState, CiRunStatus, CiRunSummary,
+    CiWorkflowEnvCtx, EvaluatedTarget, FuzzSuiteSpec, ImpureEffectSpec, RawDerivation,
+    attach_fuzz_suites, attach_impure_effects, build_ci_dag, check_run_status_and_conclusion,
+    format_check_external_id,
 };
 use alakir_core::do_shard::ObjectKey;
 use alakir_core::types::{Alloc, CasDigest, Node, NodeId, NodeStatus, Resources};
@@ -1601,6 +1602,110 @@ impl CiController {
         Ok(stored)
     }
 
+    /// Create a webhook-triggered CI run with atomic `(repo, git_rev)` deduplication and
+    /// best-effort cancellation of superseded in-progress runs on the same non-release ref.
+    async fn start_webhook_run(
+        self: &Arc<Self>,
+        req: StartCiRunRequest,
+        creds: GitHubCreds,
+    ) -> io::Result<CiWebhookResponse> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.call_do_cbor::<_, bool>(
+            &Self::index_key(),
+            &CiIndexCall::RecordRepo {
+                repo: req.repo.clone(),
+            },
+        )
+        .await?;
+        let placeholder_summary = CiRunSummary {
+            run_id: String::new(),
+            flake_ref: req.flake_ref.clone(),
+            git_rev: req.git_rev.clone(),
+            git_ref: req.git_ref.clone(),
+            status: CiRunStatus::Evaluating,
+            total_nodes: 0,
+            passed_nodes: 0,
+            cached_nodes: 0,
+            failed_nodes: 0,
+            created_at_ms: now_ms,
+            finished_at_ms: None,
+        };
+        let outcome: AllocateRunOutcome = self
+            .call_do_cbor(
+                &Self::repo_key(&req.repo),
+                &CiRepoCall::AllocateWebhookRun {
+                    repo: req.repo.clone(),
+                    summary: placeholder_summary,
+                },
+            )
+            .await?;
+
+        let (run_id_opt, superseded) = match outcome {
+            AllocateRunOutcome::Allocated {
+                run_id,
+                superseded_run_ids,
+            } => (Some(run_id), superseded_run_ids),
+            AllocateRunOutcome::Deduplicated {
+                existing_run_id,
+                superseded_run_ids,
+            } => {
+                for old_id in superseded_run_ids {
+                    let _ = self.cancel_run(&req.repo, &old_id, creds.clone()).await;
+                }
+                return Ok(CiWebhookResponse {
+                    action: "deduplicated".into(),
+                    repo: Some(req.repo),
+                    run_id: Some(existing_run_id.clone()),
+                    node_id: None,
+                    reason: Some(format!(
+                        "existing run {existing_run_id} already covers commit {}",
+                        req.git_rev.as_deref().unwrap_or("unknown")
+                    )),
+                });
+            }
+        };
+
+        let run_id = run_id_opt.expect("allocated run_id");
+        for old_id in superseded {
+            let _ = self.cancel_run(&req.repo, &old_id, creds.clone()).await;
+        }
+
+        let mut init_state = CiRunState::new(
+            run_id.clone(),
+            req.repo.clone(),
+            req.flake_ref.clone(),
+            req.attrs.clone(),
+            req.git_rev.clone(),
+            req.git_ref.clone(),
+            req.trigger.unwrap_or_else(|| "github".to_string()),
+            req.no_cache,
+            now_ms,
+        );
+        init_state.requested_effects = req.effects;
+        init_state.requested_fuzz_suites = req.fuzz_suites;
+        init_state.installation_id = req.installation_id.or(creds.default_installation_id);
+        init_state.workflow.env_ctx = self.build_env_ctx(&req.attrs, &creds);
+        let stored: CiRunState = self
+            .call_do_cbor(
+                &Self::run_key(&req.repo, &run_id),
+                &CiRunCall::InitRun {
+                    state: Box::new(init_state),
+                },
+            )
+            .await?;
+
+        Ok(CiWebhookResponse {
+            action: "started".into(),
+            repo: Some(req.repo),
+            run_id: Some(stored.run_id),
+            node_id: None,
+            reason: None,
+        })
+    }
+
     /// Verify and dispatch an incoming GitHub App webhook (`push`, `pull_request`, `check_run`).
     pub async fn handle_github_webhook(
         self: &Arc<Self>,
@@ -1654,40 +1759,31 @@ impl CiController {
                 git_ref,
                 trigger,
                 installation_id,
-            } => {
-                let run = self
-                    .start_run(
-                        StartCiRunRequest {
-                            repo: repo.clone(),
-                            flake_ref,
-                            attrs: Vec::new(),
-                            effects: Vec::new(),
-                            fuzz_suites: Vec::new(),
-                            git_rev: Some(git_rev),
-                            git_ref,
-                            trigger: Some(trigger),
-                            installation_id,
-                            no_cache: false,
-                        },
-                        creds,
-                    )
-                    .await
-                    .map_err(|e| {
-                        let code = if e.kind() == io::ErrorKind::AddrInUse {
-                            409
-                        } else {
-                            503
-                        };
-                        (code, format!("start run from webhook failed: {e}"))
-                    })?;
-                Ok(CiWebhookResponse {
-                    action: "started".into(),
-                    repo: Some(repo),
-                    run_id: Some(run.run_id),
-                    node_id: None,
-                    reason: None,
-                })
-            }
+            } => self
+                .start_webhook_run(
+                    StartCiRunRequest {
+                        repo,
+                        flake_ref,
+                        attrs: Vec::new(),
+                        effects: Vec::new(),
+                        fuzz_suites: Vec::new(),
+                        git_rev: Some(git_rev),
+                        git_ref,
+                        trigger: Some(trigger),
+                        installation_id,
+                        no_cache: false,
+                    },
+                    creds,
+                )
+                .await
+                .map_err(|e| {
+                    let code = if e.kind() == io::ErrorKind::AddrInUse {
+                        409
+                    } else {
+                        503
+                    };
+                    (code, format!("start run from webhook failed: {e}"))
+                }),
             GitHubWebhookAction::RerunCheckNode {
                 repo,
                 run_id,

@@ -6,7 +6,7 @@
 //! allowlisted HTTP CONNECT egress proxy (zero iptables/veth, DNS-rebinding SSRF protected),
 //! and per-sandbox Mini-Neon `<db>/<branch>` forwarding.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -25,7 +25,7 @@ use alakir_core::sandbox::{
     is_forbidden_egress_host, is_forbidden_egress_ip, validate_exec_request, validate_link_target,
     validate_relative_path, validate_start_request,
 };
-use alakir_core::types::{AllocId, CasDigest, DbName, bytes_serde};
+use alakir_core::types::{AllocId, CasDigest, DbName, NodeId, bytes_serde};
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -36,6 +36,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Child;
 
+use crate::api::{CacheUsage, NodeSandboxSnapshot, SandboxExecSummary, SandboxSessionInfo};
 use crate::cas::CasStore;
 use crate::http::{HttpRequest, HttpResponse};
 
@@ -249,6 +250,12 @@ impl LayerCache {
             cas,
             state: Arc::new(Mutex::new(st)),
         }
+    }
+
+    /// Return current local layer cache disk usage.
+    pub fn usage(&self) -> CacheUsage {
+        let st = self.state.lock().unwrap();
+        CacheUsage::new(st.total_bytes, self.max_bytes, st.entries.len(), "bytes")
     }
 
     /// Ensure `digest` is unpacked locally and return a pinned read-only directory path.
@@ -951,12 +958,39 @@ pub type DbEndpointResolver = Arc<
         + Sync,
 >;
 
+const MAX_RECENT_EXECS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct SessionDetail {
+    cmd: Vec<String>,
+    started_at_ms: u64,
+    db: Option<String>,
+    egress: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentExecEntry {
+    id: String,
+    alloc_id: AllocId,
+    cmd: Vec<String>,
+    exit_code: i32,
+    timed_out: bool,
+    duration_ms: u64,
+    layer_digest: Option<CasDigest>,
+    db: Option<String>,
+    connects: Vec<String>,
+    started_at_ms: u64,
+    finished_at_ms: u64,
+}
+
 pub struct SandboxEngine {
     runs_dir: PathBuf,
     cas: Arc<CasStore>,
     layers: Arc<LayerCache>,
     pool: Arc<Mutex<SandboxPoolState>>,
     live_sessions: Arc<tokio::sync::Mutex<HashMap<String, LiveSession>>>,
+    session_details: Arc<Mutex<HashMap<String, SessionDetail>>>,
+    recent_execs: Arc<Mutex<VecDeque<RecentExecEntry>>>,
     next_id: AtomicU64,
     db_resolver: Option<DbEndpointResolver>,
     /// When `false` (e.g. macOS or `--mock-runtime`), runs child directly in temp dir without Linux namespaces.
@@ -1019,6 +1053,8 @@ impl SandboxEngine {
             layers,
             pool: Arc::new(Mutex::new(SandboxPoolState::default())),
             live_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_details: Arc::new(Mutex::new(HashMap::new())),
+            recent_execs: Arc::new(Mutex::new(VecDeque::new())),
             next_id: AtomicU64::new(1),
             db_resolver,
             use_linux_isolation: effective_linux_isolation,
@@ -1046,28 +1082,118 @@ impl SandboxEngine {
             return;
         }
         let mut sessions = self.live_sessions.lock().await;
+        let mut details = self.session_details.lock().unwrap();
         for id in expired {
             sessions.remove(&id);
+            details.remove(&id);
         }
     }
 
     pub async fn drain_alloc(&self, alloc_id: AllocId) {
         let ids = self.pool.lock().unwrap().drain_alloc(alloc_id);
         let mut sessions = self.live_sessions.lock().await;
+        let mut details = self.session_details.lock().unwrap();
         for id in ids {
             sessions.remove(&id);
+            details.remove(&id);
         }
     }
 
     pub async fn shutdown_all(&self) {
         let mut sessions = self.live_sessions.lock().await;
         sessions.clear();
+        self.session_details.lock().unwrap().clear();
         let mut pool = self.pool.lock().unwrap();
         pool.sessions.clear();
         pool.active_execs.clear();
         if self.runs_dir.starts_with("/tmp/ak-sb-") {
             let _ = fs::remove_dir_all(&self.runs_dir);
         }
+    }
+
+    /// Snapshot live sandbox pool state, active preview sessions, and recent exec history.
+    pub fn snapshot(
+        &self,
+        node_id: NodeId,
+        alloc_services: &BTreeMap<AllocId, String>,
+    ) -> NodeSandboxSnapshot {
+        let (node_max_concurrent, active_execs, metas) = {
+            let pool = self.pool.lock().unwrap();
+            let active_execs: u32 = pool.active_execs.values().copied().sum();
+            let metas: Vec<SandboxSessionMeta> = pool.sessions.values().cloned().collect();
+            (pool.node_max_concurrent, active_execs, metas)
+        };
+        let details = self.session_details.lock().unwrap().clone();
+        let mut sessions: Vec<SandboxSessionInfo> = metas
+            .into_iter()
+            .map(|m| {
+                let d = details.get(&m.id);
+                SandboxSessionInfo {
+                    id: m.id,
+                    node_id,
+                    alloc_id: m.alloc_id,
+                    service: alloc_services.get(&m.alloc_id).cloned(),
+                    port: m.port,
+                    cmd: d.map(|x| x.cmd.clone()).unwrap_or_default(),
+                    started_at_ms: d.map(|x| x.started_at_ms).unwrap_or(m.last_used_ms),
+                    last_used_ms: m.last_used_ms,
+                    idle_timeout_ms: m.idle_timeout_ms,
+                    db: d.and_then(|x| x.db.clone()),
+                    egress: d.map(|x| x.egress.clone()).unwrap_or_default(),
+                }
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            b.last_used_ms
+                .cmp(&a.last_used_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let recent_execs: Vec<SandboxExecSummary> = self
+            .recent_execs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| SandboxExecSummary {
+                id: e.id.clone(),
+                node_id,
+                alloc_id: e.alloc_id,
+                service: alloc_services.get(&e.alloc_id).cloned(),
+                cmd: e.cmd.clone(),
+                exit_code: e.exit_code,
+                timed_out: e.timed_out,
+                duration_ms: e.duration_ms,
+                layer_digest: e.layer_digest.clone(),
+                db: e.db.clone(),
+                connects: e.connects.clone(),
+                started_at_ms: e.started_at_ms,
+                finished_at_ms: e.finished_at_ms,
+            })
+            .collect();
+
+        NodeSandboxSnapshot {
+            node_id,
+            linux_isolation: self.use_linux_isolation,
+            node_max_concurrent,
+            active_execs,
+            layer_cache: self.layers.usage(),
+            sessions,
+            recent_execs,
+        }
+    }
+
+    /// Operator-initiated stop of any live preview sandbox session on this node.
+    pub async fn stop_operator(&self, id: &str) -> Result<(), (u16, String)> {
+        let removed = {
+            let mut pool = self.pool.lock().unwrap();
+            pool.sessions.remove(id).is_some()
+        };
+        if !removed {
+            return Err((404, format!("sandbox session '{id}' not found")));
+        }
+        self.session_details.lock().unwrap().remove(id);
+        self.live_sessions.lock().await.remove(id);
+        Ok(())
     }
 
     fn alloc_sandbox_id(&self, prefix: &str) -> String {
@@ -1107,6 +1233,7 @@ impl SandboxEngine {
         };
 
         let t_total = Instant::now();
+        let started_at_ms = now_ms();
         let sb_id = self.alloc_sandbox_id("sbx");
         let run_dir = self.runs_dir.join(&sb_id);
         fs::create_dir_all(&run_dir).map_err(|e| (500, format!("create run_dir: {e}")))?;
@@ -1370,6 +1497,29 @@ impl SandboxEngine {
             .unwrap_or_default();
         let diff_ms = t_diff.elapsed().as_millis() as u64;
         let total_ms = t_total.elapsed().as_millis() as u64;
+        let finished_at_ms = now_ms();
+        {
+            let mut rec = self.recent_execs.lock().unwrap();
+            rec.push_front(RecentExecEntry {
+                id: sb_id,
+                alloc_id,
+                cmd: req.cmd.clone(),
+                exit_code,
+                timed_out,
+                duration_ms: total_ms,
+                layer_digest: layer_digest.clone(),
+                db: req
+                    .db
+                    .as_ref()
+                    .map(|d| format!("{}/{}", d.db.0, d.branch.0)),
+                connects: connects.clone(),
+                started_at_ms,
+                finished_at_ms,
+            });
+            while rec.len() > MAX_RECENT_EXECS {
+                rec.pop_back();
+            }
+        }
 
         Ok(SandboxExecResponse {
             exit_code,
@@ -1402,11 +1552,12 @@ impl SandboxEngine {
             .map_or(1, |s| s.max_concurrent);
 
         let sb_id = self.alloc_sandbox_id("sbp");
+        let started_at_ms = now_ms();
         let meta = SandboxSessionMeta {
             id: sb_id.clone(),
             alloc_id,
             port: req.port,
-            last_used_ms: now_ms(),
+            last_used_ms: started_at_ms,
             idle_timeout_ms: limits.timeout_ms,
         };
         self.pool
@@ -1582,6 +1733,18 @@ impl SandboxEngine {
 
         match res {
             Ok(session) => {
+                self.session_details.lock().unwrap().insert(
+                    sb_id.clone(),
+                    SessionDetail {
+                        cmd: req.cmd.clone(),
+                        started_at_ms,
+                        db: req
+                            .db
+                            .as_ref()
+                            .map(|d| format!("{}/{}", d.db.0, d.branch.0)),
+                        egress: req.egress.clone(),
+                    },
+                );
                 self.live_sessions
                     .lock()
                     .await
@@ -1610,6 +1773,7 @@ impl SandboxEngine {
         {
             return Err((404, format!("sandbox session '{id}' not found")));
         }
+        self.session_details.lock().unwrap().remove(id);
         self.live_sessions.lock().await.remove(id);
         Ok(())
     }

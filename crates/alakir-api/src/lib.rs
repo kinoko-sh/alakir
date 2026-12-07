@@ -1304,6 +1304,81 @@ pub struct TraceDetailResponse {
 
 // ── TypeScript Export (`--features ts`) ───────────────────────────────────────
 
+// ── Ephemeral Sandbox Observability DTOs ──────────────────────────────────────
+
+/// Live idle-reaped HTTP preview sandbox session on a node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct SandboxSessionInfo {
+    pub id: String,
+    pub node_id: NodeId,
+    pub alloc_id: AllocId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    pub started_at_ms: u64,
+    pub last_used_ms: u64,
+    pub idle_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
+    #[serde(default)]
+    pub egress: Vec<String>,
+}
+
+/// Recent completed one-shot ephemeral sandbox execution summary (bounded in-memory ring).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct SandboxExecSummary {
+    pub id: String,
+    pub node_id: NodeId,
+    pub alloc_id: AllocId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_digest: Option<CasDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
+    #[serde(default)]
+    pub connects: Vec<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: u64,
+}
+
+/// Per-node Ephemeral Sandbox pool, layer cache, live sessions, and recent exec history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct NodeSandboxSnapshot {
+    pub node_id: NodeId,
+    pub linux_isolation: bool,
+    pub node_max_concurrent: u32,
+    pub active_execs: u32,
+    pub layer_cache: CacheUsage,
+    #[serde(default)]
+    pub sessions: Vec<SandboxSessionInfo>,
+    #[serde(default)]
+    pub recent_execs: Vec<SandboxExecSummary>,
+}
+
+/// Cluster-wide Ephemeral Sandbox overview (`GET /v1/sandboxes`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct ClusterSandboxesResponse {
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub nodes: BTreeMap<NodeId, NodeSandboxSnapshot>,
+    #[serde(default)]
+    pub sessions: Vec<SandboxSessionInfo>,
+    #[serde(default)]
+    pub recent_execs: Vec<SandboxExecSummary>,
+}
+
 #[cfg(feature = "ts")]
 pub mod ts_export {
     use std::borrow::Cow;
@@ -1491,6 +1566,8 @@ pub mod ts_export {
             .register::<TelemetryLogsResponse>()
             .register::<TelemetryTracesResponse>()
             .register::<TraceDetailResponse>()
+            .register::<NodeSandboxSnapshot>()
+            .register::<ClusterSandboxesResponse>()
     }
 
     /// Render every registered Alakir API DTO into one self-contained TypeScript module.
@@ -1522,6 +1599,7 @@ mod tests {
             "export type CiRunState",
             "export type FuzzReport",
             "export type NixCachePubkeyResponse",
+            "export type ClusterSandboxesResponse",
         ] {
             assert!(
                 ts.contains(expected),

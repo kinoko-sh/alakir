@@ -3,6 +3,7 @@ import { apiFetch } from './client';
 import type {
   CiRepoState,
   ClusterS3CostResponse,
+  ClusterSandboxesResponse,
   DoShardStatus,
   MetricsResponse,
   StateResponse,
@@ -14,6 +15,7 @@ export const queryKeys = {
   metrics: ['metrics'] as const,
   doShards: ['do', 'shards'] as const,
   costs: ['costs'] as const,
+  sandboxes: ['sandboxes'] as const,
   ciRepos: ['ci', 'repos'] as const,
   ciRun: (owner: string, repo: string, runId: string) => ['ci', 'run', owner, repo, runId] as const,
   ciPubkey: ['nix-cache', 'pubkey'] as const,
@@ -82,6 +84,17 @@ export function useStreamsList(enabled = true, refetchInterval = 5000) {
   return useQuery({
     queryKey: queryKeys.streams,
     queryFn: ({ signal }) => apiFetch<StreamsListResponse>('GET', '/v1/streams', undefined, signal),
+    enabled,
+    refetchInterval,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useSandboxes(enabled = true, refetchInterval = 3000) {
+  return useQuery({
+    queryKey: queryKeys.sandboxes,
+    queryFn: ({ signal }) =>
+      apiFetch<ClusterSandboxesResponse>('GET', '/v1/sandboxes', undefined, signal),
     enabled,
     refetchInterval,
     refetchIntervalInBackground: false,

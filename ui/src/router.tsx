@@ -12,6 +12,7 @@ import { SysCiFuzzMockPage, SysCiPage, SysCiRunPage } from './pages/SysCiPage';
 import { SysClusterPage } from './pages/SysClusterPage';
 import { SysCostPage } from './pages/SysCostPage';
 import { SysKvPage } from './pages/SysKvPage';
+import { AppSandboxesPage, SysSandboxesPage } from './pages/SysSandboxesPage';
 import { SysStoragePage } from './pages/SysStoragePage';
 import { SysStreamDetailPage, SysStreamsPage } from './pages/SysStreamsPage';
 import { SysTelemetryPage, SysTelemetryTracePage } from './pages/SysTelemetryPage';
@@ -67,6 +68,18 @@ export interface AppDoDetailSearch {
   tab?: 'state' | 'http' | 'fork';
   lsn?: number;
   path?: string;
+}
+export interface AppSandboxesSearch {
+  tab?: 'sessions' | 'execs' | 'capabilities';
+  q?: string;
+  exec?: string;
+}
+export interface SysSandboxesSearch {
+  tab?: 'sessions' | 'execs' | 'capabilities';
+  node?: number;
+  service?: string;
+  q?: string;
+  exec?: string;
 }
 export interface SysCiSearch {
   repo?: string;
@@ -243,6 +256,30 @@ const appDoDetailRoute = createRoute({
   component: AppDoDetailPage,
 });
 
+const appSandboxesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/apps/$appId/sandboxes',
+  validateSearch: (s: Record<string, unknown>): AppSandboxesSearch => ({
+    tab: enumParam(s.tab, ['sessions', 'execs', 'capabilities'] as const),
+    q: strParam(s.q),
+    exec: strParam(s.exec),
+  }),
+  component: AppSandboxesPage,
+});
+
+const sysSandboxesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/system/sandboxes',
+  validateSearch: (s: Record<string, unknown>): SysSandboxesSearch => ({
+    tab: enumParam(s.tab, ['sessions', 'execs', 'capabilities'] as const),
+    node: intParam(s.node, 0),
+    service: strParam(s.service),
+    q: strParam(s.q),
+    exec: strParam(s.exec),
+  }),
+  component: SysSandboxesPage,
+});
+
 const sysCiRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/system/ci',
@@ -369,9 +406,11 @@ const routeTree = rootRoute.addChildren([
   appWorkflowDetailRoute,
   appDosRoute,
   appDoDetailRoute,
+  appSandboxesRoute,
   sysCiRoute,
   sysCiFuzzMockRoute,
   sysCiRunRoute,
+  sysSandboxesRoute,
   sysTelemetryRoute,
   sysTelemetryTraceRoute,
   sysStreamsRoute,
