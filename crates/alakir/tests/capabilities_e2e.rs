@@ -492,6 +492,76 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         .unwrap();
     assert_eq!(db_denied.status, 403);
 
+    // 4e-ii. Database CoW branches over ALAKIR_SOCK: CRUD allowed on `appdb`, denied on `otherdb`!
+    let list_ok = http_request_unix(&sock_path, "GET", "/v1/db/appdb/branches", None)
+        .await
+        .unwrap();
+    assert_eq!(list_ok.status, 200);
+    let branches_before: Vec<serde_json::Value> = serde_json::from_slice(&list_ok.body).unwrap();
+    assert!(branches_before.iter().any(|b| b["meta"]["name"] == "main"));
+
+    let create_br_body = serde_json::to_vec(&alakir::api::CreateBranchRequest {
+        name: "preview-1".into(),
+        parent: "main".into(),
+        fork_lsn: None,
+    })
+    .unwrap();
+    let create_br_ok = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/db/appdb/branches",
+        Some(&create_br_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(create_br_ok.status, 200);
+
+    // Querying the newly created CoW branch succeeds.
+    let br_sql_ok = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/db/appdb/sql?branch=preview-1",
+        Some(&sql_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(br_sql_ok.status, 200);
+
+    // Delete the CoW branch.
+    let del_br_ok = http_request_unix(
+        &sock_path,
+        "DELETE",
+        "/v1/db/appdb/branches/preview-1",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_br_ok.status, 200);
+
+    // Branch operations on an undeclared database fail closed with 403.
+    let br_denied_list = http_request_unix(&sock_path, "GET", "/v1/db/otherdb/branches", None)
+        .await
+        .unwrap();
+    assert_eq!(br_denied_list.status, 403);
+    let br_denied_create = http_request_unix(
+        &sock_path,
+        "POST",
+        "/v1/db/otherdb/branches",
+        Some(&create_br_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(br_denied_create.status, 403);
+    let br_denied_del = http_request_unix(
+        &sock_path,
+        "DELETE",
+        "/v1/db/otherdb/branches/preview-1",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(br_denied_del.status, 403);
+
     // 4f. DO call/cast: `demo/Workflow` Call allowed (200), Cast denied (403)!
     let call_body = serde_json::to_vec(&DoCallRequest {
         from: None,

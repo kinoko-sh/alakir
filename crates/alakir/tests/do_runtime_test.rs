@@ -56,6 +56,7 @@ fn load_actors_wasm() -> Vec<u8> {
 struct LocalTestBridge {
     node_id: NodeId,
     worker: WorkerSpec,
+    extra_workers: BTreeMap<WorkerName, WorkerSpec>,
     shards_spec: BTreeMap<ShardId, DoShardSpec>,
     mgr: Arc<Mutex<DoShardManager>>,
     cas: Arc<CasStore>,
@@ -73,7 +74,7 @@ impl DoClusterBridge for LocalTestBridge {
         if *name == self.worker.name {
             Some((1, self.worker.clone()))
         } else {
-            None
+            self.extra_workers.get(name).cloned().map(|w| (1, w))
         }
     }
 
@@ -326,6 +327,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
     let bridge = Arc::new(LocalTestBridge {
         node_id,
         worker,
+        extra_workers: BTreeMap::new(),
         shards_spec: shards_spec.clone(),
         mgr: mgr.clone(),
         cas,
@@ -763,6 +765,210 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         cas_verify.get(&put_digest).await.unwrap(),
         b"edge-cas-payload"
     );
+
+    let _ = sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct PinTestActor;
+
+impl alakir::do_runtime::NativeWorker for PinTestActor {
+    fn step(&self, input: &alakir_sdk::StepInput) -> Result<alakir_sdk::StepOutput, String> {
+        use alakir_sdk::{Cmd, HttpResponse, Msg, StepOutput};
+        let Msg::Http(req) = &input.msg else {
+            return Ok(StepOutput {
+                state: input.state.clone(),
+                cmds: vec![],
+                logs: vec![],
+            });
+        };
+        let digest = String::from_utf8_lossy(&req.body).to_string();
+        let mut cmds = vec![Cmd::ReplyHttp {
+            req_id: req.id,
+            response: HttpResponse::text(200, "ok"),
+        }];
+        match req.path.as_str() {
+            "/pin" => cmds.push(Cmd::CasPin { digest }),
+            "/unpin" => cmds.push(Cmd::CasUnpin { digest }),
+            "/destroy" => cmds.push(Cmd::DestroySelf),
+            _ => {}
+        }
+        Ok(StepOutput {
+            state: input.state.clone(),
+            cmds,
+            logs: vec![],
+        })
+    }
+
+    fn view(&self, _input: &alakir_sdk::ViewInput) -> Result<alakir_sdk::ViewOutput, String> {
+        Ok(alakir_sdk::ViewOutput {
+            response: Some(alakir_sdk::HttpResponse::text(200, "ok")),
+            logs: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+async fn do_cas_pin_unpin_gc_survival_and_cap_denial() {
+    let tmp = std::env::temp_dir().join(format!(
+        "alakir-cas-pin-test-{}-{}",
+        std::process::id(),
+        DoRuntime::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let node_id = NodeId(1);
+    let mut shards_spec = BTreeMap::new();
+    for (id, start_hash, end_hash) in initial_shard_ranges(4) {
+        shards_spec.insert(
+            id,
+            DoShardSpec {
+                id,
+                start_hash,
+                end_hash,
+                members: vec![node_id],
+            },
+        );
+    }
+
+    let ca = ClusterCa::generate().unwrap();
+    let cert = ca.issue_node_cert(node_id).unwrap();
+    let (in_tx, _in_rx) = mpsc::channel(16);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let (transport, _) = PeerTransport::bind(
+        "127.0.0.1:0",
+        build_mtls_server_config(&ca.cert_pem, &cert).unwrap(),
+        build_mtls_client_config(&ca.cert_pem, &cert).unwrap(),
+        in_tx,
+        sd_rx,
+    )
+    .await
+    .unwrap();
+    let transport = Arc::new(transport);
+
+    let mut mgr = DoShardManager::new(node_id, tmp.join("n1"));
+    let s3_root = tmp.join("s3");
+    mgr.reconcile_shards(&shards_spec, |sid| {
+        ArchiveTarget::file(s3_root.join(format!("shard-{}", sid.0)))
+    });
+    for _ in 0..40 {
+        mgr.tick_all(&transport);
+    }
+    let mgr = Arc::new(Mutex::new(mgr));
+
+    let cas = Arc::new(CasStore::new(
+        ArchiveTarget::file(tmp.join("cas-s3")),
+        tmp.join("cas-lru"),
+        8 * 1024 * 1024,
+    ));
+    let pinned_digest = cas.put(b"repo-leaf-bytes").await.unwrap();
+    let orphan_digest = cas.put(b"orphan-bytes").await.unwrap();
+
+    let mut ro_caps = alakir_core::capabilities::Capabilities::default();
+    ro_caps.cas.push(alakir_core::capabilities::CasOp::Read);
+    let mut rw_caps = alakir_core::capabilities::Capabilities::default();
+    rw_caps.cas.push(alakir_core::capabilities::CasOp::Read);
+    rw_caps.cas.push(alakir_core::capabilities::CasOp::Write);
+
+    let mk_spec = |name: &str, caps: alakir_core::capabilities::Capabilities| WorkerSpec {
+        name: WorkerName(name.into()),
+        runtime: Default::default(),
+        wasm_digest: CasDigest::default(),
+        wasm_len: 0,
+        assets_digest: None,
+        routes: Vec::new(),
+        do_classes: vec![DoClassSpec::new("Repo")],
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
+        databases: Vec::new(),
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: Some(5_000),
+        capabilities: Some(caps),
+        app: None,
+        environment: None,
+    };
+
+    let rw_spec = mk_spec("pin_rw", rw_caps);
+    let ro_spec = mk_spec("pin_ro", ro_caps);
+    let mut extra_workers = BTreeMap::new();
+    extra_workers.insert(ro_spec.name.clone(), ro_spec);
+
+    let bridge = Arc::new(LocalTestBridge {
+        node_id,
+        worker: rw_spec,
+        extra_workers,
+        shards_spec,
+        mgr: mgr.clone(),
+        cas: cas.clone(),
+        transport,
+        slow_fetch_calls: Arc::new(AtomicUsize::new(0)),
+        detached_fetch_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let wasm = Arc::new(WasmActorEngine::new().unwrap());
+    let rt = Arc::new(DoRuntime::new(wasm, bridge));
+    rt.register_native_worker(WorkerName("pin_rw".into()), Arc::new(PinTestActor));
+    rt.register_native_worker(WorkerName("pin_ro".into()), Arc::new(PinTestActor));
+
+    // 1. Worker with only `CasOp::Read` MUST NOT pin blobs (capability fail-closed).
+    let ro_key = ObjectKey::new("pin_ro", "Repo", "r1");
+    let _ = rt
+        .handle_http_update(
+            &ro_key,
+            HttpRequest::post(0, "/pin", pinned_digest.0.as_bytes()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !mgr.lock().await.all_cas_roots().contains(&pinned_digest),
+        "read-only CAS worker must not be able to pin CAS blobs"
+    );
+
+    // 2. Worker with `CasOp::Write` pins `pinned_digest` -> survives `gc_sweep(grace=0)` while orphan is deleted!
+    let rw_key = ObjectKey::new("pin_rw", "Repo", "r1");
+    let _ = rt
+        .handle_http_update(
+            &rw_key,
+            HttpRequest::post(0, "/pin", pinned_digest.0.as_bytes()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let roots = mgr.lock().await.all_cas_roots();
+    assert!(roots.contains(&pinned_digest));
+    let report = cas
+        .gc_sweep(&roots, 0, DoRuntime::now_ms() + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(report.kept_roots, 1);
+    assert_eq!(report.deleted, 1);
+    assert_eq!(cas.get(&pinned_digest).await.unwrap(), b"repo-leaf-bytes");
+    assert!(!cas.exists(&orphan_digest).await.unwrap());
+
+    // 3. Unpinning releases the root -> next `gc_sweep(grace=0)` reclaims `pinned_digest`!
+    let _ = rt
+        .handle_http_update(
+            &rw_key,
+            HttpRequest::post(0, "/unpin", pinned_digest.0.as_bytes()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let roots_after = mgr.lock().await.all_cas_roots();
+    assert!(!roots_after.contains(&pinned_digest));
+    let report2 = cas
+        .gc_sweep(&roots_after, 0, DoRuntime::now_ms() + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(report2.deleted, 1);
+    assert!(!cas.exists(&pinned_digest).await.unwrap());
+
+    // 4. Expand-and-contract check: legacy ShardState JSON without `cas_pins` deserializes cleanly.
+    let mut legacy = serde_json::to_value(alakir_core::do_shard::ShardState::default()).unwrap();
+    legacy.as_object_mut().unwrap().remove("cas_pins");
+    let decoded: alakir_core::do_shard::ShardState = serde_json::from_value(legacy).unwrap();
+    assert!(decoded.cas_pins.is_empty());
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);

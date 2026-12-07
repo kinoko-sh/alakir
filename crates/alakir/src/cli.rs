@@ -468,6 +468,9 @@ pub enum Commands {
     /// Internal entrypoint invoked by isolated CI `JobSpec` systemd units.
     #[command(name = "_ci-exec", hide = true)]
     CiExec { input_digest: String },
+    /// Internal entrypoint invoked by `SandboxEngine` to enter Linux namespaces + cgroup v2.
+    #[command(name = "_sandbox-init", hide = true)]
+    SandboxInit { config: PathBuf },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2435,6 +2438,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Commands::CiExec { input_digest } => crate::ci::run_ci_exec_cli(&input_digest).await,
+        Commands::SandboxInit { config } => crate::sandbox::run_sandbox_init_cli(&config).await,
     }
 }
 

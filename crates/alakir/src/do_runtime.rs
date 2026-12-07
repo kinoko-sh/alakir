@@ -341,6 +341,8 @@ pub struct ClassifiedCmds {
     pub new_effects: Vec<EffectKind>,
     pub set_alarms: Vec<(u64, String)>,
     pub cancel_alarms: Vec<String>,
+    pub cas_pins_add: Vec<CasDigest>,
+    pub cas_pins_remove: Vec<CasDigest>,
     pub destroy_self: bool,
 }
 
@@ -388,6 +390,18 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
             }
             Cmd::SetAlarm { fire_at_ms, tag } => out.set_alarms.push((fire_at_ms, tag)),
             Cmd::CancelAlarm { tag } => out.cancel_alarms.push(tag),
+            Cmd::CasPin { digest } => {
+                let d = CasDigest(digest);
+                if d.is_valid() {
+                    out.cas_pins_add.push(d);
+                }
+            }
+            Cmd::CasUnpin { digest } => {
+                let d = CasDigest(digest);
+                if d.is_valid() {
+                    out.cas_pins_remove.push(d);
+                }
+            }
             Cmd::DestroySelf => out.destroy_self = true,
         }
     }
@@ -2241,7 +2255,25 @@ impl DoRuntime {
                 }
             }
 
-            // Fast path: pure read-only step with zero state mutation, zero effects, zero alarms, no destroy!
+            // Enforce `capabilities.cas` Write permission on CAS pin/unpin commands (fail-closed).
+            if (!classified.cas_pins_add.is_empty() || !classified.cas_pins_remove.is_empty())
+                && let Err(reason) = self.check_cas_cap(&key.worker, CasOp::Write)
+            {
+                self.record_logs(
+                    &key.worker,
+                    &key.class,
+                    Some(&key.id),
+                    now_ms,
+                    vec![LogEntry {
+                        level: alakir_sdk::LogLevel::Warn,
+                        message: reason,
+                    }],
+                );
+                classified.cas_pins_add.clear();
+                classified.cas_pins_remove.clear();
+            }
+
+            // Fast path: pure read-only step with zero state mutation, zero effects, zero alarms, zero pin changes, no destroy!
             if pop_inbox_seq.is_none()
                 && fired_alarm.is_none()
                 && !classified.destroy_self
@@ -2249,6 +2281,8 @@ impl DoRuntime {
                 && classified.new_effects.is_empty()
                 && classified.set_alarms.is_empty()
                 && classified.cancel_alarms.is_empty()
+                && classified.cas_pins_add.is_empty()
+                && classified.cas_pins_remove.is_empty()
             {
                 if let Some(c) = self.claims.lock().await.get_mut(key) {
                     c.last_activity = Instant::now();
@@ -2279,6 +2313,8 @@ impl DoRuntime {
                         set_alarms: classified.set_alarms,
                         cancel_alarms: classified.cancel_alarms,
                         destroy_self: classified.destroy_self,
+                        cas_pins_add: classified.cas_pins_add,
+                        cas_pins_remove: classified.cas_pins_remove,
                         now_ms,
                     }),
                 )

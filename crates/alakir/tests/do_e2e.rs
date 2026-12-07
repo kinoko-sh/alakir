@@ -750,6 +750,8 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
             set_alarms: Vec::new(),
             cancel_alarms: Vec::new(),
             destroy_self: false,
+            cas_pins_add: Vec::new(),
+            cas_pins_remove: Vec::new(),
             now_ms: 9_999_999,
         },
     };

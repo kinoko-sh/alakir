@@ -14,6 +14,7 @@ pub mod pageserver;
 pub mod pg;
 pub mod raft;
 pub mod safekeeper;
+pub mod sandbox;
 pub mod schedule;
 pub mod state;
 pub mod streams;

@@ -568,6 +568,15 @@ pub enum Cmd {
         id: u64,
         digest: String,
     },
+    /// Pin an immutable CAS digest so GC never reclaims it while this Durable Object lives
+    /// (committed atomically with this step; survives hibernation; released on `DestroySelf`).
+    CasPin {
+        digest: String,
+    },
+    /// Release a previously pinned CAS digest (no-op if not pinned).
+    CasUnpin {
+        digest: String,
+    },
     /// Read a static asset declared in this Worker's `assets_digest` manifest (`EffectOutput::CasBytes` / `CasNotFound`).
     ReadAsset {
         id: u64,

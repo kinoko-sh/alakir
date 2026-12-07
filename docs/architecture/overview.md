@@ -15,6 +15,7 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ Layer 3 · Execution Runtimes & Edge                                         │
 │   Nix + systemd Supervisor (Services, Jobs, Crons)                          │
+│   Ephemeral Sandbox Runtime (`/v1/sandbox/*`, cgroups + OverlayFS + ALSB)   │
 │   Elm-Wasm Actor Runtime (Request Workers, Durable Objects, Workflows)      │
 │   In-Process Edge Ingress (ACME TLS, dynamic SNI) & `.alakir` VIP/DNS       │
 │   Unified Primitive Surface: Wasm `Ctx`/`Cmd`  ≡  Nix `ALAKIR_SOCK`         │
@@ -63,11 +64,12 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
 - **Why:** Instead of maintaining separate persistence engines for databases, actors, and workflows, one battle-tested page engine handles all mutable state in the platform.
 
 ### Layer 3 — Execution Runtimes & Unified Primitives
-- **Two complementary runtimes in one binary:**
+- **Three complementary runtimes in one binary:**
   - **Nix + systemd Supervisor** for heavy native processes, stateful daemons, C/Rust libraries (e.g., Sudachi morphology), one-shot Jobs, and Crons.
+  - **Ephemeral Sandbox Runtime (`/v1/sandbox/{exec,start,http}`)** for fast (~10–15 ms), zero-Raft-write native code execution and idle-reaped HTTP previews with cgroup v2 + Linux namespaces + OverlayFS read-only `ALSB\x01` CAS layers, allowlisted Unix-socket CONNECT egress proxy, and Mini-Neon CoW branch attachment.
   - **Elm-Wasm Actor Runtime (`wasmtime`)** for fine-grained, hibernating, zero-cold-start workloads: Request Workers (multi-turn edge handlers), Durable Objects (single-writer state machines), and Workflows (ephemeral self-deleting DOs).
-- **Pure Elm-style actors:** `Actor::update(state, msg, ctx) -> (state', Vec<Cmd>)` has zero host imports; `ctx` supplies deterministic `now_ms`, seeded entropy, resolved secrets/env, and log collection, while `Cmd` describes durable side effects (`CallDo`, `CastDo`, `HttpFetch`, `QueryDb`, `CasPut`/`CasGet`, `SetAlarm`, `DestroySelf`).
-- **Primitive parity:** Every Layer 0–2 primitive (CAS, Leases, Databases, DO `call`/`cast`, Services, Secrets) is exposed equally to **both** Wasm actors (`Ctx`/`Cmd`) and Nix services (per-allocation Unix socket `ALAKIR_SOCK`).
+- **Pure Elm-style actors:** `Actor::update(state, msg, ctx) -> (state', Vec<Cmd>)` has zero host imports; `ctx` supplies deterministic `now_ms`, seeded entropy, resolved secrets/env, and log collection, while `Cmd` describes durable side effects (`CallDo`, `CastDo`, `HttpFetch`, `QueryDb`, `CasPut`/`CasGet`/`CasPin`/`CasUnpin`, `SetAlarm`, `DestroySelf`).
+- **Primitive parity:** Every Layer 0–2 primitive (CAS, Leases, Databases + CoW Branches, DO `call`/`cast`, Ephemeral Sandboxes, Services, Secrets) is exposed equally across Wasm actors (`Ctx`/`Cmd`) and Nix services (per-allocation Unix socket `ALAKIR_SOCK`).
 - **Why:** You never have to pick between "serverless ergonomics" and "real Linux processes" — an app can run a Rust Sudachi service alongside Wasm Durable Objects and a Mini-Neon database on the same 3-node cluster with one mental model.
 
 ### Layer 4 — Declarative Apps, Definition vs Deployment & Capability Graph

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sandbox::SandboxCapability;
 use crate::state::ClusterState;
 use crate::streams::TELEMETRY_STREAM;
 use crate::types::{
@@ -335,6 +336,9 @@ pub struct Capabilities {
     /// Registered one-shot Job definition names this workload may trigger (`"*"` or exact name).
     #[cfg_attr(feature = "serde", serde(default))]
     pub jobs: Vec<String>,
+    /// Optional Ephemeral Sandbox capability (`/v1/sandbox/*` over `ALAKIR_SOCK`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sandbox: Option<SandboxCapability>,
 }
 
 impl Capabilities {
@@ -648,9 +652,25 @@ fn validate_capabilities_inner(
     for job_name in &caps.jobs {
         if job_name != "*" && !known.jobs.contains(job_name) {
             errs.push(format!(
-                "{workload_label}: capability references missing job '{}'",
-                job_name
+                "{workload_label}: capability references missing job '{job_name}'"
             ));
+        }
+    }
+    if let Some(sb) = &caps.sandbox {
+        for db in &sb.databases {
+            if !known.databases.contains(db) {
+                errs.push(format!(
+                    "{workload_label}: sandbox capability references missing database '{}'",
+                    db.0
+                ));
+            }
+        }
+        for host in &sb.egress {
+            if crate::sandbox::is_forbidden_egress_host(host) {
+                errs.push(format!(
+                    "{workload_label}: sandbox egress host '{host}' is forbidden (loopback/private/internal)"
+                ));
+            }
         }
     }
     // Cross-check bound `secrets`/`secret_env` & `databases` against declared capabilities.
@@ -752,6 +772,7 @@ pub enum GraphNodeKind {
     Cas,
     LeasePrefix,
     EgressHost,
+    Sandbox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1054,6 +1075,41 @@ fn record_workload_edges(
                 to,
                 capability: "job:run".to_string(),
             });
+        }
+        if let Some(sb) = &c.sandbox {
+            let sb_node = "sandbox:node".to_string();
+            ensure_node(
+                sb_node.clone(),
+                GraphNodeKind::Sandbox,
+                "sandbox".to_string(),
+            );
+            edges.insert(GraphEdge {
+                from: from.to_string(),
+                to: sb_node,
+                capability: if sb.allow_capture_layer {
+                    "sandbox:exec+layer".to_string()
+                } else {
+                    "sandbox:exec".to_string()
+                },
+            });
+            for db in &sb.databases {
+                let to = format!("db:{}", db.0);
+                ensure_node(to.clone(), GraphNodeKind::Database, db.0.clone());
+                edges.insert(GraphEdge {
+                    from: from.to_string(),
+                    to,
+                    capability: "sandbox:database".to_string(),
+                });
+            }
+            for host in &sb.egress {
+                let to = format!("egress:{host}");
+                ensure_node(to.clone(), GraphNodeKind::EgressHost, host.clone());
+                edges.insert(GraphEdge {
+                    from: from.to_string(),
+                    to,
+                    capability: "sandbox:egress".to_string(),
+                });
+            }
         }
     } else {
         for sec in fallback_secrets {
