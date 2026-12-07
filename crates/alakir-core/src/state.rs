@@ -1459,7 +1459,13 @@ impl ClusterState {
                 if !is_system_database(&spec.name.0) {
                     return CommandOutcome::Conflict;
                 }
-                if self.databases.contains_key(&spec.name) {
+                if let Some(existing) = self.databases.get_mut(&spec.name) {
+                    let target_replicas = spec.replicas.max(1);
+                    if existing.spec.replicas < target_replicas {
+                        existing.spec.replicas = target_replicas;
+                    }
+                    // System databases NEVER bind a pgwire TCP port or VIP.
+                    existing.spec.pg_port = 0;
                     return CommandOutcome::Ok;
                 }
                 let mut spec = spec.clone();

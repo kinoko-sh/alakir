@@ -1472,3 +1472,275 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn three_node_auth_db_ha_and_cross_node_forwarding_e2e() {
+    use alakir::api::SqlQueryRequest;
+    use alakir::cli::{JoinOpts, join_cluster};
+    use alakir_core::types::NodeRole;
+    use common::free_local_addr;
+
+    let d1 = TempDir::new("auth-3n-v1");
+    let cfg1 = NodeConfig::init_cluster(
+        &d1.0,
+        "127.0.0.1:0".into(),
+        free_local_addr(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let join_token = cfg1.join_token.clone().unwrap();
+    let api_token = cfg1.api_token.clone().unwrap();
+
+    let mk_ingress = || IngressConfig {
+        http_addr: Some("127.0.0.1:0".into()),
+        https_addr: None,
+        redirect_https: false,
+        backend_host_override: Some("127.0.0.1".into()),
+        cert_issuer: None,
+        temporal_addr: None,
+    };
+
+    let h1 = spawn_daemon_with_ingress(
+        &d1.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+        mk_ingress(),
+    )
+    .await
+    .unwrap();
+    let api1 = h1.api_addr.to_string();
+    wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader && st.state.nodes.len() == 1
+    })
+    .await;
+
+    let d2 = TempDir::new("auth-3n-v2");
+    join_cluster(JoinOpts {
+        leader_api: api1.clone(),
+        token: join_token.clone(),
+        role: NodeRole::Voter,
+        data_dir: d2.0.clone(),
+        api_addr: "127.0.0.1:0".into(),
+        peer_addr: free_local_addr(),
+        binary_cache: None,
+        labels: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    let h2 = spawn_daemon_with_ingress(
+        &d2.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+        mk_ingress(),
+    )
+    .await
+    .unwrap();
+    let api2 = h2.api_addr.to_string();
+    wait_until(&api2, &api_token, Duration::from_secs(6), |st| {
+        st.state.nodes.len() == 2
+    })
+    .await;
+
+    let d3 = TempDir::new("auth-3n-v3");
+    let peer3 = free_local_addr();
+    let mut joined3 = false;
+    for _ in 0..20 {
+        match join_cluster(JoinOpts {
+            leader_api: api1.clone(),
+            token: join_token.clone(),
+            role: NodeRole::Voter,
+            data_dir: d3.0.clone(),
+            api_addr: "127.0.0.1:0".into(),
+            peer_addr: peer3.clone(),
+            binary_cache: None,
+            labels: BTreeMap::new(),
+        })
+        .await
+        {
+            Ok(_) => {
+                joined3 = true;
+                break;
+            }
+            Err(e) if e.to_string().contains("503") => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("join node 3 failed: {e}"),
+        }
+    }
+    assert!(joined3, "node 3 failed to join within retries");
+    let h3 = spawn_daemon_with_ingress(
+        &d3.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+        mk_ingress(),
+    )
+    .await
+    .unwrap();
+
+    let api3 = h3.api_addr.to_string();
+    let c1 = ApiClient::new(&api1).with_token(Some(api_token.clone()));
+    let c2 = ApiClient::new(&api2).with_token(Some(api_token.clone()));
+    let c3 = ApiClient::new(&api3).with_token(Some(api_token.clone()));
+
+    // Wait until all 3 voters are Ready and advertise `_feature_auth_v1`.
+    wait_until(&api1, &api_token, Duration::from_secs(10), |st| {
+        st.state.nodes.len() == 3
+            && st
+                .state
+                .nodes
+                .values()
+                .all(|n| n.labels.get(AUTH_FEATURE_LABEL).map(String::as_str) == Some("true"))
+    })
+    .await;
+
+    // Upsert realm `ha-app` -> `_auth` MUST bootstrap with 3 replicas across all 3 nodes!
+    let mut realm = AuthRealmSpec::default_cluster();
+    realm.name = RealmName("ha-app".into());
+    realm.enforce_ui = false;
+    c2.put("/v1/auth/realms/ha-app", &realm).await.unwrap();
+
+    wait_until(&api1, &api_token, Duration::from_secs(10), |st| {
+        st.state
+            .databases
+            .get(&DbName(AUTH_DB_NAME.into()))
+            .is_some_and(|db| {
+                db.spec.replicas == 3 && db.spec.pg_port == 0 && db.members.len() == 3
+            })
+    })
+    .await;
+
+    // Bind a route so every node's ingress resolves `ha.test -> ha-app`.
+    let spec = ServiceSpec {
+        name: ServiceName("ha-web".into()),
+        app: None,
+        environment: None,
+        store_path: StorePath("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ha".into()),
+        bundle_digest: None,
+        exec: vec!["bin/web".into()],
+        replicas: 1,
+        routes: vec![Route {
+            host: Domain("ha.test".into()),
+            path_prefix: "/".into(),
+            auth: Some(RouteAuth {
+                realm: RealmName("ha-app".into()),
+                mode: AuthMode::Required,
+                roles: vec![],
+            }),
+        }],
+        healthcheck: None,
+        resources: Resources::new(64, 100),
+        env: BTreeMap::new(),
+        secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: Some(8080),
+        pre_deploy: None,
+        capabilities: None,
+        internal_ci: false,
+    };
+    c1.post_json("/v1/deploy", &spec).await.unwrap();
+    wait_until(&api3, &api_token, Duration::from_secs(5), |st| {
+        st.state
+            .services
+            .contains_key(&ServiceName("ha-web".into()))
+    })
+    .await;
+
+    // Mint invites through ALL 3 nodes (guaranteeing Safekeeper follower -> leader WAL forwarding!).
+    let mut invites = Vec::new();
+    for (idx, cli) in [&c1, &c2, &c3].iter().enumerate() {
+        let inv: CreateAuthInviteResponse = cli
+            .post(
+                "/v1/auth/realms/ha-app/invites",
+                &CreateAuthInviteRequest {
+                    email: format!("user{idx}@ha.test"),
+                    roles: vec!["admin".into()],
+                    ttl_secs: Some(3600),
+                    host: Some("ha.test".into()),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("invite via node {} failed: {e}", idx + 1));
+        invites.push(inv);
+    }
+
+    // Accept node 3's invite on node 2's ingress, then check `/__alakir_auth/me` and `/refresh` on node 1's ingress!
+    let ing1 = h1.ingress_http_addr.unwrap();
+    let ing2 = h2.ingress_http_addr.unwrap();
+    let inv_get = send_raw(
+        ing2,
+        &format!(
+            "GET /__alakir_auth/invite?token={} HTTP/1.1\r\nHost: ha.test\r\nConnection: close\r\n\r\n",
+            invites[2].token
+        ),
+    )
+    .await;
+    assert!(inv_get.starts_with("HTTP/1.1 303"), "got: {inv_get}");
+    let tx_cookie = extract_set_cookie(&inv_get, COOKIE_TX).unwrap();
+    let accept = send_raw(
+        ing2,
+        &format!(
+            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
+             Host: ha.test\r\n\
+             Origin: http://ha.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(accept.starts_with("HTTP/1.1 200 OK"), "got: {accept}");
+    let at = extract_set_cookie(&accept, COOKIE_ACCESS_TOKEN).unwrap();
+    let rt = extract_set_cookie(&accept, COOKIE_REFRESH_TOKEN).unwrap();
+
+    let me_n1 = send_raw(
+        ing1,
+        &format!(
+            "GET /__alakir_auth/me HTTP/1.1\r\nHost: ha.test\r\nCookie: {COOKIE_ACCESS_TOKEN}={at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        me_n1.starts_with("HTTP/1.1 200 OK") && me_n1.contains("user2@ha.test"),
+        "got: {me_n1}"
+    );
+
+    let ref_n1 = send_raw(
+        ing1,
+        &format!(
+            "POST /__alakir_auth/refresh HTTP/1.1\r\n\
+             Host: ha.test\r\n\
+             Origin: http://ha.test\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={rt}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(ref_n1.starts_with("HTTP/1.1 200 OK"), "got: {ref_n1}");
+
+    // Verify user-facing `_auth` endpoints remain strictly 403 on all nodes!
+    assert!(c1.get_raw("/v1/databases/_auth/url").await.is_err());
+    assert!(c2.delete("/v1/databases/_auth").await.is_err());
+    assert!(
+        c3.post::<_, serde_json::Value>(
+            "/v1/databases/_auth/branches/main/sql",
+            &SqlQueryRequest {
+                sql: "SELECT 1".into(),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    let _ = h3.shutdown().await;
+    let _ = h2.shutdown().await;
+    let _ = h1.shutdown().await;
+}

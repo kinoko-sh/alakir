@@ -89,6 +89,37 @@ fn system_auth_db_is_shielded_from_all_workloads_and_vip_export() {
         state.databases[&DbName(AUTH_DB_NAME.into())].spec.pg_port,
         0
     );
+    assert_eq!(
+        state.databases[&DbName(AUTH_DB_NAME.into())].spec.replicas,
+        1
+    );
+
+    // Re-running BootstrapSystemDatabase with higher replicas scales `_auth` up monotonically
+    // (never down) while keeping `pg_port == 0`.
+    let scale_up = state.apply_mut(&Command::BootstrapSystemDatabase {
+        spec: PgSpec {
+            name: DbName(AUTH_DB_NAME.into()),
+            replicas: 3,
+            pg_port: 5432,
+            lease_ttl_ms: 15_000,
+            fence_margin_ms: 2_000,
+            placement: BTreeMap::new(),
+            archive: None,
+            idle_suspend_ms: None,
+        },
+        url_secret: SecretName("db/_auth/url".into()),
+        password_secret: SecretName("db/_auth/password".into()),
+        now_ms: 2,
+    });
+    assert_eq!(scale_up, CommandOutcome::Ok);
+    assert_eq!(
+        state.databases[&DbName(AUTH_DB_NAME.into())].spec.replicas,
+        3
+    );
+    assert_eq!(
+        state.databases[&DbName(AUTH_DB_NAME.into())].spec.pg_port,
+        0
+    );
 
     // Must NOT appear in VIP discovery map.
     let svc_map = derive_service_map(&state);
