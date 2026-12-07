@@ -812,21 +812,32 @@ impl AuthGateway {
                 c.email,
                 c.sub,
             )
-        } else if let Some(sealed) = extract_cookie(&headers, COOKIE_TX)
-            && let Ok(plain) = tx_key.open(
+        } else if let Some(invite_token) = extract_cookie(&headers, COOKIE_TX).and_then(|sealed| {
+            if let Ok(plain) = tx_key.open(
                 format!("{}|{}|invite", realm.name.0, host).as_bytes(),
                 &sealed,
-            )
-            && let Ok(inv_tx) = serde_json::from_slice::<InviteTxPayload>(&plain)
-            && let Ok(Some(inv)) = self
-                .store
-                .peek_invite(&realm.name.0, &inv_tx.token, now)
-                .await
+            ) && let Ok(inv_tx) = serde_json::from_slice::<InviteTxPayload>(&plain)
+            {
+                return Some(inv_tx.token);
+            }
+            if let Ok(plain) = tx_key.open(
+                format!("{}|{}|passkey_reg", realm.name.0, host).as_bytes(),
+                &sealed,
+            ) && let Ok(prev_tx) = serde_json::from_slice::<PasskeyRegTx>(&plain)
+                && let PasskeyRegMode::Invite { token, .. } = prev_tx.mode
+            {
+                return Some(token);
+            }
+            None
+        }) && let Ok(Some(inv)) = self
+            .store
+            .peek_invite(&realm.name.0, &invite_token, now)
+            .await
         {
             let handle = format!("inv_{}", inv.id);
             (
                 PasskeyRegMode::Invite {
-                    token: inv_tx.token,
+                    token: invite_token,
                     email: inv.email.clone(),
                     roles: inv.roles,
                 },
@@ -1904,7 +1915,7 @@ pub(crate) fn auth_html(status: StatusCode, html: String) -> Response<AuthBody> 
         .header("x-frame-options", "DENY")
         .header(
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
         .body(
             Full::new(Bytes::from(html))
