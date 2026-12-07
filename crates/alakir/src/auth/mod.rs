@@ -3,6 +3,8 @@
 
 pub mod gateway;
 pub mod store;
+pub mod ui;
+pub mod webauthn;
 
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};

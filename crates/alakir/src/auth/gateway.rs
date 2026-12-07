@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use alakir_core::auth::{
-    AccessClaims, AuthRealmSpec, COOKIE_ACCESS_TOKEN, COOKIE_REFRESH_TOKEN, COOKIE_TX, TokenCheck,
-    validate_next_path,
+    AccessClaims, AuthRealmSpec, COOKIE_ACCESS_TOKEN, COOKIE_REFRESH_TOKEN, COOKIE_TX,
+    SignupPolicy, TokenCheck, canonicalize_email, rp_id_matches_host, validate_next_path,
 };
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
@@ -27,8 +29,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::store::{AuthStore, AuthUserRecord, RefreshOutcome};
-use super::{build_host_cookie, clear_host_cookie, now_secs};
+use super::store::{AuthPasskeyRecord, AuthStore, AuthUserRecord, RefreshOutcome};
+use super::ui;
+use super::webauthn::{self, COSE_ALG_EDDSA, COSE_ALG_ES256};
+use super::{build_host_cookie, clear_host_cookie, now_secs, random_token_b64url};
 use crate::crypto::SecretKey;
 use crate::ingress::router::IngressSnapshot;
 
@@ -48,6 +52,49 @@ struct RateBucket {
 pub(crate) struct InviteTxPayload {
     pub token: String,
     pub exp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum PasskeyRegMode {
+    ExistingUser { user_id: String },
+    Invite { token: String, email: String, roles: Vec<String> },
+    OpenSignup { email: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PasskeyRegTx {
+    challenge: String,
+    mode: PasskeyRegMode,
+    label: String,
+    exp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PasskeyLoginTx {
+    challenge: String,
+    exp: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PasskeyRegStartReq {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasskeyRegFinishReq {
+    client_data_json: String,
+    attestation_object: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasskeyLoginFinishReq {
+    credential_id: String,
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
 }
 
 /// First-party Edge Auth HTTP handler mounted at `/__alakir_auth/*`.
@@ -176,6 +223,8 @@ impl AuthGateway {
         }
 
         match (method, sub_path.as_str()) {
+            (Method::GET, "/login") => self.handle_login_page(&req, &realm),
+            (Method::GET, "/assets/auth.js") => auth_js_response(),
             (Method::GET, "/me") => self.handle_me(&req, &realm),
             (Method::GET, "/refresh") => self.handle_refresh_get(&req, &realm).await,
             (Method::POST, "/refresh") => self.handle_refresh_post(&req, &realm).await,
@@ -184,8 +233,35 @@ impl AuthGateway {
             (Method::POST, "/invite/accept") => {
                 self.handle_invite_accept(req, &realm, host).await
             }
+            (Method::POST, "/passkey/register/start") => {
+                self.handle_passkey_register_start(req, &realm, host).await
+            }
+            (Method::POST, "/passkey/register/finish") => {
+                self.handle_passkey_register_finish(req, &realm, host, is_https)
+                    .await
+            }
+            (Method::POST, "/passkey/login/start") => {
+                self.handle_passkey_login_start(req, &realm, host).await
+            }
+            (Method::POST, "/passkey/login/finish") => {
+                self.handle_passkey_login_finish(req, &realm, host, is_https)
+                    .await
+            }
             _ => auth_json(StatusCode::NOT_FOUND, r#"{"error":"unknown auth endpoint"}"#),
         }
+    }
+
+    fn handle_login_page(
+        &self,
+        req: &Request<Incoming>,
+        realm: &AuthRealmSpec,
+    ) -> Response<AuthBody> {
+        let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
+        let next = query
+            .get("next")
+            .and_then(|n| validate_next_path(n))
+            .unwrap_or("/");
+        auth_html(StatusCode::OK, ui::render_login_page(realm, next))
     }
 
     fn handle_me(&self, req: &Request<Incoming>, realm: &AuthRealmSpec) -> Response<AuthBody> {
@@ -414,15 +490,7 @@ impl AuthGateway {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|a| a.contains("text/html"));
                 if wants_html {
-                    auth_html(
-                        StatusCode::OK,
-                        format!(
-                            "<!doctype html><html><head><meta charset=utf-8><title>Accept Invite</title></head>\
-                             <body><h1>Accept Invite ({})</h1><p>Email: {}</p></body></html>",
-                            escape_html(&realm.name.0),
-                            escape_html(&inv.email),
-                        ),
-                    )
+                    auth_html(StatusCode::OK, ui::render_invite_page(realm, &inv.email))
                 } else {
                     auth_json_value(
                         StatusCode::OK,
@@ -548,6 +616,587 @@ impl AuthGateway {
             ),
         }
     }
+
+    fn effective_rp_id<'a>(&self, realm: &'a AuthRealmSpec, host: &'a str) -> &'a str {
+        if let Some(rp) = realm.rp_id.as_deref()
+            && rp_id_matches_host(rp, host)
+        {
+            rp
+        } else {
+            host
+        }
+    }
+
+    async fn handle_passkey_register_start(
+        &self,
+        req: Request<Incoming>,
+        realm: &AuthRealmSpec,
+        host: &str,
+    ) -> Response<AuthBody> {
+        if !realm.passkeys {
+            return auth_json(
+                StatusCode::FORBIDDEN,
+                r#"{"error":"passkeys are disabled on this realm"}"#,
+            );
+        }
+        let now = now_secs();
+        let headers = req.headers().clone();
+        let body_bytes = match Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return auth_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    r#"{"error":"request body too large"}"#,
+                );
+            }
+        };
+        let req_body: PasskeyRegStartReq = if body_bytes.is_empty() {
+            PasskeyRegStartReq::default()
+        } else {
+            match serde_json::from_slice(&body_bytes) {
+                Ok(b) => b,
+                Err(_) => return auth_json(StatusCode::BAD_REQUEST, r#"{"error":"invalid JSON"}"#),
+            }
+        };
+        let label = req_body
+            .label
+            .unwrap_or_else(|| "Passkey".to_string())
+            .chars()
+            .take(64)
+            .collect::<String>();
+
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+        // Determine who is authorized to register a passkey:
+        // 1) Already authenticated user adding a passkey
+        // 2) Active sealed invite cookie (read-only peek; consumed on /finish)
+        // 3) SignupPolicy::Open with an unclaimed email
+        let (mode, display_email, user_handle_id) =
+            if let Some(at) = extract_cookie(&headers, COOKIE_ACCESS_TOKEN)
+                && let TokenCheck::Valid(c) = self
+                    .secret_key
+                    .derive_auth_token_key(&realm.name.0, realm.key_version)
+                    .verify_access_token(&at, &realm.name.0, now)
+                && c.epoch >= realm.revocation_epoch
+            {
+                (
+                    PasskeyRegMode::ExistingUser {
+                        user_id: c.sub.clone(),
+                    },
+                    c.email,
+                    c.sub,
+                )
+            } else if let Some(sealed) = extract_cookie(&headers, COOKIE_TX)
+                && let Ok(plain) =
+                    tx_key.open(format!("{}|{}|invite", realm.name.0, host).as_bytes(), &sealed)
+                && let Ok(inv_tx) = serde_json::from_slice::<InviteTxPayload>(&plain)
+                && let Ok(Some(inv)) = self
+                    .store
+                    .peek_invite(&realm.name.0, &inv_tx.token, now)
+                    .await
+            {
+                let handle = format!("inv_{}", inv.id);
+                (
+                    PasskeyRegMode::Invite {
+                        token: inv_tx.token,
+                        email: inv.email.clone(),
+                        roles: inv.roles,
+                    },
+                    inv.email,
+                    handle,
+                )
+            } else if matches!(realm.signup, SignupPolicy::Open) {
+                let Some(email) = req_body.email.as_deref().and_then(canonicalize_email) else {
+                    return auth_json(
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":"valid email required for registration"}"#,
+                    );
+                };
+                match self.store.get_user_by_email(&realm.name.0, &email).await {
+                    Ok(Some(_)) => {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"account already exists; sign in instead"}"#,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":"auth store unavailable"}"#,
+                        );
+                    }
+                }
+                let handle = format!("reg_{email}");
+                (PasskeyRegMode::OpenSignup { email: email.clone() }, email, handle)
+            } else {
+                return auth_json(
+                    StatusCode::FORBIDDEN,
+                    r#"{"error":"invitation or active session required to register passkey"}"#,
+                );
+            };
+
+        let Ok(challenge) = random_token_b64url(32) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
+        };
+        let tx = PasskeyRegTx {
+            challenge: challenge.clone(),
+            mode,
+            label,
+            exp: now.saturating_add(300),
+        };
+        let Ok(tx_bytes) = serde_json::to_vec(&tx) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"encode"}"#);
+        };
+        let aad = format!("{}|{}|passkey_reg", realm.name.0, host);
+        let Ok(sealed_tx) = tx_key.seal(aad.as_bytes(), &tx_bytes) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"seal"}"#);
+        };
+        let rp_id = self.effective_rp_id(realm, host);
+        let uv = if realm.effective_require_uv() {
+            "required"
+        } else {
+            "preferred"
+        };
+        let options = serde_json::json!({
+            "challenge": challenge,
+            "rp": { "id": rp_id, "name": realm.name.0 },
+            "user": {
+                "id": URL_SAFE_NO_PAD.encode(user_handle_id.as_bytes()),
+                "name": display_email,
+                "displayName": display_email,
+            },
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": COSE_ALG_ES256 },
+                { "type": "public-key", "alg": COSE_ALG_EDDSA },
+            ],
+            "timeout": 300000,
+            "attestation": "none",
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": true,
+                "userVerification": uv,
+            },
+        });
+        let mut resp = auth_json_value(StatusCode::OK, &options);
+        append_cookies(&mut resp, &[build_host_cookie(COOKIE_TX, &sealed_tx, 300)]);
+        resp
+    }
+
+    async fn handle_passkey_register_finish(
+        &self,
+        req: Request<Incoming>,
+        realm: &AuthRealmSpec,
+        host: &str,
+        is_https: bool,
+    ) -> Response<AuthBody> {
+        if !realm.passkeys {
+            return auth_json(
+                StatusCode::FORBIDDEN,
+                r#"{"error":"passkeys are disabled on this realm"}"#,
+            );
+        }
+        let now = now_secs();
+        let headers = req.headers().clone();
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+        let aad = format!("{}|{}|passkey_reg", realm.name.0, host);
+        let Some(sealed) = extract_cookie(&headers, COOKIE_TX) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"missing passkey registration challenge"}"#,
+            );
+        };
+        let Ok(plain) = tx_key.open(aad.as_bytes(), &sealed) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid passkey registration challenge"}"#,
+            );
+        };
+        let Ok(tx) = serde_json::from_slice::<PasskeyRegTx>(&plain) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"corrupt passkey registration challenge"}"#,
+            );
+        };
+        if tx.exp <= now {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"passkey registration challenge expired"}"#,
+            );
+        }
+        let body_bytes = match Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return auth_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    r#"{"error":"request body too large"}"#,
+                );
+            }
+        };
+        let body: PasskeyRegFinishReq = match serde_json::from_slice(&body_bytes) {
+            Ok(b) => b,
+            Err(_) => return auth_json(StatusCode::BAD_REQUEST, r#"{"error":"invalid JSON"}"#),
+        };
+        let (Ok(cdj), Ok(att)) = (
+            URL_SAFE_NO_PAD.decode(&body.client_data_json),
+            URL_SAFE_NO_PAD.decode(&body.attestation_object),
+        ) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid base64url encoding"}"#,
+            );
+        };
+        let expected_origin = format!("{}://{host}", if is_https { "https" } else { "http" });
+        let rp_id = self.effective_rp_id(realm, host);
+        let verified = match webauthn::verify_registration(
+            &cdj,
+            &att,
+            &tx.challenge,
+            &expected_origin,
+            rp_id,
+            realm.effective_require_uv(),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"passkey registration verification failed"}"#,
+                );
+            }
+        };
+
+        let (user, issue_new_session) = match tx.mode {
+            PasskeyRegMode::ExistingUser { user_id } => {
+                match self.store.get_user_by_id(&realm.name.0, &user_id).await {
+                    Ok(Some(u)) if !u.disabled => (u, false),
+                    Ok(_) => return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account unavailable"}"#),
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":"auth store unavailable"}"#,
+                        );
+                    }
+                }
+            }
+            PasskeyRegMode::Invite { token, .. } => {
+                let invite = match self.store.consume_invite(&realm.name.0, &token, now).await {
+                    Ok(Some(inv)) => inv,
+                    Ok(None) => {
+                        return auth_json(
+                            StatusCode::GONE,
+                            r#"{"error":"invite already used or expired"}"#,
+                        );
+                    }
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":"auth store unavailable"}"#,
+                        );
+                    }
+                };
+                let u = match self
+                    .store
+                    .get_user_by_email(&realm.name.0, &invite.email)
+                    .await
+                {
+                    Ok(Some(existing)) => existing,
+                    Ok(None) => match self
+                        .store
+                        .create_user(&realm.name.0, &invite.email, &invite.roles)
+                        .await
+                    {
+                        Ok(created) => created,
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"error":"failed to create user"}"#,
+                            );
+                        }
+                    },
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":"auth store unavailable"}"#,
+                        );
+                    }
+                };
+                if u.disabled {
+                    return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
+                }
+                (u, true)
+            }
+            PasskeyRegMode::OpenSignup { email } => {
+                if !matches!(realm.signup, SignupPolicy::Open) {
+                    return auth_json(StatusCode::FORBIDDEN, r#"{"error":"signup closed"}"#);
+                }
+                match self.store.create_user(&realm.name.0, &email, &[]).await {
+                    Ok(u) => (u, true),
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"account already exists"}"#,
+                        );
+                    }
+                }
+            }
+        };
+
+        let pk_rec = AuthPasskeyRecord {
+            realm: realm.name.0.clone(),
+            cred_id: verified.cred_id_b64url,
+            user_id: user.id.clone(),
+            alg: verified.alg,
+            pubkey_b64: verified.pubkey_b64url,
+            sign_count: verified.sign_count,
+            label: tx.label,
+            created_at: now,
+        };
+        if self.store.insert_passkey(&pk_rec).await.is_err() {
+            return auth_json(
+                StatusCode::CONFLICT,
+                r#"{"error":"passkey already registered"}"#,
+            );
+        }
+
+        let mut cookies = vec![clear_host_cookie(COOKIE_TX)];
+        if issue_new_session {
+            match self.issue_session_cookies(realm, &user, "passkey").await {
+                Ok((at, rt)) => {
+                    cookies.push(at);
+                    cookies.push(rt);
+                }
+                Err(_) => {
+                    return auth_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        r#"{"error":"failed to issue session"}"#,
+                    );
+                }
+            }
+        }
+        let mut resp = auth_json_value(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": true,
+                "user": user.id,
+                "email": user.email,
+                "roles": user.roles,
+            }),
+        );
+        append_cookies(&mut resp, &cookies);
+        resp
+    }
+
+    async fn handle_passkey_login_start(
+        &self,
+        req: Request<Incoming>,
+        realm: &AuthRealmSpec,
+        host: &str,
+    ) -> Response<AuthBody> {
+        if !realm.passkeys {
+            return auth_json(
+                StatusCode::FORBIDDEN,
+                r#"{"error":"passkeys are disabled on this realm"}"#,
+            );
+        }
+        if Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
+            .collect()
+            .await
+            .is_err()
+        {
+            return auth_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                r#"{"error":"request body too large"}"#,
+            );
+        }
+        let now = now_secs();
+        let Ok(challenge) = random_token_b64url(32) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
+        };
+        let tx = PasskeyLoginTx {
+            challenge: challenge.clone(),
+            exp: now.saturating_add(300),
+        };
+        let Ok(tx_bytes) = serde_json::to_vec(&tx) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"encode"}"#);
+        };
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+        let aad = format!("{}|{}|passkey_login", realm.name.0, host);
+        let Ok(sealed) = tx_key.seal(aad.as_bytes(), &tx_bytes) else {
+            return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"seal"}"#);
+        };
+        let rp_id = self.effective_rp_id(realm, host);
+        let uv = if realm.effective_require_uv() {
+            "required"
+        } else {
+            "preferred"
+        };
+        let opts = serde_json::json!({
+            "challenge": challenge,
+            "rpId": rp_id,
+            "timeout": 300000,
+            "userVerification": uv,
+        });
+        let mut resp = auth_json_value(StatusCode::OK, &opts);
+        append_cookies(&mut resp, &[build_host_cookie(COOKIE_TX, &sealed, 300)]);
+        resp
+    }
+
+    async fn handle_passkey_login_finish(
+        &self,
+        req: Request<Incoming>,
+        realm: &AuthRealmSpec,
+        host: &str,
+        is_https: bool,
+    ) -> Response<AuthBody> {
+        if !realm.passkeys {
+            return auth_json(
+                StatusCode::FORBIDDEN,
+                r#"{"error":"passkeys are disabled on this realm"}"#,
+            );
+        }
+        let now = now_secs();
+        let headers = req.headers().clone();
+        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
+        let aad = format!("{}|{}|passkey_login", realm.name.0, host);
+        let Some(sealed) = extract_cookie(&headers, COOKIE_TX) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"missing passkey login challenge"}"#,
+            );
+        };
+        let Ok(plain) = tx_key.open(aad.as_bytes(), &sealed) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid passkey login challenge"}"#,
+            );
+        };
+        let Ok(tx) = serde_json::from_slice::<PasskeyLoginTx>(&plain) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"corrupt passkey login challenge"}"#,
+            );
+        };
+        if tx.exp <= now {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"passkey login challenge expired"}"#,
+            );
+        }
+        let body_bytes = match Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return auth_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    r#"{"error":"request body too large"}"#,
+                );
+            }
+        };
+        let body: PasskeyLoginFinishReq = match serde_json::from_slice(&body_bytes) {
+            Ok(b) => b,
+            Err(_) => return auth_json(StatusCode::BAD_REQUEST, r#"{"error":"invalid JSON"}"#),
+        };
+        let (Ok(cdj), Ok(auth_data), Ok(sig)) = (
+            URL_SAFE_NO_PAD.decode(&body.client_data_json),
+            URL_SAFE_NO_PAD.decode(&body.authenticator_data),
+            URL_SAFE_NO_PAD.decode(&body.signature),
+        ) else {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid base64url encoding"}"#,
+            );
+        };
+
+        let passkey = match self.store.get_passkey(&realm.name.0, &body.credential_id).await {
+            Ok(Some(pk)) => pk,
+            Ok(None) => {
+                return auth_json(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":"unknown passkey credential"}"#,
+                );
+            }
+            Err(_) => {
+                return auth_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"auth store unavailable"}"#,
+                );
+            }
+        };
+        let user = match self
+            .store
+            .get_user_by_id(&realm.name.0, &passkey.user_id)
+            .await
+        {
+            Ok(Some(u)) if !u.disabled => u,
+            Ok(_) => {
+                return auth_json(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":"account disabled or missing"}"#,
+                );
+            }
+            Err(_) => {
+                return auth_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"error":"auth store unavailable"}"#,
+                );
+            }
+        };
+
+        let expected_origin = format!("{}://{host}", if is_https { "https" } else { "http" });
+        let rp_id = self.effective_rp_id(realm, host);
+        let new_sign_count = match webauthn::verify_assertion(
+            &cdj,
+            &auth_data,
+            &sig,
+            passkey.alg,
+            &passkey.pubkey_b64,
+            passkey.sign_count,
+            &tx.challenge,
+            &expected_origin,
+            rp_id,
+            realm.effective_require_uv(),
+        ) {
+            Ok(sc) => sc,
+            Err(_) => {
+                return auth_json(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":"passkey assertion failed"}"#,
+                );
+            }
+        };
+        if new_sign_count != passkey.sign_count {
+            let _ = self
+                .store
+                .update_passkey_sign_count(&realm.name.0, &passkey.cred_id, new_sign_count)
+                .await;
+        }
+        match self.issue_session_cookies(realm, &user, "passkey").await {
+            Ok((at, rt)) => {
+                let mut resp = auth_json_value(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "ok": true,
+                        "user": user.id,
+                        "email": user.email,
+                        "roles": user.roles,
+                    }),
+                );
+                append_cookies(&mut resp, &[at, rt, clear_host_cookie(COOKIE_TX)]);
+                resp
+            }
+            Err(_) => auth_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"failed to issue session"}"#,
+            ),
+        }
+    }
 }
 
 pub(crate) fn extract_cookie(headers: &hyper::HeaderMap, target: &str) -> Option<String> {
@@ -619,6 +1268,20 @@ pub(crate) fn auth_json_value(status: StatusCode, val: &serde_json::Value) -> Re
         .header("x-frame-options", "DENY")
         .body(
             Full::new(Bytes::from(bytes))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .unwrap()
+}
+
+pub(crate) fn auth_js_response() -> Response<AuthBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/javascript; charset=utf-8")
+        .header(CACHE_CONTROL, "public, max-age=300")
+        .header("x-content-type-options", "nosniff")
+        .body(
+            Full::new(Bytes::from_static(ui::AUTH_JS.as_bytes()))
                 .map_err(|never| match never {})
                 .boxed(),
         )
