@@ -60,6 +60,7 @@ export default defineConfig({
           label: 'First-Party Apps',
           items: [
             { label: 'Djinn (Agent Sessions)', slug: 'docs/apps/djinn' },
+            { label: 'Conclave (Source Control)', slug: 'docs/apps/conclave' },
           ],
         },
         {
