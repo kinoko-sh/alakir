@@ -249,6 +249,7 @@
               "alakir-core__test__jobs_pbt"
               "alakir-core__test__mini_neon_pbt"
               "alakir-core__test__pack_pbt"
+              "alakir-core__test__sandbox_pbt"
               "alakir-core__test__streams_pbt"
               "alakir-sdk__lib__alakir_sdk"
               "alakir-temporal__lib__alakir_temporal"
@@ -685,6 +686,7 @@ REMOTE_DEPLOY
             cas = [ ];
             leases = [ ];
             egress = [ ];
+            sandbox = null;
           };
           mkCaps = caps: defaultCaps // caps;
         in
