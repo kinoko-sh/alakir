@@ -825,9 +825,15 @@ pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -
     let label = format!("worker:{}", spec.name.0);
     let allow_system = is_system_do_worker(&spec.name.0);
     let mut errs = Vec::new();
-    // Validate logical->physical bindings never alias to reserved system DO namespaces and
-    // reference declared capabilities when capabilities are enabled.
+    // Validate logical->physical bindings never alias to reserved system DO namespaces,
+    // never leave DO classes empty, and never inject URL delimiters into `.alakir` service hosts
+    // (enforced unconditionally, even when `capabilities: None`).
     for (logical, target) in &spec.bindings.dos {
+        if target.class.trim().is_empty() {
+            errs.push(format!(
+                "{label}: binding dos.{logical} must specify a non-empty class name"
+            ));
+        }
         if let Some(w) = &target.worker
             && is_system_do_worker(&w.0)
             && w != &spec.name
@@ -836,6 +842,20 @@ pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -
             errs.push(format!(
                 "{label}: binding dos.{logical} cannot target reserved system DO worker '{}'",
                 w.0
+            ));
+        }
+    }
+    for (logical, svc) in &spec.bindings.services {
+        let s = svc.0.as_str();
+        let valid_label = !s.is_empty()
+            && s.len() <= 63
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_label {
+            errs.push(format!(
+                "{label}: binding services.{logical} has invalid service label '{s}'"
             ));
         }
     }

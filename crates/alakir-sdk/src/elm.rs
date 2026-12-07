@@ -554,7 +554,12 @@ impl<M: ElmMsg> ElmCmd<M> {
             match action {
                 ElmAction::Raw(cmd) => out.push(cmd),
                 ElmAction::Tracked { cont, build } => {
-                    *next_id = next_id.wrapping_add(1).max(1);
+                    loop {
+                        *next_id = next_id.wrapping_add(1).max(1);
+                        if !pending.contains_key(next_id) {
+                            break;
+                        }
+                    }
                     let id = *next_id;
                     pending.insert(id, cont);
                     out.push(build(id));
@@ -1089,13 +1094,14 @@ impl Ctx {
 ///
 /// Stores the actor's own `state` alongside SDK-managed continuation IDs so user state never
 /// contains `next_id` / `pending_effects` plumbing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "S: Serialize, C: Serialize",
-    deserialize = "S: Deserialize<'de>, C: Deserialize<'de>"
-))]
+///
+/// Rolling-upgrade safe: deserialization accepts both marked `ElmEnvelope` payloads
+/// (`__alakir_elm_v1: true`) and legacy raw `S` blobs from pre-Elm `Actor` deployments, while
+/// failing strictly if a marked `ElmEnvelope` has an invalid inner `state` or `pending` map.
+#[derive(Debug, Clone, Serialize)]
+#[serde(bound(serialize = "S: Serialize, C: Serialize"))]
 pub struct ElmEnvelope<S, C> {
-    #[serde(rename = "__alakir_elm_v1", default = "default_true")]
+    #[serde(rename = "__alakir_elm_v1")]
     pub marker: bool,
     pub state: S,
     #[serde(default)]
@@ -1104,8 +1110,158 @@ pub struct ElmEnvelope<S, C> {
     pub pending: BTreeMap<u64, C>,
 }
 
-fn default_true() -> bool {
-    true
+struct ElmMarkerTrue;
+
+impl<'de> Deserialize<'de> for ElmMarkerTrue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if bool::deserialize(deserializer)? {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("expected __alakir_elm_v1 == true"))
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct U64MapKey(u64);
+
+impl<'de> Deserialize<'de> for U64MapKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = U64MapKey;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an unsigned integer or decimal string key")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(U64MapKey(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v).map(U64MapKey).map_err(E::custom)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse::<u64>().map(U64MapKey).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(KeyVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "S: Deserialize<'de>, C: Deserialize<'de>"))]
+struct MarkedEnvelope<S, C> {
+    #[serde(rename = "__alakir_elm_v1")]
+    _marker: ElmMarkerTrue,
+    state: S,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default = "BTreeMap::new")]
+    pending: BTreeMap<U64MapKey, C>,
+}
+
+impl<S, C> From<MarkedEnvelope<S, C>> for ElmEnvelope<S, C> {
+    fn from(m: MarkedEnvelope<S, C>) -> Self {
+        Self {
+            marker: true,
+            state: m.state,
+            next_id: m.next_id,
+            pending: m.pending.into_iter().map(|(k, v)| (k.0, v)).collect(),
+        }
+    }
+}
+
+impl<'de, S, C> Deserialize<'de> for ElmEnvelope<S, C>
+where
+    S: Deserialize<'de>,
+    C: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Avoid `#[serde(untagged)]`: serde's internal `ContentDeserializer` rejects CBOR `Null`
+        // (`Content::None`) when deserializing `S = ()` (used by stateless Request Workers!).
+        // `ciborium::Value`'s deserializer handles both CBOR and JSON cleanly, including `Null` -> `()`.
+        let value = ciborium::Value::deserialize(deserializer)?;
+        let is_marked = matches!(
+            &value,
+            ciborium::Value::Map(entries)
+                if entries.iter().any(|(k, v)| {
+                    matches!(k, ciborium::Value::Text(s) if s == "__alakir_elm_v1")
+                        && matches!(v, ciborium::Value::Bool(true))
+                })
+        );
+        if is_marked {
+            value
+                .deserialized::<MarkedEnvelope<S, C>>()
+                .map(ElmEnvelope::from)
+                .map_err(|e| {
+                    serde::de::Error::custom(format!(
+                        "invalid ElmEnvelope payload (schema mismatch in state or pending continuations): {e}"
+                    ))
+                })
+        } else {
+            let state = value
+                .deserialized::<S>()
+                .map_err(serde::de::Error::custom)?;
+            Ok(Self {
+                marker: true,
+                state,
+                next_id: 0,
+                pending: BTreeMap::new(),
+            })
+        }
+    }
+}
+
+/// Decode an [`ElmEnvelope<S, C>`] directly from raw CBOR or JSON state bytes without buffering
+/// through `serde`'s untagged `Content` enum.
+///
+/// Rolling-upgrade safe: marked envelopes (`__alakir_elm_v1: true`) decode strictly as
+/// `ElmEnvelope<S, C>` (panicking on corrupt marked payloads), while unmarked legacy `Actor::State`
+/// blobs decode directly as `S` and upgrade cleanly into a fresh `ElmEnvelope`.
+pub fn decode_elm_envelope<S: Default + DeserializeOwned, C: DeserializeOwned>(
+    raw: &[u8],
+) -> ElmEnvelope<S, C> {
+    if raw.is_empty() {
+        return ElmEnvelope::default();
+    }
+    #[derive(Deserialize)]
+    struct MarkerProbe {
+        #[serde(rename = "__alakir_elm_v1")]
+        marker: bool,
+    }
+    if ciborium::from_reader::<MarkerProbe, _>(raw).is_ok_and(|p| p.marker) {
+        return ciborium::from_reader::<MarkedEnvelope<S, C>, _>(raw)
+            .expect("valid CBOR ElmEnvelope")
+            .into();
+    }
+    if let Ok(state) = ciborium::from_reader::<S, _>(raw) {
+        return ElmEnvelope {
+            marker: true,
+            state,
+            next_id: 0,
+            pending: BTreeMap::new(),
+        };
+    }
+    if serde_json::from_slice::<MarkerProbe>(raw).is_ok_and(|p| p.marker) {
+        return serde_json::from_slice::<MarkedEnvelope<S, C>>(raw)
+            .expect("valid JSON ElmEnvelope")
+            .into();
+    }
+    let state: S = serde_json::from_slice(raw).expect("valid Actor::State (CBOR or JSON)");
+    ElmEnvelope {
+        marker: true,
+        state,
+        next_id: 0,
+        pending: BTreeMap::new(),
+    }
 }
 
 impl<S: Default, C> Default for ElmEnvelope<S, C> {
@@ -1141,20 +1297,29 @@ pub(crate) fn decode_elm_or_raw_state<S: Default + DeserializeOwned>(raw: &[u8])
         return S::default();
     }
     #[derive(Deserialize)]
-    struct EnvelopeProbe<S> {
+    struct MarkerProbe {
         #[serde(rename = "__alakir_elm_v1")]
         marker: bool,
-        state: S,
     }
-    if let Ok(env) = ciborium::from_reader::<EnvelopeProbe<S>, _>(raw)
-        && env.marker
-    {
-        return env.state;
+    let is_cbor_envelope = ciborium::from_reader::<MarkerProbe, _>(raw).is_ok_and(|p| p.marker);
+    if is_cbor_envelope {
+        #[derive(Deserialize)]
+        struct EnvelopeState<S> {
+            state: S,
+        }
+        return ciborium::from_reader::<EnvelopeState<S>, _>(raw)
+            .expect("valid CBOR ElmEnvelope state")
+            .state;
     }
-    if let Ok(env) = serde_json::from_slice::<EnvelopeProbe<S>>(raw)
-        && env.marker
-    {
-        return env.state;
+    let is_json_envelope = serde_json::from_slice::<MarkerProbe>(raw).is_ok_and(|p| p.marker);
+    if is_json_envelope {
+        #[derive(Deserialize)]
+        struct EnvelopeState<S> {
+            state: S,
+        }
+        return serde_json::from_slice::<EnvelopeState<S>>(raw)
+            .expect("valid JSON ElmEnvelope state")
+            .state;
     }
     crate::decode_actor_state(raw)
 }

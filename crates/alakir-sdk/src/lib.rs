@@ -27,8 +27,8 @@ pub use elm::{
     ElmTestHarness, Expect, FromEffectOutput, HttpError, HttpFetchBuilder, HttpFetchResponse,
     HttpReply, HttpResult, JobError, JobResult, JobRunBuilder, JobStarted, LeaseError, LeaseHandle,
     LeaseOpBuilder, LeaseOutcome, LeaseResult, ReadAssetBuilder, Reply, StreamAppendBuilder,
-    StreamError, StreamHandle, StreamOffset, StreamResult, dispatch_elm_update, dispatch_elm_view,
-    match_http_route, percent_decode,
+    StreamError, StreamHandle, StreamOffset, StreamResult, decode_elm_envelope,
+    dispatch_elm_update, dispatch_elm_view, match_http_route, percent_decode,
 };
 
 /// Serde helper that encodes `Vec<u8>` as raw CBOR byte strings (major type 2) in binary
@@ -196,9 +196,9 @@ impl Ctx {
         self.env.get(key).map(String::as_str)
     }
 
-    /// Alias for [`Self::env`] when reading a declared cluster secret.
+    /// Read a declared cluster secret, returning `None` if unset or empty (fail-closed).
     pub fn secret(&self, key: &str) -> Option<&str> {
-        self.env(key)
+        self.env(key).filter(|s| !s.is_empty())
     }
 
     /// Full map of resolved environment variables and bound secrets.
@@ -318,8 +318,9 @@ impl ViewCtx {
         self.env.get(key).map(String::as_str)
     }
 
+    /// Read a declared cluster secret, returning `None` if unset or empty (fail-closed).
     pub fn secret(&self, key: &str) -> Option<&str> {
-        self.env(key)
+        self.env(key).filter(|s| !s.is_empty())
     }
 
     pub fn env_map(&self) -> &BTreeMap<String, String> {
@@ -1000,6 +1001,10 @@ pub trait Actor {
     fn view(_state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
         None
     }
+
+    fn decode_state(raw: &[u8]) -> Self::State {
+        decode_actor_state(raw)
+    }
 }
 
 /// Encode a value to CBOR (ABI v1 wire format).
@@ -1032,7 +1037,7 @@ pub fn dispatch_step<A: Actor>(raw: &[u8]) -> Vec<u8> {
 
 /// Execute one pure actor step from an already-decoded `StepInput` (avoids double CBOR decode).
 pub fn dispatch_step_parsed<A: Actor>(input: StepInput) -> Vec<u8> {
-    let state: A::State = decode_actor_state(&input.state);
+    let state: A::State = A::decode_state(&input.state);
     let mut ctx = Ctx::from_context(input.ctx);
     let (next_state, cmds) = A::update(state, input.msg, &mut ctx);
     let out = StepOutput {
@@ -1051,7 +1056,7 @@ pub fn dispatch_view<A: Actor>(raw: &[u8]) -> Vec<u8> {
 
 /// Execute one pure read-only actor view from an already-decoded `ViewInput`.
 pub fn dispatch_view_parsed<A: Actor>(input: ViewInput) -> Vec<u8> {
-    let state: A::State = decode_actor_state(&input.state);
+    let state: A::State = A::decode_state(&input.state);
     let mut ctx = ViewCtx::from_context(input.ctx);
     let out = ViewOutput {
         response: A::view(&state, input.req, &mut ctx),
@@ -1144,14 +1149,24 @@ impl DoNeed {
     pub fn parse(spec: &str) -> Self {
         let (target, ops) = match spec.rsplit_once(':') {
             Some((t, raw_ops)) => {
-                let parsed: Vec<DoNeedOp> = raw_ops
-                    .split(',')
-                    .filter_map(|op| match op.trim() {
-                        "call" => Some(DoNeedOp::Call),
-                        "cast" => Some(DoNeedOp::Cast),
-                        _ => None,
-                    })
-                    .collect();
+                let mut parsed = Vec::new();
+                for op in raw_ops.split(',') {
+                    let op = op.trim();
+                    if op.is_empty() {
+                        continue;
+                    }
+                    match op {
+                        "call" => parsed.push(DoNeedOp::Call),
+                        "cast" => parsed.push(DoNeedOp::Cast),
+                        other => panic!(
+                            "unknown DO op '{other}' in export_worker! needs.dos '{spec}' (expected 'call' or 'cast')"
+                        ),
+                    }
+                }
+                assert!(
+                    !parsed.is_empty(),
+                    "empty DO ops list in export_worker! needs.dos '{spec}'"
+                );
                 (t.trim().to_string(), parsed)
             }
             None => (
@@ -1159,14 +1174,7 @@ impl DoNeed {
                 vec![DoNeedOp::Call, DoNeedOp::Cast],
             ),
         };
-        Self {
-            target,
-            ops: if ops.is_empty() {
-                vec![DoNeedOp::Call, DoNeedOp::Cast]
-            } else {
-                ops
-            },
-        }
+        Self { target, ops }
     }
 }
 
@@ -1183,14 +1191,24 @@ impl StreamNeed {
     pub fn parse(spec: &str) -> Self {
         let (stream, ops) = match spec.rsplit_once(':') {
             Some((s, raw_ops)) => {
-                let parsed: Vec<StreamNeedOp> = raw_ops
-                    .split(',')
-                    .filter_map(|op| match op.trim() {
-                        "produce" => Some(StreamNeedOp::Produce),
-                        "consume" => Some(StreamNeedOp::Consume),
-                        _ => None,
-                    })
-                    .collect();
+                let mut parsed = Vec::new();
+                for op in raw_ops.split(',') {
+                    let op = op.trim();
+                    if op.is_empty() {
+                        continue;
+                    }
+                    match op {
+                        "produce" => parsed.push(StreamNeedOp::Produce),
+                        "consume" => parsed.push(StreamNeedOp::Consume),
+                        other => panic!(
+                            "unknown stream op '{other}' in export_worker! needs.streams '{spec}' (expected 'produce' or 'consume')"
+                        ),
+                    }
+                }
+                assert!(
+                    !parsed.is_empty(),
+                    "empty stream ops list in export_worker! needs.streams '{spec}'"
+                );
                 (s.trim().to_string(), parsed)
             }
             None => (
@@ -1198,14 +1216,7 @@ impl StreamNeed {
                 vec![StreamNeedOp::Produce, StreamNeedOp::Consume],
             ),
         };
-        Self {
-            stream,
-            ops: if ops.is_empty() {
-                vec![StreamNeedOp::Produce, StreamNeedOp::Consume]
-            } else {
-                ops
-            },
-        }
+        Self { stream, ops }
     }
 }
 
@@ -1877,5 +1888,217 @@ mod tests {
         assert!(
             matches!(inj, crate::fuzz::WorldInject::DoMsg { ref class, .. } if class == "ItemDo")
         );
+    }
+
+    #[test]
+    fn elm_envelope_decodes_legacy_raw_state_and_rejects_corrupt_envelope() {
+        #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyState {
+            #[serde(default)]
+            count: u64,
+            #[serde(default)]
+            name: String,
+        }
+
+        let legacy = LegacyState {
+            count: 42,
+            name: "pre-elm".into(),
+        };
+
+        // 1. Legacy raw CBOR blob upgrades cleanly into ElmEnvelope.
+        let raw_cbor = encode_cbor(&legacy).unwrap();
+        let env_cbor: ElmEnvelope<LegacyState, String> = decode_cbor(&raw_cbor).unwrap();
+        assert!(env_cbor.marker);
+        assert_eq!(env_cbor.state, legacy);
+        assert_eq!(env_cbor.next_id, 0);
+        assert!(env_cbor.pending.is_empty());
+
+        // 2. Legacy raw JSON blob upgrades cleanly into ElmEnvelope.
+        let raw_json = serde_json::to_vec(&legacy).unwrap();
+        let env_json: ElmEnvelope<LegacyState, String> = serde_json::from_slice(&raw_json).unwrap();
+        assert!(env_json.marker);
+        assert_eq!(env_json.state, legacy);
+
+        // 3. Round-tripped ElmEnvelope preserves state, next_id, and pending map (CBOR & JSON).
+        let mut live = ElmEnvelope::<LegacyState, String> {
+            marker: true,
+            state: legacy.clone(),
+            next_id: 7,
+            pending: BTreeMap::from([(7, "cont-7".into())]),
+        };
+        let live_cbor = encode_cbor(&live).unwrap();
+        let dec_live: ElmEnvelope<LegacyState, String> = decode_cbor(&live_cbor).unwrap();
+        assert_eq!(dec_live.state, legacy);
+        assert_eq!(dec_live.next_id, 7);
+        assert_eq!(dec_live.pending.get(&7).map(String::as_str), Some("cont-7"));
+
+        let live_json = serde_json::to_vec(&live).unwrap();
+        let dec_live_json: ElmEnvelope<LegacyState, String> =
+            serde_json::from_slice(&live_json).unwrap();
+        assert_eq!(dec_live_json.state, legacy);
+        assert_eq!(dec_live_json.next_id, 7);
+
+        // 4. Corrupt marked envelope MUST fail strictly instead of silently returning LegacyState::default().
+        let corrupt = serde_json::json!({
+            "__alakir_elm_v1": true,
+            "state": "not-a-struct",
+        });
+        let corrupt_cbor = encode_cbor(&corrupt).unwrap();
+        assert!(decode_cbor::<ElmEnvelope<LegacyState, String>>(&corrupt_cbor).is_err());
+        let corrupt_json = serde_json::to_vec(&corrupt).unwrap();
+        assert!(serde_json::from_slice::<ElmEnvelope<LegacyState, String>>(&corrupt_json).is_err());
+
+        live.state.count = 99;
+        assert_eq!(live.count, 99);
+    }
+
+    #[test]
+    fn secret_filters_empty_strings_and_macro_hygiene_escapes_call_errors() {
+        let ctx = Ctx::from_context(StepContext {
+            env: BTreeMap::from([
+                ("EMPTY".into(), String::new()),
+                ("TOKEN".into(), "s3cr3t".into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(ctx.secret("EMPTY"), None);
+        assert_eq!(ctx.secret("MISSING"), None);
+        assert_eq!(ctx.secret("TOKEN"), Some("s3cr3t"));
+        let _ = ctx.now_ms();
+
+        #[derive(Deserialize)]
+        struct BodyPayload {
+            delta: i64,
+        }
+
+        #[derive(crate::Msg)]
+        #[allow(dead_code)]
+        enum HygieneMsg {
+            #[http("POST /x")]
+            Post {
+                #[body]
+                req: BodyPayload,
+                reply: HttpReply,
+            },
+            #[call]
+            CallWithFieldName {
+                call_id: String,
+                reply: Reply<String>,
+            },
+            #[call]
+            OtherCall(Reply<String>),
+            #[effect]
+            Done { output: String, res: DbResult },
+        }
+
+        // Bad JSON call payload with quoted field error produces valid JSON error reply.
+        let decoded = HygieneMsg::from_msg(Msg::Call {
+            from: None,
+            call_id: 9,
+            payload: br#"{"CallWithFieldName":{}}"#.to_vec(),
+        });
+        match decoded {
+            DecodedMsg::Immediate(cmds) => match &cmds[0] {
+                Cmd::ReplyCall {
+                    call_id: 9,
+                    payload,
+                } => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(payload).expect("escaped valid JSON error");
+                    assert!(parsed["error"].as_str().unwrap().contains("invalid call"));
+                }
+                other => panic!("expected ReplyCall, got {other:?}"),
+            },
+            _ => panic!("expected Immediate error reply"),
+        }
+
+        // Effect field named `output` does not shadow `EffectOutput`.
+        let expect = HygieneMsg::on_done("meta".into());
+        let rebuilt = HygieneMsg::from_effect(
+            expect.cont,
+            EffectOutput::DbRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            },
+        );
+        assert!(matches!(rebuilt, HygieneMsg::Done { output, res: Ok(_) } if output == "meta"));
+
+        // HTTP named field `req` does not shadow `HttpRequest`.
+        let http_dec = HygieneMsg::from_msg(Msg::Http(HttpRequest::post(
+            12,
+            "/x",
+            br#"{"delta":5}"#.to_vec(),
+        )));
+        assert!(matches!(
+            http_dec,
+            DecodedMsg::Msg(HygieneMsg::Post {
+                req: BodyPayload { delta: 5 },
+                reply: HttpReply { req_id: 12 },
+            })
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown DO op")]
+    fn do_need_parse_panics_on_unknown_op() {
+        let _ = DoNeed::parse("Session:cal");
+    }
+
+    #[test]
+    fn elm_envelope_unit_state_multi_turn_cbor_and_json_roundtrip() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        enum EdgeCont {
+            GotReply { reply: HttpReply },
+        }
+
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            1,
+            EdgeCont::GotReply {
+                reply: HttpReply::new(42),
+            },
+        );
+        let env = ElmEnvelope {
+            marker: true,
+            state: (),
+            next_id: 2,
+            pending,
+        };
+
+        // CBOR round-trip via both `decode_elm_envelope` and direct `ciborium::from_reader`.
+        let cbor = encode_cbor(&env).unwrap();
+        let via_direct: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&cbor);
+        assert_eq!(via_direct.next_id, 2);
+        assert_eq!(
+            via_direct.pending.get(&1),
+            Some(&EdgeCont::GotReply {
+                reply: HttpReply::new(42)
+            })
+        );
+        let via_serde: ElmEnvelope<(), EdgeCont> = decode_cbor(&cbor).unwrap();
+        assert_eq!(via_serde.next_id, 2);
+        assert_eq!(via_serde.pending, via_direct.pending);
+
+        // JSON round-trip via both `decode_elm_envelope` and direct `serde_json::from_slice`.
+        let json = serde_json::to_vec(&env).unwrap();
+        let via_json_direct: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&json);
+        assert_eq!(via_json_direct.next_id, 2);
+        assert_eq!(via_json_direct.pending, via_direct.pending);
+        let via_json_serde: ElmEnvelope<(), EdgeCont> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(via_json_serde.next_id, 2);
+        assert_eq!(via_json_serde.pending, via_direct.pending);
+
+        // Legacy raw unit `()` CBOR & JSON upgrade cleanly too.
+        let raw_unit_cbor = encode_cbor(&()).unwrap();
+        let upgraded: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&raw_unit_cbor);
+        assert!(upgraded.pending.is_empty());
+        let upgraded_json: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(b"null");
+        assert!(upgraded_json.pending.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown stream op")]
+    fn stream_need_parse_panics_on_unknown_op() {
+        let _ = StreamNeed::parse("events:prodce");
     }
 }

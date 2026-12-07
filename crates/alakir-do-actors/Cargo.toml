@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Intentional duplicate-credit bug used in `fuzz_e2e` to prove bug detection & trace shrinking.
 buggy-fuzz = []
+# Kinoko DST v1 (`Actor`, raw CBOR) & v2 (`ElmActor`, `ElmEnvelope` + `alakir_manifest()` needs) Wasm builds.
+sdk-upgrade-v1 = []
+sdk-upgrade-v2 = []
 
 [dependencies]
 alakir-sdk = { path = "../alakir-sdk" }

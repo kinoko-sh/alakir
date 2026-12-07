@@ -566,6 +566,7 @@ async fn spawn_daemon_inner(
     for listener in api_listeners {
         let mut accept_shutdown = shutdown_rx.clone();
         let api_tx_accept = api_tx.clone();
+        let cas_accept = cas.clone();
         let nc_accept = nix_cache.clone();
         let streams_accept = streams.clone();
         let tel_accept = telemetry.clone();
@@ -596,6 +597,7 @@ async fn spawn_daemon_inner(
                             continue;
                         };
                         let tx = api_tx_accept.clone();
+                        let cas_http = cas_accept.clone();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
                         let tel_hub = tel_accept.clone();
@@ -786,6 +788,15 @@ async fn spawn_daemon_inner(
                                             }
                                         }
                                     } else {
+                                        // Pre-warm Wasm `alakir_manifest()` probe cache off the Core Raft
+                                        // event loop (`spawn_blocking`) so Cranelift compilation never stalls
+                                        // Raft heartbeats during `POST /v1/workers` or `POST /v1/apps/deploy`.
+                                        if req.method == "POST"
+                                            && (segs.as_slice() == ["v1", "workers"]
+                                                || segs.as_slice() == ["v1", "apps", "deploy"])
+                                        {
+                                            prewarm_worker_manifests(&cas_http, &segs, &req.body).await;
+                                        }
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         if tx.send(ApiCall { req, reply: reply_tx }).await.is_ok() {
                                             reply_rx.await.unwrap_or_else(|_| HttpResponse::error(503, "daemon shutting down"))
@@ -4257,7 +4268,7 @@ impl DaemonCtx {
                                 }
                             }
 
-                            let spec = WorkerSpec {
+                            let mut spec = WorkerSpec {
                                 name: d.name,
                                 runtime: d.runtime,
                                 wasm_digest,
@@ -4277,6 +4288,61 @@ impl DaemonCtx {
                                 app: d.app,
                                 environment: d.environment,
                             };
+                            if spec.runtime == alakir_core::types::WorkerRuntime::Wasm {
+                                let probe_res = if let Some(hit) =
+                                    crate::do_runtime::cached_wasm_manifest(&spec.wasm_digest.0)
+                                {
+                                    Some(hit)
+                                } else if let Ok(wasm_bytes) = self.cas.get(&spec.wasm_digest).await
+                                {
+                                    Some(crate::do_runtime::probe_wasm_manifest_cached(
+                                        &spec.wasm_digest.0,
+                                        &wasm_bytes,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some(res) = probe_res {
+                                    match res {
+                                        Ok(Some(manifest)) => {
+                                            let contract =
+                                                crate::do_runtime::sdk_manifest_to_contract(
+                                                    &manifest,
+                                                );
+                                            spec.do_classes =
+                                                alakir_core::capabilities::merge_manifest_do_classes(
+                                                    &contract,
+                                                    spec.do_classes,
+                                                );
+                                            let manifest_errs =
+                                                alakir_core::capabilities::validate_manifest_against_spec(
+                                                    &contract, &spec,
+                                                );
+                                            if !manifest_errs.is_empty() {
+                                                let _ = reply.send(HttpResponse::json(
+                                                    400,
+                                                    &serde_json::json!({
+                                                        "error": format!(
+                                                            "worker manifest validation failed: {}",
+                                                            manifest_errs.join("; ")
+                                                        ),
+                                                        "violations": manifest_errs,
+                                                    }),
+                                                ));
+                                                return;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            let _ = reply.send(HttpResponse::error(
+                                                400,
+                                                format!("invalid wasm manifest: {e}"),
+                                            ));
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             let mut known = KnownResources::from_state(&self.engine.state);
                             known.add_worker(&spec);
                             let cap_errs = validate_worker_capabilities(&spec, &known);
@@ -5744,6 +5810,54 @@ impl DaemonCtx {
                                         "worker:{}: app routes cannot bind reserved '_cluster' realm",
                                         w.name.0
                                     ));
+                                }
+                            }
+                        }
+                        // 0. Probe Wasm manifests first so auto-discovered `do_classes` are
+                        //    registered in `KnownResources` before cross-resource capability checks.
+                        for w in &mut bundle.workers {
+                            if w.runtime == alakir_core::types::WorkerRuntime::Wasm {
+                                let probe_res = if let Some(hit) =
+                                    crate::do_runtime::cached_wasm_manifest(&w.wasm_digest.0)
+                                {
+                                    Some(hit)
+                                } else if let Ok(wasm_bytes) = self.cas.get(&w.wasm_digest).await {
+                                    Some(crate::do_runtime::probe_wasm_manifest_cached(
+                                        &w.wasm_digest.0,
+                                        &wasm_bytes,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some(res) = probe_res {
+                                    match res {
+                                        Ok(Some(manifest)) => {
+                                            let contract =
+                                                crate::do_runtime::sdk_manifest_to_contract(
+                                                    &manifest,
+                                                );
+                                            w.do_classes =
+                                                alakir_core::capabilities::merge_manifest_do_classes(
+                                                    &contract,
+                                                    std::mem::take(&mut w.do_classes),
+                                                );
+                                            for err in
+                                                alakir_core::capabilities::validate_manifest_against_spec(
+                                                    &contract, w,
+                                                )
+                                            {
+                                                violations
+                                                    .push(format!("worker:{}: {err}", w.name.0));
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            violations.push(format!(
+                                                "worker:{}: invalid wasm manifest: {e}",
+                                                w.name.0
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7624,6 +7738,66 @@ fn decrypt_ci_github_creds_from(
         default_installation_id: decrypt_secret(SECRET_GH_INSTALLATION_ID)
             .and_then(|s| s.parse::<u64>().ok()),
         pat_token: decrypt_secret(SECRET_GH_TOKEN),
+    }
+}
+
+/// Fetch and probe any Wasm worker manifests referenced by `POST /v1/workers` or
+/// `POST /v1/apps/deploy` inside the per-connection HTTP task (`spawn_blocking`) so
+/// Cranelift JIT compilation never blocks `DaemonCtx`'s Core Raft event loop.
+async fn prewarm_worker_manifests(cas: &Arc<CasStore>, segs: &[&str], body: &[u8]) {
+    let mut digests: Vec<CasDigest> = Vec::new();
+    let mut inline_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    match segs {
+        ["v1", "workers"] => {
+            if let Ok(d) = serde_json::from_slice::<DeployWorkerRequest>(body)
+                && d.runtime == alakir_core::types::WorkerRuntime::Wasm
+            {
+                if let Some(digest) = d.wasm_digest {
+                    if digest.is_valid() {
+                        digests.push(digest);
+                    }
+                } else if let Some(b64) = d.wasm_b64
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                {
+                    let digest = CasStore::compute_digest(&bytes);
+                    inline_blobs.push((digest.0, bytes));
+                }
+            }
+        }
+        ["v1", "apps", "deploy"] => {
+            if let Ok(bundle) = serde_json::from_slice::<AppDeployRequest>(body) {
+                for w in bundle.workers {
+                    if w.runtime == alakir_core::types::WorkerRuntime::Wasm
+                        && w.wasm_digest.is_valid()
+                    {
+                        digests.push(w.wasm_digest);
+                    }
+                }
+            }
+        }
+        _ => return,
+    }
+
+    for (digest_key, bytes) in inline_blobs {
+        if crate::do_runtime::cached_wasm_manifest(&digest_key).is_none() {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::do_runtime::probe_wasm_manifest_cached(&digest_key, &bytes)
+            })
+            .await;
+        }
+    }
+
+    for digest in digests {
+        if crate::do_runtime::cached_wasm_manifest(&digest.0).is_some() {
+            continue;
+        }
+        if let Ok(bytes) = cas.get(&digest).await {
+            let digest_key = digest.0;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::do_runtime::probe_wasm_manifest_cached(&digest_key, &bytes)
+            })
+            .await;
+        }
     }
 }
 

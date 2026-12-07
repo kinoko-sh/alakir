@@ -8,14 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(any(feature = "sdk-upgrade-v1", feature = "sdk-upgrade-v2")))]
+use alakir_sdk::export_fuzz;
 use alakir_sdk::{
     Actor, Cmd, Ctx, EffectOutput, HttpRequest, HttpResponse, Msg, ObjectKey, SqlParam, ViewCtx,
-    export_fuzz, export_worker,
+    export_worker,
 };
 use serde::{Deserialize, Serialize};
 
 pub mod elm_demo;
 pub mod fuzz_model;
+pub mod sdk_upgrade;
 pub use elm_demo::{ElmCounter, ElmCounterActor, ElmCounterState, ElmEdgeActor};
 pub use fuzz_model::{BankLedgerFuzzModel, LedgerAccountActor, LedgerAccountState};
 
@@ -596,6 +599,27 @@ impl Actor for WorkflowActor {
     }
 }
 
+#[cfg(feature = "sdk-upgrade-v1")]
+export_worker! {
+    default: sdk_upgrade::LegacyEdgeV1,
+    classes: {
+        "Counter" => sdk_upgrade::LegacyCounterV1,
+    }
+}
+
+#[cfg(feature = "sdk-upgrade-v2")]
+export_worker! {
+    default: sdk_upgrade::ElmEdgeV2,
+    classes: {
+        "Counter" => sdk_upgrade::ElmCounterV2,
+    },
+    needs: {
+        secrets: ["API_TOKEN"],
+        dos: ["Counter"],
+    }
+}
+
+#[cfg(not(any(feature = "sdk-upgrade-v1", feature = "sdk-upgrade-v2")))]
 export_worker! {
     default: EdgeWorker,
     classes: {
@@ -607,4 +631,5 @@ export_worker! {
     }
 }
 
+#[cfg(not(any(feature = "sdk-upgrade-v1", feature = "sdk-upgrade-v2")))]
 export_fuzz!(BankLedgerFuzzModel);

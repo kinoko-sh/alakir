@@ -1113,7 +1113,7 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         slow_fetch_calls: Arc::new(AtomicUsize::new(0)),
         detached_fetch_calls: Arc::new(AtomicUsize::new(0)),
     });
-    let rt = Arc::new(DoRuntime::new(Arc::new(engine), bridge));
+    let rt = Arc::new(DoRuntime::new(Arc::new(engine), bridge.clone()));
 
     let mut req = HttpRequest::get(1, "/orchestrate");
     req.query.insert("worker".into(), "demo-pr-42".into());
@@ -1137,7 +1137,7 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         .handle_http_update(
             &elm_key,
             HttpRequest::post(0, "/add", b"{bad"),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await
         .unwrap();
@@ -1147,7 +1147,7 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         .handle_http_update(
             &elm_key,
             HttpRequest::post(0, "/add", br#"{"delta":7}"#),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await
         .unwrap();
@@ -1168,12 +1168,138 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
             &elm_key,
             None,
             br#"{"Add":5}"#.to_vec(),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await
         .unwrap();
     let total: i64 = serde_json::from_slice(&call_reply).unwrap();
     assert_eq!(total, 12);
+
+    // 2. Real Wasmtime rolling-upgrade E2E (`Actor` raw CBOR state -> `ElmActor` `ElmEnvelope`):
+    //    Write a pre-Elm raw CBOR `ElmCounterState` directly into the DO shard (matching a live
+    //    `impl Actor` deployment), hibernate + evict to S3 so it must reload cold, then serve
+    //    `handle_view`, `handle_http_update`, and `handle_call` through the compiled `ElmActor` Wasm.
+    let upgrade_key = ObjectKey::new("demo-pr-42", "ElmCounter", "legacy-v1");
+    let legacy_raw_cbor = alakir_sdk::encode_cbor(&serde_json::json!({
+        "value": 41,
+        "resets": 9
+    }))
+    .unwrap();
+    let upgrade_sid = shard_for_key(&bridge.shards_spec, &upgrade_key).unwrap();
+    {
+        let now_ms = DoRuntime::now_ms();
+        let rx_claim = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::Claim {
+                    key: upgrade_key.clone(),
+                    node: node_id,
+                    ttl_ms: 30_000,
+                    now_ms,
+                    restored_lsn: None,
+                },
+                &bridge.transport,
+            )
+            .unwrap();
+        let fence_token = match rx_claim.await.unwrap() {
+            DoShardProposalResult::Applied(ShardOutcome::Claimed { fence_token, .. }) => {
+                fence_token
+            }
+            other => panic!("unexpected Claim outcome: {other:?}"),
+        };
+        let records = alakir::do_shard::diff_state_pages(b"", &legacy_raw_cbor);
+        let rx_commit = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::CommitStep(alakir_core::do_shard::StepCommit {
+                    key: upgrade_key.clone(),
+                    fence_token,
+                    expected_lsn: 0,
+                    pop_inbox_seq: None,
+                    fired_alarm: None,
+                    records,
+                    new_effects: Vec::new(),
+                    set_alarms: Vec::new(),
+                    cancel_alarms: Vec::new(),
+                    destroy_self: false,
+                    cas_pins_add: Vec::new(),
+                    cas_pins_remove: Vec::new(),
+                    now_ms,
+                }),
+                &bridge.transport,
+            )
+            .unwrap();
+        let _ = rx_commit.await.unwrap();
+        let rx_release = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::Release {
+                    key: upgrade_key.clone(),
+                    node: node_id,
+                    fence_token,
+                },
+                &bridge.transport,
+            )
+            .unwrap();
+        let _ = rx_release.await.unwrap();
+    }
+    // Force full S3 flush + hibernation/eviction so the next access reloads cold from S3.
+    assert!(rt.hibernate_and_evict(&upgrade_key).await.unwrap());
+
+    // 2a. Read-only view on legacy raw CBOR state works without trapping.
+    let (_, legacy_view) = rt
+        .handle_view(&upgrade_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&legacy_view.unwrap().body).unwrap();
+    assert_eq!(legacy_json["value"], 41);
+    assert_eq!(legacy_json["resets"], 9);
+
+    // 2b. Mutating step upgrades raw CBOR -> ElmEnvelope seamlessly, preserving prior state.
+    let (_, up_resp) = rt
+        .handle_http_update(
+            &upgrade_key,
+            HttpRequest::post(0, "/add", br#"{"delta":1}"#),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status, 200);
+    let up_json: serde_json::Value = serde_json::from_slice(&up_resp.body).unwrap();
+    assert_eq!(up_json["value"], 42);
+    assert_eq!(up_json["resets"], 9);
+
+    // 2c. Hibernate + evict again and verify the persisted ElmEnvelope survives cold S3 reload + CallDo.
+    assert!(rt.hibernate_and_evict(&upgrade_key).await.unwrap());
+    let (_, post_up_call) = rt
+        .handle_call(
+            &upgrade_key,
+            None,
+            br#"{"Add":8}"#.to_vec(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let post_total: i64 = serde_json::from_slice(&post_up_call).unwrap();
+    assert_eq!(post_total, 50);
+
+    let (_, post_view) = rt
+        .handle_view(&upgrade_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let post_json: serde_json::Value = serde_json::from_slice(&post_view.unwrap().body).unwrap();
+    assert_eq!(post_json["value"], 50);
+    assert_eq!(post_json["resets"], 9);
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);

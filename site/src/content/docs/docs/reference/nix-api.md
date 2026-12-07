@@ -3,16 +3,41 @@ title: Nix API (lib.alakir)
 description: Reference for flake.nix helpers (mkApp, mkAuthRealm, mkService, mkJob, mkWorker, mkDo, mkWorkflow, mkDatabase, mkStream) and nixosModules.alakir.
 ---
 
-Import Alakir in your `flake.nix` and access helpers via `alakir.lib.alakir`:
+Import Alakir in your `flake.nix`. Most apps use the single declarative entrypoint **`alakir.mkFlake`** (which wires Rust/Wasm builds, checks, `alakir.<sys>.default`, `alakirEnv.<sys>`, and `alakirCi.{effects,fuzzSuites}`); low-level helpers are also exposed under `alakir.lib.alakir`:
 
 ```nix
-let
-  lib = alakir.lib.alakir;
-in
-...
+outputs = { self, alakir, ... }: alakir.mkFlake {
+  inherit self;
+  src = ./.;
+  rust = { wasm.edge = { package = "edge-worker"; }; bins.api = { package = "api"; }; };
+  env = { name, build, ... }: { ... };
+  ci = { deploy = { ... }; fuzz = [ ... ]; };
+};
 ```
 
-Every workload helper defaults `capabilities` to an explicit empty (deny-by-default) set:
+## `alakir.mkFlake`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `src` | path *(required)* | — | Project source root |
+| `rust` | attrset \| null | `null` | `{ extraFiles, wasm = { ... }, bins = { ... }, nativeBuildInputs, checkWorkspace }` — builds Rust/Wasm crates via crane + rust-overlay, wraps `bins.<name>.runtimeDeps` with `PATH` & `SSL_CERT_FILE`, and emits `checks.{fmt, clippy, tests}` |
+| `app` | `{ pkgs, system, build, lib } -> attrset` | `null` | Single-environment app passed through `mkApp` |
+| `env` | `{ name, pkgs, system, build, lib } -> attrset` | `null` | Arbitrary-environment app exposed as `alakir.<sys>.default` (`defaultEnv`) and pure `alakirEnv.<sys>` (`alakir deploy --env <name>`) |
+| `defaultEnv` | string | `"prod"` | Environment name used for `alakir.<sys>.default` |
+| `ci` | attrset | `{ }` | `{ system, deploy = { branch, env, healthUrl, tokenSecret, ... }, fuzz = [ { name, wasm, time, ... } ] }` |
+
+## Shorthands & Logical Bindings (`mkService`, `mkJob`, `mkWorker`)
+
+Inside `mkApp` (or `alakir.mkFlake`), entries can be plain attrsets (no need to wrap in `mkWorker`/`mkService`/`mkDatabase`/`mkJob`). Top-level fields automatically populate both attachments/bindings and `capabilities` with zero repetition:
+
+- **`routes`:** strings `"example.com/"`, `"example.com/rooms=Room"` or full `{ host, path_prefix, do_class }` attrsets.
+- **`healthcheck`:** path string `"/healthz"` or `{ HttpGet = { path = "/healthz"; }; }`.
+- **`secrets`:** `{ ENV_VAR = "cluster/secret"; }` populates both `secret_env` and `capabilities.secrets`; a list `["secret"]` mounts via `LoadCredential=` + `capabilities.secrets`.
+- **`databases` / `jobs` / `streams` / `services` / `dos`:** pass a list (`["app"]`, `["Session" "other/Billing:call"]`) or a logical→physical map (`{ main = "app-pr-42"; }`, `{ Billing = "billing-pr-42/Billing:call"; }`) to populate both `bindings.*` and `capabilities.*`.
+- **`wasm` (Workers):** pass a derivation (`wasm = build.edge;`); `alakir deploy` resolves `<out>/lib/*.wasm` and auto-discovers `do_classes` from `alakir_manifest()`.
+- **`exec` (Services/Jobs):** defaults to `[ "bin/<mainProgram or pname>" ]`.
+
+Every workload helper still defaults `capabilities` to an explicit empty (deny-by-default) set:
 
 ```nix
 {

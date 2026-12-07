@@ -1131,6 +1131,7 @@ pub enum WorkerRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct DoTargetBinding {
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub worker: Option<WorkerName>,
     pub class: String,
 }
@@ -1139,11 +1140,15 @@ impl DoTargetBinding {
     pub fn parse(spec: &str) -> Self {
         let trimmed = spec.trim();
         match trimmed.split_once('/') {
-            Some((w, c)) if !w.is_empty() => Self {
-                worker: Some(WorkerName(w.to_string())),
-                class: c.to_string(),
+            Some((w, c)) if !w.trim().is_empty() => Self {
+                worker: Some(WorkerName(w.trim().to_string())),
+                class: c.trim().to_string(),
             },
-            _ => Self {
+            Some((_, c)) => Self {
+                worker: None,
+                class: c.trim().to_string(),
+            },
+            None => Self {
                 worker: None,
                 class: trimmed.to_string(),
             },
@@ -1192,7 +1197,13 @@ impl<'de> serde::Deserialize<'de> for DoTargetBinding {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(DoTargetBinding::parse(v))
+                let parsed = DoTargetBinding::parse(v);
+                if parsed.class.is_empty() {
+                    return Err(de::Error::custom(format!(
+                        "invalid DO target binding '{v}': class must be non-empty"
+                    )));
+                }
+                Ok(parsed)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1208,6 +1219,11 @@ impl<'de> serde::Deserialize<'de> for DoTargetBinding {
                     }
                 }
                 let class = class.ok_or_else(|| de::Error::missing_field("class"))?;
+                if class.trim().is_empty() {
+                    return Err(de::Error::custom(
+                        "invalid DO target binding: class must be non-empty",
+                    ));
+                }
                 Ok(DoTargetBinding { worker, class })
             }
         }
@@ -1228,26 +1244,31 @@ pub struct ResourceBindings {
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub databases: BTreeMap<String, DbName>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub jobs: BTreeMap<String, String>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub streams: BTreeMap<String, StreamName>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub services: BTreeMap<String, ServiceName>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub dos: BTreeMap<String, DoTargetBinding>,
 }
 
@@ -1374,6 +1395,7 @@ pub struct WorkerSpec {
         feature = "serde",
         serde(default, skip_serializing_if = "ResourceBindings::is_empty")
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub bindings: ResourceBindings,
     /// Optional logical application name grouping related services, workers, and jobs.
     #[cfg_attr(

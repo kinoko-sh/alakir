@@ -1,0 +1,68 @@
+x-alakir-sdk: &alakir-sdk
+  build:
+    context: ../..
+    dockerfile: kinoko/sdk-upgrade/Dockerfile
+  image: alakir-sdk-upgrade:local
+  pull_policy: never
+
+services:
+  s3:
+    <<: *alakir-sdk
+    container_name: s3
+    entrypoint: ["python3", "/usr/local/bin/s3_server.py"]
+    environment:
+      S3_DATA_DIR: /data/s3
+      S3_PORT: "9090"
+
+  n1:
+    <<: *alakir-sdk
+    container_name: n1
+    environment:
+      NODE_NAME: n1
+      BOOTSTRAP: "1"
+      JOIN_TOKEN: kinoko-sdk-join-0001
+      API_TOKEN: kinoko-sdk-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://sdk-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+
+  n2:
+    <<: *alakir-sdk
+    container_name: n2
+    environment:
+      NODE_NAME: n2
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-sdk-join-0001
+      API_TOKEN: kinoko-sdk-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://sdk-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+
+  n3:
+    <<: *alakir-sdk
+    container_name: n3
+    environment:
+      NODE_NAME: n3
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-sdk-join-0001
+      API_TOKEN: kinoko-sdk-api-0001
+      ALAKIR_DO_S3_TARGET: "s3://sdk-bucket/shards"
+      ALAKIR_DO_S3_ENDPOINT: "http://s3:9090"
+      ALAKIR_DO_MAX_CACHED_LAYERS: "8"
+      ALAKIR_DO_S3_FLUSH_SECS: "2"
+
+  client:
+    <<: *alakir-sdk
+    container_name: client
+    entrypoint: ["python3", "/usr/local/bin/driver.py"]
+    environment:
+      ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      API_TOKEN: kinoko-sdk-api-0001
+      WASM_V1_PATH: "/usr/local/share/alakir_sdk_v1.wasm"
+      WASM_V2_PATH: "/usr/local/share/alakir_sdk_v2.wasm"
+    volumes:
+      - /hook:/hook

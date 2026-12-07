@@ -40,6 +40,10 @@ pub fn actor(_attr: TokenStream, item: TokenStream) -> TokenStream {
             ) -> ::core::option::Option<::alakir_sdk::HttpResponse> {
                 ::alakir_sdk::dispatch_elm_view::<Self>(state, req, ctx)
             }
+
+            fn decode_state(raw: &[u8]) -> Self::State {
+                ::alakir_sdk::decode_elm_envelope(raw)
+            }
         }
     };
     expanded.into()
@@ -59,6 +63,12 @@ pub fn derive_msg(input: TokenStream) -> TokenStream {
 }
 
 fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &input.generics,
+            "#[derive(Msg)] does not support generic enums",
+        ));
+    }
     let enum_ident = &input.ident;
     let vis = &input.vis;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
@@ -84,10 +94,29 @@ fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let cont_ident = format_ident!("__AlakirCont_{}", enum_ident);
 
     for v in &data_enum.variants {
-        if let Some(attr) = find_attr(&v.attrs, "http") {
+        let kind_attrs: Vec<&Attribute> = v
+            .attrs
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.path().get_ident().map(Ident::to_string).as_deref(),
+                    Some("http" | "http_fallback" | "call" | "cast" | "alarm" | "effect")
+                )
+            })
+            .collect();
+        if kind_attrs.len() > 1 {
+            return Err(syn::Error::new_spanned(
+                kind_attrs[1],
+                "each #[derive(Msg)] variant may have at most one routing attribute (#[http], #[http_fallback], #[call], #[cast], #[alarm], or #[effect])",
+            ));
+        }
+        let Some(attr) = kind_attrs.first().copied() else {
+            continue;
+        };
+        if attr.path().is_ident("http") {
             let pattern: LitStr = attr.parse_args()?;
             http_arms.push(gen_http_route_arm(v, &pattern)?);
-        } else if find_attr(&v.attrs, "http_fallback").is_some() {
+        } else if attr.path().is_ident("http_fallback") {
             if http_fallback_arm.is_some() {
                 return Err(syn::Error::new_spanned(
                     v,
@@ -95,11 +124,11 @@ fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             }
             http_fallback_arm = Some(gen_http_fallback_arm(v)?);
-        } else if find_attr(&v.attrs, "call").is_some() {
+        } else if attr.path().is_ident("call") {
             call_variants.push(v);
-        } else if find_attr(&v.attrs, "cast").is_some() {
+        } else if attr.path().is_ident("cast") {
             cast_variants.push(v);
-        } else if let Some(attr) = find_attr(&v.attrs, "alarm") {
+        } else if attr.path().is_ident("alarm") {
             if attr.meta.require_path_only().is_ok() {
                 if alarm_catchall_arm.is_some() {
                     return Err(syn::Error::new_spanned(v, "duplicate catch-all #[alarm]"));
@@ -109,7 +138,7 @@ fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 let tag: LitStr = attr.parse_args()?;
                 alarm_exact_arms.push(gen_alarm_arm(v, Some(&tag))?);
             }
-        } else if find_attr(&v.attrs, "effect").is_some() {
+        } else if attr.path().is_ident("effect") {
             let (cv, ctor, arm) = gen_effect_variant(enum_ident, &cont_ident, v)?;
             cont_variants.push(cv);
             cont_constructors.push(ctor);
@@ -122,7 +151,7 @@ fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
             quote! {},
             quote! { () },
             quote! {
-                let _ = (cont, output);
+                let _ = (cont, __alakir_output);
                 unreachable!("no #[effect] variants declared on this Msg")
             },
         )
@@ -191,24 +220,24 @@ fn expand_derive_msg(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
             fn from_msg(raw: ::alakir_sdk::Msg) -> ::alakir_sdk::DecodedMsg<Self> {
                 match raw {
-                    ::alakir_sdk::Msg::Http(req) => {
+                    ::alakir_sdk::Msg::Http(__alakir_req) => {
                         #http_body
                     }
-                    ::alakir_sdk::Msg::Call { call_id, payload, .. } => {
+                    ::alakir_sdk::Msg::Call { call_id: __alakir_call_id, payload: __alakir_payload, .. } => {
                         #call_body
                     }
-                    ::alakir_sdk::Msg::Cast { payload, .. }
-                    | ::alakir_sdk::Msg::Actor { payload, .. } => {
+                    ::alakir_sdk::Msg::Cast { payload: __alakir_payload, .. }
+                    | ::alakir_sdk::Msg::Actor { payload: __alakir_payload, .. } => {
                         #cast_body
                     }
-                    ::alakir_sdk::Msg::Alarm { tag, fired_at_ms } => {
+                    ::alakir_sdk::Msg::Alarm { tag: __alakir_tag, fired_at_ms: __alakir_fired_at_ms } => {
                         #alarm_body
                     }
                     ::alakir_sdk::Msg::EffectResult { .. } => ::alakir_sdk::DecodedMsg::Ignore,
                 }
             }
 
-            fn from_effect(cont: Self::Continuation, output: ::alakir_sdk::EffectOutput) -> Self {
+            fn from_effect(cont: Self::Continuation, __alakir_output: ::alakir_sdk::EffectOutput) -> Self {
                 #from_effect_body
             }
         }
@@ -260,6 +289,18 @@ fn parse_route_pattern(pat: &LitStr) -> syn::Result<(String, String, Vec<String>
     let mut params = Vec::new();
     for seg in path.split('/').filter(|s| !s.is_empty()) {
         if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            if name.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    pat,
+                    "empty path parameter `{}` in #[http(...)] route",
+                ));
+            }
+            if params.iter().any(|p| p == name) {
+                return Err(syn::Error::new_spanned(
+                    pat,
+                    format!("duplicate path parameter `{{{name}}}` in #[http(...)] route"),
+                ));
+            }
             params.push(name.to_string());
         }
     }
@@ -278,34 +319,32 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
             let mut param_idx = 0usize;
             let mut bindings = Vec::new();
             let mut args = Vec::new();
-            let mut need_req_clone = false;
-            let req_field_count = fields
+            let need_req_clone = fields
                 .unnamed
                 .iter()
                 .filter(|f| is_http_request(&f.ty))
-                .count();
-            if req_field_count > 1 {
-                need_req_clone = true;
-            }
+                .count()
+                > 1;
             for (idx, f) in fields.unnamed.iter().enumerate() {
-                let tmp = format_ident!("__f_{idx}");
+                let tmp = format_ident!("__alakir_f_{idx}");
                 let ty = &f.ty;
                 if is_http_reply(ty) {
-                    bindings.push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(req.id); });
+                    bindings
+                        .push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(__alakir_req.id); });
                 } else if is_http_request(ty) {
                     if need_req_clone {
-                        bindings.push(quote! { let #tmp = req.clone(); });
+                        bindings.push(quote! { let #tmp = __alakir_req.clone(); });
                     } else {
-                        bindings.push(quote! { let #tmp = req; });
+                        bindings.push(quote! { let #tmp = __alakir_req; });
                     }
                 } else if find_attr(&f.attrs, "body").is_some() {
                     bindings.push(quote! {
-                        let #tmp: #ty = match req.json_body() {
+                        let #tmp: #ty = match __alakir_req.json_body() {
                             ::core::result::Result::Ok(v) => v,
                             ::core::result::Result::Err(e) => {
                                 return ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                     ::alakir_sdk::Cmd::reply_http(
-                                        req.id,
+                                        __alakir_req.id,
                                         ::alakir_sdk::HttpResponse::text(400, ::std::format!("invalid request body: {e}")),
                                     )
                                 ]);
@@ -316,12 +355,12 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
                     let pname = &params[param_idx];
                     param_idx += 1;
                     bindings.push(quote! {
-                        let #tmp: #ty = match __captures.iter().find(|(k, _)| k == #pname).map(|(_, v)| v.as_str()).unwrap_or("").parse() {
+                        let #tmp: #ty = match __alakir_captures.iter().find(|(k, _)| k == #pname).map(|(_, v)| v.as_str()).unwrap_or("").parse() {
                             ::core::result::Result::Ok(v) => v,
                             ::core::result::Result::Err(e) => {
                                 return ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                     ::alakir_sdk::Cmd::reply_http(
-                                        req.id,
+                                        __alakir_req.id,
                                         ::alakir_sdk::HttpResponse::text(400, ::std::format!("invalid path parameter '{}': {e}", #pname)),
                                     )
                                 ]);
@@ -336,7 +375,7 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
                 }
                 args.push(tmp);
             }
-            // Ensure `req` is moved AFTER any `req.id` / `req.json_body()` uses.
+            // Ensure `__alakir_req` is moved AFTER any `__alakir_req.id` / `__alakir_req.json_body()` uses.
             let mut non_req_bindings = Vec::new();
             let mut req_bindings = Vec::new();
             for (f, b) in fields.unnamed.iter().zip(bindings) {
@@ -356,22 +395,33 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
             let mut non_req_bindings = Vec::new();
             let mut req_bindings = Vec::new();
             let mut field_inits = Vec::new();
-            for f in &fields.named {
+            let need_req_clone = fields
+                .named
+                .iter()
+                .filter(|f| is_http_request(&f.ty))
+                .count()
+                > 1;
+            for (idx, f) in fields.named.iter().enumerate() {
                 let ident = f.ident.as_ref().unwrap();
+                let tmp = format_ident!("__alakir_f_{idx}");
                 let ty = &f.ty;
                 if is_http_reply(ty) {
                     non_req_bindings
-                        .push(quote! { let #ident = ::alakir_sdk::HttpReply::new(req.id); });
+                        .push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(__alakir_req.id); });
                 } else if is_http_request(ty) {
-                    req_bindings.push(quote! { let #ident = req; });
+                    if need_req_clone {
+                        req_bindings.push(quote! { let #tmp = __alakir_req.clone(); });
+                    } else {
+                        req_bindings.push(quote! { let #tmp = __alakir_req; });
+                    }
                 } else if find_attr(&f.attrs, "body").is_some() {
                     non_req_bindings.push(quote! {
-                        let #ident: #ty = match req.json_body() {
+                        let #tmp: #ty = match __alakir_req.json_body() {
                             ::core::result::Result::Ok(v) => v,
                             ::core::result::Result::Err(e) => {
                                 return ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                     ::alakir_sdk::Cmd::reply_http(
-                                        req.id,
+                                        __alakir_req.id,
                                         ::alakir_sdk::HttpResponse::text(400, ::std::format!("invalid request body: {e}")),
                                     )
                                 ]);
@@ -389,12 +439,12 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
                         ));
                     }
                     non_req_bindings.push(quote! {
-                        let #ident: #ty = match __captures.iter().find(|(k, _)| k == #pname).map(|(_, v)| v.as_str()).unwrap_or("").parse() {
+                        let #tmp: #ty = match __alakir_captures.iter().find(|(k, _)| k == #pname).map(|(_, v)| v.as_str()).unwrap_or("").parse() {
                             ::core::result::Result::Ok(v) => v,
                             ::core::result::Result::Err(e) => {
                                 return ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                     ::alakir_sdk::Cmd::reply_http(
-                                        req.id,
+                                        __alakir_req.id,
                                         ::alakir_sdk::HttpResponse::text(400, ::std::format!("invalid path parameter '{}': {e}", #pname)),
                                     )
                                 ]);
@@ -402,7 +452,7 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
                         };
                     });
                 }
-                field_inits.push(quote! { #ident });
+                field_inits.push(quote! { #ident: #tmp });
             }
             quote! {
                 #(#non_req_bindings)*
@@ -413,8 +463,8 @@ fn gen_http_route_arm(v: &syn::Variant, pat: &LitStr) -> syn::Result<TokenStream
     };
 
     Ok(quote! {
-        if let ::core::option::Option::Some(__captures) =
-            ::alakir_sdk::match_http_route(&req.method, &req.path, #method, #path)
+        if let ::core::option::Option::Some(__alakir_captures) =
+            ::alakir_sdk::match_http_route(&__alakir_req.method, &__alakir_req.path, #method, #path)
         {
             #construct
         }
@@ -429,12 +479,22 @@ fn gen_http_fallback_arm(v: &syn::Variant) -> syn::Result<TokenStream2> {
             let mut pre = Vec::new();
             let mut req_b = Vec::new();
             let mut args = Vec::new();
+            let need_req_clone = fields
+                .unnamed
+                .iter()
+                .filter(|f| is_http_request(&f.ty))
+                .count()
+                > 1;
             for (idx, f) in fields.unnamed.iter().enumerate() {
-                let tmp = format_ident!("__fb_{idx}");
+                let tmp = format_ident!("__alakir_fb_{idx}");
                 if is_http_reply(&f.ty) {
-                    pre.push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(req.id); });
+                    pre.push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(__alakir_req.id); });
                 } else if is_http_request(&f.ty) {
-                    req_b.push(quote! { let #tmp = req; });
+                    if need_req_clone {
+                        req_b.push(quote! { let #tmp = __alakir_req.clone(); });
+                    } else {
+                        req_b.push(quote! { let #tmp = __alakir_req; });
+                    }
                 } else {
                     return Err(syn::Error::new_spanned(
                         f,
@@ -453,19 +513,30 @@ fn gen_http_fallback_arm(v: &syn::Variant) -> syn::Result<TokenStream2> {
             let mut pre = Vec::new();
             let mut req_b = Vec::new();
             let mut inits = Vec::new();
-            for f in &fields.named {
+            let need_req_clone = fields
+                .named
+                .iter()
+                .filter(|f| is_http_request(&f.ty))
+                .count()
+                > 1;
+            for (idx, f) in fields.named.iter().enumerate() {
                 let ident = f.ident.as_ref().unwrap();
+                let tmp = format_ident!("__alakir_fb_{idx}");
                 if is_http_reply(&f.ty) {
-                    pre.push(quote! { let #ident = ::alakir_sdk::HttpReply::new(req.id); });
+                    pre.push(quote! { let #tmp = ::alakir_sdk::HttpReply::new(__alakir_req.id); });
                 } else if is_http_request(&f.ty) {
-                    req_b.push(quote! { let #ident = req; });
+                    if need_req_clone {
+                        req_b.push(quote! { let #tmp = __alakir_req.clone(); });
+                    } else {
+                        req_b.push(quote! { let #tmp = __alakir_req; });
+                    }
                 } else {
                     return Err(syn::Error::new_spanned(
                         f,
                         "#[http_fallback] fields must be HttpRequest and/or HttpReply",
                     ));
                 }
-                inits.push(quote! { #ident });
+                inits.push(quote! { #ident: #tmp });
             }
             Ok(quote! {
                 #(#pre)*
@@ -510,22 +581,24 @@ fn gen_call_dispatch(
                                 if i == p_i {
                                     quote! { __val }
                                 } else if i == r_i {
-                                    quote! { ::alakir_sdk::Reply::new(call_id) }
+                                    quote! { ::alakir_sdk::Reply::new(__alakir_call_id) }
                                 } else {
                                     unreachable!()
                                 }
                             })
                             .collect();
                         quote! {
-                            match ::serde_json::from_slice::<#p_ty>(&payload) {
+                            match ::serde_json::from_slice::<#p_ty>(&__alakir_payload) {
                                 ::core::result::Result::Ok(__val) => {
                                     ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(#(#args),*))
                                 }
                                 ::core::result::Result::Err(e) => {
                                     ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                         ::alakir_sdk::Cmd::reply_call(
-                                            call_id,
-                                            ::std::format!("{{\"error\":\"invalid call payload: {e}\"}}").into_bytes(),
+                                            __alakir_call_id,
+                                            ::serde_json::to_vec(&::serde_json::json!({
+                                                "error": ::std::format!("invalid call payload: {e}")
+                                            })).unwrap_or_default(),
                                         )
                                     ])
                                 }
@@ -533,19 +606,28 @@ fn gen_call_dispatch(
                         }
                     }
                     (None, Some(_)) => quote! {
-                        let _ = payload;
-                        ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(::alakir_sdk::Reply::new(call_id)))
+                        let _ = __alakir_payload;
+                        ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(::alakir_sdk::Reply::new(__alakir_call_id)))
                     },
                     (Some((_, p_ty)), None) => quote! {
-                        match ::serde_json::from_slice::<#p_ty>(&payload) {
+                        match ::serde_json::from_slice::<#p_ty>(&__alakir_payload) {
                             ::core::result::Result::Ok(__val) => {
                                 ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(__val))
                             }
-                            ::core::result::Result::Err(_) => ::alakir_sdk::DecodedMsg::Ignore,
+                            ::core::result::Result::Err(e) => {
+                                ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
+                                    ::alakir_sdk::Cmd::reply_call(
+                                        __alakir_call_id,
+                                        ::serde_json::to_vec(&::serde_json::json!({
+                                            "error": ::std::format!("invalid call payload: {e}")
+                                        })).unwrap_or_default(),
+                                    )
+                                ])
+                            }
                         }
                     },
                     (None, None) => quote! {
-                        let _ = (call_id, payload);
+                        let _ = (__alakir_call_id, __alakir_payload);
                         ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident())
                     },
                 };
@@ -559,7 +641,8 @@ fn gen_call_dispatch(
                     let ident = f.ident.as_ref().unwrap();
                     let ty = &f.ty;
                     if is_reply_token(ty) {
-                        field_inits.push(quote! { #ident: ::alakir_sdk::Reply::new(call_id) });
+                        field_inits
+                            .push(quote! { #ident: ::alakir_sdk::Reply::new(__alakir_call_id) });
                     } else {
                         data_fields.push(quote! { #ident: #ty });
                         field_inits.push(quote! { #ident: __val.#ident });
@@ -569,7 +652,7 @@ fn gen_call_dispatch(
                     return Ok((
                         quote! {},
                         quote! {
-                            let _ = payload;
+                            let _ = __alakir_payload;
                             ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident { #(#field_inits),* })
                         },
                     ));
@@ -583,15 +666,17 @@ fn gen_call_dispatch(
                     }
                 };
                 let body = quote! {
-                    match ::serde_json::from_slice::<#helper_ident>(&payload) {
+                    match ::serde_json::from_slice::<#helper_ident>(&__alakir_payload) {
                         ::core::result::Result::Ok(__val) => {
                             ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident { #(#field_inits),* })
                         }
                         ::core::result::Result::Err(e) => {
                             ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                                 ::alakir_sdk::Cmd::reply_call(
-                                    call_id,
-                                    ::std::format!("{{\"error\":\"invalid call payload: {e}\"}}").into_bytes(),
+                                    __alakir_call_id,
+                                    ::serde_json::to_vec(&::serde_json::json!({
+                                        "error": ::std::format!("invalid call payload: {e}")
+                                    })).unwrap_or_default(),
                                 )
                             ])
                         }
@@ -603,7 +688,7 @@ fn gen_call_dispatch(
                 return Ok((
                     quote! {},
                     quote! {
-                        let _ = (call_id, payload);
+                        let _ = (__alakir_call_id, __alakir_payload);
                         ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident)
                     },
                 ));
@@ -628,9 +713,9 @@ fn gen_call_dispatch(
                 let mut construct_args = Vec::new();
                 for (i, f) in fields.unnamed.iter().enumerate() {
                     if is_reply_token(&f.ty) {
-                        construct_args.push(quote! { ::alakir_sdk::Reply::new(call_id) });
+                        construct_args.push(quote! { ::alakir_sdk::Reply::new(__alakir_call_id) });
                     } else {
-                        let p = format_ident!("__p_{i}");
+                        let p = format_ident!("__alakir_p_{i}");
                         payload_tys.push(&f.ty);
                         pat_idents.push(p.clone());
                         construct_args.push(quote! { #p });
@@ -650,15 +735,17 @@ fn gen_call_dispatch(
                 let mut data_fields = Vec::new();
                 let mut pat_names = Vec::new();
                 let mut construct_fields = Vec::new();
-                for f in &fields.named {
+                for (i, f) in fields.named.iter().enumerate() {
                     let ident = f.ident.as_ref().unwrap();
                     let ty = &f.ty;
                     if is_reply_token(ty) {
-                        construct_fields.push(quote! { #ident: ::alakir_sdk::Reply::new(call_id) });
+                        construct_fields
+                            .push(quote! { #ident: ::alakir_sdk::Reply::new(__alakir_call_id) });
                     } else {
+                        let tmp = format_ident!("__alakir_p_{i}");
                         data_fields.push(quote! { #ident: #ty });
-                        pat_names.push(ident);
-                        construct_fields.push(quote! { #ident });
+                        pat_names.push(quote! { #ident: #tmp });
+                        construct_fields.push(quote! { #ident: #tmp });
                     }
                 }
                 if data_fields.is_empty() {
@@ -681,7 +768,7 @@ fn gen_call_dispatch(
         }
     };
     let body = quote! {
-        match ::serde_json::from_slice::<#helper_ident>(&payload) {
+        match ::serde_json::from_slice::<#helper_ident>(&__alakir_payload) {
             ::core::result::Result::Ok(__decoded) => {
                 ::alakir_sdk::DecodedMsg::Msg(match __decoded {
                     #(#match_arms,)*
@@ -690,8 +777,10 @@ fn gen_call_dispatch(
             ::core::result::Result::Err(e) => {
                 ::alakir_sdk::DecodedMsg::Immediate(::std::vec![
                     ::alakir_sdk::Cmd::reply_call(
-                        call_id,
-                        ::std::format!("{{\"error\":\"invalid call payload: {e}\"}}").into_bytes(),
+                        __alakir_call_id,
+                        ::serde_json::to_vec(&::serde_json::json!({
+                            "error": ::std::format!("invalid call payload: {e}")
+                        })).unwrap_or_default(),
                     )
                 ])
             }
@@ -716,7 +805,7 @@ fn gen_cast_dispatch(
                 return Ok((
                     quote! {},
                     quote! {
-                        let _ = payload;
+                        let _ = __alakir_payload;
                         ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident)
                     },
                 ));
@@ -726,7 +815,7 @@ fn gen_cast_dispatch(
                 return Ok((
                     quote! {},
                     quote! {
-                        match ::serde_json::from_slice::<#ty>(&payload) {
+                        match ::serde_json::from_slice::<#ty>(&__alakir_payload) {
                             ::core::result::Result::Ok(__val) => {
                                 ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(__val))
                             }
@@ -737,11 +826,13 @@ fn gen_cast_dispatch(
             }
             Fields::Unnamed(fields) => {
                 let tys: Vec<_> = fields.unnamed.iter().map(|f| &f.ty).collect();
-                let idents: Vec<_> = (0..tys.len()).map(|i| format_ident!("__c_{i}")).collect();
+                let idents: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__alakir_c_{i}"))
+                    .collect();
                 return Ok((
                     quote! {},
                     quote! {
-                        match ::serde_json::from_slice::<(#(#tys,)*)>(&payload) {
+                        match ::serde_json::from_slice::<(#(#tys,)*)>(&__alakir_payload) {
                             ::core::result::Result::Ok((#(#idents,)*)) => {
                                 ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident(#(#idents),*))
                             }
@@ -778,7 +869,7 @@ fn gen_cast_dispatch(
                     }
                 };
                 let body = quote! {
-                    match ::serde_json::from_slice::<#helper_ident>(&payload) {
+                    match ::serde_json::from_slice::<#helper_ident>(&__alakir_payload) {
                         ::core::result::Result::Ok(__val) => {
                             ::alakir_sdk::DecodedMsg::Msg(Self::#v_ident { #(#field_inits),* })
                         }
@@ -802,7 +893,9 @@ fn gen_cast_dispatch(
             }
             Fields::Unnamed(fields) => {
                 let tys: Vec<_> = fields.unnamed.iter().map(|f| &f.ty).collect();
-                let pats: Vec<_> = (0..tys.len()).map(|i| format_ident!("__c_{i}")).collect();
+                let pats: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__alakir_c_{i}"))
+                    .collect();
                 helper_variants.push(quote! { #v_ident(#(#tys),*) });
                 match_arms.push(
                     quote! { #helper_ident::#v_ident(#(#pats),*) => Self::#v_ident(#(#pats),*) },
@@ -838,7 +931,7 @@ fn gen_cast_dispatch(
         }
     };
     let body = quote! {
-        match ::serde_json::from_slice::<#helper_ident>(&payload) {
+        match ::serde_json::from_slice::<#helper_ident>(&__alakir_payload) {
             ::core::result::Result::Ok(__decoded) => {
                 ::alakir_sdk::DecodedMsg::Msg(match __decoded {
                     #(#match_arms,)*
@@ -857,12 +950,12 @@ fn gen_alarm_arm(v: &syn::Variant, exact_tag: Option<&LitStr>) -> syn::Result<To
         Fields::Unnamed(fields) => match fields.unnamed.len() {
             1 => {
                 if type_last_ident(&fields.unnamed[0].ty).as_deref() == Some("u64") {
-                    quote! { Self::#v_ident(fired_at_ms) }
+                    quote! { Self::#v_ident(__alakir_fired_at_ms) }
                 } else {
-                    quote! { Self::#v_ident(tag) }
+                    quote! { Self::#v_ident(__alakir_tag) }
                 }
             }
-            2 => quote! { Self::#v_ident(tag, fired_at_ms) },
+            2 => quote! { Self::#v_ident(__alakir_tag, __alakir_fired_at_ms) },
             _ => {
                 return Err(syn::Error::new_spanned(
                     v,
@@ -875,8 +968,8 @@ fn gen_alarm_arm(v: &syn::Variant, exact_tag: Option<&LitStr>) -> syn::Result<To
             for f in &fields.named {
                 let id = f.ident.as_ref().unwrap();
                 match id.to_string().as_str() {
-                    "tag" => inits.push(quote! { tag }),
-                    "fired_at_ms" => inits.push(quote! { fired_at_ms }),
+                    "tag" => inits.push(quote! { tag: __alakir_tag }),
+                    "fired_at_ms" => inits.push(quote! { fired_at_ms: __alakir_fired_at_ms }),
                     other => {
                         return Err(syn::Error::new_spanned(
                             f,
@@ -891,7 +984,7 @@ fn gen_alarm_arm(v: &syn::Variant, exact_tag: Option<&LitStr>) -> syn::Result<To
 
     if let Some(tag_lit) = exact_tag {
         Ok(quote! {
-            if tag == #tag_lit {
+            if __alakir_tag == #tag_lit {
                 return ::alakir_sdk::DecodedMsg::Msg(#construct);
             }
         })
@@ -917,11 +1010,25 @@ fn gen_effect_variant(
         )),
         Fields::Unnamed(fields) => {
             let len = fields.unnamed.len();
-            let res_idx = fields
+            if len == 0 {
+                return Err(syn::Error::new_spanned(
+                    v,
+                    "#[effect] variant must have at least one result field",
+                ));
+            }
+            let marked: Vec<usize> = fields
                 .unnamed
                 .iter()
-                .position(|f| find_attr(&f.attrs, "result").is_some())
-                .unwrap_or(len - 1);
+                .enumerate()
+                .filter_map(|(i, f)| find_attr(&f.attrs, "result").map(|_| i))
+                .collect();
+            if marked.len() > 1 {
+                return Err(syn::Error::new_spanned(
+                    &fields.unnamed[marked[1]],
+                    "#[effect] variant may mark at most one field with #[result]",
+                ));
+            }
+            let res_idx = marked.first().copied().unwrap_or(len - 1);
             let res_ty = &fields.unnamed[res_idx].ty;
 
             let mut cont_tys = Vec::new();
@@ -933,16 +1040,17 @@ fn gen_effect_variant(
             for (i, f) in fields.unnamed.iter().enumerate() {
                 if i == res_idx {
                     construct_args.push(quote! {
-                        <#res_ty as ::alakir_sdk::FromEffectOutput>::from_effect_output(output)
+                        <#res_ty as ::alakir_sdk::FromEffectOutput>::from_effect_output(__alakir_output)
                     });
                 } else {
                     let arg = format_ident!("arg_{i}");
+                    let pat = format_ident!("__alakir_arg_{i}");
                     let ty = &f.ty;
                     cont_tys.push(ty);
                     fn_params.push(quote! { #arg: #ty });
                     cont_ctor_args.push(quote! { #arg });
-                    match_pats.push(arg.clone());
-                    construct_args.push(quote! { #arg });
+                    match_pats.push(pat.clone());
+                    construct_args.push(quote! { #pat });
                 }
             }
 
@@ -974,11 +1082,25 @@ fn gen_effect_variant(
         }
         Fields::Named(fields) => {
             let len = fields.named.len();
-            let res_idx = fields
+            if len == 0 {
+                return Err(syn::Error::new_spanned(
+                    v,
+                    "#[effect] variant must have at least one result field",
+                ));
+            }
+            let marked: Vec<usize> = fields
                 .named
                 .iter()
-                .position(|f| find_attr(&f.attrs, "result").is_some())
-                .unwrap_or(len - 1);
+                .enumerate()
+                .filter_map(|(i, f)| find_attr(&f.attrs, "result").map(|_| i))
+                .collect();
+            if marked.len() > 1 {
+                return Err(syn::Error::new_spanned(
+                    &fields.named[marked[1]],
+                    "#[effect] variant may mark at most one field with #[result]",
+                ));
+            }
+            let res_idx = marked.first().copied().unwrap_or(len - 1);
             let res_field = &fields.named[res_idx];
             let res_ident = res_field.ident.as_ref().unwrap();
             let res_ty = &res_field.ty;
@@ -994,14 +1116,15 @@ fn gen_effect_variant(
                 let ty = &f.ty;
                 if i == res_idx {
                     construct_fields.push(quote! {
-                        #res_ident: <#res_ty as ::alakir_sdk::FromEffectOutput>::from_effect_output(output)
+                        #res_ident: <#res_ty as ::alakir_sdk::FromEffectOutput>::from_effect_output(__alakir_output)
                     });
                 } else {
+                    let pat = format_ident!("__alakir_e_{i}");
                     cont_defs.push(quote! { #id: #ty });
                     fn_params.push(quote! { #id: #ty });
                     cont_ctor_fields.push(quote! { #id });
-                    match_pats.push(id);
-                    construct_fields.push(quote! { #id });
+                    match_pats.push(quote! { #id: #pat });
+                    construct_fields.push(quote! { #id: #pat });
                 }
             }
 

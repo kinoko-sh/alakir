@@ -484,11 +484,68 @@ fn app_and_environment_metadata_is_wire_compatible_on_rollback() {
     assert_eq!(prev_w_json.name.0, "notes-app-prod-domain");
     assert_eq!(prev_w_json.wasm_digest, worker.wasm_digest);
 
-    // When unset, `app` and `environment` must be omitted from wire encodings (`skip_serializing_if`).
+    // When unset, `app`, `environment`, and empty `bindings` must be omitted from wire encodings (`skip_serializing_if`).
     let mut bare_svc = svc;
     bare_svc.app = None;
     bare_svc.environment = None;
     let bare_json = serde_json::to_string(&bare_svc).unwrap();
     assert!(!bare_json.contains("\"app\""));
     assert!(!bare_json.contains("\"environment\""));
+
+    let bare_worker_json = serde_json::to_string(&worker).unwrap();
+    assert!(
+        !bare_worker_json.contains("\"bindings\""),
+        "empty bindings must be omitted via skip_serializing_if"
+    );
+
+    // Populated `WorkerSpec.bindings` must remain decodable by N-1 `StrictPrevWorkerSpec` (CBOR + JSON),
+    // and legacy WorkerSpec payloads without `bindings` must decode into current `WorkerSpec`.
+    let mut bound_worker = worker.clone();
+    bound_worker.bindings.databases.insert(
+        "main".into(),
+        alakir_core::types::DbName("djinn-pr-42".into()),
+    );
+    bound_worker
+        .bindings
+        .jobs
+        .insert("runner".into(), "djinn-pr-42-runner".into());
+    bound_worker.bindings.services.insert(
+        "api".into(),
+        alakir_core::types::ServiceName("api-pr-42".into()),
+    );
+    bound_worker.bindings.dos.insert(
+        "Billing".into(),
+        alakir_core::types::DoTargetBinding::parse("billing-pr-42/Billing"),
+    );
+    let prev_bound_cbor: StrictPrevWorkerSpec = from_cbor(&to_cbor(&bound_worker));
+    let prev_bound_json: StrictPrevWorkerSpec =
+        serde_json::from_slice(&serde_json::to_vec(&bound_worker).unwrap()).unwrap();
+    assert_eq!(prev_bound_cbor.name, bound_worker.name);
+    assert_eq!(prev_bound_json.wasm_digest, bound_worker.wasm_digest);
+
+    let mut legacy_worker_val = serde_json::to_value(&bound_worker).unwrap();
+    legacy_worker_val
+        .as_object_mut()
+        .unwrap()
+        .remove("bindings");
+    let upgraded_worker: WorkerSpec = serde_json::from_value(legacy_worker_val).unwrap();
+    assert!(upgraded_worker.bindings.is_empty());
+
+    // `StepContext.worker` and `ViewContext.worker` expand-and-contract (`#[serde(default)]`).
+    let legacy_step_ctx_json = br#"{"now_ms":100,"rng_seed":[],"env":{},"self_key":null}"#;
+    let dec_step: alakir_sdk::StepContext = serde_json::from_slice(legacy_step_ctx_json).unwrap();
+    assert!(dec_step.worker.is_empty());
+    let populated_step = alakir_sdk::StepContext {
+        now_ms: 100,
+        rng_seed: Vec::new(),
+        env: BTreeMap::new(),
+        self_key: None,
+        worker: "djinn-pr-42".into(),
+    };
+    let dec_populated_step: alakir_sdk::StepContext = from_cbor(&to_cbor(&populated_step));
+    assert_eq!(dec_populated_step.worker, "djinn-pr-42");
+
+    let legacy_view_ctx_json = br#"{"now_ms":100,"env":{},"self_key":null}"#;
+    let dec_view: alakir_sdk::ViewContext = serde_json::from_slice(legacy_view_ctx_json).unwrap();
+    assert!(dec_view.worker.is_empty());
 }

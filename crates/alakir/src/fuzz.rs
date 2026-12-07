@@ -548,7 +548,7 @@ type SqlObserveRows = Vec<Vec<Option<String>>>;
 
 /// Shared execution harness holding the compiled Wasm module and shared CoW Mini-Neon backend.
 struct FuzzRuntime {
-    engine: WasmActorEngine,
+    engine: Arc<WasmActorEngine>,
     compiled: CompiledModule,
     spec: FuzzModelSpec,
     neon_backend: Arc<InMemNeonBackend>,
@@ -559,7 +559,17 @@ struct FuzzRuntime {
 
 impl FuzzRuntime {
     async fn new(wasm_bytes: &[u8]) -> Result<Self, String> {
-        let engine = WasmActorEngine::new().map_err(|e| e.to_string())?;
+        static SHARED_ENGINE: std::sync::OnceLock<Result<Arc<WasmActorEngine>, String>> =
+            std::sync::OnceLock::new();
+        let engine = SHARED_ENGINE
+            .get_or_init(|| {
+                WasmActorEngine::new()
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(Clone::clone)?;
         let digest = CasStore::compute_digest(wasm_bytes);
         let compiled = engine
             .get_or_compile(&digest, wasm_bytes)
@@ -1770,8 +1780,8 @@ fn convert_prop_kind(k: PropertyKind) -> FuzzPropertyKind {
 
 /// Run the full UCB1 multi-armed bandit fuzzer against a Wasm module exporting Alakir's Fuzz ABI.
 pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzReport, String> {
-    let start = Instant::now();
     let mut rt = FuzzRuntime::new(wasm_bytes).await?;
+    let start = Instant::now();
     let mut rng = DeterministicRng::new(cfg.seed);
 
     let mut prop_results: BTreeMap<String, FuzzPropertyResult> = BTreeMap::new();

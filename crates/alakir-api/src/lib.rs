@@ -623,6 +623,7 @@ pub struct DeployWorkerRequest {
         default,
         skip_serializing_if = "alakir_core::types::ResourceBindings::is_empty"
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub bindings: alakir_core::types::ResourceBindings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
@@ -655,6 +656,7 @@ pub struct WorkerView {
         default,
         skip_serializing_if = "alakir_core::types::ResourceBindings::is_empty"
     )]
+    #[cfg_attr(feature = "ts", specta(optional))]
     pub bindings: alakir_core::types::ResourceBindings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,

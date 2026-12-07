@@ -861,9 +861,163 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
     assert_eq!(kv_list["keys"].as_array().map(Vec::len), Some(1));
     assert_eq!(kv_list["keys"][0]["key"], "alchemy/demo/k1");
 
+    // 8. Server-side `alakir_manifest()` contract enforcement & auto-merged `do_classes`
+    //    over real HTTP `POST /v1/workers` and `POST /v1/apps/deploy`!
+    let manifest = alakir_sdk::WorkerManifest {
+        default_worker: true,
+        do_classes: vec![alakir_sdk::ManifestDoClass {
+            name: "Orders".into(),
+            workflow: false,
+            idle_hibernate_ms: None,
+            max_fuel: None,
+            max_memory_mb: None,
+        }],
+        needs: alakir_sdk::ResourceNeeds {
+            secrets: vec!["API_KEY".into()],
+            databases: vec!["main".into()],
+            ..Default::default()
+        },
+    };
+    let manifest_cbor = alakir_sdk::encode_manifest(&manifest);
+    let manifest_wasm = build_manifest_only_wasm(&manifest_cbor);
+    let manifest_put_raw = client
+        .post_raw_bytes("/v1/cas", &manifest_wasm)
+        .await
+        .unwrap();
+    let manifest_put: alakir::api::CasPutResponse =
+        serde_json::from_slice(&manifest_put_raw).unwrap();
+
+    // 8a. `POST /v1/workers` without satisfying manifest needs MUST fail closed (400) and NOT persist.
+    let unsat_req = alakir::api::DeployWorkerRequest {
+        name: WorkerName("manifest-demo".into()),
+        runtime: Default::default(),
+        wasm_digest: Some(manifest_put.digest.clone()),
+        wasm_len: Some(manifest_put.len),
+        wasm_b64: None,
+        assets_digest: None,
+        routes: Vec::new(),
+        do_classes: Vec::new(),
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
+        databases: Vec::new(),
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: None,
+        capabilities: Some(Capabilities::default()),
+        bindings: Default::default(),
+        app: None,
+        environment: None,
+    };
+    let unsat_err = client
+        .post::<_, serde_json::Value>("/v1/workers", &unsat_req)
+        .await
+        .expect_err("unsatisfied manifest needs must fail closed on POST /v1/workers");
+    assert!(
+        unsat_err.to_string().contains("400")
+            || unsat_err.to_string().contains("manifest")
+            || unsat_err.to_string().contains("API_KEY"),
+        "expected manifest contract rejection, got: {unsat_err}"
+    );
+    assert!(
+        client
+            .get::<serde_json::Value>("/v1/workers/manifest-demo")
+            .await
+            .is_err(),
+        "rejected worker must not be persisted in ClusterState"
+    );
+
+    // 8b. `POST /v1/apps/deploy` without satisfying manifest needs MUST also fail closed.
+    let bad_manifest_bundle = AppDeployRequest {
+        app: Some("manifest-app".into()),
+        environment: Some("dev".into()),
+        databases: Vec::new(),
+        streams: Vec::new(),
+        auth_realms: Vec::new(),
+        services: Vec::new(),
+        workers: vec![WorkerSpec {
+            name: WorkerName("manifest-app-worker".into()),
+            runtime: Default::default(),
+            wasm_digest: manifest_put.digest.clone(),
+            wasm_len: manifest_put.len,
+            assets_digest: None,
+            routes: Vec::new(),
+            do_classes: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            required_secrets: Vec::new(),
+            databases: Vec::new(),
+            max_fuel: None,
+            max_memory_mb: None,
+            reply_timeout_ms: None,
+            capabilities: Some(Capabilities::default()),
+            bindings: Default::default(),
+            app: None,
+            environment: None,
+        }],
+        jobs: Vec::new(),
+        crons: Vec::new(),
+    };
+    assert!(
+        client
+            .post::<_, AppDeployResponse>("/v1/apps/deploy", &bad_manifest_bundle)
+            .await
+            .is_err(),
+        "unsatisfied manifest needs must fail closed on POST /v1/apps/deploy"
+    );
+
+    // 8c. Malicious `bindings.services` value (`evil.com/#`) must fail closed even with `capabilities: None`.
+    let mut evil_bind_req = unsat_req.clone();
+    evil_bind_req.name = WorkerName("evil-bind".into());
+    evil_bind_req.wasm_digest = Some(worker_rec.spec.wasm_digest.clone());
+    evil_bind_req.wasm_len = Some(worker_rec.spec.wasm_len);
+    evil_bind_req.capabilities = None;
+    evil_bind_req
+        .bindings
+        .services
+        .insert("api".into(), ServiceName("evil.com/#".into()));
+    assert!(
+        client
+            .post::<_, serde_json::Value>("/v1/workers", &evil_bind_req)
+            .await
+            .is_err(),
+        "invalid bindings.services label must be rejected even when capabilities is None"
+    );
+
+    // 8d. Satisfying manifest needs with `do_classes: []` succeeds AND auto-populates `Orders`!
+    let mut good_manifest_req = unsat_req;
+    good_manifest_req
+        .secret_env
+        .insert("API_KEY".into(), SecretName("APP_TOKEN".into()));
+    good_manifest_req
+        .bindings
+        .databases
+        .insert("main".into(), DbName("appdb".into()));
+    good_manifest_req.databases = vec![DbName("appdb".into())];
+    good_manifest_req.capabilities = Some(Capabilities {
+        secrets: vec![SecretName("APP_TOKEN".into())],
+        databases: vec![DbName("appdb".into())],
+        ..Default::default()
+    });
+    let _: serde_json::Value = client
+        .post("/v1/workers", &good_manifest_req)
+        .await
+        .expect("satisfied manifest worker deploy should succeed");
+    let manifest_view: serde_json::Value = client.get("/v1/workers/manifest-demo").await.unwrap();
+    let auto_classes: Vec<&str> = manifest_view["do_classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(
+        auto_classes,
+        vec!["Orders"],
+        "server-side manifest probe must auto-merge DO classes: {manifest_view}"
+    );
+
     handle.shutdown().await.unwrap();
 }
-
 #[tokio::test]
 async fn test_alakir_sock_rebinds_for_surviving_active_unit_across_daemon_restart() {
     let dir = TempDir::new("alakir-sock-restart-e2e");
@@ -1047,4 +1201,79 @@ async fn test_alakir_sock_rebinds_for_surviving_active_unit_across_daemon_restar
     assert!(shared_rt.snapshot().contains_key(&alloc.id));
 
     handle2.shutdown().await.unwrap();
+}
+
+/// Build a tiny valid zero-import Wasm module exporting `memory` and `alakir_manifest() -> i64`
+/// returning `(1024 << 32) | manifest_cbor.len()`.
+fn build_manifest_only_wasm(manifest_cbor: &[u8]) -> Vec<u8> {
+    fn leb_u32(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn leb_i64(mut v: i64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            out.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+    fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+        out.push(id);
+        leb_u32(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+
+    let out_ptr: u64 = 1024;
+    let packed: i64 = ((out_ptr << 32) | (manifest_cbor.len() as u64)) as i64;
+
+    let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+
+    // Type section (id=1): 1 func type () -> i64
+    section(&mut wasm, 1, &[1, 0x60, 0, 1, 0x7E]);
+    // Function section (id=3): func 0 has type 0
+    section(&mut wasm, 3, &[1, 0]);
+    // Memory section (id=5): 1 memory min 1 page
+    section(&mut wasm, 5, &[1, 0x00, 1]);
+    // Export section (id=7): "memory" (mem 0) + "alakir_manifest" (func 0)
+    let mut exports = vec![2];
+    exports.push(6);
+    exports.extend_from_slice(b"memory");
+    exports.push(0x02);
+    exports.push(0);
+    exports.push(15);
+    exports.extend_from_slice(b"alakir_manifest");
+    exports.push(0x00);
+    exports.push(0);
+    section(&mut wasm, 7, &exports);
+    // Code section (id=10): func 0 returns i64.const `packed`
+    let mut f0 = vec![0]; // 0 locals
+    f0.push(0x42); // i64.const
+    leb_i64(packed, &mut f0);
+    f0.push(0x0B); // end
+    let mut code = vec![1];
+    leb_u32(f0.len() as u32, &mut code);
+    code.extend_from_slice(&f0);
+    section(&mut wasm, 10, &code);
+    // Data section (id=11): active segment placing `manifest_cbor` at offset 1024
+    let mut data = vec![1, 0x00, 0x41];
+    leb_i64(out_ptr as i64, &mut data);
+    data.push(0x0B);
+    leb_u32(manifest_cbor.len() as u32, &mut data);
+    data.extend_from_slice(manifest_cbor);
+    section(&mut wasm, 11, &data);
+
+    wasm
 }

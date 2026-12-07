@@ -8,7 +8,7 @@ fi
 
 WORKLOAD="$1"
 WORKLOAD_DIR="kinoko/${WORKLOAD}"
-KINOKO_URL="${KINOKO_URL:-https://kinoko.sh}"
+KINOKO_URL="${KINOKO_URL:-https://dev.kinoko.sh}"
 KINOKO_URL="${KINOKO_URL%/}"
 KINOKO_SYSTEM="${KINOKO_SYSTEM:-alakir}"
 KINOKO_MINUTES="${KINOKO_MINUTES:-10}"

@@ -2527,10 +2527,44 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 let parsed_routes = parse_worker_routes(&routes)?;
                 let mut classes: Vec<DoClassSpec> =
                     do_classes.into_iter().map(DoClassSpec::new).collect();
-                if let Some(manifest) = probe_wasm_manifest_bytes(&wasm_bytes)? {
-                    let contract = sdk_manifest_to_contract(&manifest);
+                let probed_manifest = probe_wasm_manifest_bytes(&wasm_bytes)?;
+                if let Some(manifest) = &probed_manifest {
+                    let contract = crate::do_runtime::sdk_manifest_to_contract(manifest);
                     classes =
                         alakir_core::capabilities::merge_manifest_do_classes(&contract, classes);
+                    let preview_spec = WorkerSpec {
+                        name: WorkerName(name.clone()),
+                        runtime: Default::default(),
+                        wasm_digest: CasDigest::default(),
+                        wasm_len: wasm_bytes.len() as u64,
+                        assets_digest: None,
+                        routes: parsed_routes.clone(),
+                        do_classes: classes.clone(),
+                        env: BTreeMap::new(),
+                        secret_env: BTreeMap::new(),
+                        required_secrets: Vec::new(),
+                        databases: Vec::new(),
+                        max_fuel: None,
+                        max_memory_mb: None,
+                        reply_timeout_ms: None,
+                        capabilities: None,
+                        bindings: Default::default(),
+                        app: app.clone(),
+                        environment: environment.clone(),
+                    };
+                    let errs = alakir_core::capabilities::validate_manifest_against_spec(
+                        &contract,
+                        &preview_spec,
+                    );
+                    if !errs.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "worker manifest contract check failed:\n  - {}",
+                                errs.join("\n  - ")
+                            ),
+                        ));
+                    }
                 }
                 let digest = crate::cas::CasStore::compute_digest(&wasm_bytes);
                 let client = ApiClient::new(api).with_token(api_token);
@@ -3017,15 +3051,28 @@ async fn load_or_eval_json(
         .map(str::to_string)
         .unwrap_or_else(default_nix_system);
     if let Some(env_name) = env_override {
-        let env_json = serde_json::to_string(env_name).expect("serialize env name");
-        let apply = format!("f: f {env_json}");
+        alakir_core::types::validate_app_environment(None, Some(env_name)).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --env: {e}"))
+        })?;
+        let env_nix_str = serde_json::to_string(env_name)
+            .expect("serialize env name")
+            .replace("${", "\\${");
+        let apply = format!("f: f {env_nix_str}");
         let fn_attr = format!("{target}#alakirEnv.{sys}");
-        if let Ok(val) = run_nix_eval(&fn_attr, Some(&apply)).await {
-            return Ok((val, true));
+        match run_nix_eval(&fn_attr, Some(&apply)).await {
+            Ok(val) => return Ok((val, true)),
+            Err(fn_err) => {
+                let err_msg = fn_err.to_string();
+                let missing_env_fn =
+                    err_msg.contains("does not provide attribute") && err_msg.contains("alakirEnv");
+                if !missing_env_fn {
+                    return Err(fn_err);
+                }
+                let static_attr = format!("{target}#alakir.{sys}.{env_nix_str}");
+                let val = run_nix_eval(&static_attr, None).await?;
+                return Ok((val, true));
+            }
         }
-        let static_attr = format!("{target}#alakir.{sys}.{env_name}");
-        let val = run_nix_eval(&static_attr, None).await?;
-        return Ok((val, true));
     }
 
     let default_attr = format!("{target}#alakir.{sys}.default");
@@ -3184,83 +3231,8 @@ async fn upload_assets_dir(client: &ApiClient, dir: &Path) -> io::Result<CasDige
 }
 
 fn probe_wasm_manifest_bytes(wasm_bytes: &[u8]) -> io::Result<Option<alakir_sdk::WorkerManifest>> {
-    // Only probe WebAssembly binaries (magic `\0asm`), skipping JS worker bundles.
-    if wasm_bytes.get(..4) != Some(b"\0asm") {
-        return Ok(None);
-    }
-    let engine = crate::do_runtime::WasmActorEngine::new()
-        .map_err(|e| io::Error::other(format!("init wasm engine: {e}")))?;
-    engine
-        .probe_manifest(wasm_bytes)
+    crate::do_runtime::probe_wasm_manifest_if_wasm(wasm_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("alakir_manifest: {e}")))
-}
-
-fn sdk_manifest_to_contract(
-    manifest: &alakir_sdk::WorkerManifest,
-) -> alakir_core::capabilities::ManifestContract {
-    use alakir_core::capabilities::{
-        CasOp, DoOp, ManifestContract, ManifestDoClassContract, StreamOp,
-    };
-    ManifestContract {
-        do_classes: manifest
-            .do_classes
-            .iter()
-            .map(|c| ManifestDoClassContract {
-                name: c.name.clone(),
-                workflow: c.workflow,
-                idle_hibernate_ms: c.idle_hibernate_ms,
-                max_fuel: c.max_fuel,
-                max_memory_mb: c.max_memory_mb,
-            })
-            .collect(),
-        secrets: manifest.needs.secrets.clone(),
-        databases: manifest.needs.databases.clone(),
-        jobs: manifest.needs.jobs.clone(),
-        streams: manifest
-            .needs
-            .streams
-            .iter()
-            .map(|st| {
-                let ops = st
-                    .ops
-                    .iter()
-                    .map(|op| match op {
-                        alakir_sdk::StreamNeedOp::Produce => StreamOp::Produce,
-                        alakir_sdk::StreamNeedOp::Consume => StreamOp::Consume,
-                    })
-                    .collect();
-                (st.stream.clone(), ops)
-            })
-            .collect(),
-        services: manifest.needs.services.clone(),
-        dos: manifest
-            .needs
-            .dos
-            .iter()
-            .map(|d| {
-                let ops = d
-                    .ops
-                    .iter()
-                    .map(|op| match op {
-                        alakir_sdk::DoNeedOp::Call => DoOp::Call,
-                        alakir_sdk::DoNeedOp::Cast => DoOp::Cast,
-                    })
-                    .collect();
-                (d.target.clone(), ops)
-            })
-            .collect(),
-        cas: manifest
-            .needs
-            .cas
-            .iter()
-            .map(|op| match op {
-                alakir_sdk::CasNeedOp::Read => CasOp::Read,
-                alakir_sdk::CasNeedOp::Write => CasOp::Write,
-            })
-            .collect(),
-        leases: manifest.needs.leases.clone(),
-        egress: manifest.needs.egress.clone(),
-    }
 }
 
 fn resolve_wasm_file_path(raw: &str) -> io::Result<PathBuf> {
@@ -3307,6 +3279,7 @@ async fn materialize_worker_spec(
     cache: Option<&str>,
 ) -> io::Result<WorkerSpec> {
     let mut probed_manifest: Option<alakir_sdk::WorkerManifest> = None;
+    let mut pending_wasm_bytes: Option<Vec<u8>> = None;
     if let Some(wasm_path) = obj
         .remove("wasm_path")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -3326,31 +3299,17 @@ async fn materialize_worker_spec(
         })?;
         probed_manifest = probe_wasm_manifest_bytes(&bytes)?;
         let wasm_len = bytes.len() as u64;
-        let digest = upload_cas_dedup(client, vec![bytes])
-            .await?
-            .into_iter()
-            .next()
-            .unwrap();
+        let digest = crate::cas::CasStore::compute_digest(&bytes);
         obj.insert("wasm_digest".into(), serde_json::Value::String(digest.0));
         obj.insert("wasm_len".into(), serde_json::Value::from(wasm_len));
+        pending_wasm_bytes = Some(bytes);
     }
-    if let Some(assets_dir) = obj
+    let pending_assets_dir = obj
         .remove("assets_dir")
-        .and_then(|v| v.as_str().map(str::to_string))
-    {
-        if from_nix
-            && !Path::new(&assets_dir).exists()
-            && let Some(store_root) = nix_store_root(&assets_dir)
-        {
-            ensure_nix_store_path(&store_root, None, cache).await?;
-        }
-        let dir = PathBuf::from(&assets_dir);
-        let assets_digest = upload_assets_dir(client, &dir).await?;
-        obj.insert(
-            "assets_digest".into(),
-            serde_json::Value::String(assets_digest.0),
-        );
-    }
+        .and_then(|v| v.as_str().map(str::to_string));
+
+    // Validate the parsed WorkerSpec and manifest contract BEFORE uploading blobs to CAS
+    // so rejected deploys never pollute CAS with orphan artifacts.
     let mut spec: WorkerSpec =
         serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| {
             io::Error::new(
@@ -3359,7 +3318,7 @@ async fn materialize_worker_spec(
             )
         })?;
     if let Some(manifest) = probed_manifest {
-        let contract = sdk_manifest_to_contract(&manifest);
+        let contract = crate::do_runtime::sdk_manifest_to_contract(&manifest);
         spec.do_classes =
             alakir_core::capabilities::merge_manifest_do_classes(&contract, spec.do_classes);
         let errs = alakir_core::capabilities::validate_manifest_against_spec(&contract, &spec);
@@ -3372,6 +3331,26 @@ async fn materialize_worker_spec(
                 ),
             ));
         }
+    }
+
+    if let Some(bytes) = pending_wasm_bytes {
+        let digest = upload_cas_dedup(client, vec![bytes])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        spec.wasm_digest = digest;
+    }
+    if let Some(assets_dir) = pending_assets_dir {
+        if from_nix
+            && !Path::new(&assets_dir).exists()
+            && let Some(store_root) = nix_store_root(&assets_dir)
+        {
+            ensure_nix_store_path(&store_root, None, cache).await?;
+        }
+        let dir = PathBuf::from(&assets_dir);
+        let assets_digest = upload_assets_dir(client, &dir).await?;
+        spec.assets_digest = Some(assets_digest);
     }
     Ok(spec)
 }

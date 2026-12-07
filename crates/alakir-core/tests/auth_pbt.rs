@@ -60,6 +60,7 @@ fn dummy_worker(name: &str, routes: Vec<WorkerRoute>) -> WorkerSpec {
         max_memory_mb: Some(32),
         reply_timeout_ms: Some(5_000),
         capabilities: None,
+        bindings: Default::default(),
         runtime: WorkerRuntime::Wasm,
         app: None,
         environment: None,

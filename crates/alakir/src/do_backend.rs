@@ -34,7 +34,7 @@ use crate::cas::CasStore;
 use crate::crypto::SecretKey;
 use crate::do_runtime::{
     DEFAULT_DO_REPLY_TIMEOUT_MS, DoClusterBridge, DoExecError, DoRouteError, DoRuntime,
-    WasmActorEngine, core_to_sdk_key,
+    core_to_sdk_key,
 };
 use crate::do_shard::{DoShardProposalResult, SharedDoShardManager, diff_state_pages};
 use crate::neon_compute::NeonCompute;
@@ -1211,7 +1211,7 @@ impl DoGateway {
         streams: Arc<StreamEngine>,
         telemetry: Arc<TelemetryHub>,
     ) -> io::Result<Arc<Self>> {
-        let wasm = Arc::new(WasmActorEngine::new().map_err(io::Error::other)?);
+        let wasm = crate::do_runtime::shared_wasm_engine().map_err(io::Error::other)?;
         let wakeups: DoWakeupMap = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let bridge = Arc::new(DaemonDoBridge::new(
             shards.clone(),

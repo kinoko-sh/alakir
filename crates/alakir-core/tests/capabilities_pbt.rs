@@ -574,4 +574,16 @@ fn manifest_do_classes_merge_preserves_flake_overrides_and_contract_fails_closed
             .any(|e| e.contains("reserved system DO worker '_ci'")),
         "expected system DO binding rejection, got: {bind_errs:?}"
     );
+
+    // Invalid service binding label (`evil.com/#`) must be rejected even when `capabilities: None`.
+    let mut evil_svc = sample_worker("unrestricted", Vec::new(), None);
+    evil_svc
+        .bindings
+        .services
+        .insert("morph".into(), ServiceName("evil.com/#".into()));
+    let svc_errs = validate_worker_capabilities(&evil_svc, &known);
+    assert!(
+        svc_errs.iter().any(|e| e.contains("invalid service label")),
+        "expected invalid service label rejection even with capabilities: None, got: {svc_errs:?}"
+    );
 }
