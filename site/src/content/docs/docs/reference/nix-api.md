@@ -1,6 +1,6 @@
 ---
 title: Nix API (lib.alakir)
-description: Reference for flake.nix helpers (mkApp, mkService, mkJob, mkWorker, mkDo, mkWorkflow, mkDatabase, mkStream) and nixosModules.alakir.
+description: Reference for flake.nix helpers (mkApp, mkAuthRealm, mkService, mkJob, mkWorker, mkDo, mkWorkflow, mkDatabase, mkStream) and nixosModules.alakir.
 ---
 
 Import Alakir in your `flake.nix` and access helpers via `alakir.lib.alakir`:
@@ -39,6 +39,7 @@ Composes a full application bundle evaluated by `alakir deploy`:
 |---|---|---|---|
 | `databases` | attrset of `mkDatabase` | `{ }` | Managed Postgres databases |
 | `streams` | attrset of `mkStream` | `{ }` | Alakir Streams (`durable` / `local`) |
+| `auth_realms` | attrset of `mkAuthRealm` | `{ }` | Zero-Trust Edge Auth realms (cannot target `_cluster`) |
 | `services` | attrset of `mkService` | `{ }` | Native Nix + systemd services |
 | `workers` | attrset of `mkWorker` | `{ }` | Elm-Wasm Request Workers & DO hosts |
 | `jobs` | attrset of `mkJob` | `{ }` | Registered one-shot Jobs |
@@ -52,7 +53,7 @@ Composes a full application bundle evaluated by `alakir deploy`:
 | `exec` | list of string *(required)* | — | Command & arguments relative to `package` (e.g. `["bin/api"]`) |
 | `name` | string \| null | `null` | Optional override (inferred from attr name inside `mkApp`) |
 | `replicas` | int | `1` | Desired running replicas |
-| `routes` | list of `{ host, path_prefix }` | `[ ]` | Public HTTP/HTTPS ingress routes |
+| `routes` | list of `{ host, path_prefix, auth? }` | `[ ]` | Public HTTP/HTTPS ingress routes (optional `auth = { realm, mode, roles? }`) |
 | `internal_port` | int \| null | `null` | Internal port exposed on `<service>.alakir` VIP |
 | `healthcheck` | attrset \| null | `null` | e.g. `{ HttpGet = { path = "/healthz"; }; }` |
 | `resources` | `{ memory_mb, cpu_millicores }` | `{ memory_mb = 256; cpu_millicores = 250; }` | Systemd cgroup limits |
@@ -83,7 +84,7 @@ Composes a full application bundle evaluated by `alakir deploy`:
 | `wasm_path` | path \| string *(required)* | — | Path to compiled `.wasm` binary (uploaded to CAS) |
 | `assets` | path \| derivation \| null | `null` | Static asset directory (`assets_dir`, uploaded & deduped to CAS) |
 | `name` | string \| null | `null` | Optional name override |
-| `routes` | list | `[ ]` | Bound HTTP routes |
+| `routes` | list | `[ ]` | Bound HTTP routes (supports optional `auth = { realm, mode, roles? }`) |
 | `do_classes` | list of `mkDo` / `mkWorkflow` | `[ ]` | Exported Durable Object & Workflow classes |
 | `env`, `secret_env`, `required_secrets`, `databases` | — | empty | Runtime config & attachments |
 | `max_fuel`, `max_memory_mb`, `reply_timeout_ms` | int \| null | `null` | Optional per-request sandbox limits |
@@ -110,6 +111,20 @@ Composes a full application bundle evaluated by `alakir deploy`:
 | `idle_suspend_ms` | int \| null | `null` | Scale-to-zero idle timeout in milliseconds |
 | `archive` | attrset \| null | `null` | Optional S3 archive override |
 | `placement` | attrset | `{ }` | Node placement constraints |
+
+## `lib.mkAuthRealm`
+
+Declares an [Identity & Edge Auth](/docs/operations/auth/) realm inside `mkApp.auth_realms`:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `signup` | attrset | `{ kind = "invite_only"; }` | `{ kind = "invite_only"; }`, `{ kind = "domains"; domains = [ ... ]; }`, or `{ kind = "open"; }` |
+| `passkeys` | bool | `true` | Enable WebAuthn Passkeys (ES256 / Ed25519) |
+| `require_uv` | bool | `true` | Require WebAuthn User Verification (`UV`) |
+| `oidc` | list of attrset | `[ ]` | Upstream OIDC providers: `{ id, issuer, client_id, client_secret, display_name? }` (`client_secret` must be under `auth/<realm>/*`) |
+| `rp_id` | string \| null | `null` | Optional WebAuthn Relying Party ID override |
+| `access_ttl_secs` | int | `0` | Access cookie TTL (`0` = default: `900s` for app realms, `300s` for `_cluster`) |
+| `session_ttl_secs` | int | `1209600` | Refresh session TTL (14 days default) |
 
 ## `lib.mkStream`
 
