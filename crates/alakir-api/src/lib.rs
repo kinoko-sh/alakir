@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+pub use alakir_core::alerts::{ActiveAlert, AlertEvent, AlertEventKind, AlertRule, AlertSeverity};
 use alakir_core::capabilities::Capabilities;
 use alakir_core::ci::{CiRunState, FuzzSuiteSpec, ImpureEffectSpec};
 use alakir_core::diff::{Backend, ServiceEndpoint};
@@ -534,6 +535,24 @@ pub struct ClusterS3CostResponse {
     pub nodes: BTreeMap<NodeId, S3CostSnapshot>,
     #[serde(default)]
     pub node_disks: BTreeMap<NodeId, NodeDiskMetrics>,
+}
+
+/// Live operator alerts and recent transitions returned by `GET /v1/alerts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct AlertsResponse {
+    pub configured: bool,
+    pub evaluated_at_ms: u64,
+    pub active: Vec<ActiveAlert>,
+    pub recent: Vec<AlertEvent>,
+}
+
+/// Response returned by `POST /v1/alerts/test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct AlertTestResponse {
+    pub sent: bool,
+    pub message: String,
 }
 
 // ── Content-Addressable Store (CAS) API DTOs ──────────────────────────────────
@@ -1571,6 +1590,8 @@ pub mod ts_export {
             .register::<TraceDetailResponse>()
             .register::<NodeSandboxSnapshot>()
             .register::<ClusterSandboxesResponse>()
+            .register::<AlertsResponse>()
+            .register::<AlertTestResponse>()
     }
 
     /// Render every registered Alakir API DTO into one self-contained TypeScript module.
@@ -1603,6 +1624,8 @@ mod tests {
             "export type FuzzReport",
             "export type NixCachePubkeyResponse",
             "export type ClusterSandboxesResponse",
+            "export type AlertsResponse",
+            "export type AlertTestResponse",
         ] {
             assert!(
                 ts.contains(expected),

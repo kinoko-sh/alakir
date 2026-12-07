@@ -1,3 +1,4 @@
+pub mod alerts;
 pub mod alloc_sock;
 pub mod api;
 pub mod cas;

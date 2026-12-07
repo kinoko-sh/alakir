@@ -316,6 +316,15 @@ fn check_do(
 }
 
 fn check_secret(ctx: &AllocSockContext, name: &SecretName) -> Result<(), HttpResponse> {
+    if alakir_core::alerts::is_alert_secret(&name.0) {
+        return Err(HttpResponse::error(
+            403,
+            format!(
+                "capability denied: secret '{}' is reserved for Alakir operator alerts",
+                name.0
+            ),
+        ));
+    }
     if let Some(caps) = &ctx.capabilities
         && !caps.allows_secret(name)
     {

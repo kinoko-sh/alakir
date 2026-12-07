@@ -36,18 +36,19 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::alloc_sock::AllocSockManager;
 pub use crate::api::{
-    AppDeployRequest, AppDeployResponse, BranchView, CacheUsage, CasGcRequest, CasMissingRequest,
-    CasMissingResponse, CasPutResponse, ClusterS3CostResponse, ClusterSandboxesResponse,
-    CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest,
-    DoCallRequest, DoCallResponse, DoCompactResponse, DoEnqueueRequest, DoEvictResponse,
-    DoForkRequest, DoForkResponse, DoHttpCallRequest, DoHttpCallResponse, DoPutStateRequest,
-    DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse, GcRequest, GcResponse,
-    JobStatusBatchRequest, JobStatusBatchResponse, JobStatusEntry, JoinRequest, JoinResponse,
-    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
-    MetricsResponse, NodeCacheMetrics, NodeDiskMetrics, NodeSandboxSnapshot, PageFetchRequest,
-    PageFetchResponse, RollbackRequest, RouteView, RunJobByNameRequest, RunWorkloadRequest,
-    RunWorkloadResponse, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
-    VersionResponse, WorkerLogsResponse, WorkerView, WorkersListResponse,
+    AlertTestResponse, AlertsResponse, AppDeployRequest, AppDeployResponse, BranchView, CacheUsage,
+    CasGcRequest, CasMissingRequest, CasMissingResponse, CasPutResponse, ClusterS3CostResponse,
+    ClusterSandboxesResponse, CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse,
+    DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse, DoCompactResponse,
+    DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse, DoHttpCallRequest,
+    DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse, DoStateResponse,
+    DoViewResponse, GcRequest, GcResponse, JobStatusBatchRequest, JobStatusBatchResponse,
+    JobStatusEntry, JoinRequest, JoinResponse, KvCasRequest, LeaseAcquireRequest,
+    LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse, NodeCacheMetrics,
+    NodeDiskMetrics, NodeSandboxSnapshot, PageFetchRequest, PageFetchResponse, RollbackRequest,
+    RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
+    SqlQueryRequest, StateResponse, UpsertCronRequest, VersionResponse, WorkerLogsResponse,
+    WorkerView, WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::ci::{
@@ -1095,6 +1096,11 @@ async fn spawn_daemon_inner(
         raft_backup_target,
         raft_backup_state: Arc::new(tokio::sync::Mutex::new((0, 0))),
         raft_backup_inflight: Arc::new(AtomicBool::new(false)),
+        raft_backup_last_error: Arc::new(tokio::sync::Mutex::new(None)),
+        alert_state: Arc::new(tokio::sync::Mutex::new(
+            crate::alerts::AlertRuntimeState::default(),
+        )),
+        alert_eval_inflight: Arc::new(AtomicBool::new(false)),
         neon_s3_sync_inflight: Arc::new(AtomicBool::new(false)),
     };
 
@@ -1257,6 +1263,11 @@ struct DaemonCtx {
     /// `(last_backed_up_term, last_backed_up_applied_index)` for dirty-only S3 backups.
     raft_backup_state: Arc<tokio::sync::Mutex<(u64, u64)>>,
     raft_backup_inflight: Arc<AtomicBool>,
+    /// Last Core Raft S3 backup error (cleared on next successful upload; feeds operator alerts).
+    raft_backup_last_error: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Leader-side in-memory operator alert state (zero Core Raft writes).
+    alert_state: Arc<tokio::sync::Mutex<crate::alerts::AlertRuntimeState>>,
+    alert_eval_inflight: Arc<AtomicBool>,
     /// Single-flight guard for background non-blocking Mini-Neon S3 flush & compaction.
     neon_s3_sync_inflight: Arc<AtomicBool>,
 }
@@ -4734,6 +4745,7 @@ impl DaemonCtx {
             };
             let state = self.engine.state.clone();
             let backup_state = self.raft_backup_state.clone();
+            let backup_err = self.raft_backup_last_error.clone();
             tokio::spawn(async move {
                 let resp = match crate::raft_backup::upload_raft_backup(
                     &target,
@@ -4749,12 +4761,103 @@ impl DaemonCtx {
                         if (hdr.leader_term, durable_idx) > *st {
                             *st = (hdr.leader_term, durable_idx);
                         }
+                        *backup_err.lock().await = None;
                         HttpResponse::json(200, &res)
                     }
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                         HttpResponse::error(409, e.to_string())
                     }
-                    Err(e) => HttpResponse::error(503, e.to_string()),
+                    Err(e) => {
+                        *backup_err.lock().await = Some(e.to_string());
+                        HttpResponse::error(503, e.to_string())
+                    }
+                };
+                let _ = reply.send(resp);
+            });
+            return;
+        }
+
+        if req.method == "GET" && segs.as_slice() == ["v1", "alerts"] {
+            if !self.engine.is_leader() {
+                let leader_addr = self
+                    .engine
+                    .leader_id()
+                    .and_then(|lid| self.engine.state.nodes.get(&lid))
+                    .and_then(|n| n.labels.get("_api_addr").cloned());
+                let Some(addr) = leader_addr else {
+                    let _ = reply.send(HttpResponse::error(503, "no cluster leader"));
+                    return;
+                };
+                let token = self.node_cfg.api_token.clone();
+                tokio::spawn(async move {
+                    let resp = match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        crate::http::http_request_with_auth(
+                            &addr,
+                            "GET",
+                            "/v1/alerts",
+                            None,
+                            token.as_deref(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => HttpResponse::error(502, format!("forward to leader: {e}")),
+                        Err(_) => HttpResponse::error(504, "leader alerts request timed out"),
+                    };
+                    let _ = reply.send(resp);
+                });
+                return;
+            }
+            let configured = self
+                .decrypt_secret_string(&SecretName(
+                    alakir_core::alerts::ALERT_SLACK_WEBHOOK_SECRET.into(),
+                ))
+                .is_some_and(|s| !s.trim().is_empty());
+            let alert_state = self.alert_state.clone();
+            tokio::spawn(async move {
+                let st = alert_state.lock().await;
+                let resp = AlertsResponse {
+                    configured,
+                    evaluated_at_ms: st.evaluated_at_ms,
+                    active: st.tracker.active_alerts(),
+                    recent: st.tracker.recent_events(),
+                };
+                let _ = reply.send(HttpResponse::json(200, &resp));
+            });
+            return;
+        }
+
+        if req.method == "POST" && segs.as_slice() == ["v1", "alerts", "test"] {
+            let webhook_url = self
+                .decrypt_secret_string(&SecretName(
+                    alakir_core::alerts::ALERT_SLACK_WEBHOOK_SECRET.into(),
+                ))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(url) = webhook_url else {
+                let _ = reply.send(HttpResponse::error(
+                    400,
+                    format!(
+                        "Slack webhook secret '{}' is not configured",
+                        alakir_core::alerts::ALERT_SLACK_WEBHOOK_SECRET
+                    ),
+                ));
+                return;
+            };
+            let node_id = self.node_cfg.node_id;
+            tokio::spawn(async move {
+                let payload = crate::alerts::format_slack_test_payload(node_id);
+                let resp = match crate::alerts::post_slack_webhook(&url, &payload).await {
+                    Ok(()) => HttpResponse::json(
+                        200,
+                        &AlertTestResponse {
+                            sent: true,
+                            message: "Test alert delivered to Slack".to_string(),
+                        },
+                    ),
+                    Err(e) => HttpResponse::error(502, e),
                 };
                 let _ = reply.send(resp);
             });
@@ -6098,6 +6201,9 @@ async fn run_loop(
     let mut reconcile_counter: u64 = 0;
     let raft_backup_every_ticks: u64 =
         ((crate::raft_backup::configured_raft_backup_secs().saturating_mul(1000)) / 50).max(1);
+    let alert_every_ticks: u64 =
+        ((crate::alerts::configured_alert_interval_secs().saturating_mul(1000)) / 50).max(1);
+    let mut alert_last_term: u64 = 0;
 
     // Sync WireGuard + ingress right away if we loaded persisted state, and pre-warm any Wasm workers.
     ctx.sync_peers_and_wg();
@@ -6201,6 +6307,7 @@ async fn run_loop(
                         let secret_key = ctx.secret_key.clone();
                         let state_snap = ctx.engine.state.clone();
                         let backup_state = ctx.raft_backup_state.clone();
+                        let backup_err = ctx.raft_backup_last_error.clone();
                         let inflight = ctx.raft_backup_inflight.clone();
                         let hdr = crate::raft_backup::RaftBackupHeader {
                             leader_term: term,
@@ -6225,8 +6332,10 @@ async fn run_loop(
                                     if (hdr.leader_term, durable_idx) > *st {
                                         *st = (hdr.leader_term, durable_idx);
                                     }
+                                    *backup_err.lock().await = None;
                                 }
                                 Err(e) => {
+                                    *backup_err.lock().await = Some(e.to_string());
                                     eprintln!(
                                         "alakir: Core Raft S3 backup failed (term={term}, idx={applied}): {e}"
                                     );
@@ -6235,6 +6344,141 @@ async fn run_loop(
                             inflight.store(false, Ordering::Release);
                         });
                     }
+                }
+                if ctx.engine.is_leader()
+                    && ctx.engine.raft.can_serve_linearizable_read()
+                    && (reconcile_counter.is_multiple_of(alert_every_ticks)
+                        || ctx.engine.raft.current_term() != alert_last_term)
+                    && ctx
+                        .alert_eval_inflight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let term = ctx.engine.raft.current_term();
+                    alert_last_term = term;
+                    let my_id = ctx.node_cfg.node_id;
+                    let token = ctx.node_cfg.api_token.clone();
+                    let state_snap = ctx.engine.state.clone();
+                    let peer_addrs: Vec<(NodeId, String)> = state_snap
+                        .nodes
+                        .values()
+                        .filter(|n| n.id != my_id && n.status == NodeStatus::Ready)
+                        .filter_map(|n| n.labels.get("_api_addr").cloned().map(|a| (n.id, a)))
+                        .collect();
+                    let disk_metrics = ctx.disk_metrics.clone();
+                    let backup_err = ctx.raft_backup_last_error.clone();
+                    let alert_state = ctx.alert_state.clone();
+                    let telemetry = ctx.telemetry.clone();
+                    let webhook_url = ctx
+                        .decrypt_secret_string(&SecretName(
+                            alakir_core::alerts::ALERT_SLACK_WEBHOOK_SECRET.into(),
+                        ))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let inflight = ctx.alert_eval_inflight.clone();
+                    tokio::spawn(async move {
+                        let local_host = collect_host_metrics();
+                        let local_disk = disk_metrics.read().ok().and_then(|g| g.clone());
+                        let mut node_samples = BTreeMap::new();
+                        node_samples.insert(
+                            my_id,
+                            crate::alerts::metric_sample_from_host_and_disk(
+                                &local_host,
+                                local_disk.as_ref(),
+                            ),
+                        );
+
+                        let mut handles = Vec::with_capacity(peer_addrs.len());
+                        for (pid, addr) in peer_addrs {
+                            let tok = token.clone();
+                            handles.push(tokio::spawn(async move {
+                                let res = tokio::time::timeout(
+                                    Duration::from_millis(600),
+                                    crate::http::http_request_with_auth(
+                                        &addr,
+                                        "GET",
+                                        "/v1/metrics",
+                                        None,
+                                        tok.as_deref(),
+                                    ),
+                                )
+                                .await;
+                                match res {
+                                    Ok(Ok(resp)) if resp.status == 200 => {
+                                        serde_json::from_slice::<MetricsResponse>(&resp.body)
+                                            .ok()
+                                            .map(|m| {
+                                                (
+                                                    pid,
+                                                    crate::alerts::metric_sample_from_host_and_disk(
+                                                        &m.host,
+                                                        m.disk.as_ref(),
+                                                    ),
+                                                )
+                                            })
+                                    }
+                                    _ => None,
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok(Some((pid, sample))) = h.await {
+                                node_samples.insert(pid, sample);
+                            }
+                        }
+
+                        let last_backup_err = backup_err.lock().await.clone();
+                        let snap = alakir_core::alerts::AlertSnapshot::from_cluster(
+                            now,
+                            &state_snap,
+                            node_samples,
+                            last_backup_err,
+                        );
+                        let events = {
+                            let mut st = alert_state.lock().await;
+                            st.reset_if_term_changed(term);
+                            let evs = st.tracker.evaluate(&snap);
+                            st.evaluated_at_ms = now;
+                            evs
+                        };
+
+                        for ev in &events {
+                            let level = match (ev.kind, ev.severity) {
+                                (alakir_core::alerts::AlertEventKind::Resolved, _) => "info",
+                                (_, alakir_core::alerts::AlertSeverity::Critical) => "error",
+                                (_, alakir_core::alerts::AlertSeverity::Warning) => "warn",
+                            };
+                            let mut attrs = BTreeMap::new();
+                            attrs.insert("alert_id".to_string(), serde_json::json!(ev.id));
+                            attrs.insert("rule".to_string(), serde_json::json!(ev.rule));
+                            attrs.insert("kind".to_string(), serde_json::json!(ev.kind));
+                            attrs.insert("severity".to_string(), serde_json::json!(ev.severity));
+                            attrs.insert("subject".to_string(), serde_json::json!(ev.subject));
+                            telemetry.emit_log(crate::telemetry::TelemetryLog {
+                                ts_ns: ev.ts_ms.saturating_mul(1_000_000),
+                                level: level.to_string(),
+                                trace_id: None,
+                                span_id: None,
+                                service: "_alerts".to_string(),
+                                node_id: my_id.0,
+                                source: "alerts".to_string(),
+                                body: format!("[{:?}] {}: {}", ev.kind, ev.subject, ev.summary),
+                                attrs,
+                            });
+                        }
+
+                        if !events.is_empty()
+                            && let Some(url) = webhook_url
+                        {
+                            let payload = crate::alerts::format_slack_payload(&events);
+                            if let Err(e) = crate::alerts::post_slack_webhook(&url, &payload).await
+                            {
+                                eprintln!("alakir: Slack alert delivery failed: {e}");
+                            }
+                        }
+
+                        inflight.store(false, Ordering::Release);
+                    });
                 }
             }
             Some(ev) = internal_rx.recv() => match ev {
