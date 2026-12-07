@@ -6885,7 +6885,9 @@ async fn run_loop(
                             .labels
                             .get(alakir_core::auth::AUTH_FEATURE_LABEL)
                             .map(String::as_str)
-                            != Some("true"))
+                            != Some("true")
+                        // Republish capacity after a VM resize; registration-time capacity is otherwise frozen.
+                        || me.capacity != detect_host_capacity())
                 {
                     let mut labels = me.labels;
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
@@ -6896,7 +6898,7 @@ async fn run_loop(
                     );
                     ctx.submit_command(Command::UpdateNodeCapacity {
                         id: ctx.node_cfg.node_id,
-                        capacity: me.capacity,
+                        capacity: detect_host_capacity(),
                         labels,
                     });
                 }
