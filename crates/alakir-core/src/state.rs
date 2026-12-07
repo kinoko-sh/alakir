@@ -26,6 +26,7 @@ fn default_one() -> u64 {
 /// learner converges to the exact same state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ClusterState {
     pub next_alloc_id: u64,
     #[cfg_attr(feature = "serde", serde(default = "default_one"))]

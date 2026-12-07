@@ -57,6 +57,7 @@ pub const MAX_REPO_RECENT_RUNS: usize = 50;
 /// Overall lifecycle status of one CI pipeline run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum CiRunStatus {
     Evaluating,
     Running,
@@ -74,6 +75,7 @@ impl CiRunStatus {
 /// Execution status of one node in a CI DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum CiNodeStatus {
     Queued,
     Cached,
@@ -100,6 +102,7 @@ impl CiNodeStatus {
 /// Target evaluated from a repository's `flake.nix` (e.g. `checks.x86_64-linux.rust-tests`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct EvaluatedTarget {
     pub attr: String,
     pub drv_path: String,
@@ -109,6 +112,7 @@ pub struct EvaluatedTarget {
 /// Minimal derivation graph node parsed from `nix derivation show --recursive`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct RawDerivation {
     pub system: String,
     /// Prerequisite `.drv` paths (`inputDrvs` keys).
@@ -161,6 +165,7 @@ fn default_effect_system() -> String {
 /// once its pure Nix prerequisites succeed (never cached in `/nix-cache`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ImpureEffectSpec {
     pub name: String,
     /// Optional git ref filter (`"refs/heads/main"` or prefix wildcard `"refs/tags/*"`).
@@ -195,6 +200,7 @@ pub struct ImpureEffectSpec {
 /// Distinguishes pure content-addressed Nix builds from impure post-build CD effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum CiNodeKind {
     PureNix {
         drv_path: String,
@@ -247,6 +253,7 @@ impl CiNodeKind {
 /// One scheduled unit of work in a CI pipeline DAG.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiDagNode {
     pub id: String,
     pub label: String,
@@ -682,6 +689,7 @@ pub fn parse_check_external_id(external_id: &str) -> Option<(&str, &str)> {
 /// Persistent Durable Object state for `_ci/Index/default` listing known repositories.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiIndexState {
     pub repos: BTreeSet<String>,
 }
@@ -695,6 +703,7 @@ impl CiIndexState {
 /// Compact summary stored in `CiRepoState::recent_runs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiRunSummary {
     pub run_id: String,
     pub flake_ref: String,
@@ -712,6 +721,7 @@ pub struct CiRunSummary {
 /// Persistent Durable Object state for `_ci/Repo/<owner>/<repo>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiRepoState {
     pub repo: String,
     pub next_run_seq: u64,
@@ -752,6 +762,7 @@ impl CiRepoState {
 /// Persistent Durable Object state for `_ci/Run/<owner>/<repo>/<run_id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiRunState {
     pub run_id: String,
     pub repo: String,
@@ -786,6 +797,7 @@ pub struct CiRunState {
 /// `JobSpec`s deterministically across DO shard leader failovers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiWorkflowEnvCtx {
     #[cfg_attr(feature = "serde", serde(default))]
     pub allowed_systems: Vec<String>,
@@ -811,6 +823,7 @@ pub struct CiWorkflowEnvCtx {
 /// Active hash-level Chubby lease (`ci/drv/<out_hash>`) owned by a `_ci/Run` DO workflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiDrvLeaseState {
     pub name: String,
     pub holder: String,
@@ -822,6 +835,7 @@ pub struct CiDrvLeaseState {
 /// Active eval/build/effect `JobRun` tracked durably inside `_ci/Run`'s DO state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiActiveExec {
     pub job_name: String,
     pub job_run_id: Option<u64>,
@@ -842,6 +856,7 @@ pub struct CiActiveExec {
 /// Pending durable outbox command emitted by `_ci/Run` awaiting `Msg::EffectResult`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum CiPendingEffect {
     PutEvalReq {
         job_name: String,
@@ -897,6 +912,7 @@ pub enum CiPendingEffect {
 /// Durable Elm-style workflow state embedded in [`CiRunState`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CiWorkflowRuntime {
     #[cfg_attr(feature = "serde", serde(default))]
     pub next_cmd_id: u64,

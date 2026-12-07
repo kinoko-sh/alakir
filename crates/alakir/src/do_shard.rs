@@ -27,7 +27,6 @@ use alakir_core::raft::{
 };
 use alakir_core::safekeeper::{Lsn, PAGE_SIZE, PageId, WalRecord};
 use alakir_core::types::{CasDigest, DoShardSpec, NodeId, ShardId};
-use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::neon::{decode_layer_object, encode_layer_object};
@@ -155,87 +154,9 @@ pub enum DoShardProposalResult {
     Error(String),
 }
 
-/// Observability snapshot for one active object inside a shard (powers `GET /v1/do/shards`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoObjectStatus {
-    pub key: ObjectKey,
-    pub owner: Option<NodeId>,
-    pub fence_token: u64,
-    pub lease_expires_at_ms: u64,
-    pub committed_lsn: Lsn,
-    pub flushed_to_s3_lsn: Lsn,
-    pub inbox_len: usize,
-    pub outbox_len: usize,
-    pub alarms_len: usize,
-}
-
-/// Filter & pagination parameters for `GET /v1/do/objects`.
-#[derive(Debug, Clone, Default)]
-pub struct DoObjectQuery {
-    pub worker: Option<String>,
-    pub class: Option<String>,
-    pub q: Option<String>,
-    pub state: Option<String>,
-    pub offset: usize,
-    pub limit: usize,
-}
-
-/// One row returned by the paginated `GET /v1/do/objects` endpoint (active or hibernated on S3).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoObjectListItem {
-    pub shard_id: ShardId,
-    pub key: ObjectKey,
-    pub worker: String,
-    pub class: String,
-    pub id: String,
-    pub owner: Option<NodeId>,
-    pub committed_lsn: Lsn,
-    pub flushed_to_s3_lsn: Lsn,
-    pub inbox_len: usize,
-    pub outbox_len: usize,
-    pub alarms_len: usize,
-    pub hibernated: bool,
-}
-
-/// Paginated response for `GET /v1/do/objects` (keeps `GET /v1/do/shards` strictly O(active DOs)).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoObjectsPage {
-    pub total_all: usize,
-    pub total: usize,
-    pub active_count: usize,
-    pub hibernated_count: usize,
-    pub alarms_count: usize,
-    pub classes: Vec<String>,
-    pub offset: usize,
-    pub limit: usize,
-    pub items: Vec<DoObjectListItem>,
-}
-
-/// Observability snapshot for one storage shard (powers `GET /v1/do/shards` & Kinoko checks).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DoShardStatus {
-    pub shard_id: ShardId,
-    pub leader: Option<NodeId>,
-    pub is_leader: bool,
-    pub term: u64,
-    pub next_fence_token: u64,
-    pub active_objects: usize,
-    #[serde(default)]
-    pub hibernated_count: usize,
-    pub cached_timelines: usize,
-    pub cached_layers: usize,
-    pub max_cached_layers: usize,
-    pub buffered_wal: usize,
-    #[serde(default)]
-    pub packed_layers: usize,
-    #[serde(default)]
-    pub pack_files: usize,
-    #[serde(default)]
-    pub pack_bytes: u64,
-    #[serde(default)]
-    pub s3_manifest_gen: u64,
-    pub objects: Vec<DoObjectStatus>,
-}
+pub use alakir_api::{
+    DoObjectListItem, DoObjectQuery, DoObjectStatus, DoObjectsPage, DoShardStatus,
+};
 
 /// Bounded-LRU S3 PageServer scoped to one Durable Object storage shard.
 struct DoPageServer {

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+alakir-api = { path = "../alakir-api" }
 alakir-core = { path = "../alakir-core", features = ["serde"] }
 alakir-sdk = { path = "../alakir-sdk" }
 alakir-temporal = { path = "../alakir-temporal" }

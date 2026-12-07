@@ -86,6 +86,13 @@ impl<'de> serde::Deserialize<'de> for ObjectKey {
     }
 }
 
+#[cfg(feature = "ts")]
+impl specta::Type for ObjectKey {
+    fn definition(types: &mut specta::Types) -> specta::datatype::DataType {
+        String::definition(types)
+    }
+}
+
 /// Deterministic FNV-1a 64-bit hash for routing an `ObjectKey` into `[start_hash, end_hash]`.
 pub fn fnv1a64_key(key: &ObjectKey) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

@@ -1,0 +1,24 @@
+[package]
+name = "alakir-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP wire DTOs and optional TypeScript schema export for Alakir"
+
+[features]
+default = []
+ts = ["alakir-core/ts", "alakir-sdk/ts", "dep:specta", "dep:specta-serde", "dep:specta-typescript"]
+
+[dependencies]
+alakir-core = { path = "../alakir-core", features = ["serde"] }
+alakir-sdk = { path = "../alakir-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+specta = { version = "=2.0.0-rc.28", features = ["derive", "serde_json"], optional = true }
+specta-serde = { version = "=0.0.15", optional = true }
+specta-typescript = { version = "=0.0.15", optional = true }
+
+[[bin]]
+name = "export_ts"
+path = "src/bin/export_ts.rs"
+required-features = ["ts"]

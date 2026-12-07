@@ -38,6 +38,7 @@ const TAG_WILDCARD: &str = "*";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum StreamMode {
     /// Best-effort node-local partitions (`1` partition per `node_id`), non-blocking RAM ring → S3.
     /// Zero Raft/Lease writes; remains available even during consensus or S3 outages.
@@ -61,6 +62,7 @@ fn default_retention_ms() -> u64 {
 /// Declarative stream specification stored in `ClusterState.streams`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct StreamSpec {
     pub name: StreamName,
     #[cfg_attr(feature = "serde", serde(default))]

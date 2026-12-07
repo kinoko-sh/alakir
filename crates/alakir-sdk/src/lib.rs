@@ -82,6 +82,7 @@ impl ObjectKey {
 /// Structured log severity captured by the host on `StepOutput` / `ViewOutput`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum LogLevel {
     Debug,
     Info,
@@ -309,6 +310,7 @@ fn splitmix64_mix(mut z: u64) -> u64 {
 
 /// Inbound HTTP request delivered to a Worker or Durable Object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct HttpRequest {
     pub id: u64,
     pub method: String,
@@ -318,6 +320,7 @@ pub struct HttpRequest {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default, with = "bytes_serde")]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub body: Vec<u8>,
 }
 
@@ -351,11 +354,13 @@ impl HttpRequest {
 
 /// HTTP response emitted via `Cmd::ReplyHttp` or returned from `Actor::view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct HttpResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default, with = "bytes_serde")]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub body: Vec<u8>,
 }
 

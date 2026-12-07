@@ -63,6 +63,7 @@ pub mod bytes_serde {
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CasDigest(pub String);
 
 impl CasDigest {
@@ -102,9 +103,17 @@ impl fmt::Display for CasDigest {
 /// Payload stored either inline (when small) or spilled to the S3 CAS (when `> CAS_SPILL_THRESHOLD_BYTES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum BlobRef {
-    Inline(#[cfg_attr(feature = "serde", serde(with = "bytes_serde"))] Vec<u8>),
-    Cas { digest: CasDigest, len: u64 },
+    Inline(
+        #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
+        #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
+        Vec<u8>,
+    ),
+    Cas {
+        digest: CasDigest,
+        len: u64,
+    },
 }
 
 #[cfg(feature = "serde")]
@@ -211,26 +220,31 @@ impl From<Vec<u8>> for BlobRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct NodeId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct AllocId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ServiceName(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct SecretName(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct StreamName(pub String);
 
 impl StreamName {
@@ -253,6 +267,7 @@ impl fmt::Display for StreamName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct DbName(pub String);
 
 impl DbName {
@@ -282,6 +297,7 @@ impl DbName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct WorkerName(pub String);
 
 impl WorkerName {
@@ -336,6 +352,7 @@ pub fn validate_app_environment(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ShardId(pub u16);
 
 pub fn db_url_secret_name(name: &DbName) -> SecretName {
@@ -349,16 +366,19 @@ pub fn db_password_secret_name(name: &DbName) -> SecretName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Domain(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct StorePath(pub String);
 
 /// IPv4 address on the cluster WireGuard mesh (e.g. 10.100.x.y).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct WgIp(pub [u8; 4]);
 
 impl fmt::Display for WgIp {
@@ -370,6 +390,7 @@ impl fmt::Display for WgIp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum NodeRole {
     Voter,
     Worker,
@@ -377,6 +398,7 @@ pub enum NodeRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum NodeStatus {
     Ready,
     Draining,
@@ -385,6 +407,7 @@ pub enum NodeStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Resources {
     pub memory_mb: u64,
     pub cpu_millicores: u32,
@@ -424,6 +447,7 @@ impl Resources {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Node {
     pub id: NodeId,
     pub role: NodeRole,
@@ -437,6 +461,7 @@ pub struct Node {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum UpdateStrategy {
     #[default]
     Rolling,
@@ -445,6 +470,7 @@ pub enum UpdateStrategy {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Route {
     pub host: Domain,
     pub path_prefix: String,
@@ -452,6 +478,7 @@ pub struct Route {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum HealthCheck {
     HttpGet { path: String },
     Tcp,
@@ -459,6 +486,7 @@ pub enum HealthCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ServiceSpec {
     pub name: ServiceName,
     pub store_path: StorePath,
@@ -539,10 +567,12 @@ impl ServiceSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct JobRunId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CronName(pub String);
 
 #[cfg(feature = "serde")]
@@ -553,6 +583,7 @@ fn default_job_retries() -> u32 {
 /// Specification for a cluster-wide one-shot job (manual run, `pre_deploy` migration, or cron).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct JobSpec {
     pub name: String,
     pub store_path: StorePath,
@@ -599,6 +630,7 @@ pub struct JobSpec {
 /// Registered immutable one-shot Job definition (separated from individual `JobRun` executions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct JobDef {
     pub name: String,
     pub generation: u64,
@@ -637,6 +669,7 @@ impl JobSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum JobTrigger {
     Manual,
     Cron {
@@ -651,6 +684,7 @@ pub enum JobTrigger {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum JobStatus {
     Pending,
     Running { alloc_id: AllocId },
@@ -666,6 +700,7 @@ impl JobStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct JobRun {
     pub id: JobRunId,
     pub spec: JobSpec,
@@ -678,6 +713,7 @@ pub struct JobRun {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum ConcurrencyPolicy {
     #[default]
     Forbid,
@@ -687,6 +723,7 @@ pub enum ConcurrencyPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CronJob {
     pub name: CronName,
     pub schedule: String,
@@ -703,6 +740,7 @@ pub struct CronJob {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum AllocKind {
     #[default]
     Service,
@@ -713,6 +751,7 @@ pub enum AllocKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct ServiceRevision {
     pub generation: u64,
     pub spec: ServiceSpec,
@@ -720,6 +759,7 @@ pub struct ServiceRevision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Service {
     pub name: ServiceName,
     pub generation: u64,
@@ -732,6 +772,7 @@ pub struct Service {
 /// Monotonic: `Run -> Drain -> Stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum AllocDesired {
     Run,
     Drain { since_ms: u64 },
@@ -751,6 +792,7 @@ impl AllocDesired {
 /// Agent-owned observed state of an allocation on its assigned node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum AllocObserved {
     Unknown,
     Pulling,
@@ -764,18 +806,22 @@ pub enum AllocObserved {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct SecretEntry {
     pub version: u64,
     #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub ciphertext: Vec<u8>,
 }
 
 /// Versioned metadata entry in Alakir's Raft-replicated CAS-KV store (Chubby primitive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct KvEntry {
     pub version: u64,
     #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub value: Vec<u8>,
     pub updated_at_ms: u64,
 }
@@ -783,6 +829,7 @@ pub struct KvEntry {
 /// Coarse-grained distributed lease with a strictly monotonic fencing token (Chubby primitive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Lease {
     pub name: String,
     pub holder: String,
@@ -816,6 +863,7 @@ fn default_pg_fence_margin_ms() -> u64 {
 /// Optional S3 / local object-store target for a Managed Postgres (Mini-Neon) database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct PgArchiveConfig {
     /// Destination URI: `s3://<bucket>/<prefix>` or `file:///path/to/archive`.
     pub target: String,
@@ -831,6 +879,7 @@ pub struct PgArchiveConfig {
 /// Branch / timeline name for a Managed Postgres database (default: `"main"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct BranchName(pub String);
 
 impl BranchName {
@@ -842,6 +891,7 @@ impl BranchName {
 /// Stateless compute lifecycle state for a Managed Postgres branch (supports Scale-to-Zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum PgComputeState {
     #[default]
     Active,
@@ -853,6 +903,7 @@ pub enum PgComputeState {
 /// Replicated Raft metadata for one Copy-on-Write branch of a Managed Postgres database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct PgBranch {
     pub name: BranchName,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -878,6 +929,7 @@ pub struct PgBranch {
 /// + S3 LSM PageServer + stateless `pgwire` compute with O(1) CoW branching and scale-to-zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct PgSpec {
     pub name: DbName,
     #[cfg_attr(feature = "serde", serde(default = "default_pg_replicas"))]
@@ -916,6 +968,7 @@ impl PgSpec {
 /// Replicated cluster state for a Managed Postgres (Mini-Neon) database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Database {
     pub spec: PgSpec,
     pub members: Vec<NodeId>,
@@ -929,6 +982,7 @@ pub struct Database {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Alloc {
     pub id: AllocId,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -962,11 +1016,14 @@ impl Alloc {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct TlsCert {
     pub domain: Domain,
     #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub cert_pem: Vec<u8>,
     #[cfg_attr(feature = "serde", serde(with = "bytes_serde"))]
+    #[cfg_attr(feature = "ts", specta(type = Vec<u8>))]
     pub key_encrypted: Vec<u8>,
     pub expires_at_ms: u64,
 }
@@ -997,6 +1054,7 @@ fn default_do_max_memory_mb() -> u32 {
 /// Configuration for one Durable Object class exported by a Worker Wasm bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct DoClassSpec {
     pub name: String,
     #[cfg_attr(feature = "serde", serde(default = "default_do_hibernate_ms"))]
@@ -1038,6 +1096,7 @@ impl DoClassSpec {
 /// the Durable Object `id` (e.g. `path_prefix = "/rooms"` + `/rooms/abc/inc` -> `id = "abc"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct WorkerRoute {
     pub host: Domain,
     pub path_prefix: String,
@@ -1049,6 +1108,7 @@ pub struct WorkerRoute {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum WorkerRuntime {
     #[default]
     Wasm,
@@ -1061,6 +1121,7 @@ pub enum WorkerRuntime {
 /// Raft stores ONLY their immutable `CasDigest` pointers so `ClusterState` stays tiny.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct WorkerSpec {
     pub name: WorkerName,
     /// Execution flavour (`wasm` = zero-import Elm-Wasm; `js` = bundled JS/TS `ObjectHost` worker).
@@ -1117,6 +1178,7 @@ pub struct WorkerSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct WorkerRevision {
     pub generation: u64,
     pub spec: WorkerSpec,
@@ -1124,6 +1186,7 @@ pub struct WorkerRevision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Worker {
     pub name: WorkerName,
     pub generation: u64,
@@ -1135,6 +1198,7 @@ pub struct Worker {
 /// Replicated topology entry for one range-sharded Durable Object storage shard (RF=3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct DoShardSpec {
     pub id: ShardId,
     /// Inclusive lower bound of the 64-bit hash range owned by this shard.

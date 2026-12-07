@@ -19,6 +19,7 @@ use crate::types::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum CasOp {
     Read,
     Write,
@@ -28,6 +29,7 @@ pub enum CasOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum DoOp {
     Call,
     Cast,
@@ -37,6 +39,7 @@ pub enum DoOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum StreamOp {
     Produce,
     Consume,
@@ -47,6 +50,7 @@ pub enum StreamOp {
 /// Accepts both structured form `{ stream = "events", ops = ["produce"] }` and shorthand string
 /// `"events"` (which defaults `ops` to `["produce", "consume"]`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct StreamCapability {
     pub stream: StreamName,
     pub ops: Vec<StreamOp>,
@@ -154,6 +158,7 @@ impl<'de> serde::Deserialize<'de> for StreamCapability {
 /// Accepts both structured form `{ class = "user", worker = "app", ops = ["call"] }` and
 /// shorthand strings `"user"` or `"app/user"` (which default `ops` to `["call", "cast"]`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct DoCapability {
     pub worker: Option<WorkerName>,
     pub class: String,
@@ -313,6 +318,7 @@ impl<'de> serde::Deserialize<'de> for DoCapability {
 /// Explicit deny-by-default capability set declared on a Service, Job, Worker, DO, or Workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct Capabilities {
     #[cfg_attr(feature = "serde", serde(default))]
     pub secrets: Vec<SecretName>,
@@ -760,6 +766,7 @@ pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub enum GraphNodeKind {
     Service,
     JobDef,
@@ -777,6 +784,7 @@ pub enum GraphNodeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct GraphNode {
     pub id: String,
     pub kind: GraphNodeKind,
@@ -785,6 +793,7 @@ pub struct GraphNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct GraphEdge {
     pub from: String,
     pub to: String,
@@ -794,6 +803,7 @@ pub struct GraphEdge {
 /// Directed live Capability Graph ("who can access what") derived purely from `ClusterState`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct CapabilityGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,

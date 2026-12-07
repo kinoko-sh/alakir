@@ -18,7 +18,6 @@ use alakir_core::nix_cache::{
     DEFAULT_CACHE_PRIORITY, DEFAULT_STORE_DIR, NarInfo, is_valid_nar_filename, is_valid_store_hash,
     render_nix_cache_info,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::api::CacheUsage;
 use crate::crypto::{NixSigningKey, SecretKey, nix_base32_sha256, nix_signing_key_name};
@@ -28,32 +27,10 @@ use crate::wal::atomic_write_file;
 /// Default local disk LRU ceiling for immutable NAR blobs (512 MiB).
 pub const DEFAULT_NIX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NixCacheMissingRequest {
-    pub hashes: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NixCacheMissingResponse {
-    pub missing: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NixCacheInvalidateRequest {
-    pub hashes: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NixCacheInvalidateResponse {
-    pub invalidated: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NixCachePubkeyResponse {
-    pub key_name: String,
-    pub public_key: String,
-    pub cache_info: String,
-}
+pub use alakir_api::{
+    NixCacheInvalidateRequest, NixCacheInvalidateResponse, NixCacheMissingRequest,
+    NixCacheMissingResponse, NixCachePubkeyResponse,
+};
 
 #[derive(Debug, Default)]
 struct NarLruState {

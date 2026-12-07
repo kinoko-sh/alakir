@@ -55,6 +55,7 @@ fn default_main_branch() -> BranchName {
 /// Deny-by-default capability block granting a workload access to `/v1/sandbox/*` on `ALAKIR_SOCK`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
 pub struct SandboxCapability {
     #[cfg_attr(feature = "serde", serde(default = "default_max_concurrent"))]
     pub max_concurrent: u32,

@@ -83,14 +83,21 @@
             '';
           canarySrc = mkScopedSrc "canary" [ "crates/alakir-canary" ];
           doActorsSrc = mkScopedSrc "do-actors" [ "crates/alakir-sdk" "crates/alakir-do-actors" ];
+          apiTypesSrc = mkScopedSrc "api-types" [
+            "crates/alakir-core"
+            "crates/alakir-sdk"
+            "crates/alakir-api"
+          ];
           coreTestSrc = mkScopedSrc "core-tests" [
             "crates/alakir-core"
             "crates/alakir-sdk"
+            "crates/alakir-api"
             "crates/alakir-temporal"
           ];
           coreClippySrc = mkScopedSrc "core-clippy" [
             "crates/alakir-core"
             "crates/alakir-sdk"
+            "crates/alakir-api"
             "crates/alakir-temporal"
             "crates/alakir-canary"
             "crates/alakir-do-actors"
@@ -132,6 +139,28 @@
             installPhaseCommand = ''
               mkdir -p "$out/lib"
               cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm "$out/lib/alakir_do_actors.wasm"
+            '';
+          });
+          tsTypesDeps = craneLib.buildDepsOnly (workspaceCommon // {
+            pname = "alakir-ts-types-deps";
+            CARGO_PROFILE = "";
+            cargoExtraArgs = "-p alakir-api --features ts";
+            doCheck = false;
+          });
+          tsTypesPkg = craneLib.mkCargoDerivation (workspaceCommon // {
+            pname = "alakir-ts-types";
+            src = apiTypesSrc;
+            cargoArtifacts = tsTypesDeps;
+            CARGO_PROFILE = "";
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = ''
+              cargo test -p alakir-api --features ts --lib
+              cargo run -p alakir-api --features ts --bin export_ts -- api.ts
+            '';
+            installPhaseCommand = ''
+              mkdir -p "$out"
+              cp api.ts "$out/api.ts"
             '';
           });
           defaultPkg = craneLib.buildPackage (workspaceCommon // {
@@ -252,6 +281,7 @@
               "alakir-core__test__sandbox_pbt"
               "alakir-core__test__streams_pbt"
               "alakir-sdk__lib__alakir_sdk"
+              "alakir-api__lib__alakir_api"
               "alakir-temporal__lib__alakir_temporal"
               "alakir-temporal__test__state_machine"
             ];
@@ -259,7 +289,7 @@
           coreTestBins = mkTestBins {
             pname = "alakir-core-test-bins";
             src = coreTestSrc;
-            cargoTestBuildArgs = "-p alakir-core --features alakir-core/serde -p alakir-sdk -p alakir-temporal";
+            cargoTestBuildArgs = "-p alakir-core --features alakir-core/serde -p alakir-sdk -p alakir-api -p alakir-temporal";
             suites = coreTestSuites;
           };
 
@@ -500,6 +530,7 @@ REMOTE_DEPLOY
             cargoArtifacts
             cargoArtifactsDev
             doActorsWasm
+            tsTypesPkg
             defaultPkg
             canaryPkg
             deployClusterPkg
@@ -522,6 +553,7 @@ REMOTE_DEPLOY
         {
           deps = b.cargoArtifacts;
           do-actors-wasm = b.doActorsWasm;
+          ts-types = b.tsTypesPkg;
           default = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
@@ -567,7 +599,7 @@ REMOTE_DEPLOY
             pname = "alakir-clippy-core";
             doInstallCargoArtifacts = false;
             installPhaseCommand = ''mkdir -p "$out"'';
-            cargoClippyExtraArgs = "-p alakir-core --features alakir-core/serde -p alakir-sdk -p alakir-temporal -p alakir-canary -p alakir-do-actors --all-targets -- -D warnings";
+            cargoClippyExtraArgs = "-p alakir-core --features alakir-core/serde -p alakir-sdk -p alakir-api -p alakir-temporal -p alakir-canary -p alakir-do-actors --all-targets -- -D warnings";
           });
 
           clippy-alakir = b.craneLib.cargoClippy (b.workspaceCommon // {
@@ -612,6 +644,7 @@ REMOTE_DEPLOY
             env.ALAKIR_DO_ACTORS_WASM = "${b.doActorsWasm}/lib/alakir_do_actors.wasm";
           };
 
+          ts-types = b.tsTypesPkg;
           build = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
@@ -628,6 +661,7 @@ REMOTE_DEPLOY
           needs = [
             "checks.x86_64-linux.fmt"
             "checks.x86_64-linux.ui-syntax"
+            "checks.x86_64-linux.ts-types"
             "checks.x86_64-linux.clippy-core"
             "checks.x86_64-linux.clippy-alakir"
             "checks.x86_64-linux.tests-core-raft"
