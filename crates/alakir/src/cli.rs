@@ -1603,7 +1603,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 }
                 let client = client_for(api);
                 for (name, value) in &entries {
-                    let encoded = crate::do_backend::percent_encode_segment(name);
+                    let encoded = encode_slash_path(name);
                     client
                         .put(
                             &format!("/v1/secrets/{encoded}"),
@@ -1633,7 +1633,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             SecretAction::Delete { names, api } => {
                 let client = client_for(api);
                 for name in names {
-                    let encoded = crate::do_backend::percent_encode_segment(&name);
+                    let encoded = encode_slash_path(&name);
                     client.delete(&format!("/v1/secrets/{encoded}")).await?;
                     println!("Deleted secret {name}");
                 }
@@ -3742,6 +3742,16 @@ async fn stream_sse_to_stdout(
     Ok(())
 }
 
+/// Percent-encode each `/`-delimited segment so slash-scoped secret names (e.g.
+/// `alerts/slack_webhook_url`) keep literal `/` separators instead of `%2F` (which strict
+/// canonical ingress path validation rejects).
+fn encode_slash_path(name: &str) -> String {
+    name.split('/')
+        .map(crate::do_backend::percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[cfg(test)]
 mod secret_cli_tests {
     use super::*;
@@ -3813,5 +3823,14 @@ mod secret_cli_tests {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn encode_slash_path_preserves_slashes_for_ingress() {
+        assert_eq!(
+            encode_slash_path("alerts/slack_webhook_url"),
+            "alerts/slack_webhook_url"
+        );
+        assert_eq!(encode_slash_path("db/my app/url"), "db/my%20app/url");
     }
 }

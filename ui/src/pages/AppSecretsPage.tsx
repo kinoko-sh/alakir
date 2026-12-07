@@ -40,7 +40,8 @@ export function AppSecretsPage() {
   const delSecret = async (name: string) => {
     if (!window.confirm(`Delete secret ${name}?`)) return;
     try {
-      await apiFetch('DELETE', `/v1/secrets/${encodeURIComponent(name)}`);
+      const enc = name.split('/').map(encodeURIComponent).join('/');
+      await apiFetch('DELETE', `/v1/secrets/${enc}`);
       toast(`Deleted secret ${name}`);
       void qc.invalidateQueries();
     } catch (e) {
