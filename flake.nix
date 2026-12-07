@@ -290,6 +290,7 @@
             tests-core-storage = [
               "alakir-core__lib__alakir_core"
               "alakir-core__test__alerts_pbt"
+              "alakir-core__test__auth_pbt"
               "alakir-core__test__capabilities_pbt"
               "alakir-core__test__chubby_pbt"
               "alakir-core__test__ci_pbt"
@@ -332,6 +333,7 @@
               "alakir__lib__alakir"
               "alakir__bin__alakir"
               "alakir__test__alerts_e2e"
+              "alakir__test__auth_e2e"
               "alakir__test__capabilities_e2e"
               "alakir__test__chubby_e2e"
               "alakir__test__ci_e2e"
@@ -945,12 +947,35 @@ REMOTE_DEPLOY
               capabilities = mkCaps capabilities;
             };
 
+          mkAuthRealm =
+            {
+              signup ? { kind = "invite_only"; },
+              passkeys ? true,
+              require_uv ? true,
+              oidc ? [ ],
+              rp_id ? null,
+              access_ttl_secs ? 0,
+              session_ttl_secs ? 1209600,
+            }:
+            {
+              inherit
+                signup
+                passkeys
+                require_uv
+                oidc
+                rp_id
+                access_ttl_secs
+                session_ttl_secs
+                ;
+            };
+
           mkApp =
             {
               app ? null,
               environment ? null,
               databases ? { },
               streams ? { },
+              auth_realms ? { },
               services ? { },
               workers ? { },
               jobs ? { },
@@ -963,6 +988,7 @@ REMOTE_DEPLOY
               inherit
                 databases
                 streams
+                auth_realms
                 services
                 workers
                 jobs

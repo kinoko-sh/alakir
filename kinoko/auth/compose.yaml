@@ -1,0 +1,61 @@
+x-alakir-auth: &alakir-auth
+  build:
+    context: ../..
+    dockerfile: kinoko/auth/Dockerfile
+  image: alakir-auth:local
+  pull_policy: never
+
+services:
+  s3:
+    <<: *alakir-auth
+    container_name: s3
+    entrypoint: ["python3", "/usr/local/bin/s3_server.py"]
+    environment:
+      S3_DATA_DIR: /data/s3
+      S3_PORT: "9090"
+
+  n1:
+    <<: *alakir-auth
+    container_name: n1
+    environment:
+      NODE_NAME: n1
+      BOOTSTRAP: "1"
+      JOIN_TOKEN: kinoko-auth-join-0001
+      API_TOKEN: kinoko-auth-api-0001
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+
+  n2:
+    <<: *alakir-auth
+    container_name: n2
+    environment:
+      NODE_NAME: n2
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-auth-join-0001
+      API_TOKEN: kinoko-auth-api-0001
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+
+  n3:
+    <<: *alakir-auth
+    container_name: n3
+    environment:
+      NODE_NAME: n3
+      BOOTSTRAP: "0"
+      SEED_PEER: n1:7400
+      JOIN_TOKEN: kinoko-auth-join-0001
+      API_TOKEN: kinoko-auth-api-0001
+      ALAKIR_NEON_S3_TARGET: "s3://neon/cluster"
+      ALAKIR_NEON_S3_ENDPOINT: "http://s3:9090"
+
+  client:
+    <<: *alakir-auth
+    container_name: client
+    entrypoint: ["python3", "/usr/local/bin/driver.py"]
+    environment:
+      ALAKIR_NODES: "n1:7400,n2:7400,n3:7400"
+      INGRESS_NODES: "n1:8080,n2:8080,n3:8080"
+      API_TOKEN: kinoko-auth-api-0001
+    volumes:
+      - /hook:/hook

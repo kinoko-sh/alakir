@@ -288,7 +288,10 @@ fn check_db(ctx: &AllocSockContext, db: &DbName) -> Result<(), HttpResponse> {
     if alakir_core::auth::is_system_database(&db.0) {
         return Err(HttpResponse::error(
             403,
-            format!("capability denied: database '{}' is reserved for Alakir", db.0),
+            format!(
+                "capability denied: database '{}' is reserved for Alakir",
+                db.0
+            ),
         ));
     }
     if let Some(caps) = &ctx.capabilities
@@ -338,7 +341,10 @@ fn check_secret(ctx: &AllocSockContext, name: &SecretName) -> Result<(), HttpRes
     if alakir_core::auth::is_system_secret(&name.0) {
         return Err(HttpResponse::error(
             403,
-            format!("capability denied: secret '{}' is reserved for Alakir", name.0),
+            format!(
+                "capability denied: secret '{}' is reserved for Alakir",
+                name.0
+            ),
         ));
     }
     if let Some(caps) = &ctx.capabilities

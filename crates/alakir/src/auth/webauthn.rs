@@ -185,7 +185,10 @@ fn verify_client_data(
         return Err("clientDataJSON challenge mismatch".into());
     }
     if !parsed.origin.eq_ignore_ascii_case(expected_origin) {
-        return Err(format!("clientDataJSON origin mismatch '{}'", parsed.origin));
+        return Err(format!(
+            "clientDataJSON origin mismatch '{}'",
+            parsed.origin
+        ));
     }
     if parsed.cross_origin == Some(true) {
         return Err("cross-origin WebAuthn ceremonies are forbidden".into());
@@ -212,8 +215,8 @@ fn verify_auth_data_header(
     if require_uv && (flags & FLAG_UV == 0) {
         return Err("authData UV (user verified) flag required".into());
     }
-    let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]])
-        as u64;
+    let sign_count =
+        u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]) as u64;
     Ok((flags, sign_count))
 }
 
@@ -222,8 +225,8 @@ fn decode_cbor_checked(bytes: &[u8]) -> Result<CborValue, String> {
         return Err("CBOR payload empty or exceeds 16 KiB limit".into());
     }
     let mut cursor = std::io::Cursor::new(bytes);
-    let val: CborValue = ciborium::from_reader(&mut cursor)
-        .map_err(|_| "invalid CBOR payload".to_string())?;
+    let val: CborValue =
+        ciborium::from_reader(&mut cursor).map_err(|_| "invalid CBOR payload".to_string())?;
     validate_cbor_value(&val, 0)?;
     Ok(val)
 }
@@ -277,7 +280,8 @@ fn map_get_text_bytes<'a>(entries: &'a [(CborValue, CborValue)], key: &str) -> O
 fn map_get_int_i64(entries: &[(CborValue, CborValue)], key: i128) -> Option<i64> {
     entries.iter().find_map(|(k, v)| {
         if k.as_integer().map(i128::from) == Some(key) {
-            v.as_integer().and_then(|i| i64::try_from(i128::from(i)).ok())
+            v.as_integer()
+                .and_then(|i| i64::try_from(i128::from(i)).ok())
         } else {
             None
         }
@@ -361,8 +365,14 @@ mod tests {
         auth_data.extend_from_slice(&cose_buf);
 
         let att = CborValue::Map(vec![
-            (CborValue::Text("fmt".into()), CborValue::Text("none".into())),
-            (CborValue::Text("authData".into()), CborValue::Bytes(auth_data)),
+            (
+                CborValue::Text("fmt".into()),
+                CborValue::Text("none".into()),
+            ),
+            (
+                CborValue::Text("authData".into()),
+                CborValue::Bytes(auth_data),
+            ),
             (CborValue::Text("attStmt".into()), CborValue::Map(vec![])),
         ]);
         let mut out = Vec::new();
@@ -395,7 +405,10 @@ mod tests {
                 CborValue::Integer(3.into()),
                 CborValue::Integer(COSE_ALG_ES256.into()),
             ),
-            (CborValue::Integer((-1).into()), CborValue::Integer(1.into())),
+            (
+                CborValue::Integer((-1).into()),
+                CborValue::Integer(1.into()),
+            ),
             (
                 CborValue::Integer((-2).into()),
                 CborValue::Bytes(pub_bytes[1..33].to_vec()),
@@ -542,8 +555,13 @@ mod tests {
         );
 
         // 3. Missing UV when require_uv=true MUST fail; wrong origin MUST fail!
-        let (cdj, ad, sig) =
-            sign_assertion("c5", "https://app.example.com", "app.example.com", FLAG_UP, 6);
+        let (cdj, ad, sig) = sign_assertion(
+            "c5",
+            "https://app.example.com",
+            "app.example.com",
+            FLAG_UP,
+            6,
+        );
         assert!(
             verify_assertion(
                 &cdj,
@@ -597,7 +615,10 @@ mod tests {
                 CborValue::Integer(3.into()),
                 CborValue::Integer(COSE_ALG_EDDSA.into()),
             ),
-            (CborValue::Integer((-1).into()), CborValue::Integer(6.into())),
+            (
+                CborValue::Integer((-1).into()),
+                CborValue::Integer(6.into()),
+            ),
             (
                 CborValue::Integer((-2).into()),
                 CborValue::Bytes(pub_bytes.to_vec()),
@@ -634,7 +655,10 @@ mod tests {
                 CborValue::Integer(3.into()),
                 CborValue::Integer(COSE_ALG_EDDSA.into()),
             ),
-            (CborValue::Integer((-1).into()), CborValue::Integer(6.into())),
+            (
+                CborValue::Integer((-1).into()),
+                CborValue::Integer(6.into()),
+            ),
             (
                 CborValue::Integer((-2).into()),
                 CborValue::Bytes(pub_bytes.to_vec()),

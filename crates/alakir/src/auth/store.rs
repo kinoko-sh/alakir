@@ -446,7 +446,12 @@ impl AuthStore {
         })
     }
 
-    pub async fn revoke_session(&self, realm: &str, session_id: &str, now: u64) -> Result<(), String> {
+    pub async fn revoke_session(
+        &self,
+        realm: &str,
+        session_id: &str,
+        now: u64,
+    ) -> Result<(), String> {
         let realm = sanitize_sql_text(realm, 64)?;
         let session_id = sanitize_sql_text(session_id, 128)?;
         self.query(

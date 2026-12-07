@@ -151,7 +151,9 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
     };
     client.post_json("/v1/deploy", &spec).await.unwrap();
     wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
-        st.state.services.contains_key(&ServiceName("katarineko-web".into()))
+        st.state
+            .services
+            .contains_key(&ServiceName("katarineko-web".into()))
     })
     .await;
 
@@ -169,7 +171,10 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         .await
         .unwrap();
     assert_eq!(inv.email, "marce@example.com");
-    assert!(inv.url.starts_with("https://app.test/__alakir_auth/invite?token="));
+    assert!(
+        inv.url
+            .starts_with("https://app.test/__alakir_auth/invite?token=")
+    );
 
     // 4. `GET /__alakir_auth/invite?token=...` is strictly read-only (prefetch-safe!).
     let get_inv_1 = send_raw(
@@ -206,7 +211,10 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         ),
     )
     .await;
-    assert!(cross_origin.starts_with("HTTP/1.1 403"), "got: {cross_origin}");
+    assert!(
+        cross_origin.starts_with("HTTP/1.1 403"),
+        "got: {cross_origin}"
+    );
 
     // 6. Same-origin POST `/__alakir_auth/invite/accept` consumes invite, creates user, sets cookies!
     let accept_ok = send_raw(
@@ -226,7 +234,8 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
     let at1 = extract_set_cookie(&accept_ok, COOKIE_ACCESS_TOKEN).expect("missing access cookie");
     let rt1 = extract_set_cookie(&accept_ok, COOKIE_REFRESH_TOKEN).expect("missing refresh cookie");
     assert!(
-        accept_ok.contains("Path=/; Max-Age=") && accept_ok.contains("HttpOnly; SameSite=Lax; Secure"),
+        accept_ok.contains("Path=/; Max-Age=")
+            && accept_ok.contains("HttpOnly; SameSite=Lax; Secure"),
         "expected RFC 6265bis __Host- cookie attrs, got: {accept_ok}"
     );
 
@@ -243,7 +252,10 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         ),
     )
     .await;
-    assert!(accept_replay.starts_with("HTTP/1.1 410"), "got: {accept_replay}");
+    assert!(
+        accept_replay.starts_with("HTTP/1.1 410"),
+        "got: {accept_replay}"
+    );
 
     // 8. `GET /__alakir_auth/me` returns verified identity.
     let me = send_raw(
@@ -287,7 +299,10 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         ),
     )
     .await;
-    assert!(grace.starts_with("HTTP/1.1 200 OK"), "expected grace reuse OK, got: {grace}");
+    assert!(
+        grace.starts_with("HTTP/1.1 200 OK"),
+        "expected grace reuse OK, got: {grace}"
+    );
 
     // 10. Admin lists users & disables user -> refresh is immediately rejected!
     let users: Vec<AuthUserView> = client
@@ -321,7 +336,10 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         ),
     )
     .await;
-    assert!(ref_disabled.starts_with("HTTP/1.1 401"), "got: {ref_disabled}");
+    assert!(
+        ref_disabled.starts_with("HTTP/1.1 401"),
+        "got: {ref_disabled}"
+    );
 
     // 11. `revoke-all` bumps `revocation_epoch` -> active access token `at1` immediately rejected!
     client
@@ -446,7 +464,9 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
     };
     client.post_json("/v1/deploy", &spec).await.unwrap();
     wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
-        st.state.services.contains_key(&ServiceName("pk-web".into()))
+        st.state
+            .services
+            .contains_key(&ServiceName("pk-web".into()))
     })
     .await;
 
@@ -459,7 +479,9 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
     assert!(
         login_html.starts_with("HTTP/1.1 200 OK")
             && login_html.contains("Sign in with Passkey")
-            && login_html.to_ascii_lowercase().contains("content-security-policy:"),
+            && login_html
+                .to_ascii_lowercase()
+                .contains("content-security-policy:"),
         "got: {login_html}"
     );
     let auth_js = send_raw(
@@ -523,8 +545,14 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
     let pub_bytes = kp.public_key().as_ref();
     let cose = CborValue::Map(vec![
         (CborValue::Integer(1.into()), CborValue::Integer(2.into())),
-        (CborValue::Integer(3.into()), CborValue::Integer((-7).into())),
-        (CborValue::Integer((-1).into()), CborValue::Integer(1.into())),
+        (
+            CborValue::Integer(3.into()),
+            CborValue::Integer((-7).into()),
+        ),
+        (
+            CborValue::Integer((-1).into()),
+            CborValue::Integer(1.into()),
+        ),
         (
             CborValue::Integer((-2).into()),
             CborValue::Bytes(pub_bytes[1..33].to_vec()),
@@ -548,7 +576,10 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
     let mut att_buf = Vec::new();
     ciborium::into_writer(
         &CborValue::Map(vec![
-            (CborValue::Text("fmt".into()), CborValue::Text("none".into())),
+            (
+                CborValue::Text("fmt".into()),
+                CborValue::Text("none".into()),
+            ),
             (
                 CborValue::Text("authData".into()),
                 CborValue::Bytes(auth_data),
@@ -585,7 +616,10 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
         ),
     )
     .await;
-    assert!(reg_finish.starts_with("HTTP/1.1 200 OK"), "got: {reg_finish}");
+    assert!(
+        reg_finish.starts_with("HTTP/1.1 200 OK"),
+        "got: {reg_finish}"
+    );
     assert!(extract_set_cookie(&reg_finish, COOKIE_ACCESS_TOKEN).is_some());
 
     // 4. Fresh Passkey Login (sign_count 1 -> 2 succeeds; rollback 2 -> 1 rejected!).
@@ -599,7 +633,10 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
          Connection: close\r\n\r\n{}",
     )
     .await;
-    assert!(login_start.starts_with("HTTP/1.1 200 OK"), "got: {login_start}");
+    assert!(
+        login_start.starts_with("HTTP/1.1 200 OK"),
+        "got: {login_start}"
+    );
     let login_tx = extract_set_cookie(&login_start, COOKIE_TX).unwrap();
     let login_opts: serde_json::Value =
         serde_json::from_str(login_start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -702,7 +739,10 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
         ),
     )
     .await;
-    assert!(login_cloned.starts_with("HTTP/1.1 401"), "got: {login_cloned}");
+    assert!(
+        login_cloned.starts_with("HTTP/1.1 401"),
+        "got: {login_cloned}"
+    );
 
     let _ = handle.shutdown().await;
 }
@@ -861,8 +901,7 @@ async fn oidc_pkce_jwks_flow_and_no_email_autolink_ato_e2e() {
                 } else if path == "/token" {
                     let (sub, email, nonce) = st.lock().await.clone();
                     let now = alakir::auth::now_secs();
-                    let h = URL_SAFE_NO_PAD
-                        .encode(br#"{"alg":"ES256","kid":"mock-k1"}"#);
+                    let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"mock-k1"}"#);
                     let p = URL_SAFE_NO_PAD.encode(
                         serde_json::to_vec(&serde_json::json!({
                             "iss": iss,
@@ -1071,7 +1110,365 @@ async fn oidc_pkce_jwks_flow_and_no_email_autolink_ato_e2e() {
         ),
     )
     .await;
-    assert!(cb_ato.starts_with("HTTP/1.1 409"), "expected 409 ATO block, got: {cb_ato}");
+    assert!(
+        cb_ato.starts_with("HTTP/1.1 409"),
+        "expected 409 ATO block, got: {cb_ato}"
+    );
 
     let _ = sd_tx.send(true);
+}
+
+#[tokio::test]
+async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
+    use alakir::api::{AppDeployRequest, AppDeployResponse, KvCasRequest};
+    use alakir::ingress::tls::SelfSignedIssuer;
+    use alakir_core::auth::{OidcProviderSpec, SignupPolicy};
+    use alakir_core::types::SecretName;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, RootCertStore};
+
+    let dir = TempDir::new("auth-slice5-e2e");
+    let cfg = NodeConfig::init_cluster(
+        &dir.0,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+
+    let rt = Arc::new(MockRuntime::new());
+    let ingress_cfg = IngressConfig {
+        http_addr: Some("127.0.0.1:0".into()),
+        https_addr: Some("127.0.0.1:0".into()),
+        redirect_https: false,
+        backend_host_override: Some("127.0.0.1".into()),
+        cert_issuer: Some(Arc::new(SelfSignedIssuer)),
+        temporal_addr: None,
+    };
+    let handle = spawn_daemon_with_ingress(
+        &dir.0,
+        rt.clone(),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+        ingress_cfg,
+    )
+    .await
+    .unwrap();
+    let api_addr = handle.api_addr.to_string();
+    let ingress_addr = handle.ingress_http_addr.unwrap();
+    let https_addr = handle.ingress_https_addr.unwrap();
+    let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
+
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader
+            && st
+                .state
+                .nodes
+                .values()
+                .any(|n| n.labels.get(AUTH_FEATURE_LABEL).map(String::as_str) == Some("true"))
+    })
+    .await;
+
+    // 1. App deploy attempting to hijack `_cluster` MUST fail (400).
+    let hijack = AppDeployRequest {
+        app: Some("evil".into()),
+        auth_realms: vec![AuthRealmSpec::default_cluster()],
+        ..Default::default()
+    };
+    assert!(
+        client
+            .post::<_, AppDeployResponse>("/v1/apps/deploy", &hijack)
+            .await
+            .is_err()
+    );
+
+    // 2. App deploy attempting OIDC secret oracle (`db/prod/password`) MUST fail (400).
+    let mut bad_realm = AuthRealmSpec::default_cluster();
+    bad_realm.name = RealmName("my-app".into());
+    bad_realm.enforce_ui = false;
+    bad_realm.oidc.push(OidcProviderSpec {
+        id: "evil".into(),
+        issuer: "https://evil.example.com".into(),
+        client_id: "c1".into(),
+        client_secret: SecretName("db/prod/password".into()),
+        display_name: None,
+    });
+    let oracle = AppDeployRequest {
+        app: Some("my-app".into()),
+        auth_realms: vec![bad_realm],
+        ..Default::default()
+    };
+    assert!(
+        client
+            .post::<_, AppDeployResponse>("/v1/apps/deploy", &oracle)
+            .await
+            .is_err()
+    );
+
+    // 3. Valid declarative app deploy with `auth_realms` + `route.auth` succeeds!
+    let mut good_realm = AuthRealmSpec::default_cluster();
+    good_realm.name = RealmName("good-app".into());
+    good_realm.enforce_ui = false;
+    good_realm.signup = SignupPolicy::Open;
+    let good_bundle = AppDeployRequest {
+        app: Some("good-app".into()),
+        auth_realms: vec![good_realm],
+        services: vec![ServiceSpec {
+            name: ServiceName("good-web".into()),
+            app: Some("good-app".into()),
+            environment: None,
+            store_path: StorePath("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-good".into()),
+            bundle_digest: None,
+            exec: vec!["bin/web".into()],
+            replicas: 1,
+            routes: vec![Route {
+                host: Domain("good.test".into()),
+                path_prefix: "/".into(),
+                auth: Some(RouteAuth {
+                    realm: RealmName("good-app".into()),
+                    mode: AuthMode::Required,
+                    roles: vec![],
+                }),
+            }],
+            healthcheck: None,
+            resources: Resources::new(64, 100),
+            env: BTreeMap::new(),
+            secrets: vec![],
+            secret_env: BTreeMap::new(),
+            databases: vec![],
+            placement: BTreeMap::new(),
+            strategy: UpdateStrategy::Rolling,
+            internal_port: Some(8080),
+            pre_deploy: None,
+            capabilities: None,
+            internal_ci: false,
+        }],
+        ..Default::default()
+    };
+    let deployed: AppDeployResponse = client.post("/v1/apps/deploy", &good_bundle).await.unwrap();
+    assert!(deployed.ok && deployed.auth_realms == 1 && deployed.services == 1);
+
+    // 4. Configure `system/control_host` + `_cluster` with `enforce_ui = true`.
+    client
+        .put(
+            "/v1/kv/system/control_host",
+            &KvCasRequest {
+                expected_version: None,
+                value: b"panel.test".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut cluster_realm = AuthRealmSpec::default_cluster();
+    cluster_realm.enforce_ui = true;
+    client
+        .put("/v1/auth/realms/_cluster", &cluster_realm)
+        .await
+        .unwrap();
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.state
+            .auth_realms
+            .get(&RealmName::cluster())
+            .is_some_and(|r| r.enforce_ui)
+            && st
+                .state
+                .databases
+                .get(&DbName(AUTH_DB_NAME.into()))
+                .is_some_and(|db| !db.members.is_empty())
+    })
+    .await;
+
+    // Wait for SelfSignedIssuer to issue cert for `panel.test` so HTTPS works.
+    let panel_cert_pem = wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.state.certs.contains_key(&Domain("panel.test".into()))
+    })
+    .await
+    .state
+    .certs[&Domain("panel.test".into())]
+        .cert_pem
+        .clone();
+
+    let mut roots = RootCertStore::empty();
+    let mut rdr = std::io::BufReader::new(panel_cert_pem.as_slice());
+    for c in rustls_pemfile::certs(&mut rdr).flatten() {
+        roots.add(c).unwrap();
+    }
+    let tls_cfg = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    async fn send_tls(
+        addr: SocketAddr,
+        tls_cfg: &Arc<ClientConfig>,
+        host: &str,
+        raw: &str,
+    ) -> String {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sni = ServerName::try_from(host.to_string()).unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(tls_cfg.clone())
+            .connect(sni, tcp)
+            .await
+            .unwrap();
+        tls.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    // 5. HTTP on control_host still redirects 308 -> HTTPS.
+    let r_http = send_raw(
+        ingress_addr,
+        "GET /ui HTTP/1.1\r\nHost: panel.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_http.starts_with("HTTP/1.1 308") && r_http.contains("https://panel.test/ui"),
+        "expected HTTP->HTTPS redirect on control_host, got: {r_http}"
+    );
+
+    // 6. Unauthenticated HTTPS GET `/` and `/ui` -> 302 login; `/v1/state` -> 401!
+    let r_root_unauth = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        "GET / HTTP/1.1\r\nHost: panel.test\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_root_unauth.starts_with("HTTP/1.1 302") && r_root_unauth.contains("/__alakir_auth/login"),
+        "expected 302 login on /, got: {r_root_unauth}"
+    );
+    let r_api_unauth = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        "GET /v1/state HTTP/1.1\r\nHost: panel.test\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_api_unauth.starts_with("HTTP/1.1 401"),
+        "got: {r_api_unauth}"
+    );
+
+    // 7. Bootstrap `_cluster` admin via one-time invite -> get `_cluster` session cookie!
+    let inv: CreateAuthInviteResponse = client
+        .post(
+            "/v1/auth/realms/_cluster/invites",
+            &CreateAuthInviteRequest {
+                email: "ops@panel.test".into(),
+                roles: vec!["admin".into()],
+                ttl_secs: Some(3600),
+                host: Some("panel.test".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let inv_get = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /__alakir_auth/invite?token={} HTTP/1.1\r\nHost: panel.test\r\nConnection: close\r\n\r\n",
+            inv.token
+        ),
+    )
+    .await;
+    let tx_cookie = extract_set_cookie(&inv_get, COOKIE_TX).unwrap();
+    let inv_accept = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        inv_accept.starts_with("HTTP/1.1 200 OK"),
+        "got: {inv_accept}"
+    );
+    let cluster_at = extract_set_cookie(&inv_accept, COOKIE_ACCESS_TOKEN).unwrap();
+
+    // 8. Authenticated HTTPS GET `/ui` and `/v1/state` succeed WITHOUT static Bearer token!
+    let r_ui_ok = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /ui HTTP/1.1\r\nHost: panel.test\r\nAccept: text/html\r\nCookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(r_ui_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_ui_ok}");
+    let r_state_ok = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /v1/state HTTP/1.1\r\nHost: panel.test\r\nCookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        r_state_ok.starts_with("HTTP/1.1 200 OK"),
+        "got: {r_state_ok}"
+    );
+
+    // 9. CSRF-to-RCE defense (H5): text/plain PUT to `/v1/kv/...` with cookie MUST be rejected (401);
+    //    same-origin + `X-Alakir-Csrf: 1` + `application/json` succeeds (200)!
+    let kv_body = r#"{"value":[1,2,3]}"#;
+    let r_csrf_block = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "PUT /v1/kv/test/csrf HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Content-Type: text/plain\r\n\
+             Cookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            kv_body.len(),
+            kv_body
+        ),
+    )
+    .await;
+    assert!(
+        r_csrf_block.starts_with("HTTP/1.1 401"),
+        "expected CSRF 401, got: {r_csrf_block}"
+    );
+
+    let r_csrf_ok = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "PUT /v1/kv/test/csrf HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             X-Alakir-Csrf: 1\r\n\
+             Content-Type: application/json\r\n\
+             Cookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            kv_body.len(),
+            kv_body
+        ),
+    )
+    .await;
+    assert!(r_csrf_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_csrf_ok}");
+
+    let _ = handle.shutdown().await;
 }

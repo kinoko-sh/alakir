@@ -85,7 +85,10 @@ fn system_auth_db_is_shielded_from_all_workloads_and_vip_export() {
         now_ms: 1,
     });
     assert_eq!(out, CommandOutcome::Ok);
-    assert_eq!(state.databases[&DbName(AUTH_DB_NAME.into())].spec.pg_port, 0);
+    assert_eq!(
+        state.databases[&DbName(AUTH_DB_NAME.into())].spec.pg_port,
+        0
+    );
 
     // Must NOT appear in VIP discovery map.
     let svc_map = derive_service_map(&state);
@@ -190,12 +193,18 @@ fn single_realm_per_host_and_auth_prefix_and_epoch_monotonicity() {
         }),
         CommandOutcome::Ok
     );
-    assert_eq!(state.auth_realms[&RealmName("app-a".into())].revocation_epoch, 2);
+    assert_eq!(
+        state.auth_realms[&RealmName("app-a".into())].revocation_epoch,
+        2
+    );
     assert_eq!(
         state.apply_mut(&Command::UpsertAuthRealm { spec: r1 }),
         CommandOutcome::Ok
     );
-    assert_eq!(state.auth_realms[&RealmName("app-a".into())].revocation_epoch, 2);
+    assert_eq!(
+        state.auth_realms[&RealmName("app-a".into())].revocation_epoch,
+        2
+    );
 
     // Route overlapping `/__alakir_auth` MUST be rejected.
     let bad_prefix = dummy_service(
@@ -225,7 +234,9 @@ fn single_realm_per_host_and_auth_prefix_and_epoch_monotonicity() {
         }],
     );
     assert_eq!(
-        state.apply_mut(&Command::DeployService { spec: missing_realm }),
+        state.apply_mut(&Command::DeployService {
+            spec: missing_realm
+        }),
         CommandOutcome::Conflict
     );
 
@@ -338,7 +349,14 @@ fn deterministic_fuzz_ingress_path_and_next_and_oidc_validation() {
     }
 
     // Open redirect fuzz
-    for bad_prefix in ["//", "/\\", "http://", "https://", "javascript:", "/__alakir_auth/"] {
+    for bad_prefix in [
+        "//",
+        "/\\",
+        "http://",
+        "https://",
+        "javascript:",
+        "/__alakir_auth/",
+    ] {
         let candidate = format!("{bad_prefix}target");
         assert!(validate_next_path(&candidate).is_none());
     }

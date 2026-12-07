@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use alakir_core::auth::{AuthMode, AuthRealmSpec, RealmName, RouteAuth, realm_secret_allowed};
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{AllocId, Domain, NodeId, SecretEntry, SecretName, ServiceName, WgIp, WorkerName};
+use alakir_core::types::{
+    AllocId, Domain, NodeId, SecretEntry, SecretName, ServiceName, WgIp, WorkerName,
+};
 
 /// Reserved Raft CAS-KV key exposing Alakir's own control plane (`/ui`, `/v1/*`,
 /// `/v1/ci/webhooks/github`, `/nix-cache/*`) over automatic ACME HTTPS ingress.
@@ -102,14 +104,11 @@ impl IngressSnapshot {
             let auth = service_route_auth
                 .get(&(host.clone(), path_prefix.clone()))
                 .cloned();
-            routes_by_host
-                .entry(host)
-                .or_default()
-                .push(HostRoute {
-                    path_prefix,
-                    backends,
-                    auth,
-                });
+            routes_by_host.entry(host).or_default().push(HostRoute {
+                path_prefix,
+                backends,
+                auth,
+            });
         }
         let mut control_hosts = BTreeSet::new();
         let cluster_realm_exists = state.auth_realms.contains_key(&RealmName::cluster());
@@ -226,7 +225,8 @@ impl IngressSnapshot {
 
     /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
     pub fn match_worker(&self, host_header: &str, path: &str) -> Option<MatchedWorkerRoute> {
-        self.match_worker_with_auth(host_header, path).map(|(m, _)| m)
+        self.match_worker_with_auth(host_header, path)
+            .map(|(m, _)| m)
     }
 
     pub fn match_worker_with_auth(
@@ -275,7 +275,8 @@ impl IngressSnapshot {
 
     /// Longest-prefix match on `(Host, path)` with lock-free round-robin backend selection.
     pub fn match_backend(&self, host_header: &str, path: &str) -> Option<&Backend> {
-        self.match_backend_with_auth(host_header, path).map(|(b, _)| b)
+        self.match_backend_with_auth(host_header, path)
+            .map(|(b, _)| b)
     }
 
     pub fn match_backend_with_auth(
@@ -291,7 +292,9 @@ impl IngressSnapshot {
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % route.backends.len();
         let backend = route.backends.get(idx)?;
         let mut auth = route.auth.clone();
-        // Gate control-host UI routes (`/`, `/ui`, `/ui/*`) with `_cluster` when `enforce_ui` is enabled.
+        // Gate control-host UI routes (`/`, `/ui`, `/ui/*`) with `_cluster` `Required`,
+        // and verify optional `_cluster` cookies on `/v1/*` so `/ui` works without static
+        // `localStorage` tokens while preserving Bearer `api_token` break-glass auth.
         if auth.is_none()
             && backend.alloc_id.0 == 0
             && self.control_hosts.contains(&host)
@@ -299,13 +302,20 @@ impl IngressSnapshot {
                 .auth_realms
                 .get(&RealmName::cluster())
                 .is_some_and(|r| r.enforce_ui)
-            && (path == "/" || path == "/ui" || path.starts_with("/ui/"))
         {
-            auth = Some(RouteAuth {
-                realm: RealmName::cluster(),
-                mode: AuthMode::Required,
-                roles: Vec::new(),
-            });
+            if path == "/" || path == "/ui" || path.starts_with("/ui/") {
+                auth = Some(RouteAuth {
+                    realm: RealmName::cluster(),
+                    mode: AuthMode::Required,
+                    roles: Vec::new(),
+                });
+            } else if path == "/v1" || path.starts_with("/v1/") {
+                auth = Some(RouteAuth {
+                    realm: RealmName::cluster(),
+                    mode: AuthMode::Optional,
+                    roles: Vec::new(),
+                });
+            }
         }
         Some((backend, auth))
     }

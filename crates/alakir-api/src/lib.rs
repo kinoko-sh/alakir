@@ -909,6 +909,8 @@ pub struct AppDeployRequest {
     #[serde(default)]
     pub streams: Vec<StreamSpec>,
     #[serde(default)]
+    pub auth_realms: Vec<alakir_core::auth::AuthRealmSpec>,
+    #[serde(default)]
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
     pub workers: Vec<WorkerSpec>,
@@ -925,6 +927,8 @@ pub struct AppDeployResponse {
     pub databases: usize,
     #[serde(default)]
     pub streams: usize,
+    #[serde(default)]
+    pub auth_realms: usize,
     pub services: usize,
     pub workers: usize,
     pub jobs: usize,

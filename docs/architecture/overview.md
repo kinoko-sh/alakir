@@ -17,7 +17,7 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
 │   Nix + systemd Supervisor (Services, Jobs, Crons)                          │
 │   Ephemeral Sandbox Runtime (`/v1/sandbox/*`, cgroups + OverlayFS + ALSB)   │
 │   Elm-Wasm Actor Runtime (Request Workers, Durable Objects, Workflows)      │
-│   In-Process Edge Ingress (ACME TLS, dynamic SNI) & `.alakir` VIP/DNS       │
+│   In-Process Edge Ingress (ACME TLS, dynamic SNI, Zero-Trust Edge Auth)     │
 │   Unified Primitive Surface: Wasm `Ctx`/`Cmd`  ≡  Nix `ALAKIR_SOCK`         │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ Layer 2 · Separated Storage Engines (Mini-Neon & Alakir Streams)            │

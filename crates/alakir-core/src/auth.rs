@@ -265,7 +265,9 @@ impl AccessClaims {
         if required.is_empty() {
             return true;
         }
-        required.iter().any(|req| self.roles.iter().any(|r| r == req))
+        required
+            .iter()
+            .any(|req| self.roles.iter().any(|r| r == req))
     }
 }
 
@@ -357,9 +359,7 @@ pub fn is_system_database(name: &str) -> bool {
 
 /// Returns `true` for reserved internal system secrets that user workloads may never read.
 pub fn is_system_secret(name: &str) -> bool {
-    name.starts_with("db/_auth/")
-        || name == "pg-_auth-url"
-        || name.starts_with("auth/_cluster/")
+    name.starts_with("db/_auth/") || name == "pg-_auth-url" || name.starts_with("auth/_cluster/")
 }
 
 /// Returns `true` if `secret` is properly scoped to `realm` (`auth/<realm>/<key>`).
@@ -371,9 +371,9 @@ pub fn realm_secret_allowed(realm: &RealmName, secret: &SecretName) -> bool {
         && secret.0.len() > prefix.len()
         && secret.0.len() <= 128
         && !secret.0.contains("..")
-        && secret.0[prefix.len()..].bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/')
-        })
+        && secret.0[prefix.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
 }
 
 /// Returns `true` for any `x-alakir-auth-*` header name (including underscore variants like
@@ -488,9 +488,7 @@ pub fn route_overlaps_auth_prefix(path_prefix: &str) -> bool {
 /// Canonicalize an email address (`trim` + ASCII lowercase) and validate basic syntax.
 pub fn canonicalize_email(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 254
-        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    if trimmed.is_empty() || trimmed.len() > 254 || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
     {
         return None;
     }
@@ -590,10 +588,7 @@ pub fn validate_auth_realm_spec(spec: &AuthRealmSpec, is_app_deploy: bool) -> Re
             return Err(format!("duplicate OIDC provider id '{}'", p.id));
         }
         if !p.issuer.starts_with("https://") || p.issuer.len() <= "https://".len() {
-            return Err(format!(
-                "OIDC provider '{}' issuer must use https://",
-                p.id
-            ));
+            return Err(format!("OIDC provider '{}' issuer must use https://", p.id));
         }
         if p.client_id.trim().is_empty() {
             return Err(format!("OIDC provider '{}' client_id is empty", p.id));
@@ -751,21 +746,39 @@ mod tests {
         };
 
         assert_eq!(
-            evaluate_route_auth(&required_admin, &realm, TokenCheck::Valid(claims.clone()), false, true),
+            evaluate_route_auth(
+                &required_admin,
+                &realm,
+                TokenCheck::Valid(claims.clone()),
+                false,
+                true
+            ),
             RouteAuthDecision::Allow(Some(claims.clone()))
         );
         // Stale epoch rejected
         let mut stale = claims.clone();
         stale.epoch = 1;
         assert_eq!(
-            evaluate_route_auth(&required_admin, &realm, TokenCheck::Valid(stale), false, true),
+            evaluate_route_auth(
+                &required_admin,
+                &realm,
+                TokenCheck::Valid(stale),
+                false,
+                true
+            ),
             RouteAuthDecision::RedirectLogin
         );
         // Wrong role -> 403
         let mut member = claims.clone();
         member.roles = vec!["member".into()];
         assert_eq!(
-            evaluate_route_auth(&required_admin, &realm, TokenCheck::Valid(member), false, true),
+            evaluate_route_auth(
+                &required_admin,
+                &realm,
+                TokenCheck::Valid(member),
+                false,
+                true
+            ),
             RouteAuthDecision::Forbidden
         );
         // Expired with refresh cookie on browser nav -> RedirectRefresh

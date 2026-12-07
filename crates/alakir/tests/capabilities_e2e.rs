@@ -110,6 +110,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         environment: None,
         databases: Vec::new(),
         streams: Vec::new(),
+        auth_realms: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("bad-svc".into()),
             app: None,
@@ -241,6 +242,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
         environment: Some("staging".into()),
         databases: vec![PgSpec::new("appdb", 1)],
         streams: Vec::new(),
+        auth_realms: Vec::new(),
         services: vec![ServiceSpec {
             name: ServiceName("backend".into()),
             app: None,

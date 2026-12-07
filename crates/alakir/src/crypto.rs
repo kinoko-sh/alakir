@@ -536,7 +536,9 @@ mod tests {
     fn auth_tx_key_roundtrips_and_enforces_aad() {
         let sk = SecretKey::generate().unwrap();
         let tx = sk.derive_auth_tx_key("katarineko");
-        let sealed = tx.seal(b"katarineko|app.com|passkey", b"payload-123").unwrap();
+        let sealed = tx
+            .seal(b"katarineko|app.com|passkey", b"payload-123")
+            .unwrap();
         assert_eq!(
             tx.open(b"katarineko|app.com|passkey", &sealed).unwrap(),
             b"payload-123"

@@ -717,7 +717,9 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
     for bad_path in ["/%61dmin", "//admin", "/public/.%2e/admin", "/./admin"] {
         let r = send_raw(
             addr,
-            &format!("GET {bad_path} HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n"),
+            &format!(
+                "GET {bad_path} HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n"
+            ),
         )
         .await;
         assert!(r.starts_with("HTTP/1.1 400"), "{bad_path} -> {r}");
@@ -774,9 +776,18 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
     .await;
     let r_ok_lc = r_ok.to_ascii_lowercase();
     assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_ok}");
-    assert!(r_ok_lc.contains("x-alakir-auth-user: usr_42"), "got: {r_ok}");
-    assert!(r_ok_lc.contains("x-alakir-auth-roles: admin"), "got: {r_ok}");
-    assert!(r_ok_lc.contains("x-alakir-auth-realm: katarineko"), "got: {r_ok}");
+    assert!(
+        r_ok_lc.contains("x-alakir-auth-user: usr_42"),
+        "got: {r_ok}"
+    );
+    assert!(
+        r_ok_lc.contains("x-alakir-auth-roles: admin"),
+        "got: {r_ok}"
+    );
+    assert!(
+        r_ok_lc.contains("x-alakir-auth-realm: katarineko"),
+        "got: {r_ok}"
+    );
     assert!(r_ok_lc.contains("cookie: theme=dark"), "got: {r_ok}");
     assert!(
         !r_ok.contains(&admin_tok) && !r_ok.contains("secret-rt"),

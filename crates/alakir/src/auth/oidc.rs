@@ -199,9 +199,11 @@ impl OidcClient {
             "{}/.well-known/openid-configuration",
             issuer.trim_end_matches('/')
         );
-        let body = self.fetch_bytes(Method::GET, &well_known, None, None).await?;
-        let disc: OidcDiscovery =
-            serde_json::from_slice(&body).map_err(|_| "malformed OIDC discovery document".to_string())?;
+        let body = self
+            .fetch_bytes(Method::GET, &well_known, None, None)
+            .await?;
+        let disc: OidcDiscovery = serde_json::from_slice(&body)
+            .map_err(|_| "malformed OIDC discovery document".to_string())?;
         // Validate every discovered URL uses https:// (unless local test mode).
         for endpoint in [
             &disc.authorization_endpoint,
@@ -257,8 +259,8 @@ impl OidcClient {
         }
 
         let body = self.fetch_bytes(Method::GET, jwks_uri, None, None).await?;
-        let jwks: JwkSet =
-            serde_json::from_slice(&body).map_err(|_| "malformed OIDC JWKS document".to_string())?;
+        let jwks: JwkSet = serde_json::from_slice(&body)
+            .map_err(|_| "malformed OIDC JWKS document".to_string())?;
         self.jwks_cache.lock().await.insert(
             cache_key,
             CachedEntry {

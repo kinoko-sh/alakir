@@ -34,6 +34,7 @@ Alakir enforces a strict separation between **coordination state**, **immutable 
 | **DO Inbox / Outbox Payloads & CAS Pins** | **DO Shard Raft → S3 CAS spill** | Metadata + inline payload if `<= 16 KiB`, else `CasDigest`; per-DO `cas_pins` (`Cmd::CasPin`/`CasUnpin`) | Prevents large payloads from bloating shard Raft; `cas_pins` survive DO hibernation and clear on `PurgeDestroyed`. |
 | **Ephemeral Sandbox Layers & State** | **S3 CAS (`ALSB\x01`) + node-local LRU / tmpfs** | **None (0 Core Raft writes)** | Captured read-only layers live in S3 CAS; active runs & preview sessions are node-local and reaped on timeout/idle/alloc-stop. |
 | **Managed Postgres Data** | **Safekeeper Raft → PageServer → S3** | `databases` metadata & branch tree (`PgBranch`) | `WalHorizon` snapshot is 40 B; WAL compacts aggressively once flushed to S3 `ALKR\x01` layers. |
+| **Edge Auth Realms & Identity** | **System Mini-Neon DB (`_auth`)** + Stateless AES-GCM `__Host-alakir_tx` cookies | `auth_realms` policies, `revocation_epoch`, `Route.auth` | Zero user/session rows in Core Raft; `_auth` has `pg_port = 0`, no VIP export, and is unconditionally hidden from all user workloads (`ALAKIR_SOCK`, `Cmd::QueryDb`, `pgwire`). |
 | **Native Binaries & Dependencies** | **Nix Store** (`/nix/store/...`) | `StorePath` string in Definition | Pinned via systemd `gcroots` while active, unpinned on stop. |
 
 ---
