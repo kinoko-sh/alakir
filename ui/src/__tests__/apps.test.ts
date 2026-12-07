@@ -169,4 +169,85 @@ describe('apps derivation', () => {
     expect(findApp(apps, 'shop@prod')?.id).toBe('shop@prod');
     expect(findApp(apps, 'env:shop/prod')?.id).toBe('shop@prod');
   });
+
+  test('does not conjure ghost apps from orphaned DOs of deleted workers', () => {
+    const state = emptyState();
+    state.workers = {
+      'notes-app-prod-todo-domain': {
+        name: 'notes-app-prod-todo-domain',
+        generation: 1,
+        history: [],
+        created_at_ms: 1,
+        spec: {
+          name: 'notes-app-prod-todo-domain',
+          runtime: 'js',
+          wasm_digest: 'sha256:aaa',
+          wasm_len: 10,
+          app: 'notes-app',
+          environment: 'prod',
+        },
+      },
+    };
+    const shards: DoShardStatus[] = [
+      {
+        shard_id: 0,
+        leader: 1,
+        is_leader: true,
+        term: 1,
+        next_fence_token: 1,
+        active_objects: 0,
+        cached_timelines: 3,
+        cached_layers: 0,
+        max_cached_layers: 10,
+        buffered_wal: 0,
+        objects: [
+          {
+            key: 'notes-app-prod-todo-domain/Todo/t-1',
+            owner: null,
+            fence_token: 1,
+            lease_expires_at_ms: 0,
+            committed_lsn: 2,
+            flushed_to_s3_lsn: 2,
+            inbox_len: 0,
+            outbox_len: 0,
+            alarms_len: 0,
+          },
+          {
+            key: 'notes-app-feat-preview-todo-domain/Todo/t-ghost',
+            owner: null,
+            fence_token: 1,
+            lease_expires_at_ms: 0,
+            committed_lsn: 2,
+            flushed_to_s3_lsn: 2,
+            inbox_len: 0,
+            outbox_len: 0,
+            alarms_len: 0,
+          },
+          {
+            key: '_ci/Index/default',
+            owner: null,
+            fence_token: 1,
+            lease_expires_at_ms: 0,
+            committed_lsn: 1,
+            flushed_to_s3_lsn: 1,
+            inbox_len: 0,
+            outbox_len: 0,
+            alarms_len: 0,
+          },
+        ],
+      },
+    ];
+
+    const visible = buildApps(state, shards, { showInternal: false });
+    expect(visible.map((a) => a.id)).toEqual([envAppId('notes-app', 'prod')]);
+    expect(visible[0].dos.map((o) => o.id)).toEqual(['t-1']);
+
+    const withInternal = buildApps(state, shards, { showInternal: true });
+    expect(withInternal.map((a) => a.id)).toEqual([
+      envAppId('notes-app', 'prod'),
+      '_ci',
+      '_temporal',
+    ]);
+    expect(withInternal.find((a) => a.id === '_ci')?.dos).toHaveLength(1);
+  });
 });

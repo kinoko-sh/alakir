@@ -96,7 +96,10 @@ export const SecretProvider = () =>
 
 export interface SecretHandle {
   readonly name: string;
+  /** Secret plaintext, cached in-process for 60s to avoid hammering `ALAKIR_SOCK` on hot paths (e.g. healthchecks). */
   readonly value: Effect.Effect<string, AllocSockError>;
+  /** Always fetch fresh secret plaintext from `ALAKIR_SOCK`, refreshing the cache. */
+  readonly freshValue: Effect.Effect<string, AllocSockError>;
 }
 
 export interface GetSecret extends Binding.Service<
@@ -127,18 +130,27 @@ export const GetSecretLive = Layer.succeed(
       }
     }
 
-    return {
-      name,
-      value: allocSockJson<{ value_utf8?: string; value_b64: string }>(
-        "GET",
-        `/v1/secrets/${encodeURIComponent(name)}`,
-      ).pipe(
-        Effect.map((res) =>
+    let cached: { readonly value: string; readonly expiresAt: number } | undefined;
+    const fetchFresh = allocSockJson<{ value_utf8?: string; value_b64: string }>(
+      "GET",
+      `/v1/secrets/${encodeURIComponent(name)}`,
+    ).pipe(
+      Effect.map((res) => {
+        const value =
           res.value_utf8 !== undefined
             ? res.value_utf8
-            : Buffer.from(res.value_b64, "base64").toString("utf8"),
-        ),
+            : Buffer.from(res.value_b64, "base64").toString("utf8");
+        cached = { value, expiresAt: Date.now() + 60_000 };
+        return value;
+      }),
+    );
+
+    return {
+      name,
+      value: Effect.suspend(() =>
+        cached && Date.now() < cached.expiresAt ? Effect.succeed(cached.value) : fetchFresh,
       ),
+      freshValue: fetchFresh,
     } satisfies SecretHandle;
   }),
 );

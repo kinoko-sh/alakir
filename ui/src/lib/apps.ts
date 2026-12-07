@@ -270,7 +270,9 @@ export function buildApps(
         else if (o.cls === 'TaskQueue') a.taskQueues.push(o);
         a.dos.push(o);
       }
-    } else {
+    } else if (o.worker.startsWith('_')) {
+      if (showInternal) ensureStandalone(o.worker).dos.push(o);
+    } else if (workers[o.worker]) {
       const g = workerGroups.get(o.worker);
       const a = g ? ensureEnv(g.app, g.stage) : ensureStandalone(o.worker);
       a.dos.push(o);
