@@ -102,6 +102,16 @@ impl ApiClient {
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
+    pub async fn patch<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> io::Result<R> {
+        let payload = serde_json::to_vec(body).map_err(io::Error::other)?;
+        let bytes = self.call("PATCH", path, Some(&payload)).await?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+
     pub async fn delete(&self, path: &str) -> io::Result<()> {
         let _ = self.call("DELETE", path, None).await?;
         Ok(())

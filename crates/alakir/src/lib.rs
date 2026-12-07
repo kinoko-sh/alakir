@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod alloc_sock;
 pub mod api;
+pub mod auth;
 pub mod cas;
 pub mod ci;
 pub mod ci_github;

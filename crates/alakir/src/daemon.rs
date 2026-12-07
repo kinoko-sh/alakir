@@ -947,6 +947,13 @@ async fn spawn_daemon_inner(
         Some(api_port),
     ));
     let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
+    let auth_store = Arc::new(crate::auth::AuthStore::new(neon_compute.clone()));
+    let auth_secret_key = Arc::new(secret_key.clone());
+    let auth_gateway = Arc::new(crate::auth::AuthGateway::new(
+        auth_store.clone(),
+        auth_secret_key.clone(),
+        ingress_rx.clone(),
+    ));
     let cert_resolver = Arc::new(ClusterCertResolver::new());
     cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
     let ingress_addrs = spawn_ingress_with_auth(
@@ -954,7 +961,8 @@ async fn spawn_daemon_inner(
         ingress_rx,
         cert_resolver.clone(),
         Some(do_gateway.clone()),
-        Some(Arc::new(secret_key.clone())),
+        Some(auth_secret_key),
+        Some(auth_gateway),
         Some(internal_loopback_secret.clone()),
         shutdown_rx.clone(),
     )
@@ -1082,6 +1090,7 @@ async fn spawn_daemon_inner(
         do_gateway,
         do_state_tx,
         do_req_tx,
+        auth_store,
         internal_loopback_secret,
         ingress_tx,
         discovery_tx,
@@ -1247,6 +1256,7 @@ struct DaemonCtx {
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
     do_req_tx: mpsc::Sender<DoDaemonReq>,
+    auth_store: Arc<crate::auth::AuthStore>,
     internal_loopback_secret: String,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
@@ -2494,6 +2504,254 @@ impl DaemonCtx {
         }
     }
 
+    async fn handle_auth_admin_api(
+        &mut self,
+        req: &HttpRequest,
+        segs: &[&str],
+        reply: oneshot::Sender<HttpResponse>,
+    ) {
+        use crate::api::{
+            AuthUserView, CreateAuthInviteRequest, CreateAuthInviteResponse, UpdateAuthUserRequest,
+        };
+        use alakir_core::auth::{
+            AUTH_DB_NAME, AuthRealmSpec, RealmName, cluster_supports_auth_v1,
+            validate_auth_realm_spec,
+        };
+        match (req.method.as_str(), segs) {
+            ("GET", ["realms"]) => {
+                let realms: Vec<AuthRealmSpec> =
+                    self.engine.state.auth_realms.values().cloned().collect();
+                let _ = reply.send(HttpResponse::json(200, &realms));
+            }
+            ("PUT", ["realms", raw_realm]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                match parse_json::<AuthRealmSpec>(&req.body, "AuthRealmSpec") {
+                    Ok(mut spec) => {
+                        if spec.name.0.is_empty() {
+                            spec.name = RealmName((*raw_realm).to_string());
+                        }
+                        if spec.name.0 != *raw_realm {
+                            let _ = reply.send(HttpResponse::error(
+                                400,
+                                "realm name in URL does not match body.name",
+                            ));
+                            return;
+                        }
+                        if let Err(e) = validate_auth_realm_spec(&spec, false) {
+                            let _ = reply.send(HttpResponse::error(400, e));
+                            return;
+                        }
+                        if !cluster_supports_auth_v1(&self.engine.state) {
+                            let _ = reply.send(HttpResponse::error(
+                                409,
+                                "cannot upsert auth realm until all Ready nodes advertise _feature_auth_v1",
+                            ));
+                            return;
+                        }
+                        // Ensure reserved `_auth` system DB is bootstrapped before realm activation.
+                        let auth_db = DbName(AUTH_DB_NAME.to_string());
+                        if !self.engine.state.databases.contains_key(&auth_db) {
+                            self.submit_command(Command::BootstrapSystemDatabase {
+                                spec: PgSpec {
+                                    name: auth_db.clone(),
+                                    replicas: 1,
+                                    pg_port: 0,
+                                    lease_ttl_ms: 15_000,
+                                    fence_margin_ms: 2_000,
+                                    placement: BTreeMap::new(),
+                                    archive: None,
+                                    idle_suspend_ms: None,
+                                },
+                                url_secret: db_url_secret_name(&auth_db),
+                                password_secret: db_password_secret_name(&auth_db),
+                                now_ms: now_ms(),
+                            });
+                        }
+                        self.propose_linearizable(Command::UpsertAuthRealm { spec }, reply);
+                    }
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                }
+            }
+            ("DELETE", ["realms", raw_realm]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                self.propose_linearizable(
+                    Command::DeleteAuthRealm {
+                        name: RealmName((*raw_realm).to_string()),
+                    },
+                    reply,
+                );
+            }
+            ("POST", ["realms", raw_realm, "revoke-all"]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let store = self.auth_store.clone();
+                let r_str = realm_name.0.clone();
+                tokio::spawn(async move {
+                    let _ = store.revoke_realm_sessions(&r_str).await;
+                });
+                self.propose_linearizable(
+                    Command::BumpAuthRevocationEpoch { name: realm_name },
+                    reply,
+                );
+            }
+            ("GET", ["realms", raw_realm, "users"]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let store = self.auth_store.clone();
+                tokio::spawn(async move {
+                    let resp = match store.list_users(&realm_name.0).await {
+                        Ok(users) => {
+                            let views: Vec<AuthUserView> = users
+                                .into_iter()
+                                .map(|u| AuthUserView {
+                                    realm: u.realm,
+                                    id: u.id,
+                                    email: u.email,
+                                    roles: u.roles,
+                                    disabled: u.disabled,
+                                    created_at: u.created_at,
+                                })
+                                .collect();
+                            HttpResponse::json(200, &views)
+                        }
+                        Err(e) => HttpResponse::error(503, format!("auth store error: {e}")),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            ("PATCH", ["realms", raw_realm, "users", user_id]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let body = match parse_json::<UpdateAuthUserRequest>(
+                    &req.body,
+                    "UpdateAuthUserRequest",
+                ) {
+                    Ok(b) => b,
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                        return;
+                    }
+                };
+                let store = self.auth_store.clone();
+                let uid = (*user_id).to_string();
+                tokio::spawn(async move {
+                    let resp = match store
+                        .update_user(&realm_name.0, &uid, body.disabled, body.roles.as_deref())
+                        .await
+                    {
+                        Ok(Some(u)) => HttpResponse::json(
+                            200,
+                            &AuthUserView {
+                                realm: u.realm,
+                                id: u.id,
+                                email: u.email,
+                                roles: u.roles,
+                                disabled: u.disabled,
+                                created_at: u.created_at,
+                            },
+                        ),
+                        Ok(None) => HttpResponse::error(404, "user not found"),
+                        Err(e) => HttpResponse::error(400, e),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            ("POST", ["realms", raw_realm, "invites"]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let body = match parse_json::<CreateAuthInviteRequest>(
+                    &req.body,
+                    "CreateAuthInviteRequest",
+                ) {
+                    Ok(b) => b,
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                        return;
+                    }
+                };
+                let resolved_host = body.host.clone().or_else(|| {
+                    if realm_name.is_cluster() {
+                        crate::ingress::router::control_hosts_from_state(&self.engine.state)
+                            .into_iter()
+                            .next()
+                    } else {
+                        self.engine
+                            .state
+                            .services
+                            .values()
+                            .flat_map(|s| s.spec.routes.iter())
+                            .find(|r| r.auth.as_ref().is_some_and(|a| a.realm == realm_name))
+                            .map(|r| r.host.0.clone())
+                            .or_else(|| {
+                                self.engine
+                                    .state
+                                    .workers
+                                    .values()
+                                    .flat_map(|w| w.spec.routes.iter())
+                                    .find(|r| {
+                                        r.auth.as_ref().is_some_and(|a| a.realm == realm_name)
+                                    })
+                                    .map(|r| r.host.0.clone())
+                            })
+                    }
+                });
+                let store = self.auth_store.clone();
+                let ttl = body.ttl_secs.unwrap_or(86_400);
+                tokio::spawn(async move {
+                    let resp = match store
+                        .create_invite(&realm_name.0, &body.email, &body.roles, ttl)
+                        .await
+                    {
+                        Ok((rec, token)) => {
+                            let url = match resolved_host {
+                                Some(h) => format!("https://{h}/__alakir_auth/invite?token={token}"),
+                                None => format!("/__alakir_auth/invite?token={token}"),
+                            };
+                            HttpResponse::json(
+                                200,
+                                &CreateAuthInviteResponse {
+                                    id: rec.id,
+                                    realm: rec.realm,
+                                    email: rec.email,
+                                    roles: rec.roles,
+                                    token,
+                                    url,
+                                    expires_at: rec.expires_at,
+                                },
+                            )
+                        }
+                        Err(e) => HttpResponse::error(400, e),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            _ => {
+                let _ = reply.send(HttpResponse::error(404, "unknown /v1/auth endpoint"));
+            }
+        }
+    }
+
     fn build_database_view(&self, db: &Database) -> DatabaseView {
         let main = BranchName::main();
         let lease = self
@@ -3061,6 +3319,12 @@ impl DaemonCtx {
                 };
                 let _ = reply.send(resp);
             });
+            return;
+        }
+
+        // Identity & Zero-Trust Edge Auth control-plane API (`/v1/auth/*`).
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "auth" {
+            self.handle_auth_admin_api(&req, &segs[2..], reply).await;
             return;
         }
 

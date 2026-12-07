@@ -1602,6 +1602,52 @@ pub mod ts_export {
     }
 }
 
+// ── Edge Auth DTOs ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct AuthUserView {
+    pub realm: String,
+    pub id: String,
+    pub email: String,
+    pub roles: Vec<String>,
+    pub disabled: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct CreateAuthInviteRequest {
+    pub email: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct CreateAuthInviteResponse {
+    pub id: String,
+    pub realm: String,
+    pub email: String,
+    pub roles: Vec<String>,
+    pub token: String,
+    pub url: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct UpdateAuthUserRequest {
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+}
+
 #[cfg(all(test, feature = "ts"))]
 mod tests {
     use super::ts_export::export_ts_string;

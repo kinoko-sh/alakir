@@ -35,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use super::IngressConfig;
 use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
+use crate::auth::AuthGateway;
 use crate::crypto::SecretKey;
 use crate::do_backend::DoGateway;
 use crate::do_runtime::{DoExecError, INTERNAL_LOOPBACK_HEADER};
@@ -58,6 +59,7 @@ struct ProxyState {
     redirect_https: bool,
     do_gateway: Option<Arc<DoGateway>>,
     auth_secret_key: Option<Arc<SecretKey>>,
+    auth_gateway: Option<Arc<AuthGateway>>,
     internal_secret: Option<String>,
 }
 
@@ -86,6 +88,7 @@ pub async fn spawn_ingress_with_do(
         do_gateway,
         None,
         None,
+        None,
         shutdown_rx,
     )
     .await
@@ -93,12 +96,14 @@ pub async fn spawn_ingress_with_do(
 
 /// Spawn in-process HTTP/HTTPS edge proxy listeners with Elm-Wasm Worker/DO routing and
 /// local Edge Auth token verification enabled.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_ingress_with_auth(
     cfg: &IngressConfig,
     snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
     do_gateway: Option<Arc<DoGateway>>,
     auth_secret_key: Option<Arc<SecretKey>>,
+    auth_gateway: Option<Arc<AuthGateway>>,
     internal_secret: Option<String>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<IngressAddrs> {
@@ -113,6 +118,7 @@ pub async fn spawn_ingress_with_auth(
         redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
         do_gateway,
         auth_secret_key,
+        auth_gateway,
         internal_secret,
     });
 
@@ -313,6 +319,20 @@ async fn handle_http(
     strip_hop_by_hop(req.headers_mut());
     strip_untrusted_proxy_headers(req.headers_mut());
 
+    // Intercept `/__alakir_auth/*` BEFORE stripping `__Host-alakir_*` cookies so the first-party
+    // AuthGateway can read access/refresh/tx cookies directly, while upstreams never see them.
+    if (path == AUTH_PATH_PREFIX || path.starts_with("/__alakir_auth/"))
+        && snap.realm_for_host(&host).is_some()
+    {
+        return match &state.auth_gateway {
+            Some(gw) => gw.handle_request(req, remote.ip(), &host, is_https).await,
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                r#"{"error":"auth endpoint not configured"}"#,
+            ),
+        };
+    }
+
     // Parse Alakir auth cookies across all HTTP/2 Cookie frames, rejecting duplicate auth
     // cookies, and strip `__Host-alakir_*` cookies before forwarding to upstream apps.
     let auth_cookies = match extract_and_strip_auth_cookies(req.headers_mut()) {
@@ -336,17 +356,6 @@ async fn handle_http(
         .map(|x| x.as_str())
         .unwrap_or("/")
         .to_string();
-
-    // Reserve `/__alakir_auth/*` on any host configured with an auth realm so upstreams
-    // can never intercept or shadow first-party auth endpoints.
-    if (path == AUTH_PATH_PREFIX || path.starts_with("/__alakir_auth/"))
-        && snap.realm_for_host(&host).is_some()
-    {
-        return json_response(
-            StatusCode::NOT_FOUND,
-            r#"{"error":"auth endpoint not configured"}"#,
-        );
-    }
 
     // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
     let is_control_host = snap.is_control_host(&host);

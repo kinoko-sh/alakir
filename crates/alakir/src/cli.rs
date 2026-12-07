@@ -484,6 +484,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: StreamAction,
     },
+    /// Manage Identity & Zero-Trust Edge Auth realms, users, invites, and revocations.
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
     /// Deploy and manage Elm-Wasm Workers & Durable Object classes.
     Worker {
         #[command(subcommand)]
@@ -509,6 +514,87 @@ pub enum Commands {
     /// Internal entrypoint invoked by `SandboxEngine` to enter Linux namespaces + cgroup v2.
     #[command(name = "_sandbox-init", hide = true)]
     SandboxInit { config: PathBuf },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuthAction {
+    /// List configured Edge Auth realms.
+    Realms {
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Create or update an Edge Auth realm (e.g. `_cluster` or an app realm).
+    RealmUpsert {
+        name: String,
+        /// Signup policy: `invite`, `domains`, or `open`.
+        #[arg(long, default_value = "invite")]
+        signup: String,
+        /// Comma-separated allowed email domains (when `--signup domains`).
+        #[arg(long)]
+        domains: Option<String>,
+        /// Enable Passkeys (WebAuthn) on this realm.
+        #[arg(long, default_value_t = true)]
+        passkeys: bool,
+        /// Gate `/`, `/ui`, `/ui/*` on `system/control_host` (`_cluster` only).
+        #[arg(long, default_value_t = false)]
+        enforce_ui: bool,
+        /// Optional WebAuthn Relying Party ID override.
+        #[arg(long)]
+        rp_id: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Delete an unused Edge Auth realm.
+    RealmDelete {
+        name: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Mint a one-time invite URL for a user in a realm.
+    Invite {
+        #[arg(long, default_value = "_cluster")]
+        realm: String,
+        #[arg(long)]
+        email: String,
+        /// Comma-separated roles to grant (e.g. `admin`).
+        #[arg(long)]
+        roles: Option<String>,
+        #[arg(long, default_value_t = 86_400)]
+        ttl_secs: u64,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// List users in a realm.
+    Users {
+        #[arg(long, default_value = "_cluster")]
+        realm: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Enable/disable a user or replace their roles.
+    UserUpdate {
+        #[arg(long, default_value = "_cluster")]
+        realm: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        roles: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
+    /// Immediately revoke all active access tokens & refresh sessions in a realm.
+    RevokeAll {
+        #[arg(long, default_value = "_cluster")]
+        realm: String,
+        #[arg(long, default_value = "127.0.0.1:7400")]
+        api: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1931,6 +2017,171 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 println!("Released {name} (fence_token={token})");
                 Ok(())
             }
+        },
+        Commands::Auth { action } => {
+            use crate::api::{
+                AuthUserView, CreateAuthInviteRequest, CreateAuthInviteResponse,
+                UpdateAuthUserRequest,
+            };
+            match action {
+            AuthAction::Realms { api } => {
+                let realms: Vec<alakir_core::auth::AuthRealmSpec> =
+                    client_for(api).get("/v1/auth/realms").await?;
+                for r in realms {
+                    println!(
+                        "{:<20} signup={:?} passkeys={} oidc={} epoch={} enforce_ui={}",
+                        r.name.0,
+                        r.signup,
+                        r.passkeys,
+                        r.oidc.len(),
+                        r.revocation_epoch,
+                        r.enforce_ui
+                    );
+                }
+                Ok(())
+            }
+            AuthAction::RealmUpsert {
+                name,
+                signup,
+                domains,
+                passkeys,
+                enforce_ui,
+                rp_id,
+                api,
+            } => {
+                let signup_policy = match signup.as_str() {
+                    "invite" | "invite_only" => alakir_core::auth::SignupPolicy::InviteOnly,
+                    "open" => alakir_core::auth::SignupPolicy::Open,
+                    "domains" => {
+                        let list: Vec<String> = domains
+                            .as_deref()
+                            .unwrap_or("")
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        alakir_core::auth::SignupPolicy::Domains { domains: list }
+                    }
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --signup '{other}' (expected invite|domains|open)"),
+                        ));
+                    }
+                };
+                let mut spec = alakir_core::auth::AuthRealmSpec::default_cluster();
+                spec.name = alakir_core::auth::RealmName(name.clone());
+                spec.signup = signup_policy;
+                spec.passkeys = passkeys;
+                spec.enforce_ui = enforce_ui;
+                spec.rp_id = rp_id.clone();
+                if !spec.name.is_cluster() {
+                    spec.access_ttl_secs = alakir_core::auth::DEFAULT_APP_ACCESS_TTL_SECS;
+                }
+                client_for(api)
+                    .put(&format!("/v1/auth/realms/{name}"), &spec)
+                    .await?;
+                println!("Upserted auth realm '{name}'");
+                Ok(())
+            }
+            AuthAction::RealmDelete { name, api } => {
+                client_for(api)
+                    .delete(&format!("/v1/auth/realms/{name}"))
+                    .await?;
+                println!("Deleted auth realm '{name}'");
+                Ok(())
+            }
+            AuthAction::Invite {
+                realm,
+                email,
+                roles,
+                ttl_secs,
+                host,
+                api,
+            } => {
+                let role_list: Vec<String> = roles
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let resp: CreateAuthInviteResponse = client_for(api)
+                    .post(
+                        &format!("/v1/auth/realms/{realm}/invites"),
+                        &CreateAuthInviteRequest {
+                            email: email.clone(),
+                            roles: role_list,
+                            ttl_secs: Some(ttl_secs),
+                            host: host.clone(),
+                        },
+                    )
+                    .await?;
+                println!("Invite created (id={}):\n{}", resp.id, resp.url);
+                Ok(())
+            }
+            AuthAction::Users { realm, api } => {
+                let users: Vec<AuthUserView> = client_for(api)
+                    .get(&format!("/v1/auth/realms/{realm}/users"))
+                    .await?;
+                for u in users {
+                    println!(
+                        "{:<24} {:<32} roles=[{}] disabled={}",
+                        u.id,
+                        u.email,
+                        u.roles.join(","),
+                        u.disabled
+                    );
+                }
+                Ok(())
+            }
+            AuthAction::UserUpdate {
+                realm,
+                id,
+                disable,
+                enable,
+                roles,
+                api,
+            } => {
+                let disabled = if disable {
+                    Some(true)
+                } else if enable {
+                    Some(false)
+                } else {
+                    None
+                };
+                let role_list = roles.as_ref().map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+                let updated: AuthUserView = client_for(api)
+                    .patch(
+                        &format!("/v1/auth/realms/{realm}/users/{id}"),
+                        &UpdateAuthUserRequest {
+                            disabled,
+                            roles: role_list,
+                        },
+                    )
+                    .await?;
+                println!(
+                    "Updated {} ({}) roles=[{}] disabled={}",
+                    updated.id,
+                    updated.email,
+                    updated.roles.join(","),
+                    updated.disabled
+                );
+                Ok(())
+            }
+            AuthAction::RevokeAll { realm, api } => {
+                client_for(api)
+                    .post_empty(&format!("/v1/auth/realms/{realm}/revoke-all"))
+                    .await?;
+                println!("Revoked all tokens & sessions in realm '{realm}'");
+                Ok(())
+            }
+        }
         },
         Commands::Streams { action } => match action {
             StreamAction::List { api } => {

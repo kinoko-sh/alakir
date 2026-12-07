@@ -688,6 +688,7 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
         cert_resolver,
         None,
         Some(sk.clone()),
+        None,
         Some("internal-secret-123".into()),
         sd_rx,
     )
