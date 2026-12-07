@@ -278,6 +278,7 @@ async fn handle_http(
             || path.starts_with("/v1/metrics")
             || path.starts_with("/v1/do/shards")
             || path.starts_with("/v1/costs")
+            || path.starts_with("/v1/alerts")
             || path.starts_with("/v1/telemetry")
             || path.starts_with("/v1/streams")
             || path.starts_with("/v1/ci/repos")
