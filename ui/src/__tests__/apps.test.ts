@@ -1,0 +1,122 @@
+import { describe, expect, test } from 'bun:test';
+import { buildAppGroups, buildApps, envAppId, parseDoKey, shortComponentLabel } from '../lib/apps';
+import type { ClusterState, DoShardStatus } from '../api/generated';
+
+function emptyState(): ClusterState {
+  return {
+    next_alloc_id: 1,
+    next_wg_host: 2,
+    nodes: {},
+    services: {},
+    allocs: {},
+    databases: {},
+    workers: {},
+    secrets: {},
+    certs: {},
+  };
+}
+
+describe('apps derivation', () => {
+  test('parseDoKey splits worker/class/id with slashes in id', () => {
+    expect(parseDoKey('_temporal/Workflow/billing/order-42')).toEqual({
+      worker: '_temporal',
+      cls: 'Workflow',
+      id: 'billing/order-42',
+    });
+  });
+
+  test('groups services and workers by app/environment and ranks prod before staging', () => {
+    const state = emptyState();
+    state.services = {
+      'shop-staging-api': {
+        name: 'shop-staging-api',
+        generation: 2,
+        history: [],
+        failed_attempts: 0,
+        spec: {
+          name: 'shop-staging-api',
+          store_path: '/nix/store/aaa',
+          exec: ['bin/api'],
+          replicas: 1,
+          resources: { memory_mb: 128, cpu_millicores: 250 },
+          app: 'shop',
+          environment: 'staging',
+        },
+      },
+      'shop-prod-api': {
+        name: 'shop-prod-api',
+        generation: 4,
+        history: [],
+        failed_attempts: 0,
+        spec: {
+          name: 'shop-prod-api',
+          store_path: '/nix/store/bbb',
+          exec: ['bin/api'],
+          replicas: 2,
+          resources: { memory_mb: 256, cpu_millicores: 500 },
+          app: 'shop',
+          environment: 'prod',
+          databases: ['shop'],
+        },
+      },
+    };
+    state.databases = {
+      shop: {
+        spec: { name: 'shop' },
+        members: [1],
+        url_secret: 'db/shop/url',
+        password_secret: 'db/shop/password',
+        branches: {
+          main: { name: 'main', created_at_ms: 1 },
+        },
+        created_at_ms: 1,
+      },
+    };
+
+    const shards: DoShardStatus[] = [
+      {
+        shard_id: 0,
+        leader: 1,
+        is_leader: true,
+        term: 1,
+        next_fence_token: 1,
+        active_objects: 1,
+        cached_timelines: 1,
+        cached_layers: 0,
+        max_cached_layers: 10,
+        buffered_wal: 0,
+        objects: [
+          {
+            key: '_temporal/Workflow/shop/wf-1',
+            owner: 1,
+            fence_token: 1,
+            lease_expires_at_ms: 9999,
+            committed_lsn: 3,
+            flushed_to_s3_lsn: 3,
+            inbox_len: 0,
+            outbox_len: 0,
+            alarms_len: 0,
+          },
+        ],
+      },
+    ];
+
+    const apps = buildApps(state, shards, { showInternal: false });
+    expect(apps.map((a) => a.id)).toEqual([envAppId('shop', 'prod'), envAppId('shop', 'staging')]);
+
+    const groups = buildAppGroups(apps);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].grouped).toBe(true);
+    expect(groups[0].envs.map((e) => e.envName)).toEqual(['prod', 'staging']);
+    expect(groups[0].envs[0].workflows).toHaveLength(1);
+    expect(groups[0].envs[0].dbs).toHaveLength(1);
+    expect(shortComponentLabel('shop-prod-api', 'shop', 'prod')).toBe('api');
+  });
+
+  test('toggles internal system apps (_ci, _temporal)', () => {
+    const state = emptyState();
+    expect(buildApps(state, [], { showInternal: false })).toHaveLength(0);
+    const withInternal = buildApps(state, [], { showInternal: true });
+    expect(withInternal.map((a) => a.groupName)).toEqual(['_ci', '_temporal']);
+  });
+});

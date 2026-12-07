@@ -41,8 +41,10 @@
               let
                 rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
                 inSite = rel == "site" || pkgs.lib.hasPrefix "site/" rel;
+                inUi = rel == "ui" || pkgs.lib.hasPrefix "ui/" rel;
               in
               !inSite
+              && !inUi
               && (
                 (htmlFilter path type)
                 || (sltFilter path type)
@@ -163,8 +165,13 @@
               cp api.ts "$out/api.ts"
             '';
           });
+          uiPkg = import ./ui {
+            inherit pkgs;
+            tsTypes = tsTypesPkg;
+          };
           defaultPkg = craneLib.buildPackage (workspaceCommon // {
             inherit cargoArtifacts;
+            ALAKIR_UI_DIST = "${uiPkg}";
             cargoExtraArgs = "--workspace --bin alakir";
             doCheck = false;
             meta = with pkgs.lib; {
@@ -531,6 +538,7 @@ REMOTE_DEPLOY
             cargoArtifactsDev
             doActorsWasm
             tsTypesPkg
+            uiPkg
             defaultPkg
             canaryPkg
             deployClusterPkg
@@ -554,6 +562,7 @@ REMOTE_DEPLOY
           deps = b.cargoArtifacts;
           do-actors-wasm = b.doActorsWasm;
           ts-types = b.tsTypesPkg;
+          ui = b.uiPkg;
           default = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
@@ -645,6 +654,7 @@ REMOTE_DEPLOY
           };
 
           ts-types = b.tsTypesPkg;
+          ui = b.uiPkg;
           build = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;

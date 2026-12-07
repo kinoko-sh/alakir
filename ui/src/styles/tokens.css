@@ -1,0 +1,40 @@
+:root {
+  --paper: #f6f4ee;
+  --rail: #eeebe2;
+  --surface: #fdfcfa;
+  --surface-2: #f2efe7;
+  --ink: #10263a;
+  --ink-2: #3b4f63;
+  --mut: #6c7c8c;
+  --rule: #d8d4c8;
+  --rule-2: #e6e2d8;
+  --line: #d8d4c8;
+  --accent: #1b4fd8;
+  --accent-bg: #e9effd;
+  --ok: #157a3c;
+  --ok-bg: #e6f4ea;
+  --warn: #9a5b00;
+  --warn-bg: #fcf2df;
+  --bad: #b42318;
+  --bad-bg: #fbeae8;
+  --purp: #6d3eb5;
+  --purp-bg: #f1ecfb;
+  --cache: #0f766e;
+  --cache-bg: #e6f6f4;
+  --code-bg: #10263a;
+  --code-fg: #eaf0f6;
+
+  /* Crisp 4x4 Bayer pixel dither textures (1:1 CSS px, zero blur/stretch) */
+  --dither-stone-xs: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a9384' fill-opacity='0.34'/%3E%3C/svg%3E");
+  --dither-stone-sm: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.44'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3Crect x='0' y='2' width='1' height='1' fill='%238c8576' fill-opacity='0.22'/%3E%3C/svg%3E");
+  --dither-stone-sel: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23787163' fill-opacity='0.42'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23787163' fill-opacity='0.42'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%2310263a' fill-opacity='0.14'/%3E%3Crect x='0' y='2' width='1' height='1' fill='%2310263a' fill-opacity='0.14'/%3E%3C/svg%3E");
+  --dither-ink-dense: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='%2310263a'/%3E%3Crect x='0' y='0' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23294661'/%3E%3Crect x='2' y='0' width='1' height='1' fill='%231c364f'/%3E%3C/svg%3E");
+  --dither-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23157a3c' fill-opacity='0.26'/%3E%3C/svg%3E");
+  --dither-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%239a5b00' fill-opacity='0.28'/%3E%3C/svg%3E");
+  --dither-bad: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%23b42318' fill-opacity='0.26'/%3E%3C/svg%3E");
+  --dither-accent: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%231b4fd8' fill-opacity='0.22'/%3E%3C/svg%3E");
+  --dither-cache: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect x='0' y='0' width='1' height='1' fill='%230f766e' fill-opacity='0.22'/%3E%3Crect x='2' y='2' width='1' height='1' fill='%230f766e' fill-opacity='0.22'/%3E%3C/svg%3E");
+
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", sans-serif;
+}

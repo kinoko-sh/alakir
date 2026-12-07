@@ -1,0 +1,26 @@
+{
+  "name": "alakir-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "gen:types": "cargo run --manifest-path ../Cargo.toml -p alakir-api --features ts --bin export_ts -- src/api/generated.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.76.0",
+    "@tanstack/react-router": "^1.120.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
