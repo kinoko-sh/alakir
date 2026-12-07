@@ -1739,36 +1739,35 @@ impl CiController {
             )
             .await?;
 
-        let (run_id_opt, superseded) = match outcome {
+        let (run_id, action, reason, superseded) = match outcome {
             AllocateRunOutcome::Allocated {
                 run_id,
                 superseded_run_ids,
-            } => (Some(run_id), superseded_run_ids),
+            } => (run_id, "started", None, superseded_run_ids),
             AllocateRunOutcome::Deduplicated {
                 existing_run_id,
                 superseded_run_ids,
             } => {
-                for old_id in superseded_run_ids {
-                    let _ = self.cancel_run(&req.repo, &old_id, creds.clone()).await;
-                }
-                return Ok(CiWebhookResponse {
-                    action: "deduplicated".into(),
-                    repo: Some(req.repo),
-                    run_id: Some(existing_run_id.clone()),
-                    node_id: None,
-                    reason: Some(format!(
-                        "existing run {existing_run_id} already covers commit {}",
-                        req.git_rev.as_deref().unwrap_or("unknown")
-                    )),
-                });
+                let reason = format!(
+                    "existing run {existing_run_id} already covers commit {}",
+                    req.git_rev.as_deref().unwrap_or("unknown")
+                );
+                (
+                    existing_run_id,
+                    "deduplicated",
+                    Some(reason),
+                    superseded_run_ids,
+                )
             }
         };
 
-        let run_id = run_id_opt.expect("allocated run_id");
         for old_id in superseded {
             let _ = self.cancel_run(&req.repo, &old_id, creds.clone()).await;
         }
 
+        // Always issue idempotent `InitRun` on `_ci/Run/{run_id}` before returning (including on
+        // `Deduplicated`) so concurrent duplicate webhooks can never acknowledge a `run_id` before
+        // its DO state exists, and self-heal if the allocating webhook crashed before `InitRun`.
         let mut init_state = CiRunState::new(
             run_id.clone(),
             req.repo.clone(),
@@ -1794,11 +1793,11 @@ impl CiController {
             .await?;
 
         Ok(CiWebhookResponse {
-            action: "started".into(),
+            action: action.into(),
             repo: Some(req.repo),
             run_id: Some(stored.run_id),
             node_id: None,
-            reason: None,
+            reason,
         })
     }
 
