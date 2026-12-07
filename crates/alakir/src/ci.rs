@@ -832,23 +832,47 @@ async fn ensure_wasm_store_path_realised(
     cache_url: &str,
     cache_pubkey: &str,
     api_token: Option<&str>,
-) {
+) -> Result<(), String> {
     if std::path::Path::new(wasm_path).exists() || !wasm_path.starts_with("/nix/store/") {
-        return;
+        return Ok(());
     }
     let Some(rest) = wasm_path.strip_prefix("/nix/store/") else {
-        return;
+        return Ok(());
     };
     let root_name = rest.split('/').next().unwrap_or("");
     if root_name.is_empty() {
-        return;
+        return Ok(());
     }
     let store_root = format!("/nix/store/{root_name}");
+    let mut nonce = [0u8; 8];
+    let _ = getrandom::getrandom(&mut nonce);
+    let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let netrc_dir = std::env::temp_dir().join(format!("alakir-fuzz-netrc-{}", std::process::id()));
+    let netrc_path = netrc_dir.join(format!("{nonce_hex}.conf"));
+    let mut has_netrc = false;
+    if let Some(tok) = api_token
+        && crate::tls::create_private_dir(&netrc_dir).is_ok()
+    {
+        let host = cache_url
+            .strip_prefix("http://")
+            .or_else(|| cache_url.strip_prefix("https://"))
+            .unwrap_or(cache_url)
+            .split('/')
+            .next()
+            .unwrap_or("127.0.0.1")
+            .split(':')
+            .next()
+            .unwrap_or("127.0.0.1");
+        let content = format!("machine {host} login alakir password {tok}\n");
+        if crate::tls::write_secret_file(&netrc_path, content.as_bytes()).is_ok() {
+            has_netrc = true;
+        }
+    }
+
+    // 1. Primary: `nix-store --realise --option ... -- <store_root>` (matches `runtime/nix.rs`).
     let nix_store_bin = resolve_bin("nix-store");
-    let netrc_path = std::env::temp_dir().join(format!("alakir-fuzz-netrc-{}", std::process::id()));
     let mut args = vec![
         "--realise".to_string(),
-        store_root,
         "--option".to_string(),
         "extra-substituters".to_string(),
         cache_url.to_string(),
@@ -858,25 +882,73 @@ async fn ensure_wasm_store_path_realised(
         args.push("extra-trusted-public-keys".to_string());
         args.push(cache_pubkey.to_string());
     }
-    if let Some(tok) = api_token {
-        let host = cache_url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .split('/')
-            .next()
-            .unwrap_or("127.0.0.1")
-            .split(':')
-            .next()
-            .unwrap_or("127.0.0.1");
-        let content = format!("machine {host} login alakir password {tok}\n");
-        if crate::tls::write_secret_file(&netrc_path, content.as_bytes()).is_ok() {
-            args.push("--option".to_string());
-            args.push("netrc-file".to_string());
-            args.push(netrc_path.to_string_lossy().into_owned());
+    if has_netrc {
+        args.push("--option".to_string());
+        args.push("netrc-file".to_string());
+        args.push(netrc_path.to_string_lossy().into_owned());
+    }
+    args.push("--".to_string());
+    args.push(store_root.clone());
+    let out1 = Command::new(&nix_store_bin).args(&args).output().await;
+
+    // 2. Fallback: `nix copy --from <cache_url> <store_root>` if still absent.
+    let mut last_err = match &out1 {
+        Ok(o) if o.status.success() => String::new(),
+        Ok(o) => format!(
+            "nix-store --realise exited {}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => format!("spawn nix-store: {e}"),
+    };
+    if !std::path::Path::new(wasm_path).exists() {
+        let nix_bin = resolve_bin("nix");
+        let mut copy_args = vec![
+            "--extra-experimental-features".to_string(),
+            "nix-command".to_string(),
+            "copy".to_string(),
+            "--from".to_string(),
+            cache_url.to_string(),
+        ];
+        if !cache_pubkey.is_empty() {
+            copy_args.push("--option".to_string());
+            copy_args.push("extra-trusted-public-keys".to_string());
+            copy_args.push(cache_pubkey.to_string());
+        } else {
+            copy_args.push("--no-check-sigs".to_string());
+        }
+        if has_netrc {
+            copy_args.push("--option".to_string());
+            copy_args.push("netrc-file".to_string());
+            copy_args.push(netrc_path.to_string_lossy().into_owned());
+        }
+        copy_args.push(store_root.clone());
+        match Command::new(&nix_bin).args(&copy_args).output().await {
+            Ok(o) if !o.status.success() => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                last_err = format!(
+                    "{last_err}; nix copy --from exited {}: {}",
+                    o.status,
+                    stderr.trim()
+                );
+            }
+            Err(e) => {
+                last_err = format!("{last_err}; spawn nix copy: {e}");
+            }
+            Ok(_) => {}
         }
     }
-    let _ = Command::new(&nix_store_bin).args(&args).output().await;
-    let _ = std::fs::remove_file(&netrc_path);
+    if has_netrc {
+        let _ = std::fs::remove_file(&netrc_path);
+        let _ = std::fs::remove_dir(&netrc_dir);
+    }
+    if std::path::Path::new(wasm_path).exists() {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to materialize fuzz wasm '{wasm_path}' from '{cache_url}': {last_err}"
+        ))
+    }
 }
 
 async fn execute_fuzz_request(
@@ -907,16 +979,29 @@ async fn execute_fuzz_request(
     let report_json =
         serde_json::to_vec_pretty(&report).map_err(|e| format!("serialize FuzzReport: {e}"))?;
     let log = crate::fuzz::format_fuzz_report(&report, wasm_path, false);
+    let all_ces = report.all_counterexamples();
     let error = if report.all_green() {
         None
-    } else if let Some(ce) = &report.counterexample {
+    } else if !all_ces.is_empty() {
+        let summary = all_ces
+            .iter()
+            .map(|ce| {
+                format!(
+                    "`{}` ({}, shrunk {} -> {} steps)",
+                    ce.property_id,
+                    ce.message,
+                    ce.original_steps,
+                    ce.minimized_steps.len()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         Some(format!(
-            "Property `{}` violated: {} (shrunk {} -> {} steps, seed={})",
-            ce.property_id,
-            ce.message,
-            ce.original_steps,
-            ce.minimized_steps.len(),
-            ce.seed
+            "{} violated propert{}: {} (seed={})",
+            all_ces.len(),
+            if all_ces.len() == 1 { "y" } else { "ies" },
+            summary,
+            report.seed
         ))
     } else {
         Some("one or more fuzz properties failed or were unreached".into())
@@ -1128,14 +1213,18 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
             cache_pubkey,
         } => {
             let cache_url = format!("http://{local_api_addr}/nix-cache");
-            ensure_wasm_store_path_realised(
+            let fuzz_outcome = match ensure_wasm_store_path_realised(
                 &wasm_path,
                 &cache_url,
                 &cache_pubkey,
                 local_api_token.as_deref(),
             )
-            .await;
-            match execute_fuzz_request(&wasm_path, time_s, steps, seed, time_limit_s).await {
+            .await
+            {
+                Ok(()) => execute_fuzz_request(&wasm_path, time_s, steps, seed, time_limit_s).await,
+                Err(msg) => Err(msg),
+            };
+            match fuzz_outcome {
                 Ok((succeeded, report_json, log_bytes, error)) => {
                     let report_digest = alloc_sock_cas_put(&sock, &report_json).await.ok();
                     let log_digest = alloc_sock_cas_put(&sock, &log_bytes).await.ok();

@@ -61,6 +61,9 @@ pub struct FuzzConfig {
     pub steps_per_branch: u64,
     /// Enable platform-level fault injection (`FailCmd`, `Ambiguous`, `DuplicateCmd`, `EvictDo`).
     pub enable_faults: bool,
+    /// Stop immediately on the first violated property (`false` by default: keep fuzzing for the
+    /// full `duration_ms` to uncover additional violated properties and shorter counterexamples).
+    pub fail_fast: bool,
 }
 
 impl Default for FuzzConfig {
@@ -74,6 +77,7 @@ impl Default for FuzzConfig {
             max_frontier_buckets: 48,
             steps_per_branch: 24,
             enable_faults: true,
+            fail_fast: false,
         }
     }
 }
@@ -1429,9 +1433,10 @@ impl FuzzRuntime {
         stats: &mut FuzzStats,
         seen_buckets: &mut BTreeSet<String>,
         step_counter: &mut u64,
-    ) -> Result<Option<FuzzFailure>, String> {
+        failures: &mut BTreeMap<String, FuzzFailure>,
+    ) -> Result<(), String> {
         if world.is_quiescent() {
-            return Ok(None);
+            return Ok(());
         }
         let mut obs = self.observe_world(world).await?;
         for _ in 0..max_settle_steps {
@@ -1459,17 +1464,30 @@ impl FuzzRuntime {
                 obs_summary: obs.summary.clone(),
                 state_diff: diff,
             });
-            let (_, fail) =
+            let (_, step_fails) =
                 record_property_evals(&obs, world.is_quiescent(), step, &world.trace, prop_results);
-            if fail.is_some() {
-                return Ok(fail);
+            merge_failures(failures, step_fails);
+            if cfg.fail_fast && !failures.is_empty() {
+                return Ok(());
             }
         }
-        Ok(None)
+        Ok(())
     }
 }
 
 type FuzzFailure = (String, FuzzPropertyKind, String, Vec<FuzzTraceStep>);
+
+fn merge_failures(failures: &mut BTreeMap<String, FuzzFailure>, new_failures: Vec<FuzzFailure>) {
+    for fail in new_failures {
+        let prop_id = fail.0.clone();
+        match failures.get(&prop_id) {
+            Some(existing) if existing.3.len() <= fail.3.len() => {}
+            _ => {
+                failures.insert(prop_id, fail);
+            }
+        }
+    }
+}
 
 fn record_move_stats(stats: &mut FuzzStats, mv: &FuzzMove) {
     stats.total_steps += 1;
@@ -1495,8 +1513,9 @@ fn record_property_evals(
     step: u64,
     trace: &[FuzzTraceStep],
     prop_results: &mut BTreeMap<String, FuzzPropertyResult>,
-) -> (f64, Option<FuzzFailure>) {
+) -> (f64, Vec<FuzzFailure>) {
     let mut reward_delta = 0.0f64;
+    let mut failures = Vec::new();
     for ev in &obs.properties {
         let Some(pr) = prop_results.get_mut(&ev.id) else {
             continue;
@@ -1513,11 +1532,10 @@ fn record_property_evals(
                         .message
                         .clone()
                         .unwrap_or_else(|| format!("always '{}' violated", pr.name));
-                    pr.violation = Some(msg.clone());
-                    return (
-                        reward_delta,
-                        Some((pr.id.clone(), FuzzPropertyKind::Always, msg, trace.to_vec())),
-                    );
+                    if pr.violation.is_none() {
+                        pr.violation = Some(msg.clone());
+                    }
+                    failures.push((pr.id.clone(), FuzzPropertyKind::Always, msg, trace.to_vec()));
                 }
             }
             FuzzPropertyKind::Sometimes => {
@@ -1542,22 +1560,21 @@ fn record_property_evals(
                             .message
                             .clone()
                             .unwrap_or_else(|| format!("eventually '{}' violated", pr.name));
-                        pr.violation = Some(msg.clone());
-                        return (
-                            reward_delta,
-                            Some((
-                                pr.id.clone(),
-                                FuzzPropertyKind::Eventually,
-                                msg,
-                                trace.to_vec(),
-                            )),
-                        );
+                        if pr.violation.is_none() {
+                            pr.violation = Some(msg.clone());
+                        }
+                        failures.push((
+                            pr.id.clone(),
+                            FuzzPropertyKind::Eventually,
+                            msg,
+                            trace.to_vec(),
+                        ));
                     }
                 }
             }
         }
     }
-    (reward_delta, None)
+    (reward_delta, failures)
 }
 
 fn pick_action_move(spec: &FuzzModelSpec, rng: &mut DeterministicRng) -> Option<FuzzMove> {
@@ -1817,7 +1834,7 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
     let mut steps_on_branch = 0u64;
     let mut settled_mid_branch = false;
     let mut phase = BranchPhase::Active;
-    let mut failure: Option<FuzzFailure> = None;
+    let mut failures: BTreeMap<String, FuzzFailure> = BTreeMap::new();
     let mut step_counter = 0u64;
 
     loop {
@@ -1943,28 +1960,9 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
             state_diff: diff,
         });
 
-        // Update bandit frontier & rewards.
-        let (is_new, evicted) = bandit.observe(&obs.steering_key);
-        if let Some(ev_key) = evicted {
-            frontier.remove(&ev_key);
-        }
-        if seen_buckets.insert(obs.steering_key.clone()) {
-            branch_reward += 1.0;
-        }
-        if is_new || !frontier.contains_key(&obs.steering_key) {
-            let db_handles = rt.neon_backend.snapshot_handles(&world.db_branch).await;
-            frontier.insert(
-                obs.steering_key.clone(),
-                FrontierSnapshot {
-                    world: world.clone(),
-                    db_handles,
-                    last_obs: obs.clone(),
-                },
-            );
-        }
-
-        // Evaluate Always / Sometimes / Eventually properties.
-        let (reward_delta, fail) = record_property_evals(
+        // Evaluate Always / Sometimes / Eventually properties before updating frontier so broken
+        // states don't pollute healthy frontier snapshots.
+        let (reward_delta, step_fails) = record_property_evals(
             &obs,
             world.is_quiescent(),
             step,
@@ -1972,9 +1970,52 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
             &mut prop_results,
         );
         branch_reward += reward_delta;
-        if fail.is_some() {
-            failure = fail;
-            break;
+        let step_had_failure = !step_fails.is_empty();
+        if step_had_failure {
+            merge_failures(&mut failures, step_fails);
+            if cfg.fail_fast {
+                break;
+            }
+        }
+
+        // Update bandit frontier & rewards (skip adding already-broken states to frontier).
+        if !step_had_failure {
+            let (is_new, evicted) = bandit.observe(&obs.steering_key);
+            if let Some(ev_key) = evicted {
+                frontier.remove(&ev_key);
+            }
+            if seen_buckets.insert(obs.steering_key.clone()) {
+                branch_reward += 1.0;
+            }
+            if is_new || !frontier.contains_key(&obs.steering_key) {
+                let db_handles = rt.neon_backend.snapshot_handles(&world.db_branch).await;
+                frontier.insert(
+                    obs.steering_key.clone(),
+                    FrontierSnapshot {
+                        world: world.clone(),
+                        db_handles,
+                        last_obs: obs.clone(),
+                    },
+                );
+            }
+        } else {
+            seen_buckets.insert(obs.steering_key.clone());
+            // Let a broken branch settle to check `Eventually` properties, then switch to a fresh arm.
+            if phase == BranchPhase::Active {
+                if !world.is_quiescent() {
+                    phase = BranchPhase::Settling {
+                        fault_budget: if cfg.enable_faults {
+                            rng.gen_range(2) as u32
+                        } else {
+                            0
+                        },
+                        steps_left: 48,
+                        switch_after: true,
+                    };
+                } else {
+                    steps_on_branch = cfg.steps_per_branch;
+                }
+            }
         }
 
         // Complete settling phase immediately once quiescent (or budget exhausted).
@@ -2005,38 +2046,38 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
 
     // End-of-branch settling period on the final active branch (resolves all pending cmds into
     // failed/timeout/success + fires alarms until quiescent).
-    if failure.is_none() {
+    if !(cfg.fail_fast && !failures.is_empty()) {
         bandit.record_reward(&active_arm, branch_reward);
         let fault_budget = if cfg.enable_faults {
             rng.gen_range(3) as u32
         } else {
             0
         };
-        failure = rt
-            .settle_world_to_quiescence(
-                &mut world,
-                &cfg,
-                fault_budget,
-                64,
-                &mut rng,
-                &mut prop_results,
-                &mut stats,
-                &mut seen_buckets,
-                &mut step_counter,
-            )
-            .await?;
+        rt.settle_world_to_quiescence(
+            &mut world,
+            &cfg,
+            fault_budget,
+            64,
+            &mut rng,
+            &mut prop_results,
+            &mut stats,
+            &mut seen_buckets,
+            &mut step_counter,
+            &mut failures,
+        )
+        .await?;
     }
 
     // Settling period from each interesting non-quiescent frontier snapshot (O(1) CoW fork),
     // ensuring `Eventually` properties hold when any discovered interesting state drains to rest.
-    if failure.is_none() {
+    if !(cfg.fail_fast && !failures.is_empty()) {
         let interesting_snaps: Vec<FrontierSnapshot> = frontier
             .values()
             .filter(|snap| !snap.world.is_quiescent())
             .cloned()
             .collect();
         for snap in interesting_snaps {
-            if start.elapsed().as_millis() as u64 >= cfg.time_limit_ms {
+            if Instant::now() >= hard_deadline || (cfg.fail_fast && !failures.is_empty()) {
                 break;
             }
             let mut snap_world = rt.fork_world(&snap).await?;
@@ -2046,52 +2087,63 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
             } else {
                 0
             };
-            failure = rt
-                .settle_world_to_quiescence(
-                    &mut snap_world,
-                    &cfg,
-                    fault_budget,
-                    64,
-                    &mut rng,
-                    &mut prop_results,
-                    &mut stats,
-                    &mut seen_buckets,
-                    &mut step_counter,
-                )
-                .await?;
-            if failure.is_some() {
-                break;
-            }
+            rt.settle_world_to_quiescence(
+                &mut snap_world,
+                &cfg,
+                fault_budget,
+                64,
+                &mut rng,
+                &mut prop_results,
+                &mut stats,
+                &mut seen_buckets,
+                &mut step_counter,
+                &mut failures,
+            )
+            .await?;
         }
     }
 
-    let counterexample = if let Some((prop_id, prop_kind, message, orig_trace)) = failure {
+    let failure_list: Vec<FuzzFailure> = failures.into_values().collect();
+    let total_failures = failure_list.len();
+    let mut counterexamples = Vec::with_capacity(total_failures);
+    for (idx, (prop_id, prop_kind, message, orig_trace)) in failure_list.into_iter().enumerate() {
         let prop_name = prop_results
             .get(&prop_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| prop_id.clone());
         let original_steps = orig_trace.len() as u64;
+        let remaining_items = (total_failures - idx) as u32;
+        let now = Instant::now();
+        let per_item_deadline = hard_deadline
+            .checked_duration_since(now)
+            .map(|rem| now + rem / remaining_items.max(1))
+            .unwrap_or(now);
         let minimized_steps = rt
-            .shrink_trace(&orig_trace, &prop_id, prop_kind, cfg.seed, hard_deadline)
+            .shrink_trace(
+                &orig_trace,
+                &prop_id,
+                prop_kind,
+                cfg.seed,
+                per_item_deadline,
+            )
             .await;
-        Some(FuzzCounterexample {
+        counterexamples.push(FuzzCounterexample {
             property_id: prop_id,
             property_name: prop_name,
             message,
             seed: cfg.seed,
             original_steps,
             minimized_steps,
-        })
-    } else {
-        None
-    };
+        });
+    }
+    let counterexample = counterexamples.first().cloned();
 
     stats.unique_buckets = seen_buckets.len() as u64;
     stats.elapsed_ms = start.elapsed().as_millis() as u64;
     stats.top_buckets = bandit.top_stats(8);
 
     let properties: Vec<FuzzPropertyResult> = prop_results.into_values().collect();
-    let any_failed = counterexample.is_some()
+    let any_failed = !counterexamples.is_empty()
         || properties
             .iter()
             .any(|p| p.status != FuzzPropertyStatus::Passed);
@@ -2108,11 +2160,13 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
         properties,
         stats,
         counterexample,
+        counterexamples,
     })
 }
 
-/// Run `workers` parallel deterministic seeds (`seed + 0..workers`) and either abort immediately on
-/// the first counterexample or merge property coverage & exploration stats across all workers.
+/// Run `workers` parallel deterministic seeds (`seed + 0..workers`) and merge property coverage,
+/// exploration stats, and distinct property counterexamples across all workers (aborts early only
+/// when `cfg.fail_fast` is set).
 pub async fn run_wasm_fuzz_parallel(
     wasm_bytes: &[u8],
     cfg: FuzzConfig,
@@ -2123,6 +2177,7 @@ pub async fn run_wasm_fuzz_parallel(
         return run_wasm_fuzz(wasm_bytes, cfg).await;
     }
 
+    let fail_fast = cfg.fail_fast;
     let start = Instant::now();
     let shared_wasm = Arc::new(wasm_bytes.to_vec());
     let mut set = tokio::task::JoinSet::new();
@@ -2136,7 +2191,7 @@ pub async fn run_wasm_fuzz_parallel(
     let mut reports = Vec::with_capacity(workers);
     while let Some(joined) = set.join_next().await {
         let rep = joined.map_err(|e| format!("fuzz worker panicked: {e}"))??;
-        if rep.counterexample.is_some() {
+        if fail_fast && !rep.all_counterexamples().is_empty() {
             set.abort_all();
             return Ok(rep);
         }
@@ -2144,6 +2199,10 @@ pub async fn run_wasm_fuzz_parallel(
     }
 
     let mut merged = reports.remove(0);
+    let mut best_ces: BTreeMap<String, FuzzCounterexample> = BTreeMap::new();
+    for ce in merged.all_counterexamples().into_iter().cloned() {
+        best_ces.insert(ce.property_id.clone(), ce);
+    }
     for other in reports {
         merged.stats.total_steps += other.stats.total_steps;
         merged.stats.branches_created += other.stats.branches_created;
@@ -2155,6 +2214,15 @@ pub async fn run_wasm_fuzz_parallel(
         merged.stats.cmds_duplicated += other.stats.cmds_duplicated;
         merged.stats.clock_jumps += other.stats.clock_jumps;
         merged.stats.evictions += other.stats.evictions;
+
+        for ce in other.all_counterexamples().into_iter().cloned() {
+            match best_ces.get(&ce.property_id) {
+                Some(cur) if cur.minimized_steps.len() <= ce.minimized_steps.len() => {}
+                _ => {
+                    best_ces.insert(ce.property_id.clone(), ce);
+                }
+            }
+        }
 
         for op in other.properties {
             if let Some(mp) = merged.properties.iter_mut().find(|p| p.id == op.id) {
@@ -2173,11 +2241,14 @@ pub async fn run_wasm_fuzz_parallel(
             }
         }
     }
+    merged.counterexamples = best_ces.into_values().collect();
+    merged.counterexample = merged.counterexamples.first().cloned();
     merged.stats.elapsed_ms = start.elapsed().as_millis() as u64;
-    merged.status = if merged
-        .properties
-        .iter()
-        .all(|p| p.status == FuzzPropertyStatus::Passed)
+    merged.status = if merged.counterexamples.is_empty()
+        && merged
+            .properties
+            .iter()
+            .all(|p| p.status == FuzzPropertyStatus::Passed)
     {
         FuzzStatus::Passed
     } else {
@@ -2261,14 +2332,20 @@ pub fn format_fuzz_report(report: &FuzzReport, wasm_hint: &str, color: bool) -> 
         }
     }
 
-    if let Some(ce) = &report.counterexample {
+    for (ce_idx, ce) in report.all_counterexamples().into_iter().enumerate() {
+        let heading = if report.all_counterexamples().len() > 1 {
+            format!("Counterexample #{} · {}", ce_idx + 1, ce.property_name)
+        } else {
+            format!("Counterexample · {}", ce.property_name)
+        };
         out.push_str(&format!(
             "\n{} {}\n",
-            red(&format!("Counterexample · {}", ce.property_name)),
+            red(&heading),
             dim(&format!(
-                "(shrunk {} → {} steps)",
+                "(shrunk {} → {} steps, seed={})",
                 ce.original_steps,
-                ce.minimized_steps.len()
+                ce.minimized_steps.len(),
+                ce.seed
             ))
         ));
         out.push_str(&format!("  {}\n\n", red(&ce.message)));

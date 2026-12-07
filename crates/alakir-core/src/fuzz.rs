@@ -188,8 +188,15 @@ pub struct FuzzReport {
     pub status: FuzzStatus,
     pub properties: Vec<FuzzPropertyResult>,
     pub stats: FuzzStats,
+    /// Primary counterexample (mirrors `counterexamples[0]` for backward wire compatibility).
     #[cfg_attr(feature = "serde", serde(default))]
     pub counterexample: Option<FuzzCounterexample>,
+    /// All distinct property counterexamples discovered during the full fuzz duration (one per violated property).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub counterexamples: Vec<FuzzCounterexample>,
 }
 
 impl FuzzReport {
@@ -197,10 +204,21 @@ impl FuzzReport {
     /// property was reached at least once.
     pub fn all_green(&self) -> bool {
         self.status == FuzzStatus::Passed
+            && self.counterexample.is_none()
+            && self.counterexamples.is_empty()
             && self
                 .properties
                 .iter()
                 .all(|p| p.status == FuzzPropertyStatus::Passed)
+    }
+
+    /// Returns all discovered counterexamples (falling back to legacy `counterexample` if `counterexamples` is empty).
+    pub fn all_counterexamples(&self) -> Vec<&FuzzCounterexample> {
+        if !self.counterexamples.is_empty() {
+            self.counterexamples.iter().collect()
+        } else {
+            self.counterexample.iter().collect()
+        }
     }
 }
 

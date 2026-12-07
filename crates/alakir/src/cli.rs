@@ -371,6 +371,9 @@ pub enum Commands {
         /// Disable fault injection (pure interleavings only).
         #[arg(long)]
         no_faults: bool,
+        /// Stop immediately on the first violated property instead of fuzzing for the full `--time` budget.
+        #[arg(long)]
+        fail_fast: bool,
         /// Save the full `FuzzReport` JSON (including minimized counterexample) to this file.
         #[arg(long)]
         save_trace: Option<PathBuf>,
@@ -2482,6 +2485,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             seed,
             workers,
             no_faults,
+            fail_fast,
             save_trace,
             replay,
             json,
@@ -2542,6 +2546,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     time_limit_ms,
                     max_steps: effective_max_steps,
                     enable_faults: !no_faults,
+                    fail_fast,
                     ..Default::default()
                 },
                 effective_workers,
