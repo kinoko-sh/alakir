@@ -1676,6 +1676,11 @@ impl DoRuntime {
     }
 
     fn check_db_cap(&self, worker: &WorkerName, db: &str) -> Result<(), String> {
+        if alakir_core::auth::is_system_database(db) {
+            return Err(format!(
+                "capability denied: database '{db}' is reserved for Alakir"
+            ));
+        }
         match self.worker_capabilities(worker) {
             Some(caps) if !caps.allows_database(&DbName(db.to_string())) => Err(format!(
                 "capability denied: database '{db}' not declared in capabilities.databases"

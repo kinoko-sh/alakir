@@ -349,13 +349,16 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn allows_secret(&self, name: &SecretName) -> bool {
-        if crate::alerts::is_alert_secret(&name.0) {
+        if crate::alerts::is_alert_secret(&name.0) || crate::auth::is_system_secret(&name.0) {
             return false;
         }
         self.secrets.iter().any(|s| s == name)
     }
 
     pub fn allows_database(&self, db: &DbName) -> bool {
+        if crate::auth::is_system_database(&db.0) {
+            return false;
+        }
         self.databases.iter().any(|d| d == db)
     }
 
@@ -487,10 +490,18 @@ impl KnownResources {
             state
                 .secrets
                 .keys()
-                .filter(|s| !crate::alerts::is_alert_secret(&s.0))
+                .filter(|s| {
+                    !crate::alerts::is_alert_secret(&s.0) && !crate::auth::is_system_secret(&s.0)
+                })
                 .cloned(),
         );
-        kr.databases.extend(state.databases.keys().cloned());
+        kr.databases.extend(
+            state
+                .databases
+                .keys()
+                .filter(|d| !crate::auth::is_system_database(&d.0))
+                .cloned(),
+        );
         kr.services.extend(state.services.keys().cloned());
         kr.streams.extend(state.streams.keys().cloned());
         kr.streams.insert(StreamName(TELEMETRY_STREAM.to_string()));
@@ -618,6 +629,13 @@ fn validate_capabilities_inner(
             ));
             continue;
         }
+        if crate::auth::is_system_secret(&s.0) {
+            errs.push(format!(
+                "{workload_label}: capability cannot reference reserved system secret '{}'",
+                s.0
+            ));
+            continue;
+        }
         if !known.secrets.contains(s) {
             errs.push(format!(
                 "{workload_label}: capability references missing secret '{}'",
@@ -626,6 +644,13 @@ fn validate_capabilities_inner(
         }
     }
     for db in &caps.databases {
+        if crate::auth::is_system_database(&db.0) {
+            errs.push(format!(
+                "{workload_label}: capability cannot reference reserved system database '{}'",
+                db.0
+            ));
+            continue;
+        }
         if !known.databases.contains(db) {
             errs.push(format!(
                 "{workload_label}: capability references missing database '{}'",
@@ -680,6 +705,13 @@ fn validate_capabilities_inner(
     }
     if let Some(sb) = &caps.sandbox {
         for db in &sb.databases {
+            if crate::auth::is_system_database(&db.0) {
+                errs.push(format!(
+                    "{workload_label}: sandbox capability cannot reference reserved system database '{}'",
+                    db.0
+                ));
+                continue;
+            }
             if !known.databases.contains(db) {
                 errs.push(format!(
                     "{workload_label}: sandbox capability references missing database '{}'",
@@ -715,17 +747,34 @@ fn validate_capabilities_inner(
     errs
 }
 
-fn check_unscoped_alert_secrets(workload_label: &str, bound_secrets: &[SecretName]) -> Vec<String> {
-    bound_secrets
-        .iter()
-        .filter(|s| crate::alerts::is_alert_secret(&s.0))
-        .map(|s| {
-            format!(
+fn check_unscoped_system_bindings(
+    workload_label: &str,
+    bound_secrets: &[SecretName],
+    bound_dbs: &[DbName],
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    for s in bound_secrets {
+        if crate::alerts::is_alert_secret(&s.0) {
+            errs.push(format!(
                 "{workload_label}: cannot bind reserved alert secret '{}'",
                 s.0
-            )
-        })
-        .collect()
+            ));
+        } else if crate::auth::is_system_secret(&s.0) {
+            errs.push(format!(
+                "{workload_label}: cannot bind reserved system secret '{}'",
+                s.0
+            ));
+        }
+    }
+    for db in bound_dbs {
+        if crate::auth::is_system_database(&db.0) {
+            errs.push(format!(
+                "{workload_label}: cannot bind reserved system database '{}'",
+                db.0
+            ));
+        }
+    }
+    errs
 }
 
 pub fn validate_service_capabilities(spec: &ServiceSpec, known: &KnownResources) -> Vec<String> {
@@ -737,7 +786,7 @@ pub fn validate_service_capabilities(spec: &ServiceSpec, known: &KnownResources)
         .cloned()
         .collect();
     let Some(caps) = &spec.capabilities else {
-        return check_unscoped_alert_secrets(&label, &bound_secrets);
+        return check_unscoped_system_bindings(&label, &bound_secrets, &spec.databases);
     };
     validate_capabilities_inner(
         &label,
@@ -759,7 +808,7 @@ pub fn validate_job_capabilities(spec: &JobSpec, known: &KnownResources) -> Vec<
         .cloned()
         .collect();
     let Some(caps) = &spec.capabilities else {
-        return check_unscoped_alert_secrets(&label, &bound_secrets);
+        return check_unscoped_system_bindings(&label, &bound_secrets, &spec.databases);
     };
     validate_capabilities_inner(
         &label,
@@ -781,7 +830,7 @@ pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -
         .cloned()
         .collect();
     let Some(caps) = &spec.capabilities else {
-        return check_unscoped_alert_secrets(&label, &bound_secrets);
+        return check_unscoped_system_bindings(&label, &bound_secrets, &spec.databases);
     };
     validate_capabilities_inner(
         &label,

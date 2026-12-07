@@ -4,16 +4,25 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alakir_core::auth::{
+    AUTH_PATH_PREFIX, AccessClaims, COOKIE_ACCESS_TOKEN, COOKIE_REFRESH_TOKEN, COOKIE_TX,
+    HEADER_AUTH_EMAIL, HEADER_AUTH_METHOD, HEADER_AUTH_REALM, HEADER_AUTH_ROLES, HEADER_AUTH_USER,
+    RouteAuth, RouteAuthDecision, TokenCheck, evaluate_route_auth, is_auth_header_name,
+    validate_ingress_path, validate_next_path,
+};
 use alakir_core::do_shard::ObjectKey;
 use alakir_sdk::{HttpRequest as SdkHttpRequest, HttpResponse as SdkHttpResponse};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::header::{
-    CONNECTION, HOST, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, COOKIE, HOST, HeaderName, HeaderValue,
+    LOCATION, TRANSFER_ENCODING, UPGRADE,
 };
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -26,8 +35,9 @@ use tokio_rustls::TlsAcceptor;
 use super::IngressConfig;
 use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
+use crate::crypto::SecretKey;
 use crate::do_backend::DoGateway;
-use crate::do_runtime::DoExecError;
+use crate::do_runtime::{DoExecError, INTERNAL_LOOPBACK_HEADER};
 use crate::telemetry::{
     ACTIVE_TRACE, ALAKIR_TRACE_ID_HEADER, TRACEPARENT_HEADER, TelemetrySpan, TraceContext, now_ns,
 };
@@ -47,6 +57,8 @@ struct ProxyState {
     backend_host_override: Option<String>,
     redirect_https: bool,
     do_gateway: Option<Arc<DoGateway>>,
+    auth_secret_key: Option<Arc<SecretKey>>,
+    internal_secret: Option<String>,
 }
 
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
@@ -67,6 +79,29 @@ pub async fn spawn_ingress_with_do(
     do_gateway: Option<Arc<DoGateway>>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<IngressAddrs> {
+    spawn_ingress_with_auth(
+        cfg,
+        snapshot_rx,
+        cert_resolver,
+        do_gateway,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Spawn in-process HTTP/HTTPS edge proxy listeners with Elm-Wasm Worker/DO routing and
+/// local Edge Auth token verification enabled.
+pub async fn spawn_ingress_with_auth(
+    cfg: &IngressConfig,
+    snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
+    cert_resolver: Arc<ClusterCertResolver>,
+    do_gateway: Option<Arc<DoGateway>>,
+    auth_secret_key: Option<Arc<SecretKey>>,
+    internal_secret: Option<String>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<IngressAddrs> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(true);
     let client: HttpClient = Client::builder(TokioExecutor::new()).build(connector);
@@ -77,6 +112,8 @@ pub async fn spawn_ingress_with_do(
         backend_host_override: cfg.backend_host_override.clone(),
         redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
         do_gateway,
+        auth_secret_key,
+        internal_secret,
     });
 
     let http_addr = match &cfg.http_addr {
@@ -184,7 +221,13 @@ async fn handle_http(
     }
 
     // Extract & strictly validate Host (HTTP/1.1 Host header or HTTP/2 :authority),
-    // rejecting mismatches (RFC 9113 §8.3.1).
+    // rejecting duplicate Host headers and mismatches (RFC 9113 §8.3.1).
+    if req.headers().get_all(HOST).iter().count() > 1 {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "alakir: duplicate Host header\n".into(),
+        );
+    }
     let hdr_host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
     let uri_auth = req.uri().authority().map(|a| a.as_str());
     if let (Some(h), Some(a)) = (hdr_host, uri_auth)
@@ -207,8 +250,9 @@ async fn handle_http(
         );
     };
 
-    // Reject path traversal segments (`..` or percent-encoded `%2e%2e`) before route matching.
-    if has_dot_dot_segment(&path) {
+    // Strict canonical path check BEFORE auth & route matching (rejects `//`, `/./`, `/../`,
+    // `\`, `;`, `\0`, percent-encoded `.`/`/`/`\`/unreserved ASCII).
+    if !validate_ingress_path(&path) {
         return text_response(StatusCode::BAD_REQUEST, "alakir: invalid path\n".into());
     }
 
@@ -263,10 +307,46 @@ async fn handle_http(
             .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
     }
 
-    // Strip untrusted reverse-proxy identity headers from external requests so
-    // upstream backends (including `system/control_host` on loopback `:7400`,
-    // Nix services, and Workers/DOs) can never receive spoofed identity headers.
+    // Strip hop-by-hop headers (including client-nominated `Connection:` headers) and
+    // untrusted reverse-proxy identity headers BEFORE auth evaluation so clients can neither
+    // spoof `x-alakir-auth-*` nor use `Connection: x-alakir-auth-roles` to strip injected ones.
+    strip_hop_by_hop(req.headers_mut());
     strip_untrusted_proxy_headers(req.headers_mut());
+
+    // Parse Alakir auth cookies across all HTTP/2 Cookie frames, rejecting duplicate auth
+    // cookies, and strip `__Host-alakir_*` cookies before forwarding to upstream apps.
+    let auth_cookies = match extract_and_strip_auth_cookies(req.headers_mut()) {
+        Ok(c) => c,
+        Err(()) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "alakir: duplicate auth cookie\n".into(),
+            );
+        }
+    };
+    let is_browser_nav = matches!(*req.method(), Method::GET | Method::HEAD)
+        && req
+            .headers()
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"));
+    let req_pq = req
+        .uri()
+        .path_and_query()
+        .map(|x| x.as_str())
+        .unwrap_or("/")
+        .to_string();
+
+    // Reserve `/__alakir_auth/*` on any host configured with an auth realm so upstreams
+    // can never intercept or shadow first-party auth endpoints.
+    if (path == AUTH_PATH_PREFIX || path.starts_with("/__alakir_auth/"))
+        && snap.realm_for_host(&host).is_some()
+    {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            r#"{"error":"auth endpoint not configured"}"#,
+        );
+    }
 
     // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
     let is_control_host = snap.is_control_host(&host);
@@ -284,19 +364,33 @@ async fn handle_http(
             || path.starts_with("/v1/ci/repos")
             || path.starts_with("/nix-cache/pubkey"));
 
-    let (mut resp, target_service, upstream_span) = if let Some(worker_match) =
-        snap.match_worker(&host, &path)
+    let (mut resp, target_service, upstream_span) = if let Some((worker_match, route_auth)) =
+        snap.match_worker_with_auth(&host, &path)
         && let Some(gw) = &state.do_gateway
     {
         let svc_label = match &worker_match {
             MatchedWorkerRoute::Stateless { worker } => worker.0.clone(),
             MatchedWorkerRoute::Do { worker, class, .. } => format!("{}/{class}", worker.0),
         };
+        if let Some(policy) = route_auth {
+            match enforce_route_auth(
+                &policy,
+                &snap,
+                state.auth_secret_key.as_deref(),
+                &auth_cookies,
+                is_browser_nav,
+                &req_pq,
+            ) {
+                Ok(Some(claims)) => inject_auth_headers(req.headers_mut(), &claims),
+                Ok(None) => {}
+                Err(auth_resp) => return *auth_resp,
+            }
+        }
         let r = ACTIVE_TRACE
             .scope(trace_ctx.clone(), handle_worker_http(req, worker_match, gw))
             .await;
         (r, svc_label, None)
-    } else if let Some(backend) = snap.match_backend(&host, &path) {
+    } else if let Some((backend, route_auth)) = snap.match_backend_with_auth(&host, &path) {
         let is_control_backend = backend.alloc_id.0 == 0;
         let svc_label = if is_control_backend {
             "alakir-control".to_string()
@@ -304,6 +398,21 @@ async fn handle_http(
             snap.service_for_alloc(backend.alloc_id)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("alloc-{}", backend.alloc_id.0))
+        };
+        let verified_claims = if let Some(policy) = route_auth {
+            match enforce_route_auth(
+                &policy,
+                &snap,
+                state.auth_secret_key.as_deref(),
+                &auth_cookies,
+                is_browser_nav,
+                &req_pq,
+            ) {
+                Ok(claims) => claims,
+                Err(auth_resp) => return *auth_resp,
+            }
+        } else {
+            None
         };
         let upstream_trace = trace_ctx.child();
         if let Ok(hv) = HeaderValue::from_str(&upstream_trace.to_traceparent()) {
@@ -326,7 +435,6 @@ async fn handle_http(
             Ok(uri) => {
                 *req.uri_mut() = uri;
                 *req.version_mut() = hyper::Version::HTTP_11;
-                strip_hop_by_hop(req.headers_mut());
 
                 if !host.is_empty()
                     && let Ok(val) = HeaderValue::from_str(&host)
@@ -341,6 +449,16 @@ async fn handle_http(
                     HeaderName::from_static("x-forwarded-proto"),
                     HeaderValue::from_static(if is_https { "https" } else { "http" }),
                 );
+                if is_control_backend
+                    && let Some(sec) = &state.internal_secret
+                    && let Ok(val) = HeaderValue::from_str(sec)
+                {
+                    req.headers_mut()
+                        .insert(HeaderName::from_static(INTERNAL_LOOPBACK_HEADER), val);
+                }
+                if let Some(claims) = &verified_claims {
+                    inject_auth_headers(req.headers_mut(), claims);
+                }
 
                 match state.client.request(req).await {
                     Ok(mut resp) => {
@@ -453,12 +571,182 @@ async fn handle_http(
     resp
 }
 
-fn has_dot_dot_segment(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return true;
+#[derive(Debug, Default)]
+struct AuthCookies {
+    access_token: Option<String>,
+    has_refresh_cookie: bool,
+}
+
+/// Extract `__Host-alakir_at` and presence of `__Host-alakir_rt` across all HTTP/2 `cookie`
+/// header frames, rejecting duplicate auth cookies, and strip `__Host-alakir_*` cookies from
+/// the forwarded `Cookie` header so upstreams never observe raw session tokens.
+fn extract_and_strip_auth_cookies(headers: &mut hyper::HeaderMap) -> Result<AuthCookies, ()> {
+    let raw_values: Vec<String> = headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    if raw_values.is_empty() {
+        return Ok(AuthCookies::default());
     }
-    path.split('/').any(|seg| seg == "..")
+    let mut out = AuthCookies::default();
+    let mut kept = Vec::new();
+    for raw in &raw_values {
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if name == COOKIE_ACCESS_TOKEN {
+                    if out.access_token.is_some() {
+                        return Err(());
+                    }
+                    out.access_token = Some(val.to_string());
+                    continue;
+                }
+                if name == COOKIE_REFRESH_TOKEN {
+                    if out.has_refresh_cookie {
+                        return Err(());
+                    }
+                    out.has_refresh_cookie = !val.is_empty();
+                    continue;
+                }
+                if name == COOKIE_TX {
+                    continue;
+                }
+            }
+            kept.push(trimmed.to_string());
+        }
+    }
+    headers.remove(COOKIE);
+    if !kept.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&kept.join("; "))
+    {
+        headers.insert(COOKIE, val);
+    }
+    Ok(out)
+}
+
+fn enforce_route_auth(
+    policy: &RouteAuth,
+    snap: &IngressSnapshot,
+    secret_key: Option<&SecretKey>,
+    cookies: &AuthCookies,
+    is_browser_nav: bool,
+    req_pq: &str,
+) -> Result<Option<AccessClaims>, Box<Response<ProxyBody>>> {
+    let (Some(realm), Some(sk)) = (snap.auth_realm(&policy.realm), secret_key) else {
+        return Err(Box::new(json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"auth realm unavailable"}"#,
+        )));
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let token_check = match cookies.access_token.as_deref() {
+        Some(tok) if !tok.is_empty() => sk
+            .derive_auth_token_key(&realm.name.0, realm.key_version)
+            .verify_access_token(tok, &realm.name.0, now_secs),
+        _ => TokenCheck::Missing,
+    };
+    match evaluate_route_auth(
+        policy,
+        realm,
+        token_check,
+        cookies.has_refresh_cookie,
+        is_browser_nav,
+    ) {
+        RouteAuthDecision::Allow(claims) => Ok(claims),
+        RouteAuthDecision::RedirectRefresh => {
+            let safe_next = validate_next_path(req_pq).unwrap_or("/");
+            let loc = format!(
+                "{AUTH_PATH_PREFIX}/refresh?next={}",
+                percent_encode_query(safe_next)
+            );
+            Err(Box::new(auth_redirect_response(&loc)))
+        }
+        RouteAuthDecision::RedirectLogin => {
+            let safe_next = validate_next_path(req_pq).unwrap_or("/");
+            let loc = format!(
+                "{AUTH_PATH_PREFIX}/login?next={}",
+                percent_encode_query(safe_next)
+            );
+            Err(Box::new(auth_redirect_response(&loc)))
+        }
+        RouteAuthDecision::Unauthorized => Err(Box::new(json_response(
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":"authentication required"}"#,
+        ))),
+        RouteAuthDecision::Forbidden => Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            r#"{"error":"forbidden"}"#,
+        ))),
+    }
+}
+
+fn inject_auth_headers(headers: &mut hyper::HeaderMap, claims: &AccessClaims) {
+    let pairs = [
+        (HEADER_AUTH_REALM, claims.realm.as_str()),
+        (HEADER_AUTH_USER, claims.sub.as_str()),
+        (HEADER_AUTH_EMAIL, claims.email.as_str()),
+        (HEADER_AUTH_METHOD, claims.method.as_str()),
+    ];
+    for (k, v) in pairs {
+        if let Ok(hv) = HeaderValue::from_str(v) {
+            headers.insert(HeaderName::from_static(k), hv);
+        }
+    }
+    let roles_csv = claims.roles.join(",");
+    if let Ok(hv) = HeaderValue::from_str(&roles_csv) {
+        headers.insert(HeaderName::from_static(HEADER_AUTH_ROLES), hv);
+    }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn auth_redirect_response(location: &str) -> Response<ProxyBody> {
+    let mut resp = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(CACHE_CONTROL, "no-store")
+        .body(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .unwrap();
+    if let Ok(val) = HeaderValue::from_str(location) {
+        resp.headers_mut().insert(LOCATION, val);
+    }
+    resp
+}
+
+fn json_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .body(
+            Full::new(Bytes::from_static(body.as_bytes()))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .unwrap()
 }
 
 fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
@@ -498,6 +786,7 @@ pub fn strip_untrusted_proxy_headers(headers: &mut hyper::HeaderMap) {
             let norm = name.as_str().replace('_', "-");
             let s = norm.as_str();
             s.starts_with("tailscale-")
+                || is_auth_header_name(name.as_str())
                 || s.starts_with("x-auth-request-")
                 || s.starts_with("x-authentik-")
                 || s.starts_with("cf-access-")

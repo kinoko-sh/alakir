@@ -40,6 +40,7 @@ fn make_state_with_routes() -> ClusterState {
         routes: vec![Route {
             host: Domain("app.example.com".into()),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: None,
         resources: Resources::new(128, 100),
@@ -65,6 +66,7 @@ fn make_state_with_routes() -> ClusterState {
         routes: vec![Route {
             host: Domain("app.example.com".into()),
             path_prefix: "/api".into(),
+            auth: None,
         }],
         healthcheck: None,
         resources: Resources::new(128, 100),
@@ -557,6 +559,304 @@ async fn test_ingress_proxy_strips_spoofed_identity_headers() {
             && captured_https.contains("x-forwarded-proto: https"),
         "expected legit headers on control_host, got: {captured_https}"
     );
+
+    let _ = sd_tx.send(true);
+}
+
+#[tokio::test]
+async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks_bypasses() {
+    use alakir::crypto::SecretKey;
+    use alakir::ingress::proxy::spawn_ingress_with_auth;
+    use alakir_core::auth::{
+        AccessClaims, AuthMode, AuthRealmSpec, COOKIE_ACCESS_TOKEN, COOKIE_REFRESH_TOKEN,
+        RealmName, RouteAuth,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    // Echo backend that returns every received request header & cookie line.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req_txt.len(),
+                    req_txt
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let sk = Arc::new(SecretKey::generate().unwrap());
+    let mut realm = AuthRealmSpec::default_cluster();
+    realm.name = RealmName("katarineko".into());
+    realm.enforce_ui = false;
+    realm.revocation_epoch = 2;
+
+    let mut s = ClusterState::new();
+    s = s.apply(&Command::AddNode {
+        id: NodeId(1),
+        role: NodeRole::Voter,
+        wg_pubkey: "k1".into(),
+        control_addr: "127.0.0.1:7401".into(),
+        labels: BTreeMap::new(),
+        capacity: Resources::new(1024, 1000),
+    });
+    s = s.apply(&Command::UpsertAuthRealm {
+        spec: realm.clone(),
+    });
+    let spec = ServiceSpec {
+        name: ServiceName("app".into()),
+        app: None,
+        environment: None,
+        store_path: StorePath("/nix/store/app".into()),
+        exec: vec!["bin/app".into()],
+        replicas: 1,
+        routes: vec![
+            Route {
+                host: Domain("app.example.com".into()),
+                path_prefix: "/".into(),
+                auth: Some(RouteAuth {
+                    realm: RealmName("katarineko".into()),
+                    mode: AuthMode::Optional,
+                    roles: vec![],
+                }),
+            },
+            Route {
+                host: Domain("app.example.com".into()),
+                path_prefix: "/admin".into(),
+                auth: Some(RouteAuth {
+                    realm: RealmName("katarineko".into()),
+                    mode: AuthMode::Required,
+                    roles: vec!["admin".into()],
+                }),
+            },
+        ],
+        healthcheck: None,
+        resources: Resources::new(128, 100),
+        env: BTreeMap::new(),
+        secrets: vec![],
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: None,
+        pre_deploy: None,
+        capabilities: None,
+        internal_ci: false,
+        bundle_digest: None,
+    };
+    s = s.apply(&Command::DeployService { spec: spec.clone() });
+    s = s.apply(&Command::CreateAlloc {
+        id: AllocId(1),
+        service: ServiceName("app".into()),
+        generation: 1,
+        node_id: NodeId(1),
+        port: backend_port,
+        spec,
+    });
+    s = s.apply(&Command::ReportAlloc {
+        id: AllocId(1),
+        observed: AllocObserved::Healthy,
+    });
+
+    let (snap_tx, snap_rx) = watch::channel(Arc::new(IngressSnapshot::from_state(&s)));
+    let cert_resolver = Arc::new(ClusterCertResolver::new());
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = IngressConfig {
+        http_addr: Some("127.0.0.1:0".into()),
+        https_addr: None,
+        backend_host_override: Some("127.0.0.1".into()),
+        redirect_https: false,
+        cert_issuer: None,
+        temporal_addr: None,
+    };
+    let addrs = spawn_ingress_with_auth(
+        &cfg,
+        snap_rx,
+        cert_resolver,
+        None,
+        Some(sk.clone()),
+        Some("internal-secret-123".into()),
+        sd_rx,
+    )
+    .await
+    .unwrap();
+    let addr = addrs.http_addr.unwrap();
+
+    async fn send_raw(addr: std::net::SocketAddr, raw: &str) -> String {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        c.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    // 1. Optional route strips spoofed `X-Alakir-Auth-*` & `X_Alakir_Auth_*` headers.
+    let r1 = send_raw(
+        addr,
+        "GET /public HTTP/1.1\r\nHost: app.example.com\r\nX-Alakir-Auth-User: spoof\r\nX_Alakir_Auth_Roles: admin\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r1.starts_with("HTTP/1.1 200 OK"), "got: {r1}");
+    assert!(!r1.to_ascii_lowercase().contains("x-alakir-auth-"));
+
+    // 2. Path normalization bypasses (`/%61dmin`, `//admin`, `/public/.%2e/admin`) -> 400!
+    for bad_path in ["/%61dmin", "//admin", "/public/.%2e/admin", "/./admin"] {
+        let r = send_raw(
+            addr,
+            &format!("GET {bad_path} HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{bad_path} -> {r}");
+    }
+
+    // 3. Required route without cookie: browser GET -> 302 login; API GET -> 401.
+    let r_browser = send_raw(
+        addr,
+        "GET /admin/panel HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_browser.starts_with("HTTP/1.1 302")
+            && r_browser.contains("location: /__alakir_auth/login?next=%2Fadmin%2Fpanel"),
+        "got: {r_browser}"
+    );
+    let r_api = send_raw(
+        addr,
+        "GET /admin/panel HTTP/1.1\r\nHost: app.example.com\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_api.starts_with("HTTP/1.1 401"), "got: {r_api}");
+
+    // 4. Valid signed token injects trusted headers, resists `Connection: x-alakir-auth-roles`,
+    //    AND strips `__Host-alakir_*` cookies while preserving app cookies!
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signer = sk.derive_auth_token_key("katarineko", 1);
+    let admin_tok = signer
+        .sign_access_token(&AccessClaims {
+            typ: AccessClaims::TYP.into(),
+            kid: signer.kid().into(),
+            realm: "katarineko".into(),
+            sub: "usr_42".into(),
+            email: "marce@example.com".into(),
+            roles: vec!["admin".into()],
+            method: "passkey".into(),
+            epoch: 2,
+            iat: now,
+            exp: now + 600,
+        })
+        .unwrap();
+    let r_ok = send_raw(
+        addr,
+        &format!(
+            "GET /admin/panel HTTP/1.1\r\n\
+             Host: app.example.com\r\n\
+             Cookie: theme=dark; {COOKIE_ACCESS_TOKEN}={admin_tok}; {COOKIE_REFRESH_TOKEN}=secret-rt\r\n\
+             Connection: close, x-alakir-auth-roles\r\n\r\n"
+        ),
+    )
+    .await;
+    let r_ok_lc = r_ok.to_ascii_lowercase();
+    assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_ok}");
+    assert!(r_ok_lc.contains("x-alakir-auth-user: usr_42"), "got: {r_ok}");
+    assert!(r_ok_lc.contains("x-alakir-auth-roles: admin"), "got: {r_ok}");
+    assert!(r_ok_lc.contains("x-alakir-auth-realm: katarineko"), "got: {r_ok}");
+    assert!(r_ok_lc.contains("cookie: theme=dark"), "got: {r_ok}");
+    assert!(
+        !r_ok.contains(&admin_tok) && !r_ok.contains("secret-rt"),
+        "upstream leaked auth cookies: {r_ok}"
+    );
+
+    // 5. Duplicate auth cookie -> 400.
+    let r_dup = send_raw(
+        addr,
+        &format!(
+            "GET /admin HTTP/1.1\r\nHost: app.example.com\r\nCookie: {COOKIE_ACCESS_TOKEN}=a; {COOKIE_ACCESS_TOKEN}=b\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(r_dup.starts_with("HTTP/1.1 400"), "got: {r_dup}");
+
+    // 6. Wrong role -> 403 Forbidden.
+    let member_tok = signer
+        .sign_access_token(&AccessClaims {
+            typ: AccessClaims::TYP.into(),
+            kid: signer.kid().into(),
+            realm: "katarineko".into(),
+            sub: "usr_99".into(),
+            email: "m@example.com".into(),
+            roles: vec!["member".into()],
+            method: "passkey".into(),
+            epoch: 2,
+            iat: now,
+            exp: now + 600,
+        })
+        .unwrap();
+    let r_403 = send_raw(
+        addr,
+        &format!(
+            "GET /admin HTTP/1.1\r\nHost: app.example.com\r\nCookie: {COOKIE_ACCESS_TOKEN}={member_tok}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(r_403.starts_with("HTTP/1.1 403"), "got: {r_403}");
+
+    // 7. Expired access token + refresh cookie on browser GET -> 302 `/__alakir_auth/refresh?next=...`.
+    let expired_tok = signer
+        .sign_access_token(&AccessClaims {
+            typ: AccessClaims::TYP.into(),
+            kid: signer.kid().into(),
+            realm: "katarineko".into(),
+            sub: "usr_42".into(),
+            email: "marce@example.com".into(),
+            roles: vec!["admin".into()],
+            method: "passkey".into(),
+            epoch: 2,
+            iat: now - 1000,
+            exp: now - 10,
+        })
+        .unwrap();
+    let r_ref = send_raw(
+        addr,
+        &format!(
+            "GET /admin HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nCookie: {COOKIE_ACCESS_TOKEN}={expired_tok}; {COOKIE_REFRESH_TOKEN}=rt1\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        r_ref.starts_with("HTTP/1.1 302")
+            && r_ref.contains("location: /__alakir_auth/refresh?next=%2Fadmin"),
+        "got: {r_ref}"
+    );
+
+    // 8. Bumping `revocation_epoch` in Raft immediately invalidates previously valid token!
+    s = s.apply(&Command::BumpAuthRevocationEpoch {
+        name: RealmName("katarineko".into()),
+    });
+    let _ = snap_tx.send(Arc::new(IngressSnapshot::from_state(&s)));
+    let r_revoked = send_raw(
+        addr,
+        &format!(
+            "GET /admin HTTP/1.1\r\nHost: app.example.com\r\nAccept: application/json\r\nCookie: {COOKIE_ACCESS_TOKEN}={admin_tok}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(r_revoked.starts_with("HTTP/1.1 401"), "got: {r_revoked}");
 
     let _ = sd_tx.send(true);
 }

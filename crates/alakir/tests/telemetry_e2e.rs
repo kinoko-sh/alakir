@@ -93,6 +93,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         routes: vec![Route {
             host: Domain("app.test".into()),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: None,
         resources: Resources {

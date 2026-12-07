@@ -71,7 +71,7 @@ use crate::http::{
     read_http_request_head, write_http_response,
 };
 use crate::ingress::IngressConfig;
-use crate::ingress::proxy::spawn_ingress_with_do;
+use crate::ingress::proxy::spawn_ingress_with_auth;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{
     CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, cert_retry_backoff_ms,
@@ -949,11 +949,13 @@ async fn spawn_daemon_inner(
     let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
     let cert_resolver = Arc::new(ClusterCertResolver::new());
     cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
-    let ingress_addrs = spawn_ingress_with_do(
+    let ingress_addrs = spawn_ingress_with_auth(
         &ingress_cfg,
         ingress_rx,
         cert_resolver.clone(),
         Some(do_gateway.clone()),
+        Some(Arc::new(secret_key.clone())),
+        Some(internal_loopback_secret.clone()),
         shutdown_rx.clone(),
     )
     .await?;
@@ -2274,7 +2276,10 @@ impl DaemonCtx {
             //   (`127.0.0.1:<pg_port>`) + WireGuard IP (`10.100.x.y:<pg_port>`) — never `0.0.0.0`,
             //   keeping Postgres strictly inside WireGuard + loopback and avoiding VIP collisions.
             // - With `MockWgRuntime` (Kinoko container DST / macOS dev): bind `0.0.0.0:<pg_port>`.
-            if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
+            if !alakir_core::auth::is_system_database(&db_name.0)
+                && db.spec.pg_port > 0
+                && !self.neon_pgwire_addrs.contains_key(&db_name)
+            {
                 let insecure_no_auth = std::env::var("ALAKIR_INSECURE_NO_PG_AUTH")
                     .ok()
                     .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
@@ -3063,6 +3068,18 @@ impl DaemonCtx {
         // compaction, GC, and scale-to-zero endpoints (never block the Raft event loop!).
         if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "databases" {
             let db_name = DbName(segs[2].to_string());
+            if alakir_core::auth::is_system_database(&db_name.0)
+                && !matches!(
+                    (req.method.as_str(), &segs[3..]),
+                    ("GET", ["branches"]) | ("GET", ["branches", _, "lsn"])
+                )
+            {
+                let _ = reply.send(HttpResponse::error(
+                    403,
+                    format!("database '{}' is reserved for Alakir internal use", db_name.0),
+                ));
+                return;
+            }
             match (req.method.as_str(), &segs[3..]) {
                 ("GET", ["branches"]) => {
                     let want_linearizable = query
@@ -3896,6 +3913,15 @@ impl DaemonCtx {
                                         "error": format!("capability validation failed: {}", cap_errs.join("; ")),
                                         "violations": cap_errs,
                                     }),
+                                ));
+                                return;
+                            }
+                            if spec.routes.iter().any(|r| r.auth.is_some())
+                                && !alakir_core::auth::cluster_supports_auth_v1(&self.engine.state)
+                            {
+                                let _ = reply.send(HttpResponse::error(
+                                    409,
+                                    "cannot enable route auth until all Ready cluster nodes advertise _feature_auth_v1",
                                 ));
                                 return;
                             }
@@ -5507,6 +5533,13 @@ impl DaemonCtx {
                                         "violations": cap_errs,
                                     }),
                                 )
+                            } else if spec.routes.iter().any(|r| r.auth.is_some())
+                                && !alakir_core::auth::cluster_supports_auth_v1(&self.engine.state)
+                            {
+                                HttpResponse::error(
+                                    409,
+                                    "cannot enable route auth until all Ready cluster nodes advertise _feature_auth_v1",
+                                )
                             } else {
                                 self.propose_or_forward(Command::DeployService { spec })
                             }
@@ -5849,33 +5882,47 @@ impl DaemonCtx {
                 }
             }
             ("GET", ["v1", "databases", name, "url"]) => {
-                let db_name = DbName((*name).to_string());
-                match self.engine.state.databases.get(&db_name) {
-                    Some(db) => match self.decrypt_secret_string(&db.url_secret) {
-                        Some(url) => HttpResponse::json(
-                            200,
-                            &DatabaseUrlResponse {
-                                name: db_name.clone(),
-                                url,
-                                vip: service_vip(&pg_service_name(&db_name)),
-                            },
-                        ),
-                        None => {
-                            HttpResponse::error(500, "database URL secret missing or unreadable")
-                        }
-                    },
-                    None => HttpResponse::error(404, format!("database not found: {name}")),
+                if alakir_core::auth::is_system_database(name) {
+                    HttpResponse::error(
+                        403,
+                        format!("database '{name}' is reserved for Alakir internal use"),
+                    )
+                } else {
+                    let db_name = DbName((*name).to_string());
+                    match self.engine.state.databases.get(&db_name) {
+                        Some(db) => match self.decrypt_secret_string(&db.url_secret) {
+                            Some(url) => HttpResponse::json(
+                                200,
+                                &DatabaseUrlResponse {
+                                    name: db_name.clone(),
+                                    url,
+                                    vip: service_vip(&pg_service_name(&db_name)),
+                                },
+                            ),
+                            None => {
+                                HttpResponse::error(500, "database URL secret missing or unreadable")
+                            }
+                        },
+                        None => HttpResponse::error(404, format!("database not found: {name}")),
+                    }
                 }
             }
             ("DELETE", ["v1", "databases", name]) => {
-                let db_name = DbName((*name).to_string());
-                for sec in [
-                    db_url_secret_name(&db_name),
-                    db_password_secret_name(&db_name),
-                ] {
-                    self.submit_command(Command::DeleteSecret { name: sec });
+                if alakir_core::auth::is_system_database(name) {
+                    HttpResponse::error(
+                        403,
+                        format!("database '{name}' is reserved for Alakir internal use"),
+                    )
+                } else {
+                    let db_name = DbName((*name).to_string());
+                    for sec in [
+                        db_url_secret_name(&db_name),
+                        db_password_secret_name(&db_name),
+                    ] {
+                        self.submit_command(Command::DeleteSecret { name: sec });
+                    }
+                    self.propose_or_forward(Command::DeleteDatabase { name: db_name })
                 }
-                self.propose_or_forward(Command::DeleteDatabase { name: db_name })
             }
             ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {
                 match raw_id.parse::<u64>() {
@@ -6284,6 +6331,10 @@ async fn run_loop(
                     let is_fresh_cluster = ctx.engine.state.nodes.is_empty();
                     let mut labels = ctx.node_cfg.labels.clone();
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
+                    labels.insert(
+                        alakir_core::auth::AUTH_FEATURE_LABEL.into(),
+                        "true".into(),
+                    );
                     labels
                         .entry("system".into())
                         .or_insert_with(|| host_nix_system().to_string());
@@ -6313,11 +6364,20 @@ async fn run_loop(
                     && let Some(me) = ctx.engine.state.nodes.get(&ctx.node_cfg.node_id).cloned()
                     && (me.labels.get("_api_addr").map(String::as_str)
                         != Some(ctx.actual_api_addr.as_str())
-                        || me.labels.get("system").map(String::as_str) != Some(host_nix_system()))
+                        || me.labels.get("system").map(String::as_str) != Some(host_nix_system())
+                        || me
+                            .labels
+                            .get(alakir_core::auth::AUTH_FEATURE_LABEL)
+                            .map(String::as_str)
+                            != Some("true"))
                 {
                     let mut labels = me.labels;
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
                     labels.insert("system".into(), host_nix_system().to_string());
+                    labels.insert(
+                        alakir_core::auth::AUTH_FEATURE_LABEL.into(),
+                        "true".into(),
+                    );
                     ctx.submit_command(Command::UpdateNodeCapacity {
                         id: ctx.node_cfg.node_id,
                         capacity: me.capacity,

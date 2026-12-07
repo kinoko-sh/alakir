@@ -2617,6 +2617,7 @@ fn parse_worker_routes(raw: &[String]) -> io::Result<Vec<WorkerRoute>> {
             host: Domain(host),
             path_prefix,
             do_class,
+            auth: None,
         });
     }
     Ok(out)

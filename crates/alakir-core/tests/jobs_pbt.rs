@@ -44,6 +44,7 @@ fn svc_spec(name: &str, store: &str, replicas: u32, pre_deploy: Option<JobSpec>)
         routes: vec![Route {
             host: Domain(format!("{name}.example.com")),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: Some(HealthCheck::Tcp),
         resources: Resources::new(256, 200),

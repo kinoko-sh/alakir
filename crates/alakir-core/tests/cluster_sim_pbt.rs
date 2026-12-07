@@ -550,6 +550,7 @@ fn spec(name: &str, store: &str, replicas: u32) -> ServiceSpec {
         routes: vec![Route {
             host: Domain(format!("{name}.internal")),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: Some(HealthCheck::Tcp),
         resources: Resources::new(256, 250),

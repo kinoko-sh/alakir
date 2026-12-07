@@ -135,6 +135,7 @@ fn make_spec(
         routes: vec![Route {
             host: Domain(format!("{name}.example.com")),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: Some(HealthCheck::HttpGet {
             path: "/healthz".into(),
