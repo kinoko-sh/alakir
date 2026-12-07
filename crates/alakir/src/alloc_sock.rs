@@ -24,8 +24,8 @@ use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::api::{
-    DoCallRequest, DoCallResponse, DoViewResponse, LeaseAcquireRequest, LeaseReleaseRequest,
-    LeaseRenewRequest, RunJobByNameRequest, SqlQueryRequest,
+    CreateBranchRequest, DoCallRequest, DoCallResponse, DoViewResponse, LeaseAcquireRequest,
+    LeaseReleaseRequest, LeaseRenewRequest, RunJobByNameRequest, SqlQueryRequest,
 };
 use crate::cas::CasStore;
 use crate::do_backend::{DoDaemonReq, DoGateway, percent_decode_segment};
@@ -564,6 +564,66 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
         }
 
         // ── Managed Postgres (Mini-Neon) ──
+        ("GET", ["v1", "db", db, "branches"]) => {
+            let db_name = DbName(percent_decode_segment(db));
+            if let Err(resp) = check_db(ctx, &db_name) {
+                return resp;
+            }
+            let (tx, rx) = oneshot::channel();
+            if ctx
+                .do_req_tx
+                .send(DoDaemonReq::ListDbBranches {
+                    db: db_name,
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return HttpResponse::error(503, "daemon shutting down");
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(resp)) => resp,
+                _ => HttpResponse::error(503, "branch listing timed out"),
+            }
+        }
+        ("POST", ["v1", "db", db, "branches"]) => {
+            let db_name = DbName(percent_decode_segment(db));
+            if let Err(resp) = check_db(ctx, &db_name) {
+                return resp;
+            }
+            let body: CreateBranchRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(400, format!("invalid CreateBranchRequest: {e}"));
+                }
+            };
+            propose_control(
+                ctx,
+                Command::CreateDbBranch {
+                    db: db_name,
+                    branch: BranchName(body.name),
+                    parent: BranchName(body.parent),
+                    fork_lsn: body.fork_lsn,
+                    now_ms: now_ms(),
+                },
+            )
+            .await
+        }
+        ("DELETE", ["v1", "db", db, "branches", br]) => {
+            let db_name = DbName(percent_decode_segment(db));
+            if let Err(resp) = check_db(ctx, &db_name) {
+                return resp;
+            }
+            let branch = BranchName(percent_decode_segment(br));
+            propose_control(
+                ctx,
+                Command::DeleteDbBranch {
+                    db: db_name,
+                    branch,
+                },
+            )
+            .await
+        }
         ("POST", ["v1", "db", db, "sql"]) => {
             let db_name = DbName(percent_decode_segment(db));
             if let Err(resp) = check_db(ctx, &db_name) {

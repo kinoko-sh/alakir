@@ -291,6 +291,9 @@ impl ObjectMeta {
     }
 }
 
+/// Maximum bounded CAS pins retained per Durable Object to protect shard Raft snapshots.
+pub const MAX_CAS_PINS_PER_DO: usize = 65_536;
+
 /// Compactable Raft snapshot state for one Durable Object storage shard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -301,6 +304,10 @@ pub struct ShardState {
     pub next_effect_id: u64,
     /// Only active, dirty, queued, or alarmed DOs live here; dormant DOs are evicted to S3.
     pub objects: BTreeMap<ObjectKey, ObjectMeta>,
+    /// Long-lived per-DO CAS pins (`Cmd::CasPin` / `Cmd::CasUnpin`) preserved across
+    /// `EvictDormant` hibernation and automatically cleared on `PurgeDestroyed`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cas_pins: BTreeMap<ObjectKey, BTreeSet<CasDigest>>,
     /// Bounded idempotency window for cross-shard `SendDo` deliveries: `(src_key, effect_id)`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub dedup_keys: BTreeSet<(ObjectKey, u64)>,
@@ -339,9 +346,16 @@ impl ShardState {
         out
     }
 
-    /// Return all S3 CAS digests referenced by spilled payloads in active `inbox` / `outbox` queues.
+    /// Return all S3 CAS digests referenced by spilled `inbox`/`outbox` payloads AND live DO `cas_pins`.
     pub fn cas_roots(&self) -> BTreeSet<CasDigest> {
         let mut roots = BTreeSet::new();
+        for pins in self.cas_pins.values() {
+            for d in pins {
+                if d.is_valid() {
+                    roots.insert(d.clone());
+                }
+            }
+        }
         for meta in self.objects.values() {
             for qm in &meta.inbox {
                 if let Some(d) = qm.payload.cas_digest() {
@@ -400,6 +414,12 @@ pub struct StepCommit {
     /// True if the actor emitted `Cmd::DestroySelf` in this step.
     #[cfg_attr(feature = "serde", serde(default))]
     pub destroy_self: bool,
+    /// Immutable CAS digests pinned by `Cmd::CasPin` in this step.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cas_pins_add: Vec<CasDigest>,
+    /// Previously pinned CAS digests released by `Cmd::CasUnpin` in this step.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cas_pins_remove: Vec<CasDigest>,
     pub now_ms: u64,
 }
 
@@ -888,6 +908,25 @@ impl ShardGroup {
                     meta.alarms.clear();
                     meta.owner = None;
                     meta.lease_expires_at_ms = 0;
+                } else if !sc.cas_pins_add.is_empty() || !sc.cas_pins_remove.is_empty() {
+                    if !sc.cas_pins_add.is_empty() {
+                        let pins = self.state.cas_pins.entry(sc.key.clone()).or_default();
+                        for d in &sc.cas_pins_add {
+                            if d.is_valid() && pins.len() < MAX_CAS_PINS_PER_DO {
+                                pins.insert(d.clone());
+                            }
+                        }
+                    }
+                    if !sc.cas_pins_remove.is_empty()
+                        && let Some(pins) = self.state.cas_pins.get_mut(&sc.key)
+                    {
+                        for d in &sc.cas_pins_remove {
+                            pins.remove(d);
+                        }
+                        if pins.is_empty() {
+                            self.state.cas_pins.remove(&sc.key);
+                        }
+                    }
                 }
 
                 let wal_entry = if !sc.destroy_self && !sc.records.is_empty() {
@@ -1008,6 +1047,7 @@ impl ShardGroup {
                     .is_some_and(|m| m.destroyed && m.outbox.is_empty())
                 {
                     self.state.objects.remove(key);
+                    self.state.cas_pins.remove(key);
                     self.committed_wal.retain(|(k, _), _| k != key);
                     self.wal_raft_index.retain(|(k, _), _| k != key);
                     true

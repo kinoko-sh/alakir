@@ -493,6 +493,8 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                             set_alarms: Vec::new(),
                             cancel_alarms: Vec::new(),
                             destroy_self: false,
+                            cas_pins_add: Vec::new(),
+                            cas_pins_remove: Vec::new(),
                             now_ms,
                         }),
                         25,
@@ -530,6 +532,8 @@ fn pbt_do_shard_single_writer_fencing_eviction_and_rpo0() {
                         set_alarms: Vec::new(),
                         cancel_alarms: Vec::new(),
                         destroy_self: false,
+                        cas_pins_add: Vec::new(),
+                        cas_pins_remove: Vec::new(),
                         now_ms,
                     }),
                     30,
@@ -739,6 +743,8 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 set_alarms: vec![(2_000, "retry".into())],
                 cancel_alarms: Vec::new(),
                 destroy_self: false,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: Vec::new(),
                 now_ms: 1_000,
             }),
             25,
@@ -769,6 +775,8 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 set_alarms: vec![(2_000, "tick".into())],
                 cancel_alarms: Vec::new(),
                 destroy_self: false,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: Vec::new(),
                 now_ms: 1_000,
             }),
             25,
@@ -848,6 +856,8 @@ fn pbt_do_shard_atomic_inbox_outbox_alarms_and_dedup() {
                 set_alarms: vec![(5_000, "tick".into()), (5_000, "drain".into())],
                 cancel_alarms: Vec::new(),
                 destroy_self: false,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: Vec::new(),
                 now_ms: 2_000,
             }),
             25,
@@ -1076,6 +1086,8 @@ fn pbt_do_shard_destroy_self_purge_and_call_cast_cas_roots() {
                 set_alarms: vec![(9_000, "ignored".into())],
                 cancel_alarms: Vec::new(),
                 destroy_self: true,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: Vec::new(),
                 now_ms: 1_000,
             }),
             25,
@@ -1173,4 +1185,165 @@ fn pbt_do_shard_destroy_self_purge_and_call_cast_cas_roots() {
     assert!(matches!(purged, ShardOutcome::Purged { purged: true, .. }));
     assert!(!sim.nodes[&lid].state.objects.contains_key(&key));
     assert!(sim.nodes[&lid].state.cas_roots().is_empty());
+}
+
+#[test]
+fn pbt_do_cas_pins_survive_hibernation_and_clear_on_purge() {
+    let mut sim = SimCluster::new(0xCA5_914);
+    for _ in 0..30 {
+        sim.step_tick();
+        if sim.leader().is_some() {
+            break;
+        }
+    }
+    let lid = sim.leader().expect("leader");
+
+    let key_a = ObjectKey::new("app", "Repo", "r-1");
+    let key_b = ObjectKey::new("app", "Repo", "r-2");
+    let d1 = CasDigest::from_hex("1".repeat(64)).unwrap();
+    let d2 = CasDigest::from_hex("2".repeat(64)).unwrap();
+    let d3 = CasDigest::from_hex("3".repeat(64)).unwrap();
+    let bad = CasDigest("not-a-valid-digest".into());
+
+    let claim = |sim: &mut SimCluster, key: &ObjectKey, now_ms: u64| match sim
+        .propose_and_wait(
+            ShardCmd::Claim {
+                key: key.clone(),
+                node: NodeId(1),
+                ttl_ms: 5_000,
+                now_ms,
+                restored_lsn: None,
+            },
+            25,
+        )
+        .unwrap()
+    {
+        ShardOutcome::Claimed { fence_token, .. } => fence_token,
+        other => panic!("claim failed: {other:?}"),
+    };
+
+    let tok_a = claim(&mut sim, &key_a, 1_000);
+    let tok_b = claim(&mut sim, &key_b, 1_000);
+
+    // Pin d1 + d2 (+ ignored invalid digest) on key_a, and d3 on key_b.
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::CommitStep(StepCommit {
+                key: key_a.clone(),
+                fence_token: tok_a,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: Vec::new(),
+                new_effects: Vec::new(),
+                set_alarms: Vec::new(),
+                cancel_alarms: Vec::new(),
+                destroy_self: false,
+                cas_pins_add: vec![d1.clone(), d2.clone(), bad],
+                cas_pins_remove: Vec::new(),
+                now_ms: 1_000,
+            }),
+            25,
+        )
+        .unwrap();
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::CommitStep(StepCommit {
+                key: key_b.clone(),
+                fence_token: tok_b,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: Vec::new(),
+                new_effects: Vec::new(),
+                set_alarms: Vec::new(),
+                cancel_alarms: Vec::new(),
+                destroy_self: false,
+                cas_pins_add: vec![d3.clone()],
+                cas_pins_remove: Vec::new(),
+                now_ms: 1_000,
+            }),
+            25,
+        )
+        .unwrap();
+
+    let roots = sim.nodes[&lid].state.cas_roots();
+    assert!(roots.contains(&d1) && roots.contains(&d2) && roots.contains(&d3));
+    assert_eq!(roots.len(), 3);
+
+    // Release and hibernate (EvictDormant) key_a: ObjectMeta is evicted, CAS pins MUST survive!
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::Release {
+                key: key_a.clone(),
+                node: NodeId(1),
+                fence_token: tok_a,
+            },
+            25,
+        )
+        .unwrap();
+    let ev = sim
+        .propose_and_wait(ShardCmd::EvictDormant { key: key_a.clone() }, 25)
+        .unwrap();
+    assert!(matches!(ev, ShardOutcome::Evicted { evicted: true, .. }));
+    assert!(!sim.nodes[&lid].state.objects.contains_key(&key_a));
+    let roots_after_hibernate = sim.nodes[&lid].state.cas_roots();
+    assert!(roots_after_hibernate.contains(&d1) && roots_after_hibernate.contains(&d2));
+
+    // Re-claim key_a and unpin d1: d2 stays pinned, d1 is released.
+    let tok_a2 = claim(&mut sim, &key_a, 2_000);
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::CommitStep(StepCommit {
+                key: key_a.clone(),
+                fence_token: tok_a2,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: Vec::new(),
+                new_effects: Vec::new(),
+                set_alarms: Vec::new(),
+                cancel_alarms: Vec::new(),
+                destroy_self: false,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: vec![d1.clone()],
+                now_ms: 2_000,
+            }),
+            25,
+        )
+        .unwrap();
+    let roots_after_unpin = sim.nodes[&lid].state.cas_roots();
+    assert!(!roots_after_unpin.contains(&d1));
+    assert!(roots_after_unpin.contains(&d2));
+    assert!(roots_after_unpin.contains(&d3));
+
+    // Destroy + purge key_a: key_a's remaining pins (d2) are cleared, key_b's (d3) untouched!
+    let _ = sim
+        .propose_and_wait(
+            ShardCmd::CommitStep(StepCommit {
+                key: key_a.clone(),
+                fence_token: tok_a2,
+                expected_lsn: 0,
+                pop_inbox_seq: None,
+                fired_alarm: None,
+                records: Vec::new(),
+                new_effects: Vec::new(),
+                set_alarms: Vec::new(),
+                cancel_alarms: Vec::new(),
+                destroy_self: true,
+                cas_pins_add: Vec::new(),
+                cas_pins_remove: Vec::new(),
+                now_ms: 2_100,
+            }),
+            25,
+        )
+        .unwrap();
+    let purged = sim
+        .propose_and_wait(ShardCmd::PurgeDestroyed { key: key_a.clone() }, 25)
+        .unwrap();
+    assert!(matches!(purged, ShardOutcome::Purged { purged: true, .. }));
+    let roots_after_purge = sim.nodes[&lid].state.cas_roots();
+    assert!(!roots_after_purge.contains(&d2));
+    assert!(roots_after_purge.contains(&d3));
+    assert!(!sim.nodes[&lid].state.cas_pins.contains_key(&key_a));
 }

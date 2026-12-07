@@ -152,6 +152,10 @@ pub enum DoDaemonReq {
         cmd: alakir_core::state::Command,
         reply: oneshot::Sender<crate::http::HttpResponse>,
     },
+    ListDbBranches {
+        db: DbName,
+        reply: oneshot::Sender<crate::http::HttpResponse>,
+    },
 }
 
 pub type DoWakeupMap = Arc<std::sync::Mutex<BTreeMap<ObjectKey, Arc<tokio::sync::Notify>>>>;
@@ -1654,6 +1658,8 @@ impl DoGateway {
                             set_alarms: Vec::new(),
                             cancel_alarms: Vec::new(),
                             destroy_self: false,
+                            cas_pins_add: Vec::new(),
+                            cas_pins_remove: Vec::new(),
                             now_ms,
                         }),
                     )
@@ -1799,6 +1805,8 @@ impl DoGateway {
                             set_alarms: Vec::new(),
                             cancel_alarms: Vec::new(),
                             destroy_self: false,
+                            cas_pins_add: Vec::new(),
+                            cas_pins_remove: Vec::new(),
                             now_ms,
                         }),
                     )

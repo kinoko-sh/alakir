@@ -1163,6 +1163,7 @@ struct PendingCommit {
 enum ReadTarget {
     Kv(String),
     Lease(String),
+    DbBranches(DbName),
 }
 
 struct PendingRead {
@@ -1457,17 +1458,43 @@ impl DaemonCtx {
                     "leadership lost during linearizable read",
                 ));
             } else if p.ready_index.is_some_and(|idx| applied >= idx) {
-                let resp = match &p.target {
-                    ReadTarget::Kv(key) => match self.engine.state.kv.get(key) {
-                        Some(entry) => HttpResponse::json(200, entry),
-                        None => HttpResponse::error(404, format!("kv key not found: {key}")),
-                    },
-                    ReadTarget::Lease(name) => match self.engine.state.leases.get(name) {
-                        Some(lease) => HttpResponse::json(200, lease),
-                        None => HttpResponse::error(404, format!("lease not found: {name}")),
-                    },
-                };
-                let _ = p.reply.send(resp);
+                match p.target {
+                    ReadTarget::Kv(key) => {
+                        let resp = match self.engine.state.kv.get(&key) {
+                            Some(entry) => HttpResponse::json(200, entry),
+                            None => HttpResponse::error(404, format!("kv key not found: {key}")),
+                        };
+                        let _ = p.reply.send(resp);
+                    }
+                    ReadTarget::Lease(name) => {
+                        let resp = match self.engine.state.leases.get(&name) {
+                            Some(lease) => HttpResponse::json(200, lease),
+                            None => HttpResponse::error(404, format!("lease not found: {name}")),
+                        };
+                        let _ = p.reply.send(resp);
+                    }
+                    ReadTarget::DbBranches(db_name) => {
+                        let Some(db_meta) = self.engine.state.databases.get(&db_name).cloned()
+                        else {
+                            let _ = p.reply.send(HttpResponse::error(404, "database not found"));
+                            continue;
+                        };
+                        let neon = self.neon.clone();
+                        let reply = p.reply;
+                        tokio::spawn(async move {
+                            let guard = neon.lock().await;
+                            let views: Vec<BranchView> = db_meta
+                                .branches
+                                .values()
+                                .map(|b| BranchView {
+                                    storage: guard.branch_status(&db_name, &b.name),
+                                    meta: b.clone(),
+                                })
+                                .collect();
+                            let _ = reply.send(HttpResponse::json(200, &views));
+                        });
+                    }
+                }
             } else if now >= p.deadline_ms {
                 let _ = p.reply.send(HttpResponse::error(
                     504,
@@ -2941,6 +2968,13 @@ impl DaemonCtx {
             let db_name = DbName(segs[2].to_string());
             match (req.method.as_str(), &segs[3..]) {
                 ("GET", ["branches"]) => {
+                    let want_linearizable = query
+                        .split('&')
+                        .any(|kv| kv == "linearizable=1" || kv == "linearizable=true");
+                    if want_linearizable {
+                        self.read_linearizable(ReadTarget::DbBranches(db_name), reply);
+                        return;
+                    }
                     let Some(db) = self.engine.state.databases.get(&db_name).cloned() else {
                         let _ = reply.send(HttpResponse::error(404, "database not found"));
                         return;
@@ -5710,75 +5744,120 @@ async fn forward_control_lease_cmd(
     api_token: Option<String>,
     cmd: Command,
 ) -> HttpResponse {
-    let (path, payload) = match cmd {
+    enum ForwardMethod {
+        Post(String, serde_json::Value),
+        Delete(String),
+    }
+
+    let req = match cmd {
         Command::AcquireLease {
             name,
             holder,
             ttl_ms,
             generation,
             ..
-        } => (
-            "/v1/leases/acquire".to_string(),
-            serde_json::to_value(LeaseAcquireRequest {
-                name,
-                holder,
-                ttl_ms,
-                generation,
-            }),
-        ),
+        } => match serde_json::to_value(LeaseAcquireRequest {
+            name,
+            holder,
+            ttl_ms,
+            generation,
+        }) {
+            Ok(v) => ForwardMethod::Post("/v1/leases/acquire".to_string(), v),
+            Err(_) => return HttpResponse::error(500, "failed to encode control request"),
+        },
         Command::RenewLease {
             name,
             holder,
             fence_token,
             ttl_ms,
             ..
-        } => (
-            "/v1/leases/renew".to_string(),
-            serde_json::to_value(LeaseRenewRequest {
-                name,
-                holder,
-                fence_token,
-                ttl_ms,
-            }),
-        ),
+        } => match serde_json::to_value(LeaseRenewRequest {
+            name,
+            holder,
+            fence_token,
+            ttl_ms,
+        }) {
+            Ok(v) => ForwardMethod::Post("/v1/leases/renew".to_string(), v),
+            Err(_) => return HttpResponse::error(500, "failed to encode control request"),
+        },
         Command::ReleaseLease {
             name,
             holder,
             fence_token,
-        } => (
-            "/v1/leases/release".to_string(),
-            serde_json::to_value(LeaseReleaseRequest {
-                name,
-                holder,
-                fence_token,
-            }),
-        ),
+        } => match serde_json::to_value(LeaseReleaseRequest {
+            name,
+            holder,
+            fence_token,
+        }) {
+            Ok(v) => ForwardMethod::Post("/v1/leases/release".to_string(), v),
+            Err(_) => return HttpResponse::error(500, "failed to encode control request"),
+        },
         Command::RunJobByName {
             name, env_override, ..
-        } => (
-            format!(
-                "/v1/jobs/run/{}",
-                crate::do_backend::percent_encode_segment(&name)
+        } => match serde_json::to_value(RunJobByNameRequest { env: env_override }) {
+            Ok(v) => ForwardMethod::Post(
+                format!(
+                    "/v1/jobs/run/{}",
+                    crate::do_backend::percent_encode_segment(&name)
+                ),
+                v,
             ),
-            serde_json::to_value(RunJobByNameRequest { env: env_override }),
-        ),
+            Err(_) => return HttpResponse::error(500, "failed to encode control request"),
+        },
+        Command::CreateDbBranch {
+            db,
+            branch,
+            parent,
+            fork_lsn,
+            ..
+        } => match serde_json::to_value(CreateBranchRequest {
+            name: branch.0,
+            parent: parent.0,
+            fork_lsn,
+        }) {
+            Ok(v) => ForwardMethod::Post(
+                format!(
+                    "/v1/databases/{}/branches",
+                    crate::do_backend::percent_encode_segment(&db.0)
+                ),
+                v,
+            ),
+            Err(_) => return HttpResponse::error(500, "failed to encode branch request"),
+        },
+        Command::DeleteDbBranch { db, branch } => ForwardMethod::Delete(format!(
+            "/v1/databases/{}/branches/{}",
+            crate::do_backend::percent_encode_segment(&db.0),
+            crate::do_backend::percent_encode_segment(&branch.0)
+        )),
         _ => return HttpResponse::error(503, "not cluster leader"),
-    };
-    let Ok(payload) = payload else {
-        return HttpResponse::error(500, "failed to encode control request");
     };
     let mut last_err = "no reachable cluster leader".to_string();
     for addr in peers {
         let client = crate::api::ApiClient::new(addr).with_token(api_token.clone());
-        match tokio::time::timeout(
-            Duration::from_millis(1500),
-            client.post::<serde_json::Value, serde_json::Value>(&path, &payload),
-        )
-        .await
-        {
+        let res = match &req {
+            ForwardMethod::Post(path, payload) => {
+                tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    client.post::<serde_json::Value, serde_json::Value>(path, payload),
+                )
+                .await
+            }
+            ForwardMethod::Delete(path) => {
+                tokio::time::timeout(Duration::from_millis(2000), client.delete(path))
+                    .await
+                    .map(|r| r.map(|()| serde_json::json!({ "ok": true })))
+            }
+        };
+        match res {
             Ok(Ok(val)) => return HttpResponse::json(200, &val),
+            Ok(Err(e)) if e.to_string().contains("HTTP 400:") => {
+                return HttpResponse::error(400, e.to_string());
+            }
             Ok(Err(e)) if e.to_string().contains("HTTP 403:") => {
                 return HttpResponse::error(403, e.to_string());
+            }
+            Ok(Err(e)) if e.to_string().contains("HTTP 404:") => {
+                return HttpResponse::error(404, e.to_string());
             }
             Ok(Err(e)) if e.to_string().contains("HTTP 409:") => {
                 return HttpResponse::error(409, e.to_string());
@@ -5800,7 +5879,7 @@ async fn forward_control_lease_cmd(
                 );
             }
             Ok(Err(e)) => last_err = e.to_string(),
-            Err(_) => last_err = "lease forward timed out".to_string(),
+            Err(_) => last_err = "control forward timed out".to_string(),
         }
     }
     HttpResponse::error(503, last_err)
@@ -6193,8 +6272,19 @@ async fn run_loop(
                         });
                     }
                 }
-                DoDaemonReq::ProposeControl { cmd, reply } => {
+                DoDaemonReq::ProposeControl { mut cmd, reply } => {
                     if ctx.engine.is_leader() {
+                        if let Command::CreateDbBranch {
+                            db,
+                            parent,
+                            fork_lsn,
+                            ..
+                        } = &mut cmd
+                            && fork_lsn.is_none()
+                        {
+                            let neon = ctx.neon.lock().await;
+                            *fork_lsn = neon.branch_status(db, parent).map(|s| s.committed_lsn);
+                        }
                         ctx.propose_linearizable(cmd, reply);
                     } else {
                         // Follower path: forward linearizable lease commands directly to the Core
@@ -6230,6 +6320,68 @@ async fn run_loop(
                         tokio::spawn(async move {
                             let resp = forward_control_lease_cmd(peers, api_token, cmd).await;
                             let _ = reply.send(resp);
+                        });
+                    }
+                }
+                DoDaemonReq::ListDbBranches { db, reply } => {
+                    if ctx.engine.is_leader() {
+                        ctx.read_linearizable(ReadTarget::DbBranches(db), reply);
+                    } else {
+                        let my_id = ctx.node_cfg.node_id;
+                        let leader_hint = ctx.engine.leader_id();
+                        let mut peers: Vec<String> = Vec::new();
+                        if let Some(lid) = leader_hint
+                            && lid != my_id
+                            && let Some(addr) = ctx
+                                .engine
+                                .state
+                                .nodes
+                                .get(&lid)
+                                .and_then(|n| n.labels.get("_api_addr"))
+                            && !addr.is_empty()
+                        {
+                            peers.push(addr.clone());
+                        }
+                        for node in ctx.engine.state.nodes.values() {
+                            if node.id == my_id || node.status != NodeStatus::Ready {
+                                continue;
+                            }
+                            if let Some(addr) = node.labels.get("_api_addr")
+                                && !addr.is_empty()
+                                && !peers.contains(addr)
+                            {
+                                peers.push(addr.clone());
+                            }
+                        }
+                        let api_token = ctx.node_cfg.api_token.clone();
+                        tokio::spawn(async move {
+                            let path = format!(
+                                "/v1/databases/{}/branches?linearizable=1",
+                                crate::do_backend::percent_encode_segment(&db.0)
+                            );
+                            let mut last_err = "no reachable cluster leader".to_string();
+                            for addr in peers {
+                                let client = crate::api::ApiClient::new(addr)
+                                    .with_token(api_token.clone());
+                                match tokio::time::timeout(
+                                    Duration::from_millis(2000),
+                                    client.get::<serde_json::Value>(&path),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(val)) => {
+                                        let _ = reply.send(HttpResponse::json(200, &val));
+                                        return;
+                                    }
+                                    Ok(Err(e)) if e.to_string().contains("HTTP 404:") => {
+                                        let _ = reply.send(HttpResponse::error(404, e.to_string()));
+                                        return;
+                                    }
+                                    Ok(Err(e)) => last_err = e.to_string(),
+                                    Err(_) => last_err = "leader branch list timed out".into(),
+                                }
+                            }
+                            let _ = reply.send(HttpResponse::error(503, last_err));
                         });
                     }
                 }
