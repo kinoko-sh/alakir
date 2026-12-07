@@ -75,6 +75,7 @@ pub struct EvalOutput {
     pub targets: Vec<EvaluatedTarget>,
     pub drvs: BTreeMap<String, RawDerivation>,
     pub effects: Vec<ImpureEffectSpec>,
+    pub fuzz_suites: Vec<FuzzSuiteSpec>,
     pub log: Vec<u8>,
 }
 
@@ -358,6 +359,7 @@ impl RealNixRunner {
                     targets: Vec::new(),
                     drvs: BTreeMap::new(),
                     effects: Vec::new(),
+                    fuzz_suites: Vec::new(),
                     log,
                 });
             }
@@ -392,6 +394,7 @@ impl RealNixRunner {
                 targets: Vec::new(),
                 drvs: BTreeMap::new(),
                 effects: Vec::new(),
+                fuzz_suites: Vec::new(),
                 log,
             });
         }
@@ -435,10 +438,35 @@ impl RealNixRunner {
             };
         }
 
+        // 4. Optional Wasm fuzzing stages declared under `alakirCi.fuzzSuites`.
+        let mut fuzz_suites = Vec::new();
+        if let Ok(fuzz_out) = Command::new(&nix_bin)
+            .args([
+                "eval",
+                "--json",
+                &format!("{flake_ref}#alakirCi.fuzzSuites"),
+            ])
+            .env("NIX_CONFIG", &nix_cfg)
+            .output()
+            .await
+            && fuzz_out.status.success()
+            && let Ok(parsed) = serde_json::from_slice::<Vec<FuzzSuiteSpec>>(&fuzz_out.stdout)
+        {
+            fuzz_suites = if allowed_systems.is_empty() {
+                parsed
+            } else {
+                parsed
+                    .into_iter()
+                    .filter(|f| allowed_systems.iter().any(|s| s == &f.system))
+                    .collect()
+            };
+        }
+
         Ok(EvalOutput {
             targets,
             drvs,
             effects,
+            fuzz_suites,
             log,
         })
     }
@@ -786,12 +814,68 @@ where
         dag = build_ci_dag(&targets, &eval.drvs, &cached_hashes, no_cache);
     }
 
-    attach_fuzz_suites(&mut dag, requested_fuzz_suites);
+    let mut all_fuzz_suites = eval.fuzz_suites;
+    all_fuzz_suites.extend(requested_fuzz_suites.iter().cloned());
+    attach_fuzz_suites(&mut dag, &all_fuzz_suites);
 
     let mut all_effects = eval.effects;
     all_effects.extend(requested_effects.iter().cloned());
     attach_impure_effects(&mut dag, &all_effects, git_ref);
     dag
+}
+
+/// Ensure a `/nix/store/<hash>-<name>[/...]` path is materialized locally by substituting its
+/// store root from Alakir's `/nix-cache` when the fuzz job lands on a different worker node.
+async fn ensure_wasm_store_path_realised(
+    wasm_path: &str,
+    cache_url: &str,
+    cache_pubkey: &str,
+    api_token: Option<&str>,
+) {
+    if std::path::Path::new(wasm_path).exists() || !wasm_path.starts_with("/nix/store/") {
+        return;
+    }
+    let Some(rest) = wasm_path.strip_prefix("/nix/store/") else {
+        return;
+    };
+    let root_name = rest.split('/').next().unwrap_or("");
+    if root_name.is_empty() {
+        return;
+    }
+    let store_root = format!("/nix/store/{root_name}");
+    let nix_store_bin = resolve_bin("nix-store");
+    let netrc_path = std::env::temp_dir().join(format!("alakir-fuzz-netrc-{}", std::process::id()));
+    let mut args = vec![
+        "--realise".to_string(),
+        store_root,
+        "--option".to_string(),
+        "extra-substituters".to_string(),
+        cache_url.to_string(),
+    ];
+    if !cache_pubkey.is_empty() {
+        args.push("--option".to_string());
+        args.push("extra-trusted-public-keys".to_string());
+        args.push(cache_pubkey.to_string());
+    }
+    if let Some(tok) = api_token {
+        let host = cache_url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("127.0.0.1")
+            .split(':')
+            .next()
+            .unwrap_or("127.0.0.1");
+        let content = format!("machine {host} login alakir password {tok}\n");
+        if crate::tls::write_secret_file(&netrc_path, content.as_bytes()).is_ok() {
+            args.push("--option".to_string());
+            args.push("netrc-file".to_string());
+            args.push(netrc_path.to_string_lossy().into_owned());
+        }
+    }
+    let _ = Command::new(&nix_store_bin).args(&args).output().await;
+    let _ = std::fs::remove_file(&netrc_path);
 }
 
 async fn execute_fuzz_request(
@@ -1033,27 +1117,38 @@ pub async fn run_ci_exec_cli(input_digest: &str) -> io::Result<()> {
             steps,
             seed,
             time_limit_s,
-        } => match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
-            Ok((succeeded, report_json, log_bytes, error)) => {
-                let report_digest = alloc_sock_cas_put(&sock, &report_json).await.ok();
-                let log_digest = alloc_sock_cas_put(&sock, &log_bytes).await.ok();
-                CiExecResult::RunFuzz {
-                    succeeded,
-                    report_digest,
-                    log_digest,
-                    error,
+            cache_pubkey,
+        } => {
+            let cache_url = format!("http://{local_api_addr}/nix-cache");
+            ensure_wasm_store_path_realised(
+                &wasm_path,
+                &cache_url,
+                &cache_pubkey,
+                local_api_token.as_deref(),
+            )
+            .await;
+            match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
+                Ok((succeeded, report_json, log_bytes, error)) => {
+                    let report_digest = alloc_sock_cas_put(&sock, &report_json).await.ok();
+                    let log_digest = alloc_sock_cas_put(&sock, &log_bytes).await.ok();
+                    CiExecResult::RunFuzz {
+                        succeeded,
+                        report_digest,
+                        log_digest,
+                        error,
+                    }
+                }
+                Err(msg) => {
+                    let log_digest = alloc_sock_cas_put(&sock, msg.as_bytes()).await.ok();
+                    CiExecResult::RunFuzz {
+                        succeeded: false,
+                        report_digest: None,
+                        log_digest,
+                        error: Some(msg),
+                    }
                 }
             }
-            Err(msg) => {
-                let log_digest = alloc_sock_cas_put(&sock, msg.as_bytes()).await.ok();
-                CiExecResult::RunFuzz {
-                    succeeded: false,
-                    report_digest: None,
-                    log_digest,
-                    error: Some(msg),
-                }
-            }
-        },
+        }
     };
 
     let res_bytes = serde_json::to_vec(&exec_result)
@@ -1847,6 +1942,7 @@ impl CiController {
                 steps,
                 seed,
                 time_limit_s,
+                ..
             } => match execute_fuzz_request(&wasm_path, steps, seed, time_limit_s).await {
                 Ok((succeeded, report_json, log_bytes, error)) => {
                     let report_digest = self.cas.put(&report_json).await.ok();

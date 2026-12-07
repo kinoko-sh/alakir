@@ -55,6 +55,8 @@ pub enum CiExecRequest {
         steps: u64,
         seed: u64,
         time_limit_s: u64,
+        #[serde(default)]
+        cache_pubkey: String,
     },
 }
 
@@ -613,6 +615,7 @@ fn wf_start_fuzz_stage(st: &mut CiRunState, node_id: &str, now_ms: u64, cmds: &m
         steps: *steps,
         seed: chosen_seed,
         time_limit_s: *time_limit_s,
+        cache_pubkey: st.workflow.env_ctx.cache_pubkey.clone(),
     };
     let Ok(bytes) = serde_json::to_vec(&exec_req) else {
         return;

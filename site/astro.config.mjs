@@ -70,6 +70,7 @@ export default defineConfig({
             { label: 'Cluster & Infrastructure', slug: 'docs/operations/cluster' },
             { label: 'Upgrades & Changelog', slug: 'docs/operations/upgrades' },
             { label: 'Built-in CI & Nix Cache', slug: 'docs/operations/ci' },
+            { label: 'Model Fuzzing', slug: 'docs/operations/fuzzing' },
             { label: 'Testing & Kinoko DST', slug: 'docs/operations/testing' },
           ],
         },

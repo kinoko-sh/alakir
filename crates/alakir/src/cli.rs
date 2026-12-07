@@ -350,7 +350,7 @@ pub enum Commands {
     Fuzz {
         /// Path to a compiled `.wasm` module exporting `alakir_fuzz_spec`/`observe`/`action`.
         wasm: PathBuf,
-        /// Maximum exploration steps.
+        /// Maximum exploration steps per worker.
         #[arg(long, default_value_t = 1000)]
         steps: u64,
         /// Deterministic RNG seed (also used for exact counterexample replay).
@@ -359,9 +359,18 @@ pub enum Commands {
         /// Wall-clock time limit in seconds.
         #[arg(long, default_value_t = 15)]
         time_s: u64,
+        /// Number of parallel worker seeds (`seed + 0..workers`); stops immediately on first counterexample.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
         /// Disable fault injection (pure interleavings only).
         #[arg(long)]
         no_faults: bool,
+        /// Save the full `FuzzReport` JSON (including minimized counterexample) to this file.
+        #[arg(long)]
+        save_trace: Option<PathBuf>,
+        /// Replay the exact `seed` and `steps` from a previously saved `FuzzReport` JSON file.
+        #[arg(long)]
+        replay: Option<PathBuf>,
         /// Emit canonical `FuzzReport` JSON on stdout.
         #[arg(long)]
         json: bool,
@@ -2463,7 +2472,10 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             steps,
             seed,
             time_s,
+            workers,
             no_faults,
+            save_trace,
+            replay,
             json,
         } => {
             let wasm_bytes = std::fs::read(&wasm).map_err(|e| {
@@ -2472,18 +2484,40 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     format!("failed to read wasm '{}': {e}", wasm.display()),
                 )
             })?;
-            let report = crate::fuzz::run_wasm_fuzz(
+            let (effective_seed, effective_steps, effective_workers) =
+                if let Some(replay_path) = &replay {
+                    let raw = std::fs::read(replay_path).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "failed to read replay report '{}': {e}",
+                                replay_path.display()
+                            ),
+                        )
+                    })?;
+                    let saved: alakir_core::fuzz::FuzzReport =
+                        serde_json::from_slice(&raw).map_err(io::Error::other)?;
+                    (saved.seed, saved.stats.total_steps.max(steps), 1)
+                } else {
+                    (seed, steps, workers.max(1))
+                };
+            let report = crate::fuzz::run_wasm_fuzz_parallel(
                 &wasm_bytes,
                 crate::fuzz::FuzzConfig {
-                    seed,
-                    max_steps: steps,
+                    seed: effective_seed,
+                    max_steps: effective_steps,
                     time_limit_ms: time_s.saturating_mul(1000),
                     enable_faults: !no_faults,
                     ..Default::default()
                 },
+                effective_workers,
             )
             .await
             .map_err(io::Error::other)?;
+            if let Some(out_path) = &save_trace {
+                let encoded = serde_json::to_vec_pretty(&report).map_err(io::Error::other)?;
+                std::fs::write(out_path, encoded)?;
+            }
             if json {
                 println!(
                     "{}",

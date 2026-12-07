@@ -87,4 +87,5 @@ All API-backed commands accept:
 | `alakir ci run <flake_ref>` | Trigger Nix DAG CI (`--repo`, `--attr`, `--no-cache`, `--json`) |
 | `alakir ci repos` / `status <repo> [run_id]` | List repos and inspect run DAG status (`--json`) |
 | `alakir ci invalidate <repo> <run_id> [nodes...]` | Invalidate cached pure nodes and re-run (`--all`) |
+| `alakir fuzz <wasm>` | Run in-memory DO + Mini-Neon + Streams model checker (`--steps`, `--seed`, `--workers`, `--time-s`, `--no-faults`, `--save-trace`, `--replay`, `--json`) |
 | `alakir nix-cache pubkey` / `invalidate <paths...>` | Print Ed25519 cache pubkey or invalidate cached store paths |

@@ -1820,6 +1820,81 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
     })
 }
 
+/// Run `workers` parallel deterministic seeds (`seed + 0..workers`) and either abort immediately on
+/// the first counterexample or merge property coverage & exploration stats across all workers.
+pub async fn run_wasm_fuzz_parallel(
+    wasm_bytes: &[u8],
+    cfg: FuzzConfig,
+    workers: usize,
+) -> Result<FuzzReport, String> {
+    let workers = workers.max(1);
+    if workers == 1 {
+        return run_wasm_fuzz(wasm_bytes, cfg).await;
+    }
+
+    let start = Instant::now();
+    let shared_wasm = Arc::new(wasm_bytes.to_vec());
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..workers {
+        let bytes = Arc::clone(&shared_wasm);
+        let mut wcfg = cfg.clone();
+        wcfg.seed = cfg.seed.wrapping_add(i as u64);
+        set.spawn(async move { run_wasm_fuzz(&bytes, wcfg).await });
+    }
+
+    let mut reports = Vec::with_capacity(workers);
+    while let Some(joined) = set.join_next().await {
+        let rep = joined.map_err(|e| format!("fuzz worker panicked: {e}"))??;
+        if rep.counterexample.is_some() {
+            set.abort_all();
+            return Ok(rep);
+        }
+        reports.push(rep);
+    }
+
+    let mut merged = reports.remove(0);
+    for other in reports {
+        merged.stats.total_steps += other.stats.total_steps;
+        merged.stats.branches_created += other.stats.branches_created;
+        merged.stats.unique_buckets = merged.stats.unique_buckets.max(other.stats.unique_buckets);
+        merged.stats.actions_run += other.stats.actions_run;
+        merged.stats.cmds_completed += other.stats.cmds_completed;
+        merged.stats.cmds_failed += other.stats.cmds_failed;
+        merged.stats.cmds_ambiguous += other.stats.cmds_ambiguous;
+        merged.stats.cmds_duplicated += other.stats.cmds_duplicated;
+        merged.stats.clock_jumps += other.stats.clock_jumps;
+        merged.stats.evictions += other.stats.evictions;
+
+        for op in other.properties {
+            if let Some(mp) = merged.properties.iter_mut().find(|p| p.id == op.id) {
+                mp.hits += op.hits;
+                mp.first_hit_step = match (mp.first_hit_step, op.first_hit_step) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if mp.kind == FuzzPropertyKind::Sometimes && op.status == FuzzPropertyStatus::Passed
+                {
+                    mp.status = FuzzPropertyStatus::Passed;
+                } else if op.status == FuzzPropertyStatus::Failed {
+                    mp.status = FuzzPropertyStatus::Failed;
+                    mp.violation = mp.violation.take().or(op.violation);
+                }
+            }
+        }
+    }
+    merged.stats.elapsed_ms = start.elapsed().as_millis() as u64;
+    merged.status = if merged
+        .properties
+        .iter()
+        .all(|p| p.status == FuzzPropertyStatus::Passed)
+    {
+        FuzzStatus::Passed
+    } else {
+        FuzzStatus::Failed
+    };
+    Ok(merged)
+}
+
 /// Render a human-friendly, scannable terminal report for `alakir fuzz` and CI logs.
 pub fn format_fuzz_report(report: &FuzzReport, wasm_hint: &str, color: bool) -> String {
     let paint = |code: &str, text: &str| -> String {
