@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import * as Binding from "alchemy/Binding";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { Stack } from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -41,9 +43,11 @@ export const SecretProvider = () =>
     Secret,
     Effect.gen(function* () {
       const client = yield* AlakirClient;
+      const stack = yield* Stack;
+      const stage = yield* Stage;
 
       const resolveName = (id: string, props?: SecretProps) =>
-        sanitizeResourceName(props?.name ?? id);
+        sanitizeResourceName(props?.name ?? `${stack.name}-${stage}-${id}`);
 
       return {
         stables: ["name"],
@@ -106,8 +110,12 @@ export const GetSecret = Binding.Service<GetSecret>("Alakir.GetSecret");
 export const GetSecretLive = Layer.succeed(
   GetSecret,
   Effect.fn(function* (secret: Secret) {
+    const defaultSecretName =
+      process.env.ALCHEMY_STACK_NAME && process.env.ALCHEMY_STAGE
+        ? `${process.env.ALCHEMY_STACK_NAME}-${process.env.ALCHEMY_STAGE}-${secret.LogicalId}`
+        : secret.LogicalId;
     const name = sanitizeResourceName(
-      (secret as { Props?: SecretProps }).Props?.name ?? secret.LogicalId,
+      (secret as { Props?: SecretProps }).Props?.name ?? defaultSecretName,
     );
 
     if (!globalThis.__ALCHEMY_RUNTIME__) {

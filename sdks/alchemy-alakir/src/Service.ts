@@ -59,6 +59,8 @@ export interface ServiceAttributes {
   readonly name: string;
   readonly generation: number;
   readonly bundleDigest: string;
+  readonly hosts: readonly string[];
+  readonly url: string;
   readonly capabilities: AlakirCapabilities;
 }
 
@@ -161,9 +163,34 @@ interface ServiceGetResponse {
   readonly generation: number;
   readonly spec: {
     readonly bundle_digest?: string | null;
+    readonly routes?: readonly { readonly host: string; readonly path_prefix?: string }[];
     readonly capabilities?: AlakirCapabilities | null;
   };
 }
+
+interface KvEntryResponse {
+  readonly value: string | readonly number[];
+}
+
+const decodeKvText = (entry: KvEntryResponse | undefined): string | undefined => {
+  if (!entry) return undefined;
+  const raw =
+    typeof entry.value === "string"
+      ? entry.value
+      : new TextDecoder().decode(new Uint8Array(entry.value));
+  const first = raw
+    .split(/[,\s]+/)
+    .map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, "").split(":")[0] ?? "")
+    .find((s) => s.length > 0 && s.includes("."));
+  return first || undefined;
+};
+
+const urlForHosts = (hosts: readonly string[]): string => {
+  const first = hosts[0];
+  if (!first) return "";
+  const scheme = first.endsWith(".local") || first === "localhost" ? "http" : "https";
+  return `${scheme}://${first}`;
+};
 
 export const ServiceProvider = () =>
   Provider.effect(
@@ -176,6 +203,33 @@ export const ServiceProvider = () =>
 
       const resolveName = (id: string, props?: ServiceProps) =>
         sanitizeResourceName(props?.name ?? `${stack.name}-${stage}-${id}`);
+
+      const resolveBaseDomain = Effect.gen(function* () {
+        const appDomain = decodeKvText(
+          yield* client.requestOptionalJson<KvEntryResponse>("GET", "/v1/kv/system/app_domain"),
+        );
+        if (appDomain) return appDomain;
+        const controlHost = decodeKvText(
+          yield* client.requestOptionalJson<KvEntryResponse>("GET", "/v1/kv/system/control_host"),
+        );
+        return controlHost ?? "local";
+      });
+
+      const resolveRoutes = (props?: ServiceProps) =>
+        Effect.map(resolveBaseDomain, (baseDomain) => {
+          const stageSlug = sanitizeResourceName(stage);
+          const stackSlug = sanitizeResourceName(stack.name);
+          if (props?.routes === undefined) {
+            return [{ host: `${stageSlug}.${stackSlug}.${baseDomain}`, path_prefix: "/" }];
+          }
+          return props.routes.map((r) => ({
+            host: r.host
+              .replaceAll("{stage}", stageSlug)
+              .replaceAll("{stack}", stackSlug)
+              .replaceAll("{baseDomain}", baseDomain),
+            path_prefix: r.pathPrefix ?? "/",
+          }));
+        });
 
       const bundleEntry = Effect.fn(function* (props: ServiceProps) {
         const realMain = yield* resolveMainPath(props.main);
@@ -218,16 +272,18 @@ export const ServiceProvider = () =>
         client
           .requestOptionalJson<ServiceGetResponse>("GET", `/v1/services/${encodeURIComponent(name)}`)
           .pipe(
-            Effect.map((view) =>
-              view
-                ? {
-                    name: view.name,
-                    generation: view.generation,
-                    bundleDigest: view.spec.bundle_digest ?? "",
-                    capabilities: view.spec.capabilities ?? {},
-                  }
-                : undefined,
-            ),
+            Effect.map((view) => {
+              if (!view) return undefined;
+              const hosts = (view.spec.routes ?? []).map((r) => r.host);
+              return {
+                name: view.name,
+                generation: view.generation,
+                bundleDigest: view.spec.bundle_digest ?? "",
+                hosts,
+                url: urlForHosts(hosts),
+                capabilities: view.spec.capabilities ?? {},
+              };
+            }),
           );
 
       return {
@@ -244,6 +300,10 @@ export const ServiceProvider = () =>
           if (oldName !== newName) return { action: "replace" as const };
           if (!output) return { action: "update" as const };
           if (!deepEqual(olds, news) || !deepEqual(oldBindings, newBindings)) {
+            return { action: "update" as const };
+          }
+          const nextHosts = (yield* resolveRoutes(news as ServiceProps)).map((r) => r.host);
+          if (!deepEqual(output.hosts ?? [], nextHosts)) {
             return { action: "update" as const };
           }
           const { bytes } = yield* bundleEntry(news as ServiceProps);
@@ -263,16 +323,15 @@ export const ServiceProvider = () =>
 
           const bound = collectCapabilitiesAndEnv(bindings);
           const runtimeBin = news.runtimeBin ?? "bun";
+          const routes = yield* resolveRoutes(news);
+          const hosts = routes.map((r) => r.host);
           const spec = {
             name,
             store_path: news.storePath ?? "",
             exec: [runtimeBin, "run", "$ALAKIR_BUNDLE"],
             bundle_digest: digest,
             replicas: news.replicas ?? 1,
-            routes: (news.routes ?? []).map((r) => ({
-              host: r.host,
-              path_prefix: r.pathPrefix ?? "/",
-            })),
+            routes,
             healthcheck: news.healthcheck
               ? { HttpGet: { path: news.healthcheck.path } }
               : null,
@@ -305,6 +364,8 @@ export const ServiceProvider = () =>
               name,
               generation: 1,
               bundleDigest: digest,
+              hosts,
+              url: urlForHosts(hosts),
               capabilities: bound.capabilities,
             }
           );
