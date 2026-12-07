@@ -118,6 +118,16 @@ function buildAppSubItems(app: AppEntry, section: string, prefixTitle: boolean):
       searchOnly: prefixTitle,
     },
     {
+      id: `app-sub:${app.id}:sandboxes`,
+      section,
+      title: `${pre}Sandboxes`,
+      subtitle: 'ephemeral sessions, execs & capabilities',
+      badge: 'sandbox',
+      keywords: `${appKw} sandboxes sandbox ephemeral exec preview overlayfs`,
+      target: { to: '/apps/$appId/sandboxes', params: { appId: app.id } },
+      searchOnly: prefixTitle,
+    },
+    {
       id: `app-sub:${app.id}:secrets`,
       section,
       title: `${pre}Secrets & Env`,
@@ -272,6 +282,41 @@ export function buildPaletteIndex({
     }
   }
   scopes['sys:ci'] = { id: 'sys:ci', label: 'CI Pipelines', items: ciSubItems };
+
+  const sandboxesSubItems: GotoItem[] = [
+    {
+      id: 'sys:sb:sessions',
+      section: 'Ephemeral Sandboxes',
+      title: 'Live Sandbox Sessions',
+      subtitle: 'idle-reaped HTTP preview sandboxes',
+      badge: 'sessions',
+      keywords: 'sandboxes sandbox live preview sessions',
+      target: { to: '/system/sandboxes', search: { tab: 'sessions' } },
+    },
+    {
+      id: 'sys:sb:execs',
+      section: 'Ephemeral Sandboxes',
+      title: 'Recent Sandbox Execs',
+      subtitle: 'one-shot sandbox runs, exit codes & captured layers',
+      badge: 'execs',
+      keywords: 'sandboxes sandbox execs runs history layers egress',
+      target: { to: '/system/sandboxes', search: { tab: 'execs' } },
+    },
+    {
+      id: 'sys:sb:caps',
+      section: 'Ephemeral Sandboxes',
+      title: 'Sandbox Capabilities',
+      subtitle: 'workloads allowed to spawn sandboxes & egress rules',
+      badge: 'caps',
+      keywords: 'sandboxes sandbox capabilities limits egress databases',
+      target: { to: '/system/sandboxes', search: { tab: 'capabilities' } },
+    },
+  ];
+  scopes['sys:sandboxes'] = {
+    id: 'sys:sandboxes',
+    label: 'Sandboxes',
+    items: sandboxesSubItems,
+  };
 
   const telemetrySubItems: GotoItem[] = [
     {
@@ -434,6 +479,17 @@ export function buildPaletteIndex({
       scopeLabel: 'CI Pipelines',
     },
     {
+      id: 'sys:sandboxes',
+      section: 'System',
+      title: 'Ephemeral Sandboxes',
+      subtitle: 'live preview sessions, execs & capabilities',
+      badge: 'sandbox',
+      keywords: 'system sandboxes sandbox ephemeral preview execs overlayfs',
+      target: { to: '/system/sandboxes' },
+      scopeId: 'sys:sandboxes',
+      scopeLabel: 'Sandboxes',
+    },
+    {
       id: 'sys:telemetry',
       section: 'System',
       title: 'Logs & Traces',
@@ -503,6 +559,7 @@ export function buildPaletteIndex({
   // Also include System sub-areas (repos, runs, streams, tabs, nodes) as search-only at root.
   for (const sub of [
     ...ciSubItems.slice(1),
+    ...sandboxesSubItems,
     ...telemetrySubItems,
     ...streamsSubItems.slice(1),
     ...clusterSubItems,

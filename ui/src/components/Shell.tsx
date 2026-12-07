@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, type ReactNode
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { getAuthToken, setAuthToken } from '../api/client';
-import { useClusterState, useCosts, useDoShards, useMetrics } from '../api/queries';
+import { useClusterState, useCosts, useDoShards, useMetrics, useSandboxes } from '../api/queries';
 import { buildAppGroups, buildApps } from '../lib/apps';
 import { fmtUsd } from '../lib/format';
 import { MetricsHistoryProvider } from '../lib/metricsHistory';
@@ -43,6 +43,7 @@ export function Shell() {
   const metricsQuery = useMetrics();
   const shardsQuery = useDoShards();
   const costsQuery = useCosts();
+  const sandboxesQuery = useSandboxes(true, 5000);
 
   const [showInternal, setShowInternal] = useState<boolean>(readShowInternal);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -86,6 +87,9 @@ export function Shell() {
   const readyNodes = nodes.filter((n) => n.status === 'Ready').length;
   const kvCount = Object.keys(stateQuery.data?.state.kv ?? {}).length;
   const streamCount = Object.keys(stateQuery.data?.state.streams ?? {}).length + 1;
+  const activeSandboxes =
+    (sandboxesQuery.data?.sessions?.length ?? 0) +
+    Object.values(sandboxesQuery.data?.nodes ?? {}).reduce((a, n) => a + n.active_execs, 0);
   const estMonthlyUsd =
     costsQuery.data?.cluster_total.estimated_monthly_total_usd ??
     metricsQuery.data?.s3_cost?.estimated_monthly_total_usd ??
@@ -249,6 +253,13 @@ export function Shell() {
                   <span className="nav-meta">nix</span>
                 </Link>
                 <Link
+                  to="/system/sandboxes"
+                  className={`nav-item${pathname.includes('/system/sandboxes') ? ' active' : ''}`}
+                >
+                  <span className="nav-left">Sandboxes</span>
+                  <span className="nav-meta">{activeSandboxes}</span>
+                </Link>
+                <Link
                   to="/system/telemetry"
                   className={`nav-item${pathname.includes('/system/telemetry') ? ' active' : ''}`}
                 >
@@ -408,6 +419,9 @@ function AppSubNav({
 }) {
   const brCnt = app.dbs.reduce((acc, d) => acc + Object.keys(d.branches ?? {}).length, 0);
   const enc = encodeURIComponent(appId);
+  const hasSandboxCap =
+    app.services.some((s) => !!s.spec.capabilities?.sandbox) ||
+    app.workers.some((w) => !!w.spec.capabilities?.sandbox);
   const items: Array<{
     to:
       | '/apps/$appId'
@@ -416,6 +430,7 @@ function AppSubNav({
       | '/apps/$appId/workflows'
       | '/apps/$appId/databases'
       | '/apps/$appId/dos'
+      | '/apps/$appId/sandboxes'
       | '/apps/$appId/secrets';
     label: string;
     meta: string;
@@ -461,6 +476,16 @@ function AppSubNav({
       meta: `${app.dos.length}`,
       active: pathname.includes('/dos'),
     },
+    ...(hasSandboxCap || pathname.includes('/sandboxes')
+      ? [
+          {
+            to: '/apps/$appId/sandboxes' as const,
+            label: 'Sandboxes',
+            meta: hasSandboxCap ? 'on' : '—',
+            active: pathname.includes('/sandboxes'),
+          },
+        ]
+      : []),
     {
       to: '/apps/$appId/secrets',
       label: 'Secrets & Env',

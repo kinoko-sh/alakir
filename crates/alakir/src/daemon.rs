@@ -37,17 +37,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::alloc_sock::AllocSockManager;
 pub use crate::api::{
     AppDeployRequest, AppDeployResponse, BranchView, CacheUsage, CasGcRequest, CasMissingRequest,
-    CasMissingResponse, CasPutResponse, ClusterS3CostResponse, CreateBranchRequest, CronDeploySpec,
-    DatabaseUrlResponse, DatabaseView, DeployWorkerRequest, DoCallRequest, DoCallResponse,
-    DoCompactResponse, DoEnqueueRequest, DoEvictResponse, DoForkRequest, DoForkResponse,
-    DoHttpCallRequest, DoHttpCallResponse, DoPutStateRequest, DoRawStepRequest, DoRawStepResponse,
-    DoStateResponse, DoViewResponse, GcRequest, GcResponse, JobStatusBatchRequest,
-    JobStatusBatchResponse, JobStatusEntry, JoinRequest, JoinResponse, KvCasRequest,
-    LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
-    NodeCacheMetrics, NodeDiskMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
-    RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
-    SqlQueryRequest, StateResponse, UpsertCronRequest, VersionResponse, WorkerLogsResponse,
-    WorkerView, WorkersListResponse,
+    CasMissingResponse, CasPutResponse, ClusterS3CostResponse, ClusterSandboxesResponse,
+    CreateBranchRequest, CronDeploySpec, DatabaseUrlResponse, DatabaseView, DeployWorkerRequest,
+    DoCallRequest, DoCallResponse, DoCompactResponse, DoEnqueueRequest, DoEvictResponse,
+    DoForkRequest, DoForkResponse, DoHttpCallRequest, DoHttpCallResponse, DoPutStateRequest,
+    DoRawStepRequest, DoRawStepResponse, DoStateResponse, DoViewResponse, GcRequest, GcResponse,
+    JobStatusBatchRequest, JobStatusBatchResponse, JobStatusEntry, JoinRequest, JoinResponse,
+    KvCasRequest, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse,
+    MetricsResponse, NodeCacheMetrics, NodeDiskMetrics, NodeSandboxSnapshot, PageFetchRequest,
+    PageFetchResponse, RollbackRequest, RouteView, RunJobByNameRequest, RunWorkloadRequest,
+    RunWorkloadResponse, SetSecretRequest, SqlQueryRequest, StateResponse, UpsertCronRequest,
+    VersionResponse, WorkerLogsResponse, WorkerView, WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::ci::{
@@ -4758,6 +4758,156 @@ impl DaemonCtx {
                 };
                 let _ = reply.send(resp);
             });
+            return;
+        }
+
+        if req.method == "GET" && segs.as_slice() == ["v1", "sandboxes"] {
+            let my_id = self.node_cfg.node_id;
+            let token = self.node_cfg.api_token.clone();
+            let sandbox = self.sandbox.clone();
+            let local_only = req
+                .path
+                .split_once('?')
+                .map(|(_, q)| q.split('&').any(|kv| kv == "local=1"))
+                .unwrap_or(false);
+            let alloc_services: BTreeMap<AllocId, String> = self
+                .engine
+                .state
+                .allocs
+                .values()
+                .map(|a| (a.id, a.service.0.clone()))
+                .collect();
+            let peer_addrs: Vec<(NodeId, String)> = if local_only {
+                Vec::new()
+            } else {
+                self.engine
+                    .state
+                    .nodes
+                    .values()
+                    .filter(|n| n.id != my_id && n.status == NodeStatus::Ready)
+                    .filter_map(|n| n.labels.get("_api_addr").cloned().map(|addr| (n.id, addr)))
+                    .collect()
+            };
+            tokio::spawn(async move {
+                let local_snap = sandbox.snapshot(my_id, &alloc_services);
+                if local_only {
+                    let _ = reply.send(HttpResponse::json(200, &local_snap));
+                    return;
+                }
+                let mut nodes = BTreeMap::new();
+                nodes.insert(my_id, local_snap);
+                let mut handles = Vec::with_capacity(peer_addrs.len());
+                for (pid, addr) in peer_addrs {
+                    let tok = token.clone();
+                    handles.push(tokio::spawn(async move {
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(600),
+                            crate::http::http_request_with_auth(
+                                &addr,
+                                "GET",
+                                "/v1/sandboxes?local=1",
+                                None,
+                                tok.as_deref(),
+                            ),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(resp)) if resp.status == 200 => {
+                                serde_json::from_slice::<NodeSandboxSnapshot>(&resp.body)
+                                    .ok()
+                                    .map(|s| (pid, s))
+                            }
+                            _ => None,
+                        }
+                    }));
+                }
+                for h in handles {
+                    if let Ok(Some((pid, snap))) = h.await {
+                        nodes.insert(pid, snap);
+                    }
+                }
+                let mut sessions: Vec<_> = nodes
+                    .values()
+                    .flat_map(|n| n.sessions.iter().cloned())
+                    .collect();
+                sessions.sort_by(|a, b| {
+                    b.last_used_ms
+                        .cmp(&a.last_used_ms)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut recent_execs: Vec<_> = nodes
+                    .values()
+                    .flat_map(|n| n.recent_execs.iter().cloned())
+                    .collect();
+                recent_execs.sort_by(|a, b| {
+                    b.finished_at_ms
+                        .cmp(&a.finished_at_ms)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                recent_execs.truncate(128);
+                let _ = reply.send(HttpResponse::json(
+                    200,
+                    &ClusterSandboxesResponse {
+                        timestamp_ms: now_ms(),
+                        nodes,
+                        sessions,
+                        recent_execs,
+                    },
+                ));
+            });
+            return;
+        }
+
+        if req.method == "DELETE"
+            && let ["v1", "sandboxes", "sessions", node_raw, session_raw] = segs.as_slice()
+        {
+            let Ok(target_node) = node_raw.parse::<u64>().map(NodeId) else {
+                let _ = reply.send(HttpResponse::error(400, "invalid node_id"));
+                return;
+            };
+            let session_id = percent_decode_segment(session_raw);
+            let my_id = self.node_cfg.node_id;
+            if target_node == my_id {
+                let sandbox = self.sandbox.clone();
+                tokio::spawn(async move {
+                    let resp = match sandbox.stop_operator(&session_id).await {
+                        Ok(()) => {
+                            HttpResponse::json(200, &serde_json::json!({ "stopped": session_id }))
+                        }
+                        Err((code, msg)) => HttpResponse::error(code, msg),
+                    };
+                    let _ = reply.send(resp);
+                });
+            } else if let Some(peer_addr) = self
+                .engine
+                .state
+                .nodes
+                .get(&target_node)
+                .and_then(|n| n.labels.get("_api_addr").cloned())
+            {
+                let token = self.node_cfg.api_token.clone();
+                let path = req.path.clone();
+                tokio::spawn(async move {
+                    let resp = match crate::http::http_request_with_auth(
+                        &peer_addr,
+                        "DELETE",
+                        &path,
+                        None,
+                        token.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => HttpResponse::error(503, format!("forward sandbox stop: {e}")),
+                    };
+                    let _ = reply.send(resp);
+                });
+            } else {
+                let _ = reply.send(HttpResponse::error(
+                    404,
+                    format!("node {} not found", target_node.0),
+                ));
+            }
             return;
         }
 

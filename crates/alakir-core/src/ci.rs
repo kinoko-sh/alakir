@@ -849,6 +849,30 @@ pub struct CiRepoState {
     pub recent_runs: Vec<CiRunSummary>,
 }
 
+/// Outcome of atomic webhook run allocation on `_ci/Repo/<owner>/<repo>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AllocateRunOutcome {
+    /// Allocated a new run; any `superseded_run_ids` are older in-progress runs on the same
+    /// non-release ref whose SHA was superseded and should be cancelled.
+    Allocated {
+        run_id: String,
+        superseded_run_ids: Vec<String>,
+    },
+    /// A non-cancelled run already exists for this commit (e.g. `push` + `pull_request`
+    /// webhooks arriving for the same PR head SHA). Any `superseded_run_ids` on the incoming
+    /// ref should still be cancelled.
+    Deduplicated {
+        existing_run_id: String,
+        superseded_run_ids: Vec<String>,
+    },
+}
+
+fn is_release_ref(git_ref: Option<&str>) -> bool {
+    matches!(git_ref, Some("refs/heads/main" | "refs/heads/master"))
+        || git_ref.is_some_and(|r| r.starts_with("refs/tags/"))
+}
+
 impl CiRepoState {
     pub fn allocate_run(&mut self, repo: &str, mut summary: CiRunSummary) -> String {
         if self.repo.is_empty() {
@@ -862,6 +886,62 @@ impl CiRepoState {
             self.recent_runs.truncate(MAX_REPO_RECENT_RUNS);
         }
         run_id
+    }
+
+    /// Atomically deduplicate webhook-triggered runs by `(repo, git_rev)` and identify
+    /// older in-progress runs on the same non-release ref that should be cancelled.
+    ///
+    /// Rules:
+    /// - If a non-cancelled run already exists for the same `git_rev`, deduplicate it UNLESS
+    ///   the incoming webhook upgrades to a release ref (`refs/heads/main`, `refs/heads/master`,
+    ///   `refs/tags/*`) that differs from the existing run's ref (so fast-forward merges to
+    ///   `main` still execute `only_ref = "refs/heads/main"` CD effects).
+    /// - On non-release refs (feature branches / PR refs), any older active (`Evaluating` or
+    ///   `Running`) run on the same `git_ref` with a different `git_rev` is returned in
+    ///   `superseded_run_ids` for cancellation — even when the incoming webhook itself was
+    ///   deduplicated (handles `push` vs `pull_request` webhook race ordering).
+    pub fn allocate_webhook_run(
+        &mut self,
+        repo: &str,
+        summary: CiRunSummary,
+    ) -> AllocateRunOutcome {
+        let incoming_ref = summary.git_ref.as_deref();
+        let incoming_rev = summary.git_rev.as_deref().filter(|s| !s.is_empty());
+        let incoming_is_release = is_release_ref(incoming_ref);
+
+        let superseded_run_ids: Vec<String> =
+            if !incoming_is_release && let Some(ref_name) = incoming_ref {
+                self.recent_runs
+                    .iter()
+                    .filter(|r| {
+                        matches!(r.status, CiRunStatus::Evaluating | CiRunStatus::Running)
+                            && r.git_ref.as_deref() == Some(ref_name)
+                            && r.git_rev.as_deref() != incoming_rev
+                    })
+                    .map(|r| r.run_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        if let Some(rev) = incoming_rev
+            && let Some(existing) = self.recent_runs.iter().find(|r| {
+                r.git_rev.as_deref() == Some(rev)
+                    && r.status != CiRunStatus::Cancelled
+                    && !(incoming_is_release && r.git_ref.as_deref() != incoming_ref)
+            })
+        {
+            return AllocateRunOutcome::Deduplicated {
+                existing_run_id: existing.run_id.clone(),
+                superseded_run_ids,
+            };
+        }
+
+        let run_id = self.allocate_run(repo, summary);
+        AllocateRunOutcome::Allocated {
+            run_id,
+            superseded_run_ids,
+        }
     }
 
     pub fn upsert_summary(&mut self, summary: CiRunSummary) {
@@ -1607,5 +1687,96 @@ mod tests {
         st.apply_eval_failed("stale eval err".into(), None, 400);
         assert_eq!(st.status, CiRunStatus::Passed);
         assert!(st.eval_error.is_none());
+    }
+
+    #[test]
+    fn webhook_dedupes_push_and_pr_same_sha_cancels_superseded_and_allows_main_ff() {
+        let mk = |rev: &str, git_ref: &str, status: CiRunStatus| CiRunSummary {
+            run_id: String::new(),
+            flake_ref: format!("github:org/repo/{rev}"),
+            git_rev: Some(rev.into()),
+            git_ref: Some(git_ref.into()),
+            status,
+            total_nodes: 0,
+            passed_nodes: 0,
+            cached_nodes: 0,
+            failed_nodes: 0,
+            created_at_ms: 100,
+            finished_at_ms: None,
+        };
+
+        let mut repo = CiRepoState::default();
+
+        // 1. Push on feature branch starts run-1.
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha1", "refs/heads/feat", CiRunStatus::Running)
+            ),
+            AllocateRunOutcome::Allocated {
+                run_id: "run-1".into(),
+                superseded_run_ids: vec![],
+            }
+        );
+
+        // 2. Concurrent pull_request webhook for the exact same SHA deduplicates to run-1!
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha1", "refs/pull/40/head", CiRunStatus::Evaluating)
+            ),
+            AllocateRunOutcome::Deduplicated {
+                existing_run_id: "run-1".into(),
+                superseded_run_ids: vec![],
+            }
+        );
+
+        // 3. New commit sha2 pushed to feature branch allocates run-2 and supersedes run-1!
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha2", "refs/heads/feat", CiRunStatus::Running)
+            ),
+            AllocateRunOutcome::Allocated {
+                run_id: "run-2".into(),
+                superseded_run_ids: vec!["run-1".into()],
+            }
+        );
+
+        // 4. Fast-forward merge of sha2 into refs/heads/main MUST allocate run-3 for CD effects!
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha2", "refs/heads/main", CiRunStatus::Running)
+            ),
+            AllocateRunOutcome::Allocated {
+                run_id: "run-3".into(),
+                superseded_run_ids: vec![],
+            }
+        );
+
+        // 5. Duplicate push to refs/heads/main for sha2 deduplicates to run-3!
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha2", "refs/heads/main", CiRunStatus::Evaluating)
+            ),
+            AllocateRunOutcome::Deduplicated {
+                existing_run_id: "run-3".into(),
+                superseded_run_ids: vec![],
+            }
+        );
+
+        // 6. New commit on main does NOT cancel an in-flight main CD run.
+        assert_eq!(
+            repo.allocate_webhook_run(
+                "org/repo",
+                mk("sha3", "refs/heads/main", CiRunStatus::Running)
+            ),
+            AllocateRunOutcome::Allocated {
+                run_id: "run-4".into(),
+                superseded_run_ids: vec![],
+            }
+        );
     }
 }
