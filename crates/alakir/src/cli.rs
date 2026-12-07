@@ -159,10 +159,10 @@ pub enum Commands {
         #[arg(long, default_value = "0.0.0.0:7401")]
         peer_addr: String,
         /// Optional pre-seeded join token (generated randomly if omitted).
-        #[arg(long)]
+        #[arg(long, env = "ALAKIR_JOIN_TOKEN")]
         join_token: Option<String>,
         /// Optional pre-seeded API bearer token (generated randomly if omitted).
-        #[arg(long)]
+        #[arg(long, env = "ALAKIR_API_TOKEN")]
         init_api_token: Option<String>,
     },
     /// Join an existing cluster as a voter or stateless worker.
@@ -170,7 +170,7 @@ pub enum Commands {
         /// Control API address of the cluster leader (e.g. `198.51.100.1:7400`).
         #[arg(long)]
         peer: String,
-        #[arg(long)]
+        #[arg(long, env = "ALAKIR_JOIN_TOKEN")]
         token: String,
         #[arg(long, value_enum, default_value_t = CliRole::Worker)]
         role: CliRole,
