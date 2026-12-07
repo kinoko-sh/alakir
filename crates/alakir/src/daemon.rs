@@ -2581,6 +2581,43 @@ impl DaemonCtx {
         }
     }
 
+    fn desired_auth_db_replicas(&self) -> u32 {
+        let ready_nodes = self
+            .engine
+            .state
+            .nodes
+            .values()
+            .filter(|n| n.status == NodeStatus::Ready)
+            .count();
+        if ready_nodes >= 3 { 3 } else { 1 }
+    }
+
+    fn ensure_auth_system_db(&mut self, now: u64) {
+        let auth_db = DbName(alakir_core::auth::AUTH_DB_NAME.to_string());
+        let desired = self.desired_auth_db_replicas();
+        let needs_bootstrap_or_scale = match self.engine.state.databases.get(&auth_db) {
+            None => true,
+            Some(db) => db.spec.replicas < desired,
+        };
+        if needs_bootstrap_or_scale {
+            self.submit_command(Command::BootstrapSystemDatabase {
+                spec: PgSpec {
+                    name: auth_db.clone(),
+                    replicas: desired,
+                    pg_port: 0,
+                    lease_ttl_ms: 15_000,
+                    fence_margin_ms: 2_000,
+                    placement: BTreeMap::new(),
+                    archive: None,
+                    idle_suspend_ms: None,
+                },
+                url_secret: db_url_secret_name(&auth_db),
+                password_secret: db_password_secret_name(&auth_db),
+                now_ms: now,
+            });
+        }
+    }
+
     async fn handle_auth_admin_api(
         &mut self,
         req: &HttpRequest,
@@ -2591,8 +2628,7 @@ impl DaemonCtx {
             AuthUserView, CreateAuthInviteRequest, CreateAuthInviteResponse, UpdateAuthUserRequest,
         };
         use alakir_core::auth::{
-            AUTH_DB_NAME, AuthRealmSpec, RealmName, cluster_supports_auth_v1,
-            validate_auth_realm_spec,
+            AuthRealmSpec, RealmName, cluster_supports_auth_v1, validate_auth_realm_spec,
         };
         match (req.method.as_str(), segs) {
             ("GET", ["realms"]) => {
@@ -2627,25 +2663,8 @@ impl DaemonCtx {
                             ));
                             return;
                         }
-                        // Ensure reserved `_auth` system DB is bootstrapped before realm activation.
-                        let auth_db = DbName(AUTH_DB_NAME.to_string());
-                        if !self.engine.state.databases.contains_key(&auth_db) {
-                            self.submit_command(Command::BootstrapSystemDatabase {
-                                spec: PgSpec {
-                                    name: auth_db.clone(),
-                                    replicas: 1,
-                                    pg_port: 0,
-                                    lease_ttl_ms: 15_000,
-                                    fence_margin_ms: 2_000,
-                                    placement: BTreeMap::new(),
-                                    archive: None,
-                                    idle_suspend_ms: None,
-                                },
-                                url_secret: db_url_secret_name(&auth_db),
-                                password_secret: db_password_secret_name(&auth_db),
-                                now_ms: now_ms(),
-                            });
-                        }
+                        // Ensure reserved `_auth` system DB is bootstrapped (3-replica HA on >=3 nodes).
+                        self.ensure_auth_system_db(now_ms());
                         self.propose_linearizable(Command::UpsertAuthRealm { spec }, reply);
                     }
                     Err(resp) => {
@@ -3410,10 +3429,17 @@ impl DaemonCtx {
         // compaction, GC, and scale-to-zero endpoints (never block the Raft event loop!).
         if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "databases" {
             let db_name = DbName(segs[2].to_string());
+            let is_browser_cookie_req = req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-alakir-auth-user"));
             if alakir_core::auth::is_system_database(&db_name.0)
                 && !matches!(
-                    (req.method.as_str(), &segs[3..]),
-                    ("GET", ["branches"]) | ("GET", ["branches", _, "lsn"])
+                    (req.method.as_str(), &segs[3..], is_browser_cookie_req),
+                    ("GET", ["branches"], _)
+                        | ("GET", ["branches", _, "lsn"], _)
+                        | ("POST", ["branches", _, "page"], false)
+                        | ("POST", ["branches", _, "wal"], false)
                 )
             {
                 let _ = reply.send(HttpResponse::error(
@@ -5824,24 +5850,7 @@ impl DaemonCtx {
                                 }
                             }
                             if err_resp.is_none() && !bundle.auth_realms.is_empty() {
-                                let auth_db = DbName(alakir_core::auth::AUTH_DB_NAME.to_string());
-                                if !self.engine.state.databases.contains_key(&auth_db) {
-                                    self.submit_command(Command::BootstrapSystemDatabase {
-                                        spec: PgSpec {
-                                            name: auth_db.clone(),
-                                            replicas: 1,
-                                            pg_port: 0,
-                                            lease_ttl_ms: 15_000,
-                                            fence_margin_ms: 2_000,
-                                            placement: BTreeMap::new(),
-                                            archive: None,
-                                            idle_suspend_ms: None,
-                                        },
-                                        url_secret: db_url_secret_name(&auth_db),
-                                        password_secret: db_password_secret_name(&auth_db),
-                                        now_ms: now,
-                                    });
-                                }
+                                self.ensure_auth_system_db(now);
                                 for realm in &bundle.auth_realms {
                                     let r = self.propose_or_forward(Command::UpsertAuthRealm {
                                         spec: realm.clone(),
@@ -6816,6 +6825,18 @@ async fn run_loop(
                         capacity: me.capacity,
                         labels,
                     });
+                }
+                if reconcile_counter.is_multiple_of(8)
+                    && ctx.engine.is_leader()
+                    && ctx.engine.raft.can_serve_linearizable_read()
+                    && ctx
+                        .engine
+                        .state
+                        .databases
+                        .get(&DbName(alakir_core::auth::AUTH_DB_NAME.to_string()))
+                        .is_some_and(|db| db.spec.replicas < ctx.desired_auth_db_replicas())
+                {
+                    ctx.ensure_auth_system_db(now);
                 }
                 if state_updated || reconcile_counter.is_multiple_of(4) {
                     ctx.reconcile_local_runtime(now).await?;
