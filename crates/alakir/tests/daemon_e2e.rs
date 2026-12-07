@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alakir::api::{ApiClient, LogsResponse, RollbackRequest, SetSecretRequest};
+use alakir::api::{ApiClient, LogsResponse, RollbackRequest, SetSecretRequest, VersionResponse};
 use alakir::config::NodeConfig;
 use alakir::daemon::spawn_daemon;
 use alakir::http::http_request;
@@ -67,6 +67,10 @@ async fn test_single_node_daemon_deploy_bad_upgrade_restart_rollback_delete() {
     let ui = http_request(&addr, "GET", "/ui", None).await.unwrap();
     assert_eq!(ui.status, 200);
     assert!(String::from_utf8_lossy(&ui.body).contains("ALAKIR"));
+
+    let ver: VersionResponse = cli.get("/v1/version").await.unwrap();
+    assert_eq!(ver.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(ver.node_id, cfg.node_id);
 
     // 1. Wait for self-election and auto-registration.
     wait_until(&addr, &api_token, Duration::from_secs(5), |st| {

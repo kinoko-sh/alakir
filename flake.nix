@@ -1,5 +1,5 @@
 {
-  description = "Alakir — Nix + systemd orchestrator in Rust";
+  description = "Alakir — single-binary Rust cluster orchestrator and cloud runtime";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -137,6 +137,12 @@
             inherit cargoArtifacts;
             cargoExtraArgs = "--workspace --bin alakir";
             doCheck = false;
+            meta = with pkgs.lib; {
+              description = "Self-contained, pure-Rust single-binary cluster orchestrator and cloud runtime";
+              homepage = "https://github.com/kinoko-sh/alakir";
+              license = with licenses; [ mit asl20 ];
+              mainProgram = "alakir";
+            };
           });
           canaryPkg = craneLib.buildPackage (workspaceCommon // {
             pname = "alakir-canary";
@@ -144,6 +150,12 @@
             inherit cargoArtifacts;
             cargoExtraArgs = "-p alakir-canary --bin alakir-canary";
             doCheck = false;
+            meta = with pkgs.lib; {
+              description = "Alakir canary test workload";
+              homepage = "https://github.com/kinoko-sh/alakir";
+              license = with licenses; [ mit asl20 ];
+              mainProgram = "alakir-canary";
+            };
           });
 
           # Compile test binaries once per layer (no `target.tar.zst` bloat) and assert 100%

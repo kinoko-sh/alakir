@@ -46,8 +46,8 @@ pub use crate::api::{
     LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, LogsResponse, MetricsResponse,
     NodeCacheMetrics, NodeDiskMetrics, PageFetchRequest, PageFetchResponse, RollbackRequest,
     RouteView, RunJobByNameRequest, RunWorkloadRequest, RunWorkloadResponse, SetSecretRequest,
-    SqlQueryRequest, StateResponse, UpsertCronRequest, WorkerLogsResponse, WorkerView,
-    WorkersListResponse,
+    SqlQueryRequest, StateResponse, UpsertCronRequest, VersionResponse, WorkerLogsResponse,
+    WorkerView, WorkersListResponse,
 };
 use crate::cas::{CasStore, DEFAULT_CAS_GC_GRACE_MS};
 use crate::ci::{
@@ -4645,6 +4645,13 @@ impl DaemonCtx {
                     },
                 )
             }
+            ("GET", ["v1", "version"]) => HttpResponse::json(
+                200,
+                &VersionResponse {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    node_id: self.node_cfg.node_id,
+                },
+            ),
             ("GET", ["v1", "state"]) => {
                 let routes = derive_routes(&self.engine.state)
                     .routes

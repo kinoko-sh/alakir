@@ -42,7 +42,7 @@ variable "expose_public_api_port" {
 variable "alakir_flake" {
   description = "Nix flake reference supplying nixosModules.alakir."
   type        = string
-  default     = "github:MarceColl/alakir/main"
+  default     = "github:kinoko-sh/alakir/main"
 }
 
 variable "acme_email" {
