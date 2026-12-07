@@ -181,11 +181,14 @@ export function SysTelemetryPage() {
 
   const displayedLogs = useMemo(() => {
     const base = logsQuery.data?.logs ?? [];
-    if (!live) return base;
-    return [...liveLogs, ...base].slice(0, MAX_LIVE_LOGS);
+    const combined = live ? [...liveLogs, ...base] : [...base];
+    return combined.sort((a, b) => b.ts_ns - a.ts_ns).slice(0, MAX_LIVE_LOGS);
   }, [live, liveLogs, logsQuery.data?.logs]);
 
-  const traces = tracesQuery.data?.traces ?? [];
+  const traces = useMemo(
+    () => [...(tracesQuery.data?.traces ?? [])].sort((a, b) => b.start_ns - a.start_ns),
+    [tracesQuery.data?.traces],
+  );
   const selectedLog = search.logId
     ? displayedLogs.find((l) => `${l.ts_ns}-${l.node_id}` === search.logId)
     : null;

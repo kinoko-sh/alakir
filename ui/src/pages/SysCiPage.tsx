@@ -4,7 +4,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../api/client';
 import type { CiRunState, NixCachePubkeyResponse } from '../api/generated';
 import { queryKeys, useCiRepos } from '../api/queries';
-import { analyzeCiDag, ciKindInfo, ciStatusTone, pickDefaultCiNode } from '../lib/ciDag';
+import {
+  analyzeCiDag,
+  ciKindInfo,
+  ciStatusTone,
+  pickDefaultCiNode,
+  sortCiReposDesc,
+  sortCiRunsDesc,
+} from '../lib/ciDag';
 import { fmtDurationMs, fmtRelMs } from '../lib/format';
 import { Badge, CodeBlock, EmptyState, Modal, Panel, StatCard, useToast } from '../components/Primitives';
 import { useTopbar } from '../components/Shell';
@@ -126,7 +133,7 @@ export function SysCiPage() {
   });
   const [triggerOpen, setTriggerOpen] = useState(false);
 
-  const repos = reposQuery.data ?? [];
+  const repos = useMemo(() => sortCiReposDesc(reposQuery.data ?? []), [reposQuery.data]);
   const selectedRepo = useMemo(() => {
     if (search.repo) {
       const found = repos.find((r) => r.repo === search.repo);
@@ -168,7 +175,10 @@ export function SysCiPage() {
     actions,
   );
 
-  const runs = [...(selectedRepo?.recent_runs ?? [])].reverse();
+  const runs = useMemo(
+    () => sortCiRunsDesc(selectedRepo?.recent_runs ?? []),
+    [selectedRepo?.recent_runs],
+  );
 
   return (
     <>

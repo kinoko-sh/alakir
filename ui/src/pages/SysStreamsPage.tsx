@@ -202,8 +202,12 @@ export function SysStreamDetailPage() {
 
   const data = readQuery.data;
   const records = useMemo(() => {
-    const base = [...(data?.records ?? [])].reverse();
-    return live ? [...liveRecords, ...base].slice(0, 300) : base;
+    const merged = live ? [...liveRecords, ...(data?.records ?? [])] : [...(data?.records ?? [])];
+    const byOffset = new Map<number, (typeof merged)[number]>();
+    for (const r of merged) byOffset.set(r.offset, r);
+    return [...byOffset.values()]
+      .sort((a, b) => b.offset - a.offset || b.ts_ns - a.ts_ns)
+      .slice(0, 300);
   }, [data?.records, live, liveRecords]);
   const groups = Object.entries(data?.groups ?? {});
 

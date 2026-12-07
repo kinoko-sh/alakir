@@ -7,6 +7,7 @@ import { buildAppGroups, buildApps } from '../lib/apps';
 import { fmtUsd } from '../lib/format';
 import { MetricsHistoryProvider } from '../lib/metricsHistory';
 import { BrandLogo, Modal, useToast } from './Primitives';
+import { CommandPalette } from './CommandPalette';
 
 interface TopbarSlot {
   crumb: ReactNode;
@@ -46,8 +47,20 @@ export function Shell() {
   const [showInternal, setShowInternal] = useState<boolean>(readShowInternal);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [authOpen, setAuthOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState(getAuthToken);
   const [topbar, setTopbar] = useState<TopbarSlot>({ crumb: 'Apps' });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const apps = useMemo(
     () => buildApps(stateQuery.data?.state, shardsQuery.data, { showInternal }),
@@ -304,7 +317,18 @@ export function Shell() {
           <div className="main">
             <header className="topbar">
               <div className="crumb">{topbar.crumb}</div>
-              <div className="top-actions">{topbar.actions}</div>
+              <div className="top-actions">
+                <button
+                  type="button"
+                  className="cmdk-trigger"
+                  title="Jump anywhere (⌘K / Ctrl+K)"
+                  onClick={() => setCmdkOpen(true)}
+                >
+                  <span>Go to…</span>
+                  <kbd>⌘K</kbd>
+                </button>
+                {topbar.actions}
+              </div>
             </header>
 
             <main className="content">
@@ -327,6 +351,14 @@ export function Shell() {
             </main>
           </div>
         </div>
+
+        <CommandPalette
+          open={cmdkOpen}
+          onClose={() => setCmdkOpen(false)}
+          activeAppId={activeAppId}
+          state={stateQuery.data?.state}
+          shards={shardsQuery.data}
+        />
 
         {authOpen && (
           <Modal

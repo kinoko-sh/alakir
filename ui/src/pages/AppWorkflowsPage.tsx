@@ -403,7 +403,7 @@ export function AppWorkflowDetailPage() {
                 </tr>
               </thead>
               <tbody>
-                {timeline.map((s) => (
+                {[...timeline].reverse().map((s) => (
                   <tr
                     key={s.id}
                     className={`clickable${selectedStep?.id === s.id ? ' selected-row' : ''}`}

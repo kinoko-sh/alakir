@@ -1,4 +1,30 @@
-import type { CiDagNode, CiNodeStatus, CiRunState } from '../api/generated';
+import type {
+  CiDagNode,
+  CiNodeStatus,
+  CiRepoState,
+  CiRunState,
+  CiRunSummary,
+} from '../api/generated';
+
+function ciRunNumericId(runId: string): number {
+  const m = runId.match(/(\d+)$/);
+  return m ? Number(m[1]) : 0;
+}
+
+export function sortCiRunsDesc(runs: readonly CiRunSummary[]): CiRunSummary[] {
+  return [...runs].sort(
+    (a, b) =>
+      (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0) ||
+      ciRunNumericId(b.run_id) - ciRunNumericId(a.run_id) ||
+      b.run_id.localeCompare(a.run_id),
+  );
+}
+
+export function sortCiReposDesc(repos: readonly CiRepoState[]): CiRepoState[] {
+  const latestMs = (r: CiRepoState) =>
+    (r.recent_runs ?? []).reduce((m, run) => Math.max(m, run.created_at_ms ?? 0), 0);
+  return [...repos].sort((a, b) => latestMs(b) - latestMs(a) || a.repo.localeCompare(b.repo));
+}
 
 export const CI_STATUS_RANK: Record<string, number> = {
   Failed: 0,
