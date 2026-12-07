@@ -203,6 +203,14 @@ async fn handle_pgwire_conn(
                         cur = &cur[4..];
                     }
                 }
+                if prepared.len() >= MAX_PREPARED_STMTS && !prepared.contains_key(&stmt_name) {
+                    push_error_response(
+                        &mut out_buf,
+                        "54000",
+                        "too many prepared statements in session",
+                    );
+                    continue;
+                }
                 prepared.insert(
                     stmt_name,
                     PreparedStmt {
@@ -278,6 +286,10 @@ async fn handle_pgwire_conn(
                     }
                 }
                 let substituted = substitute_pg_params(&prep.sql, &bound_params);
+                if portals.len() >= MAX_PORTALS && !portals.contains_key(&portal) {
+                    push_error_response(&mut out_buf, "54000", "too many open portals in session");
+                    continue;
+                }
                 portals.insert(
                     portal,
                     PortalState {
@@ -304,6 +316,14 @@ async fn handle_pgwire_conn(
                     });
                     let max_ph = max_pg_placeholder(&prep.sql);
                     let nparams = prep.param_oids.len().max(max_ph);
+                    if nparams > MAX_PG_PARAMS {
+                        push_error_response(
+                            &mut out_buf,
+                            "54000",
+                            &format!("too many query parameters ({nparams} > {MAX_PG_PARAMS})"),
+                        );
+                        continue;
+                    }
                     let inferred = compute
                         .infer_param_oids(&db_name, &branch_name, &prep.sql, nparams, &session)
                         .await;
@@ -404,7 +424,18 @@ async fn handle_pgwire_conn(
                 }
             }
             b'C' => {
-                // Close
+                // Close ('S' = prepared statement, 'P' = portal)
+                let kind = payload.first().copied().unwrap_or(b'S');
+                let name = if payload.len() > 1 {
+                    cstr_prefix(&payload[1..])
+                } else {
+                    String::new()
+                };
+                if kind == b'P' {
+                    portals.remove(&name);
+                } else {
+                    prepared.remove(&name);
+                }
                 push_pg_msg(&mut out_buf, b'3', &[]);
             }
             _ => {}
@@ -412,6 +443,10 @@ async fn handle_pgwire_conn(
     }
     Ok(())
 }
+
+const MAX_PG_PARAMS: usize = 1024;
+const MAX_PREPARED_STMTS: usize = 512;
+const MAX_PORTALS: usize = 512;
 
 fn push_pg_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     let len = (payload.len() + 4) as u32;

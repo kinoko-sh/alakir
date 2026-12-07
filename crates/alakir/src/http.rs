@@ -230,6 +230,12 @@ async fn read_headers<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Par
             }
         }
     }
+    if hdrs.chunked && hdrs.content_length.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ambiguous request: both transfer-encoding and content-length set",
+        ));
+    }
     Ok(hdrs)
 }
 
@@ -418,7 +424,6 @@ pub async fn read_http_request_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
     read_http_request_body(&mut reader, head, max_body).await
 }
-
 pub async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     write_http_response_stream(stream, resp).await
@@ -445,9 +450,14 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
         _ => "Error",
     };
     let content_len = resp.head_content_length.unwrap_or(resp.body.len() as u64);
+    let security_headers = if resp.content_type.starts_with("text/html") {
+        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
+    } else {
+        "X-Content-Type-Options: nosniff\r\n"
+    };
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp.status, reason, resp.content_type, content_len
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        resp.status, reason, resp.content_type, content_len, security_headers
     );
     let mut buf = Vec::with_capacity(header.len() + resp.body.len());
     buf.extend_from_slice(header.as_bytes());
@@ -626,6 +636,20 @@ pub(crate) fn parse_http_endpoint(addr: &str) -> io::Result<(bool, String, u16, 
         ));
     }
     Ok((use_tls, host, port, authority.to_string()))
+}
+
+/// Percent-encode a URL path segment or query value (RFC 3986 unreserved characters pass through).
+pub fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
@@ -940,5 +964,54 @@ mod tests {
         assert!(validate_request_target("GET", "/v1/state\r\nX-Evil: 1").is_err());
         assert!(validate_request_target("GET /evil", "/").is_err());
         assert!(validate_request_target("POST", "relative").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_http_head_rejects_cl_te_duplicate_cl_and_oversized_line() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        // Both Transfer-Encoding and Content-Length -> rejected.
+        let (mut c, mut s) = tokio::io::duplex(4096);
+        c.write_all(
+            b"POST /v1/state HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(c);
+        let mut r = BufReader::new(&mut s);
+        assert!(super::read_http_request_head(&mut r).await.is_err());
+
+        // Conflicting duplicate Content-Length -> rejected.
+        let (mut c, mut s) = tokio::io::duplex(4096);
+        c.write_all(b"POST /v1/state HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n")
+            .await
+            .unwrap();
+        drop(c);
+        let mut r = BufReader::new(&mut s);
+        assert!(super::read_http_request_head(&mut r).await.is_err());
+
+        // Oversized header line (> 8 KiB) -> rejected.
+        let (mut c, mut s) = tokio::io::duplex(32 * 1024);
+        let huge = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(9000));
+        c.write_all(huge.as_bytes()).await.unwrap();
+        drop(c);
+        let mut r = BufReader::new(&mut s);
+        assert!(super::read_http_request_head(&mut r).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_html_response_includes_security_headers() {
+        use tokio::io::AsyncReadExt;
+        let (mut c, mut s) = tokio::io::duplex(4096);
+        let resp = super::HttpResponse::html(200, b"<h1>hi</h1>".to_vec());
+        super::write_http_response_stream(&mut s, &resp)
+            .await
+            .unwrap();
+        drop(s);
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("X-Frame-Options: DENY"));
+        assert!(out.contains("X-Content-Type-Options: nosniff"));
+        assert!(out.contains("Content-Security-Policy:"));
     }
 }

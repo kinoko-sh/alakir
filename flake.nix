@@ -985,6 +985,7 @@ REMOTE_DEPLOY
                 );
                 Restart = "always";
                 RestartSec = "2s";
+                UMask = "0077";
               };
             };
           };

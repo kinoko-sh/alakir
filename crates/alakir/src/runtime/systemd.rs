@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use alakir_core::types::{Alloc, AllocId, AllocKind, SecretName};
@@ -70,34 +69,47 @@ impl SystemdRuntime {
         }
 
         let dir = self.alloc_creds_dir(alloc.id);
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        crate::tls::create_private_dir(&dir)?;
 
         let mut pairs = Vec::new();
         for name in &alloc.spec.secrets {
             if let Some(bytes) = secrets.get(name) {
-                let file_path = dir.join(&name.0);
-                fs::write(&file_path, bytes)?;
-                fs::set_permissions(&file_path, fs::Permissions::from_mode(0o400))?;
-                pairs.push((name.0.clone(), file_path.to_string_lossy().into_owned()));
+                crate::crypto::validate_secret_name(&name.0)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let safe_file = name.0.replace('/', "__");
+                let file_path = dir.join(&safe_file);
+                if file_path.parent() != Some(dir.as_path()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "secret path escapes credentials directory",
+                    ));
+                }
+                crate::tls::write_secret_file_mode(&file_path, bytes, 0o400)?;
+                pairs.push((safe_file, file_path.to_string_lossy().into_owned()));
             }
         }
 
         let env_file = if has_env {
             let mut lines = String::new();
             for (env_var, sec_name) in &eff_secret_env {
+                if !is_valid_env_var_name(env_var) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid secret env var name: {env_var:?}"),
+                    ));
+                }
                 if let Some(bytes) = secrets.get(sec_name) {
                     let val = String::from_utf8_lossy(bytes);
                     let escaped = val
                         .replace('\\', "\\\\")
                         .replace('"', "\\\"")
+                        .replace('\r', "\\r")
                         .replace('\n', "\\n");
                     lines.push_str(&format!("{env_var}=\"{escaped}\"\n"));
                 }
             }
             let env_path = dir.join(".env");
-            fs::write(&env_path, lines.as_bytes())?;
-            fs::set_permissions(&env_path, fs::Permissions::from_mode(0o400))?;
+            crate::tls::write_secret_file_mode(&env_path, lines.as_bytes(), 0o400)?;
             Some(env_path.to_string_lossy().into_owned())
         } else {
             None
@@ -109,6 +121,15 @@ impl SystemdRuntime {
     fn cleanup_credentials(&self, id: AllocId) {
         let _ = fs::remove_dir_all(self.alloc_creds_dir(id));
     }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 impl UnitRuntime for SystemdRuntime {

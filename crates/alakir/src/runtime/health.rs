@@ -25,6 +25,13 @@ pub async fn probe_health(
             Ok(())
         }
         HealthCheck::HttpGet { path } => {
+            if !path.starts_with('/')
+                || path
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err("invalid healthcheck HTTP path".to_string());
+            }
             let fut = async {
                 let mut stream = TcpStream::connect(&addr)
                     .await

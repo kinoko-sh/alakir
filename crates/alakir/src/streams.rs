@@ -799,7 +799,11 @@ impl StreamEngine {
             {
                 let snap = self.snapshot();
                 let client = ApiClient::new(owner_addr).with_token(snap.api_token.clone());
-                let path = format!("/v1/streams/{}/groups/{group}/commit?forwarded=1", stream.0);
+                let path = format!(
+                    "/v1/streams/{}/groups/{}/commit?forwarded=1",
+                    crate::http::percent_encode_component(&stream.0),
+                    crate::http::percent_encode_component(group),
+                );
                 let body = StreamGroupCommitRequest {
                     partition,
                     next_offset,
@@ -2363,10 +2367,17 @@ fn build_read_query(
         parts.push(format!("until_ns={u}"));
     }
     if let Some(k) = key_filter {
-        parts.push(format!("key_b64={}", B64.encode(k)));
+        parts.push(format!(
+            "key_b64={}",
+            crate::http::percent_encode_component(&B64.encode(k))
+        ));
     }
     for (tk, tv) in tag_filter {
-        parts.push(format!("tag={tk}:{tv}"));
+        parts.push(format!(
+            "tag={}:{}",
+            crate::http::percent_encode_component(tk),
+            crate::http::percent_encode_component(tv),
+        ));
     }
     if local_only {
         parts.push("local_only=1".to_string());

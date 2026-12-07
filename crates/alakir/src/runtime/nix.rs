@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use alakir_core::types::{AllocId, StorePath};
@@ -57,6 +57,8 @@ impl NixCache {
         alloc_id: AllocId,
         store_path: &StorePath,
     ) -> io::Result<()> {
+        super::validate_store_path(&store_path.0)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let target = Path::new(&store_path.0);
         if !target.exists() {
             let Some(cache) = &self.cache_url else {
@@ -68,13 +70,18 @@ impl NixCache {
                     ),
                 ));
             };
-            let netrc_path = std::env::temp_dir().join(format!(
-                "alakir-nix-realise-{}-{}.netrc",
-                std::process::id(),
-                alloc_id.0
-            ));
+            let netrc_dir = self
+                .gcroots_dir
+                .parent()
+                .unwrap_or(&self.gcroots_dir)
+                .join("netrc");
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::getrandom(&mut nonce);
+            let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+            let netrc_path = netrc_dir.join(format!("nix-{}-{nonce_hex}.netrc", alloc_id.0));
             let mut has_netrc = false;
             if let Some(tok) = &self.api_token {
+                crate::tls::create_private_dir(&netrc_dir)?;
                 let host = cache
                     .strip_prefix("http://")
                     .or_else(|| cache.strip_prefix("https://"))
@@ -86,13 +93,11 @@ impl NixCache {
                     .next()
                     .unwrap_or("127.0.0.1");
                 let content = format!("machine {host} login alakir password {tok}\n");
-                fs::write(&netrc_path, content.as_bytes())?;
-                fs::set_permissions(&netrc_path, fs::Permissions::from_mode(0o600))?;
+                crate::tls::write_secret_file(&netrc_path, content.as_bytes())?;
                 has_netrc = true;
             }
             let mut args = vec![
                 "--realise".to_string(),
-                store_path.0.clone(),
                 "--option".to_string(),
                 "extra-substituters".to_string(),
                 cache.clone(),
@@ -107,6 +112,8 @@ impl NixCache {
                 args.push("netrc-file".to_string());
                 args.push(netrc_path.to_string_lossy().into_owned());
             }
+            args.push("--".to_string());
+            args.push(store_path.0.clone());
             let status = Command::new(super::resolve_bin("nix-store"))
                 .args(&args)
                 .status()
