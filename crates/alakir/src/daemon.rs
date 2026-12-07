@@ -1794,6 +1794,42 @@ impl DaemonCtx {
         }
     }
 
+    fn decrypt_alloc_secrets(
+        &self,
+        alloc: &alakir_core::types::Alloc,
+    ) -> Result<BTreeMap<SecretName, Vec<u8>>, String> {
+        let mut secrets = BTreeMap::new();
+        let eff_secret_env = alloc.spec.effective_secret_env();
+        let caps = alloc.spec.capabilities.as_ref();
+        let cap_secrets = caps.map(|c| c.secrets.as_slice()).unwrap_or(&[]);
+        let needed = alloc
+            .spec
+            .secrets
+            .iter()
+            .chain(eff_secret_env.values())
+            .chain(cap_secrets.iter());
+        for name in needed {
+            if secrets.contains_key(name) {
+                continue;
+            }
+            if caps.is_some_and(|c| !c.allows_secret(name)) {
+                continue;
+            }
+            if let Some(entry) = self.engine.state.secrets.get(name) {
+                let aad = format!("secret:{}", name.0);
+                match self.secret_key.decrypt(aad.as_bytes(), &entry.ciphertext) {
+                    Ok(plain) => {
+                        secrets.insert(name.clone(), plain);
+                    }
+                    Err(e) => {
+                        return Err(format!("decrypt secret {}: {e}", name.0));
+                    }
+                }
+            }
+        }
+        Ok(secrets)
+    }
+
     async fn reconcile_local_runtime(&mut self, now: u64) -> io::Result<()> {
         let my_id = self.node_cfg.node_id;
         let bind_host = self
@@ -1831,37 +1867,10 @@ impl DaemonCtx {
                             .entry("TEMPORAL_NAMESPACE".into())
                             .or_insert_with(|| alloc.service.0.clone());
                     }
-                    let mut secrets = BTreeMap::new();
-                    let eff_secret_env = alloc.spec.effective_secret_env();
-                    let caps = alloc.spec.capabilities.as_ref();
-                    let cap_secrets = caps.map(|c| c.secrets.as_slice()).unwrap_or(&[]);
-                    let needed = alloc
-                        .spec
-                        .secrets
-                        .iter()
-                        .chain(eff_secret_env.values())
-                        .chain(cap_secrets.iter());
-                    let mut decrypt_err = None;
-                    for name in needed {
-                        if secrets.contains_key(name) {
-                            continue;
-                        }
-                        if caps.is_some_and(|c| !c.allows_secret(name)) {
-                            continue;
-                        }
-                        if let Some(entry) = self.engine.state.secrets.get(name) {
-                            let aad = format!("secret:{}", name.0);
-                            match self.secret_key.decrypt(aad.as_bytes(), &entry.ciphertext) {
-                                Ok(plain) => {
-                                    secrets.insert(name.clone(), plain);
-                                }
-                                Err(e) => {
-                                    decrypt_err = Some(format!("decrypt secret {}: {e}", name.0));
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let (mut secrets, mut decrypt_err) = match self.decrypt_alloc_secrets(&alloc) {
+                        Ok(s) => (s, None),
+                        Err(e) => (BTreeMap::new(), Some(e)),
+                    };
                     if decrypt_err.is_none()
                         && let Some(digest) = &alloc.spec.bundle_digest
                     {
@@ -2013,7 +2022,42 @@ impl DaemonCtx {
             }
             match st {
                 UnitState::Active => {
-                    if let Some(alloc) = self.engine.state.allocs.get(id) {
+                    if let Some(alloc) = self.engine.state.allocs.get(id).cloned() {
+                        // When the daemon restarts/upgrades under real `SystemdRuntime`, PID 1
+                        // keeps surviving `alakir-<id>.service` units Active while the new daemon
+                        // starts with an empty `AllocSockManager`. Re-bind their `ALAKIR_SOCK`
+                        // listener immediately so live workloads never lose cluster primitives.
+                        if alloc.node_id == my_id
+                            && alloc.desired != AllocDesired::Stop
+                            && !self.alloc_socks.has_socket(alloc.id)
+                        {
+                            match self.decrypt_alloc_secrets(&alloc) {
+                                Ok(secrets) => {
+                                    if let Err(e) = self.alloc_socks.ensure_socket(
+                                        &alloc,
+                                        secrets,
+                                        self.cas.clone(),
+                                        self.streams.clone(),
+                                        self.telemetry.clone(),
+                                        self.neon_compute.clone(),
+                                        self.do_gateway.clone(),
+                                        self.sandbox.clone(),
+                                        self.do_req_tx.clone(),
+                                    ) {
+                                        eprintln!(
+                                            "alakir: alloc {} ALAKIR_SOCK re-bind failed: {e}",
+                                            alloc.id.0
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "alakir: alloc {} secret decrypt during ALAKIR_SOCK re-bind failed: {e}",
+                                        alloc.id.0
+                                    );
+                                }
+                            }
+                        }
                         let status = if matches!(alloc.kind, AllocKind::OneShot { .. }) {
                             // One-shots don't expose a listening port; wait for exit 0 -> Succeeded or Failed.
                             AllocObserved::Starting
@@ -2022,7 +2066,7 @@ impl DaemonCtx {
                                 .probe_states
                                 .entry(*id)
                                 .or_insert_with(|| ProbeState::new(now));
-                            match self.runtime.probe_unit(alloc, &bind_host).await {
+                            match self.runtime.probe_unit(&alloc, &bind_host).await {
                                 Ok(()) => {
                                     ps.ever_healthy = true;
                                     ps.first_fail_ms = None;

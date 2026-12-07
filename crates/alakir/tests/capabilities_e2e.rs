@@ -860,3 +860,188 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_alakir_sock_rebinds_for_surviving_active_unit_across_daemon_restart() {
+    let dir = TempDir::new("alakir-sock-restart-e2e");
+    let cfg = NodeConfig::init_cluster(
+        &dir.0,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let token = cfg.api_token.clone().unwrap();
+
+    // Reuse the same `MockRuntime` across daemon restarts to mirror PID 1 `systemd`
+    // keeping `alakir-<id>.service` units Active while the `alakir` daemon restarts.
+    let shared_rt = Arc::new(MockRuntime::new());
+    let handle1 = spawn_daemon(
+        &dir.0,
+        shared_rt.clone(),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+    )
+    .await
+    .unwrap();
+    let api1 = handle1.api_addr.to_string();
+    let client1 = ApiClient::new(api1.clone()).with_token(Some(token.clone()));
+
+    let _ = wait_until(&api1, &token, Duration::from_secs(5), |st| {
+        st.leader_ready && !st.state.nodes.is_empty()
+    })
+    .await;
+
+    client1
+        .put(
+            "/v1/secrets/APP_TOKEN",
+            &SetSecretRequest {
+                value: b"survive-restart-secret".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    client1
+        .put(
+            "/v1/secrets/OTHER_SECRET",
+            &SetSecretRequest {
+                value: b"forbidden".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let spec = ServiceSpec {
+        name: ServiceName("sock-survive".into()),
+        app: None,
+        environment: None,
+        store_path: StorePath("/nix/store/sock-survive".into()),
+        exec: vec!["bin/sock-survive".into()],
+        replicas: 1,
+        routes: Vec::new(),
+        healthcheck: None,
+        resources: Resources::new(64, 100),
+        env: BTreeMap::new(),
+        secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: Some(8080),
+        pre_deploy: None,
+        capabilities: Some(Capabilities {
+            secrets: vec![SecretName("APP_TOKEN".into())],
+            cas: vec![CasOp::Read, CasOp::Write],
+            ..Default::default()
+        }),
+        internal_ci: false,
+        bundle_digest: None,
+    };
+    let _: serde_json::Value = client1.post("/v1/deploy", &spec).await.unwrap();
+
+    let st = wait_until(&api1, &token, Duration::from_secs(5), |st| {
+        st.state
+            .allocs
+            .values()
+            .any(|a| a.service.0 == "sock-survive" && a.observed == AllocObserved::Healthy)
+    })
+    .await;
+    let alloc = st
+        .state
+        .allocs
+        .values()
+        .find(|a| a.service.0 == "sock-survive")
+        .unwrap();
+    let units = shared_rt.snapshot();
+    let unit = units
+        .get(&alloc.id)
+        .expect("sock-survive unit running in MockRuntime");
+    let sock_path = PathBuf::from(
+        unit.alloc
+            .spec
+            .env
+            .get("ALAKIR_SOCK")
+            .expect("ALAKIR_SOCK injected on start"),
+    );
+
+    // Pre-restart: write a blob over ALAKIR_SOCK and read granted secret.
+    let put1 = http_request_unix(&sock_path, "POST", "/v1/cas", Some(b"before-restart"))
+        .await
+        .unwrap();
+    assert_eq!(put1.status, 200);
+    let digest = serde_json::from_slice::<CasPutResponse>(&put1.body)
+        .unwrap()
+        .digest
+        .0;
+    let sec1 = http_request_unix(&sock_path, "GET", "/v1/secrets/APP_TOKEN", None)
+        .await
+        .unwrap();
+    assert_eq!(sec1.status, 200);
+    let sec1_json: serde_json::Value = serde_json::from_slice(&sec1.body).unwrap();
+    assert_eq!(sec1_json["value_utf8"], "survive-restart-secret");
+
+    // Simulate daemon restart/upgrade while PID 1 keeps the service unit Active.
+    handle1.shutdown().await.unwrap();
+    assert!(
+        http_request_unix(&sock_path, "GET", &format!("/v1/cas/{digest}"), None)
+            .await
+            .is_err(),
+        "socket should be unreachable while daemon is down"
+    );
+
+    let handle2 = spawn_daemon(
+        &dir.0,
+        shared_rt.clone(),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+    )
+    .await
+    .unwrap();
+    let api2 = handle2.api_addr.to_string();
+    let _ = wait_until(&api2, &token, Duration::from_secs(5), |st| {
+        st.leader_ready
+            && st
+                .state
+                .allocs
+                .get(&alloc.id)
+                .is_some_and(|a| a.observed == AllocObserved::Healthy)
+    })
+    .await;
+
+    // Poll briefly for reconcile_local_runtime to re-bind ALAKIR_SOCK for the surviving Active unit.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) =
+            http_request_unix(&sock_path, "GET", &format!("/v1/cas/{digest}"), None).await
+        {
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"before-restart");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ALAKIR_SOCK at {} was not re-bound after daemon restart",
+            sock_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Re-bound socket enforces the exact same capabilities and serves decrypted secrets.
+    let sec2 = http_request_unix(&sock_path, "GET", "/v1/secrets/APP_TOKEN", None)
+        .await
+        .unwrap();
+    assert_eq!(sec2.status, 200);
+    let sec2_json: serde_json::Value = serde_json::from_slice(&sec2.body).unwrap();
+    assert_eq!(sec2_json["value_utf8"], "survive-restart-secret");
+
+    let denied = http_request_unix(&sock_path, "GET", "/v1/secrets/OTHER_SECRET", None)
+        .await
+        .unwrap();
+    assert_eq!(denied.status, 403);
+
+    // Confirm the unit itself was never stopped/recreated across the daemon restart.
+    assert!(shared_rt.snapshot().contains_key(&alloc.id));
+
+    handle2.shutdown().await.unwrap();
+}
