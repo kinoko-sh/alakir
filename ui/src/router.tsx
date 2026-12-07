@@ -1,12 +1,5 @@
-import {
-  createRootRoute,
-  createRoute,
-  createRouter,
-  Navigate,
-  useRouterState,
-} from '@tanstack/react-router';
-import { Panel, useToast } from './components/Primitives';
-import { Shell, useTopbar } from './components/Shell';
+import { createRootRoute, createRoute, createRouter, Navigate } from '@tanstack/react-router';
+import { Shell } from './components/Shell';
 import { AllAppsPage } from './pages/AllAppsPage';
 import { AppDatabaseDetailPage, AppDatabasesPage } from './pages/AppDatabasesPage';
 import { AppDeploysPage } from './pages/AppDeploysPage';
@@ -15,6 +8,13 @@ import { AppLogsPage } from './pages/AppLogsPage';
 import { AppOverviewPage } from './pages/AppOverviewPage';
 import { AppSecretsPage } from './pages/AppSecretsPage';
 import { AppWorkflowDetailPage, AppWorkflowsPage } from './pages/AppWorkflowsPage';
+import { SysCiPage, SysCiRunPage } from './pages/SysCiPage';
+import { SysClusterPage } from './pages/SysClusterPage';
+import { SysCostPage } from './pages/SysCostPage';
+import { SysKvPage } from './pages/SysKvPage';
+import { SysStoragePage } from './pages/SysStoragePage';
+import { SysStreamDetailPage, SysStreamsPage } from './pages/SysStreamsPage';
+import { SysTelemetryPage, SysTelemetryTracePage } from './pages/SysTelemetryPage';
 import { boolParam, enumParam, intParam, rawStrParam, strParam } from './lib/search';
 
 export interface AppsSearch {
@@ -114,35 +114,6 @@ export interface SysStorageSearch {
 export interface SysCostSearch {
   node?: number;
   subsystem?: string;
-}
-
-function RoutePlaceholder({ title }: { title: string }) {
-  const location = useRouterState({ select: (s) => s.location });
-  const { copy } = useToast();
-  useTopbar(
-    title,
-    <button
-      type="button"
-      className="btn btn-sm"
-      onClick={() => copy(window.location.href, 'deep link')}
-    >
-      Copy Deep Link
-    </button>,
-  );
-  return (
-    <Panel title={title} meta="route active">
-      <div className="panel-body">
-        <div className="kv-row">
-          <span className="kv-k">Pathname</span>
-          <span className="kv-v">{location.pathname}</span>
-        </div>
-        <div className="kv-row">
-          <span className="kv-k">Search</span>
-          <span className="kv-v">{JSON.stringify(location.search)}</span>
-        </div>
-      </div>
-    </Panel>
-  );
 }
 
 const rootRoute = createRootRoute({
@@ -278,7 +249,7 @@ const sysCiRoute = createRoute({
   validateSearch: (s: Record<string, unknown>): SysCiSearch => ({
     repo: strParam(s.repo),
   }),
-  component: () => <RoutePlaceholder title="CI Pipelines" />,
+  component: SysCiPage,
 });
 
 const sysCiRunRoute = createRoute({
@@ -288,7 +259,7 @@ const sysCiRunRoute = createRoute({
     tab: enumParam(s.tab, ['dag', 'waterfall', 'logs'] as const),
     node: strParam(s.node),
   }),
-  component: () => <RoutePlaceholder title="CI Run Detail" />,
+  component: SysCiRunPage,
 });
 
 const sysTelemetryRoute = createRoute({
@@ -303,7 +274,7 @@ const sysTelemetryRoute = createRoute({
     since: strParam(s.since),
     logId: strParam(s.logId),
   }),
-  component: () => <RoutePlaceholder title="Logs & Traces" />,
+  component: SysTelemetryPage,
 });
 
 const sysTelemetryTraceRoute = createRoute({
@@ -312,7 +283,7 @@ const sysTelemetryTraceRoute = createRoute({
   validateSearch: (s: Record<string, unknown>): SysTelemetryTraceSearch => ({
     span: strParam(s.span),
   }),
-  component: () => <RoutePlaceholder title="Trace Waterfall" />,
+  component: SysTelemetryTracePage,
 });
 
 const sysStreamsRoute = createRoute({
@@ -321,7 +292,7 @@ const sysStreamsRoute = createRoute({
   validateSearch: (s: Record<string, unknown>): SysStreamsSearch => ({
     q: strParam(s.q),
   }),
-  component: () => <RoutePlaceholder title="Streams" />,
+  component: SysStreamsPage,
 });
 
 const sysStreamDetailRoute = createRoute({
@@ -333,7 +304,7 @@ const sysStreamDetailRoute = createRoute({
     key: strParam(s.key),
     live: boolParam(s.live),
   }),
-  component: () => <RoutePlaceholder title="Stream Inspector" />,
+  component: SysStreamDetailPage,
 });
 
 const sysClusterRoute = createRoute({
@@ -343,7 +314,7 @@ const sysClusterRoute = createRoute({
     node: intParam(s.node, 0),
     tab: enumParam(s.tab, ['nodes', 'raft', 'routes'] as const),
   }),
-  component: () => <RoutePlaceholder title="Cluster & Nodes" />,
+  component: SysClusterPage,
 });
 
 const sysKvRoute = createRoute({
@@ -355,7 +326,7 @@ const sysKvRoute = createRoute({
     key: strParam(s.key),
     lease: strParam(s.lease),
   }),
-  component: () => <RoutePlaceholder title="KV & Leases" />,
+  component: SysKvPage,
 });
 
 const sysStorageRoute = createRoute({
@@ -366,7 +337,7 @@ const sysStorageRoute = createRoute({
     shard: intParam(s.shard, 0),
     node: intParam(s.node, 0),
   }),
-  component: () => <RoutePlaceholder title="Storage & Shards" />,
+  component: SysStoragePage,
 });
 
 const sysCostRoute = createRoute({
@@ -376,7 +347,7 @@ const sysCostRoute = createRoute({
     node: intParam(s.node, 0),
     subsystem: strParam(s.subsystem),
   }),
-  component: () => <RoutePlaceholder title="Cost (AWS S3)" />,
+  component: SysCostPage,
 });
 
 const routeTree = rootRoute.addChildren([
