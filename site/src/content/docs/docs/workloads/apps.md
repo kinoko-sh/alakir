@@ -20,82 +20,84 @@ Alakir separates **what a workload is** from **when or how it runs**:
 
 Because definitions are registered by name and generation, you can trigger Jobs or Workflows at any time with `alakir run` without re-evaluating Nix or resending specs.
 
-## Declaring an app in `flake.nix`
+## Declaring an app in `flake.nix` (`alakir.mkFlake`)
 
-Import `alakir` as a flake input and compose resources with `alakir.lib.alakir.mkApp`:
+Import `alakir` as a flake input and describe **how to build**, **what each environment gets**, and **how CI/CD deploys** in one declarative `alakir.mkFlake` block:
 
 ```nix
 {
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    alakir.url = "github:kinoko-sh/alakir";
-  };
+  inputs.alakir.url = "github:kinoko-sh/alakir";
 
-  outputs = { self, nixpkgs, alakir }:
-    let
-      system = "x86_64-linux";
-      lib = alakir.lib.alakir;
-    in
-    {
-      alakir.${system}.default = lib.mkApp {
-        databases.app = lib.mkDatabase {
-          idle_suspend_ms = 60000;
-        };
+  outputs = { self, alakir, ... }: alakir.mkFlake {
+    inherit self;
+    src = ./.;
 
-        services.api = lib.mkService {
-          package = self.packages.${system}.api;
-          exec = [ "bin/api" ];
+    rust = {
+      wasm.edge = { package = "edge-worker"; };
+      bins.api = { package = "api"; };
+    };
+
+    # Same compiled `.wasm` deploys unchanged to `prod`, `dev`, or `pr-42`!
+    env = { name, build, ... }:
+      let
+        prefix = if name == "prod" then "app" else "app-${name}";
+        domain = if name == "prod" then "example.com" else "${name}.example.com";
+      in
+      {
+        databases.${prefix} = { idle_suspend_ms = 60000; };
+
+        services."${prefix}-api" = {
+          package = build.api;
           replicas = 2;
           internal_port = 8080;
-          databases = [ "app" ];
-          routes = [ { host = "api.example.com"; path_prefix = "/"; } ];
-          healthcheck = { HttpGet = { path = "/healthz"; }; };
-          resources = { memory_mb = 256; cpu_millicores = 500; };
-          capabilities = {
-            databases = [ "app" ];
-            secrets = [ "API_KEY" ];
-          };
+          routes = [ "api.${domain}/" ];
+          healthcheck = "/healthz";
+          databases = [ prefix ];
+          secrets.API_KEY = "${prefix}/api_key";
         };
 
-        workers.edge = lib.mkWorker {
-          wasm_path = "${self.packages.${system}.edge-wasm}/lib/edge.wasm";
-          assets = self.packages.${system}.frontend-dist;
-          routes = [ { host = "example.com"; path_prefix = "/"; } ];
-          do_classes = [
-            (lib.mkDo { name = "Session"; idle_hibernate_ms = 30000; })
-            (lib.mkWorkflow { name = "Onboarding"; })
-          ];
-          capabilities = {
-            databases = [ "app" ];
-            services = [ "api" ];
-            dos = [ "Session" "Onboarding" ];
-            cas = [ "read" ];
-          };
+        workers.${prefix} = {
+          wasm = build.edge;                 # DO/Workflow classes auto-discovered from alakir_manifest()
+          routes = [ "${domain}/" ];
+          databases.main = prefix;           # logical "main" -> physical DB + capability
+          services.api = "${prefix}-api";
+          dos = [ "Session" "Onboarding" ];
+          cas = [ "read" ];
         };
 
-        jobs.migrate = lib.mkJob {
-          package = self.packages.${system}.api;
+        jobs."${prefix}-migrate" = {
+          package = build.api;
           exec = [ "bin/api" "migrate" ];
-          databases = [ "app" ];
-          capabilities = { databases = [ "app" ]; };
+          databases = [ prefix ];
         };
       };
+
+    ci = {
+      deploy = {
+        branch = "main";
+        healthUrl = "https://example.com/healthz";
+        tokenSecret = "app/alakir_api_token";
+      };
     };
+  };
 }
 ```
 
 ## Deploying and running
 
 ```bash
-# Deploy the whole app bundle and wait for services to converge
-alakir deploy .#alakir.x86_64-linux.default --wait
+# Deploy the default environment (defaults to `.#alakir.<system>.default`)
+alakir deploy --wait
+
+# Deploy the exact same Wasm bundle into an arbitrary environment (`prod`, `dev`, `pr-42`)
+alakir deploy --env pr-42 --wait
 
 # Inspect the live capability graph
 alakir graph
 
 # Trigger a registered Job or Workflow by name
-alakir run migrate
-alakir run edge/Onboarding user-42 --input '{"plan":"pro"}'
+alakir run app-migrate
+alakir run app/Onboarding user-42 --input '{"plan":"pro"}'
 ```
 
 When you run `alakir deploy`:

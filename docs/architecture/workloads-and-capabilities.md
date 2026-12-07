@@ -74,49 +74,69 @@ capabilities = {
 ```
 
 ### How Enforcement Works
-1. **Deploy-time validation:** `alakir deploy` builds the full directed capability graph across the app/cluster and **fails closed** if any referenced secret, database, service, or DO class does not exist (no silent runtime misconfigurations).
-2. **Runtime enforcement (Wasm):** `DoRuntime` checks the calling workload's capability set on every `Cmd` (`HttpFetch` host, `CallDo`/`CastDo` target class, `QueryDb` database, `CasPut`/`CasGet`, `AcquireLease` prefix) and only injects declared secrets into `StepInput`.
-3. **Runtime enforcement (Nix Services & Jobs):** Each systemd allocation receives an identity-bound local Unix socket (`/run/alakir/alloc-<id>.sock` via `ALAKIR_SOCK`). The local daemon identifies the caller from the socket and runs the **exact same capability check**.
-4. **Introspection:** Because the graph is stored as structured metadata in the definitions, `alakir graph` and `/ui` render exact "who can access what" dependencies automatically.
+1. **Wasm Manifest Contract ("code needs" vs "flake gets"):** Every Wasm bundle built with `alakir-sdk` exports a pure `alakir_manifest()` listing its exported DO/Workflow classes and logical `needs` (`secrets`, `databases`, `jobs`, `streams`, `services`, `dos`, `cas`, `leases`, `egress`). `alakir deploy` auto-populates `do_classes` (flake entries only override limits) and fails closed if any declared need is unbound or missing from `capabilities`.
+2. **Logical-to-Physical Bindings (`WorkerSpec.bindings`):** Code addresses logical names (`ctx.db("main")`, `ctx.job("runner")`, `ctx.do_call::<Session>(...)`) while each deployment environment binds concrete physical resources (`databases.main = "app-pr-42"`, `jobs.runner = "runner-pr-42"`, `secrets.API_KEY = "app-pr-42/api_key"`). `DoRuntime` resolves logical → physical names **before** capability checks so one `.wasm` binary deploys unchanged to `prod`, `dev`, and `pr-N`.
+3. **Deploy-time validation:** `alakir deploy` builds the full directed capability graph across the app/cluster and **fails closed** if any referenced secret, database, service, or DO class does not exist (no silent runtime misconfigurations).
+4. **Runtime enforcement (Wasm):** `DoRuntime` checks the calling workload's capability set on every resolved `Cmd` (`HttpFetch` host, `CallDo`/`CastDo` target class, `QueryDb` database, `CasPut`/`CasGet`, `AcquireLease` prefix, `StreamAppend`, `RunJob`) and only injects declared secrets into `StepInput`.
+5. **Runtime enforcement (Nix Services & Jobs):** Each systemd allocation receives an identity-bound local Unix socket (`/run/alakir/alloc-<id>.sock` via `ALAKIR_SOCK`). The local daemon identifies the caller from the socket and runs the **exact same capability check**.
+6. **Introspection:** Because the graph is stored as structured metadata in the definitions, `alakir graph` and `/ui` render exact "who can access what" dependencies automatically.
 
 ---
 
 ## 4. Declarative Nix Packaging & Tiny CLI
 
 There is no `deploy-worker` vs `deploy-service` split. The CLI surface stays tiny:
-- **`alakir deploy [flake-ref]`** — evaluates the Nix app definition, uploads only missing blobs to S3 CAS (deduped via `POST /v1/cas/missing`), copies Nix closures for native services/jobs, validates the capability graph and required secrets, registers Definitions, and reconciles Deployments.
+- **`alakir deploy [flake-ref] [--env <name>]`** — defaults to `.` (`alakir.<system>.default`, or pure `alakirEnv.<system> "<name>"` when `--env` is set). Probes `alakir_manifest()`, uploads only missing blobs to S3 CAS, copies Nix closures for native services/jobs, validates manifest needs + capability graph fail-closed, registers Definitions, and reconciles Deployments.
 - **`alakir run <job-or-workflow> [id] [--input ...]`** — triggers a registered Job or Workflow by name without re-supplying its definition.
 - **`alakir graph`** — inspects the live capability graph.
 
-### Example Nix App Declaration (`flake.nix`)
+### Example Declarative Flake (`alakir.mkFlake`)
 ```nix
-alakir.${system}.default = alakir.mkApp {
-  databases.dictionary = { idle_suspend_ms = 60000; };
+outputs = { self, alakir, ... }: alakir.mkFlake {
+  inherit self;
+  src = ./.;
 
-  services.morphology = alakir.mkService {
-    package = self.packages.${system}.morphology;
-    exec = [ "bin/katarineko-morphology" ];
-    replicas = 2;
-    internal_port = 8080;
-    resources = { memory_mb = 512; cpu_millicores = 500; };
-  };
-
-  workers.edge = alakir.mkWorker {
-    package = self.packages.${system}.katarineko-wasm;
-    assets = ./public;
-    routes = [ { host = "katarineko.com"; path_prefix = "/"; } ];
-    capabilities = {
-      secrets = [ "CLERK_PEM_PUBLIC_KEY" "POSTHOG_PROJECT_TOKEN" ];
-      databases = [ "dictionary" ];
-      dos = [ "user" "content-plan" ];
-      cas = [ "read" ];
-      egress = [ "eu.i.posthog.com" "api.clerk.com" ];
+  rust = {
+    wasm.app-worker = { package = "app-worker"; };
+    bins.runner = {
+      package = "app-runner";
+      runtimeDeps = pkgs: [ pkgs.git pkgs.cacert ];
     };
   };
 
-  dos.user = alakir.mkDo { ... };
-  dos.content-plan = alakir.mkDo { ... };
-  workflows.story-generation = alakir.mkWorkflow { ... };
-  jobs.import-dictionary = alakir.mkJob { ... };
+  # Same compiled .wasm deploys to arbitrary environments (`prod`, `dev`, `pr-42`)
+  env = { name, build, ... }:
+    let
+      prefix = if name == "prod" then "app" else "app-${name}";
+      host = if name == "prod" then "app.example.com" else "${name}.app.example.com";
+    in {
+      databases.${prefix} = { idle_suspend_ms = 60000; };
+
+      workers.${prefix} = {
+        wasm = build.app-worker;              # DO/Workflow classes discovered from alakir_manifest()
+        routes = [ "${host}/" ];
+        secrets.API_KEY = "${prefix}/api_key"; # sets secret_env + capabilities.secrets
+        databases.main = prefix;               # sets bindings.databases + capabilities.databases
+        jobs.runner = "${prefix}-runner";
+        dos = [ "Session" ];
+        cas = [ "read" "write" ];
+        egress = [ "api.example.com" ];
+      };
+
+      jobs."${prefix}-runner" = {
+        package = build.runner;                # exec defaults to ["bin/app-runner"]
+        cas = [ "read" "write" ];
+        dos = [ "${prefix}/Session" ];
+      };
+    };
+
+  ci = {
+    deploy = {
+      branch = "main";
+      healthUrl = "https://app.example.com/healthz";
+      tokenSecret = "app/alakir_api_token";
+    };
+    fuzz = [ { name = "ledger"; wasm = "app-worker"; time = "15s"; } ];
+  };
 };
 ```
