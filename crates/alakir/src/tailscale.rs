@@ -1537,6 +1537,8 @@ pub struct Reconciler {
     cli: Arc<dyn TailscaleCli>,
     /// Services this process has adopted or configured on this node.
     owned: BTreeSet<String>,
+    /// Services this process has advertised (the CapMap only reflects approval).
+    advertised_here: BTreeSet<String>,
     initialized: bool,
     warned_untagged: bool,
     warned_host_tag: bool,
@@ -1553,6 +1555,7 @@ impl Reconciler {
             api,
             cli,
             owned: BTreeSet::new(),
+            advertised_here: BTreeSet::new(),
             initialized: false,
             warned_untagged: false,
             warned_host_tag: false,
@@ -1694,6 +1697,7 @@ impl Reconciler {
             }
             match self.cli.drain(service).await {
                 Ok(()) => {
+                    self.advertised_here.remove(service);
                     report.drained.insert(service.clone());
                     report.configured.remove(service);
                 }
@@ -1770,10 +1774,16 @@ impl Reconciler {
                 }
             }
         }
-        if !status.advertised.contains(service) {
+        // `status.advertised` is control-plane host approval (CapMap), not this node's
+        // AdvertiseServices pref: an approved host that was drained or restarted would never
+        // re-advertise. Advertise once per process for each desired Service (idempotent).
+        if !self.advertised_here.contains(service) {
             match self.cli.advertise(service).await {
                 Ok(()) => {
-                    report.advertised.insert(service.to_string());
+                    self.advertised_here.insert(service.to_string());
+                    if !status.advertised.contains(service) {
+                        report.advertised.insert(service.to_string());
+                    }
                 }
                 Err(err) => {
                     report.error(
@@ -1852,10 +1862,16 @@ impl Reconciler {
             }
         }
 
-        if !status.advertised.contains(service) {
+        // `status.advertised` is control-plane host approval (CapMap), not this node's
+        // AdvertiseServices pref: an approved host that was drained or restarted would never
+        // re-advertise. Advertise once per process for each desired Service (idempotent).
+        if !self.advertised_here.contains(service) {
             match self.cli.advertise(service).await {
                 Ok(()) => {
-                    report.advertised.insert(service.to_string());
+                    self.advertised_here.insert(service.to_string());
+                    if !status.advertised.contains(service) {
+                        report.advertised.insert(service.to_string());
+                    }
                 }
                 Err(err) => {
                     report.error(

@@ -1105,3 +1105,18 @@ fn serve_identity_headers_only_from_loopback_plain_http() {
     assert!(tailscale_serve_identity(&headers, loopback, true).is_empty(), "never over TLS");
     assert!(tailscale_serve_identity(&headers, remote, false).is_empty(), "never from the network");
 }
+
+#[tokio::test]
+async fn restarted_daemon_readvertises_approved_services() {
+    // Host approval (CapMap) survives a drain/restart, but AdvertiseServices does not.
+    let api = Arc::new(FakeApi::default());
+    let cli = Arc::new(FakeCli::new("example.ts.net"));
+    let route_hosts = hosts(&["graph.example.ts.net"]);
+    let mut first = reconciler(api.clone(), cli.clone());
+    first.reconcile(&route_hosts).await;
+    let mut restarted = reconciler(api.clone(), cli.clone());
+    let before = cli.calls().iter().filter(|c| *c == "advertise svc:graph").count();
+    restarted.reconcile(&route_hosts).await;
+    let after = cli.calls().iter().filter(|c| *c == "advertise svc:graph").count();
+    assert_eq!(after, before + 1, "a fresh process advertises once even if already approved");
+}
