@@ -474,6 +474,7 @@ fn app_and_environment_metadata_is_wire_compatible_on_rollback() {
         max_memory_mb: None,
         reply_timeout_ms: None,
         capabilities: None,
+        bindings: Default::default(),
     };
     let prev_w_cbor: StrictPrevWorkerSpec = from_cbor(&to_cbor(&worker));
     let prev_w_json: StrictPrevWorkerSpec =

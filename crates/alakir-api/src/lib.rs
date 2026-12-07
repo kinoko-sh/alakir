@@ -619,6 +619,11 @@ pub struct DeployWorkerRequest {
     pub reply_timeout_ms: Option<u64>,
     #[serde(default)]
     pub capabilities: Option<Capabilities>,
+    #[serde(
+        default,
+        skip_serializing_if = "alakir_core::types::ResourceBindings::is_empty"
+    )]
+    pub bindings: alakir_core::types::ResourceBindings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,6 +651,11 @@ pub struct WorkerView {
     pub reply_timeout_ms: Option<u64>,
     #[serde(default)]
     pub capabilities: Option<Capabilities>,
+    #[serde(
+        default,
+        skip_serializing_if = "alakir_core::types::ResourceBindings::is_empty"
+    )]
+    pub bindings: alakir_core::types::ResourceBindings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

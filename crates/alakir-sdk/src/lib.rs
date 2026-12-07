@@ -110,6 +110,9 @@ pub struct StepContext {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub self_key: Option<ObjectKey>,
+    /// Deployed Worker namespace hosting this Request Worker or Durable Object.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
 }
 
 /// Host-supplied read-only execution context for `alakir_view`.
@@ -121,6 +124,8 @@ pub struct ViewContext {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub self_key: Option<ObjectKey>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
 }
 
 /// Ergonomic actor step context providing authoritative clock, deterministic PRNG/UUIDs,
@@ -131,6 +136,7 @@ pub struct Ctx {
     rng_state: u64,
     env: BTreeMap<String, String>,
     self_key: Option<ObjectKey>,
+    worker: String,
     logs: Vec<LogEntry>,
 }
 
@@ -147,11 +153,20 @@ impl Ctx {
         if ctx.rng_seed.is_empty() {
             s0 = splitmix64_mix(ctx.now_ms ^ 0xa076_1d64_78bd_642f);
         }
+        let worker = if !ctx.worker.is_empty() {
+            ctx.worker
+        } else {
+            ctx.self_key
+                .as_ref()
+                .map(|k| k.worker.clone())
+                .unwrap_or_default()
+        };
         Self {
             now_ms: ctx.now_ms,
             rng_state: s0,
             env: ctx.env,
             self_key: ctx.self_key,
+            worker,
             logs: Vec::new(),
         }
     }
@@ -166,6 +181,11 @@ impl Ctx {
         self.env.get(key).map(String::as_str)
     }
 
+    /// Alias for [`Self::env`] when reading a declared cluster secret.
+    pub fn secret(&self, key: &str) -> Option<&str> {
+        self.env(key)
+    }
+
     /// Full map of resolved environment variables and bound secrets.
     pub fn env_map(&self) -> &BTreeMap<String, String> {
         &self.env
@@ -174,6 +194,11 @@ impl Ctx {
     /// This Durable Object's own `ObjectKey` (`None` for stateless Request Workers).
     pub fn self_key(&self) -> Option<&ObjectKey> {
         self.self_key.as_ref()
+    }
+
+    /// Deployed Worker namespace hosting this Request Worker or Durable Object.
+    pub fn worker(&self) -> &str {
+        &self.worker
     }
 
     /// Deterministic host-seeded 64-bit pseudo-random integer (SplitMix64).
@@ -247,15 +272,25 @@ pub struct ViewCtx {
     now_ms: u64,
     env: BTreeMap<String, String>,
     self_key: Option<ObjectKey>,
+    worker: String,
     logs: Vec<LogEntry>,
 }
 
 impl ViewCtx {
     pub fn from_context(ctx: ViewContext) -> Self {
+        let worker = if !ctx.worker.is_empty() {
+            ctx.worker
+        } else {
+            ctx.self_key
+                .as_ref()
+                .map(|k| k.worker.clone())
+                .unwrap_or_default()
+        };
         Self {
             now_ms: ctx.now_ms,
             env: ctx.env,
             self_key: ctx.self_key,
+            worker,
             logs: Vec::new(),
         }
     }
@@ -268,12 +303,20 @@ impl ViewCtx {
         self.env.get(key).map(String::as_str)
     }
 
+    pub fn secret(&self, key: &str) -> Option<&str> {
+        self.env(key)
+    }
+
     pub fn env_map(&self) -> &BTreeMap<String, String> {
         &self.env
     }
 
     pub fn self_key(&self) -> Option<&ObjectKey> {
         self.self_key.as_ref()
+    }
+
+    pub fn worker(&self) -> &str {
+        &self.worker
     }
 
     pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -1010,17 +1053,288 @@ pub fn pack_ptr_len(bytes: Vec<u8>) -> u64 {
     (ptr << 32) | (len & 0xFFFF_FFFF)
 }
 
-/// Export multiple DO classes (and an optional default stateless Worker) from one Wasm bundle
-/// using Alakir's zero-host-import Wasm ABI v1 (CBOR).
+// ── Wasm Self-Description Manifest (`alakir_manifest`) ────────────────────────
+
+/// Required Durable Object / Workflow operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoNeedOp {
+    Call,
+    Cast,
+}
+
+/// Required CAS operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CasNeedOp {
+    Read,
+    Write,
+}
+
+/// Required Stream operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamNeedOp {
+    Produce,
+    Consume,
+}
+
+/// One DO / Workflow class exported by a Wasm bundle (`alakir_manifest()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDoClass {
+    pub name: String,
+    #[serde(default)]
+    pub workflow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_hibernate_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fuel: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
+}
+
+impl ManifestDoClass {
+    pub fn do_class(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            workflow: false,
+            idle_hibernate_ms: None,
+            max_fuel: None,
+            max_memory_mb: None,
+        }
+    }
+
+    pub fn workflow(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            workflow: true,
+            idle_hibernate_ms: None,
+            max_fuel: None,
+            max_memory_mb: None,
+        }
+    }
+}
+
+/// Logical DO / Workflow dependency declared by a Wasm bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoNeed {
+    /// Logical class name or `"worker/Class"` reference.
+    pub target: String,
+    #[serde(default)]
+    pub ops: Vec<DoNeedOp>,
+}
+
+impl DoNeed {
+    /// Parse `"Class"`, `"worker/Class"`, `"Class:call"`, or `"worker/Class:call,cast"`.
+    pub fn parse(spec: &str) -> Self {
+        let (target, ops) = match spec.rsplit_once(':') {
+            Some((t, raw_ops)) => {
+                let parsed: Vec<DoNeedOp> = raw_ops
+                    .split(',')
+                    .filter_map(|op| match op.trim() {
+                        "call" => Some(DoNeedOp::Call),
+                        "cast" => Some(DoNeedOp::Cast),
+                        _ => None,
+                    })
+                    .collect();
+                (t.trim().to_string(), parsed)
+            }
+            None => (
+                spec.trim().to_string(),
+                vec![DoNeedOp::Call, DoNeedOp::Cast],
+            ),
+        };
+        Self {
+            target,
+            ops: if ops.is_empty() {
+                vec![DoNeedOp::Call, DoNeedOp::Cast]
+            } else {
+                ops
+            },
+        }
+    }
+}
+
+/// Logical Stream dependency declared by a Wasm bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamNeed {
+    pub stream: String,
+    #[serde(default)]
+    pub ops: Vec<StreamNeedOp>,
+}
+
+impl StreamNeed {
+    /// Parse `"events"`, `"events:produce"`, or `"events:produce,consume"`.
+    pub fn parse(spec: &str) -> Self {
+        let (stream, ops) = match spec.rsplit_once(':') {
+            Some((s, raw_ops)) => {
+                let parsed: Vec<StreamNeedOp> = raw_ops
+                    .split(',')
+                    .filter_map(|op| match op.trim() {
+                        "produce" => Some(StreamNeedOp::Produce),
+                        "consume" => Some(StreamNeedOp::Consume),
+                        _ => None,
+                    })
+                    .collect();
+                (s.trim().to_string(), parsed)
+            }
+            None => (
+                spec.trim().to_string(),
+                vec![StreamNeedOp::Produce, StreamNeedOp::Consume],
+            ),
+        };
+        Self {
+            stream,
+            ops: if ops.is_empty() {
+                vec![StreamNeedOp::Produce, StreamNeedOp::Consume]
+            } else {
+                ops
+            },
+        }
+    }
+}
+
+/// Logical resources that a Wasm bundle declares it requires ("what the code needs").
+///
+/// The deployment flake binds concrete environment resources ("what it gets"), and
+/// `alakir deploy` fails closed if any declared need is unsatisfied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceNeeds {
+    /// Required secret env var keys (must be bound in `secret_env`).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Required logical database names (resolved via `bindings.databases` or directly).
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Required logical job names (resolved via `bindings.jobs` or directly).
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    /// Required logical stream names/ops.
+    #[serde(default)]
+    pub streams: Vec<StreamNeed>,
+    /// Required logical service names (`<svc>.alakir`).
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Required logical DO / Workflow targets and ops.
+    #[serde(default)]
+    pub dos: Vec<DoNeed>,
+    /// Required CAS operations (`read`, `write`).
+    #[serde(default)]
+    pub cas: Vec<CasNeedOp>,
+    /// Required distributed lease prefixes.
+    #[serde(default)]
+    pub leases: Vec<String>,
+    /// Required outbound egress hosts.
+    #[serde(default)]
+    pub egress: Vec<String>,
+}
+
+/// Pure, environment-independent Wasm module manifest returned by `alakir_manifest()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerManifest {
+    #[serde(default)]
+    pub default_worker: bool,
+    #[serde(default)]
+    pub do_classes: Vec<ManifestDoClass>,
+    #[serde(default)]
+    pub needs: ResourceNeeds,
+}
+
+/// Encode a [`WorkerManifest`] to CBOR (Wasm ABI v1).
+pub fn encode_manifest(manifest: &WorkerManifest) -> Vec<u8> {
+    encode_cbor(manifest).expect("encode CBOR WorkerManifest")
+}
+
+/// Decode a [`WorkerManifest`] from CBOR (Wasm ABI v1).
+pub fn decode_manifest(raw: &[u8]) -> Result<WorkerManifest, String> {
+    decode_cbor(raw)
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __apply_worker_need {
+    ($needs:ident, secrets: [ $( $s:literal ),* $(,)? ]) => {
+        $( $needs.secrets.push($s.to_string()); )*
+    };
+    ($needs:ident, databases: [ $( $d:literal ),* $(,)? ]) => {
+        $( $needs.databases.push($d.to_string()); )*
+    };
+    ($needs:ident, jobs: [ $( $j:literal ),* $(,)? ]) => {
+        $( $needs.jobs.push($j.to_string()); )*
+    };
+    ($needs:ident, streams: [ $( $st:literal ),* $(,)? ]) => {
+        $( $needs.streams.push($crate::StreamNeed::parse($st)); )*
+    };
+    ($needs:ident, services: [ $( $svc:literal ),* $(,)? ]) => {
+        $( $needs.services.push($svc.to_string()); )*
+    };
+    ($needs:ident, dos: [ $( $d:literal ),* $(,)? ]) => {
+        $( $needs.dos.push($crate::DoNeed::parse($d)); )*
+    };
+    ($needs:ident, cas: [ $( $op:literal ),* $(,)? ]) => {
+        $(
+            match $op {
+                "read" => $needs.cas.push($crate::CasNeedOp::Read),
+                "write" => $needs.cas.push($crate::CasNeedOp::Write),
+                other => panic!("unknown cas need op: {other}"),
+            }
+        )*
+    };
+    ($needs:ident, leases: [ $( $l:literal ),* $(,)? ]) => {
+        $( $needs.leases.push($l.to_string()); )*
+    };
+    ($needs:ident, egress: [ $( $e:literal ),* $(,)? ]) => {
+        $( $needs.egress.push($e.to_string()); )*
+    };
+}
+
+/// Export multiple DO/Workflow classes (and a default stateless Worker) from one Wasm bundle
+/// using Alakir's zero-host-import Wasm ABI v1 (CBOR), including `alakir_manifest()`.
+///
+/// Supports optional `workflows: { ... }` and `needs: { ... }` blocks:
+/// ```ignore
+/// export_worker! {
+///     default: EdgeWorker,
+///     classes: { "Session" => SessionActor, "Index" => IndexActor },
+///     workflows: { "Onboarding" => OnboardingActor },
+///     needs: {
+///         databases: ["main"],
+///         secrets: ["SLACK_BOT_TOKEN"],
+///         jobs: ["runner"],
+///         cas: ["read", "write"],
+///         egress: ["slack.com"],
+///     }
+/// }
+/// ```
 #[macro_export]
 macro_rules! export_worker {
     (
         default: $default:ty,
         classes: { $( $name:literal => $actor:ty ),* $(,)? }
+        $(, workflows: { $( $wname:literal => $wactor:ty ),* $(,)? } )?
+        $(, needs: { $( $nkey:ident : [ $( $nval:literal ),* $(,)? ] ),* $(,)? } )?
+        $(,)?
     ) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn alakir_abi_version() -> u32 {
             $crate::ALAKIR_ABI_VERSION
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn alakir_manifest() -> u64 {
+            #[allow(unused_mut)]
+            let mut do_classes = Vec::new();
+            $( do_classes.push($crate::ManifestDoClass::do_class($name)); )*
+            $( $( do_classes.push($crate::ManifestDoClass::workflow($wname)); )* )?
+            #[allow(unused_mut)]
+            let mut needs = $crate::ResourceNeeds::default();
+            $( $( $crate::__apply_worker_need!(needs, $nkey: [ $( $nval ),* ]); )* )?
+            let manifest = $crate::WorkerManifest {
+                default_worker: true,
+                do_classes,
+                needs,
+            };
+            $crate::pack_ptr_len($crate::encode_manifest(&manifest))
         }
 
         #[unsafe(no_mangle)]
@@ -1047,6 +1361,7 @@ macro_rules! export_worker {
                 $crate::decode_cbor(raw).expect("valid CBOR StepInput");
             let out = match input.class.as_str() {
                 $( $name => $crate::dispatch_step_parsed::<$actor>(input), )*
+                $( $( $wname => $crate::dispatch_step_parsed::<$wactor>(input), )* )?
                 _ => $crate::dispatch_step_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
@@ -1059,6 +1374,7 @@ macro_rules! export_worker {
                 $crate::decode_cbor(raw).expect("valid CBOR ViewInput");
             let out = match input.class.as_str() {
                 $( $name => $crate::dispatch_view_parsed::<$actor>(input), )*
+                $( $( $wname => $crate::dispatch_view_parsed::<$wactor>(input), )* )?
                 _ => $crate::dispatch_view_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
@@ -1084,6 +1400,7 @@ pub struct TestHarness<A: Actor> {
     pub rng_seed: Vec<u8>,
     pub env: BTreeMap<String, String>,
     pub self_key: Option<ObjectKey>,
+    pub worker: String,
     pub last_logs: Vec<LogEntry>,
 }
 
@@ -1095,6 +1412,7 @@ impl<A: Actor> Default for TestHarness<A> {
             rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             env: BTreeMap::new(),
             self_key: None,
+            worker: String::new(),
             last_logs: Vec::new(),
         }
     }
@@ -1112,6 +1430,7 @@ impl<A: Actor> TestHarness<A> {
             rng_seed: self.rng_seed.clone(),
             env: self.env.clone(),
             self_key: self.self_key.clone(),
+            worker: self.worker.clone(),
         });
         let (next, cmds) = A::update(prev, msg, &mut ctx);
         self.state = next;
@@ -1124,6 +1443,7 @@ impl<A: Actor> TestHarness<A> {
             now_ms: self.now_ms,
             env: self.env.clone(),
             self_key: self.self_key.clone(),
+            worker: self.worker.clone(),
         });
         let resp = A::view(&self.state, req, &mut ctx);
         self.last_logs = ctx.into_logs();
@@ -1196,6 +1516,7 @@ mod tests {
                 rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: "demo".into(),
             },
         })
         .unwrap();
@@ -1214,6 +1535,7 @@ mod tests {
                 now_ms: 123_456,
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: "demo".into(),
             },
         })
         .unwrap();
@@ -1239,6 +1561,7 @@ mod tests {
                 rng_seed: seed,
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: String::new(),
             };
             let mut c1 = Ctx::from_context(sc.clone());
             let mut c2 = Ctx::from_context(sc);
@@ -1258,5 +1581,46 @@ mod tests {
                 assert!(matches!(u.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
             }
         }
+    }
+
+    #[test]
+    fn worker_context_and_manifest_cbor_roundtrip() {
+        let ctx_explicit = Ctx::from_context(StepContext {
+            worker: "djinn-pr-42".into(),
+            ..Default::default()
+        });
+        assert_eq!(ctx_explicit.worker(), "djinn-pr-42");
+
+        // Older host without `worker` field falls back to `self_key.worker`.
+        let ctx_legacy = Ctx::from_context(StepContext {
+            self_key: Some(ObjectKey::new("legacy-w", "Session", "s1")),
+            ..Default::default()
+        });
+        assert_eq!(ctx_legacy.worker(), "legacy-w");
+
+        let manifest = WorkerManifest {
+            default_worker: true,
+            do_classes: vec![
+                ManifestDoClass::do_class("Session"),
+                ManifestDoClass::workflow("Onboarding"),
+            ],
+            needs: ResourceNeeds {
+                secrets: vec!["SLACK_BOT_TOKEN".into()],
+                databases: vec!["main".into()],
+                jobs: vec!["runner".into()],
+                streams: vec![StreamNeed::parse("events:produce")],
+                services: vec!["morphology".into()],
+                dos: vec![
+                    DoNeed::parse("Session"),
+                    DoNeed::parse("other/Billing:call"),
+                ],
+                cas: vec![CasNeedOp::Read, CasNeedOp::Write],
+                leases: vec!["locks/*".into()],
+                egress: vec!["slack.com".into()],
+            },
+        };
+        let raw = encode_manifest(&manifest);
+        let decoded = decode_manifest(&raw).unwrap();
+        assert_eq!(decoded, manifest);
     }
 }

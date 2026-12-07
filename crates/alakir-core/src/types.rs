@@ -1125,6 +1125,203 @@ pub enum WorkerRuntime {
     Js,
 }
 
+/// Physical Durable Object target bound to a logical DO name in [`ResourceBindings::dos`].
+///
+/// Accepts either `"Class"` (same worker), `"worker/Class"`, or `{ worker?, class }` in JSON/Nix.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct DoTargetBinding {
+    pub worker: Option<WorkerName>,
+    pub class: String,
+}
+
+impl DoTargetBinding {
+    pub fn parse(spec: &str) -> Self {
+        let trimmed = spec.trim();
+        match trimmed.split_once('/') {
+            Some((w, c)) if !w.is_empty() => Self {
+                worker: Some(WorkerName(w.to_string())),
+                class: c.to_string(),
+            },
+            _ => Self {
+                worker: None,
+                class: trimmed.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for DoTargetBinding {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(serde::Serialize)]
+        struct Helper<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            worker: &'a Option<WorkerName>,
+            class: &'a str,
+        }
+        Helper {
+            worker: &self.worker,
+            class: &self.class,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DoTargetBinding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, Visitor};
+        use std::fmt;
+
+        struct DoTargetVisitor;
+
+        impl<'de> Visitor<'de> for DoTargetVisitor {
+            type Value = DoTargetBinding;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a DO target string (\"Class\" or \"worker/Class\") or { worker?, class }",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(DoTargetBinding::parse(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut worker: Option<WorkerName> = None;
+                let mut class: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "worker" => worker = map.next_value()?,
+                        "class" | "name" => class = Some(map.next_value()?),
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let class = class.ok_or_else(|| de::Error::missing_field("class"))?;
+                Ok(DoTargetBinding { worker, class })
+            }
+        }
+
+        deserializer.deserialize_any(DoTargetVisitor)
+    }
+}
+
+/// Logical-to-physical resource bindings ("code declares logical names; flake binds concrete env targets").
+///
+/// Resolved by `DoRuntime` **before** capability checks and effect execution so one compiled
+/// `.wasm` binary can deploy unchanged across `prod`, `dev`, and `pr-N` environments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct ResourceBindings {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub databases: BTreeMap<String, DbName>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub jobs: BTreeMap<String, String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub streams: BTreeMap<String, StreamName>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub services: BTreeMap<String, ServiceName>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub dos: BTreeMap<String, DoTargetBinding>,
+}
+
+impl ResourceBindings {
+    pub fn is_empty(&self) -> bool {
+        self.databases.is_empty()
+            && self.jobs.is_empty()
+            && self.streams.is_empty()
+            && self.services.is_empty()
+            && self.dos.is_empty()
+    }
+
+    pub fn resolve_db<'a>(&'a self, logical: &'a str) -> &'a str {
+        self.databases
+            .get(logical)
+            .map(|d| d.0.as_str())
+            .unwrap_or(logical)
+    }
+
+    pub fn resolve_job<'a>(&'a self, logical: &'a str) -> &'a str {
+        self.jobs
+            .get(logical)
+            .map(String::as_str)
+            .unwrap_or(logical)
+    }
+
+    pub fn resolve_stream<'a>(&'a self, logical: &'a str) -> &'a str {
+        self.streams
+            .get(logical)
+            .map(|s| s.0.as_str())
+            .unwrap_or(logical)
+    }
+
+    pub fn resolve_service<'a>(&'a self, logical: &'a str) -> &'a str {
+        self.services
+            .get(logical)
+            .map(|s| s.0.as_str())
+            .unwrap_or(logical)
+    }
+
+    /// Resolve a `(worker, class)` DO target through `bindings.dos`, defaulting an empty
+    /// `target_worker` to `self_worker`.
+    pub fn resolve_do(
+        &self,
+        self_worker: &WorkerName,
+        target_worker: &str,
+        target_class: &str,
+    ) -> (WorkerName, String) {
+        if !target_worker.is_empty() {
+            let qualified = format!("{target_worker}/{target_class}");
+            if let Some(bound) = self.dos.get(&qualified) {
+                return (
+                    bound.worker.clone().unwrap_or_else(|| self_worker.clone()),
+                    bound.class.clone(),
+                );
+            }
+        }
+        if (target_worker.is_empty() || target_worker == self_worker.0)
+            && let Some(bound) = self.dos.get(target_class)
+        {
+            return (
+                bound.worker.clone().unwrap_or_else(|| self_worker.clone()),
+                bound.class.clone(),
+            );
+        }
+        let worker = if target_worker.is_empty() {
+            self_worker.clone()
+        } else {
+            WorkerName(target_worker.to_string())
+        };
+        (worker, target_class.to_string())
+    }
+}
+
 /// Specification for a deployed Worker (stateless edge handler + optional DO classes).
 ///
 /// Binary artifacts (`wasm`/JS bundle and optional static `assets` manifest) live in the S3 CAS;
@@ -1172,6 +1369,12 @@ pub struct WorkerSpec {
     /// Optional deny-by-default capability set enforced at deploy time and on every Wasm `Cmd`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub capabilities: Option<Capabilities>,
+    /// Logical-to-physical resource bindings resolved before capability checks at runtime.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "ResourceBindings::is_empty")
+    )]
+    pub bindings: ResourceBindings,
     /// Optional logical application name grouping related services, workers, and jobs.
     #[cfg_attr(
         feature = "serde",

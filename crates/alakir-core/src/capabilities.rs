@@ -823,24 +823,290 @@ pub fn validate_job_capabilities(spec: &JobSpec, known: &KnownResources) -> Vec<
 
 pub fn validate_worker_capabilities(spec: &WorkerSpec, known: &KnownResources) -> Vec<String> {
     let label = format!("worker:{}", spec.name.0);
+    let allow_system = is_system_do_worker(&spec.name.0);
+    let mut errs = Vec::new();
+    // Validate logical->physical bindings never alias to reserved system DO namespaces and
+    // reference declared capabilities when capabilities are enabled.
+    for (logical, target) in &spec.bindings.dos {
+        if let Some(w) = &target.worker
+            && is_system_do_worker(&w.0)
+            && w != &spec.name
+            && !allow_system
+        {
+            errs.push(format!(
+                "{label}: binding dos.{logical} cannot target reserved system DO worker '{}'",
+                w.0
+            ));
+        }
+    }
     let bound_secrets: Vec<SecretName> = spec
         .required_secrets
         .iter()
         .chain(spec.secret_env.values())
         .cloned()
         .collect();
+    let bound_dbs: Vec<DbName> = spec
+        .databases
+        .iter()
+        .chain(spec.bindings.databases.values())
+        .cloned()
+        .collect();
     let Some(caps) = &spec.capabilities else {
-        return check_unscoped_system_bindings(&label, &bound_secrets, &spec.databases);
+        errs.extend(check_unscoped_system_bindings(
+            &label,
+            &bound_secrets,
+            &bound_dbs,
+        ));
+        return errs;
     };
-    validate_capabilities_inner(
+    errs.extend(validate_capabilities_inner(
         &label,
         Some(&spec.name),
-        is_system_do_worker(&spec.name.0),
+        allow_system,
         caps,
         bound_secrets,
-        spec.databases.clone(),
+        bound_dbs,
         known,
-    )
+    ));
+    for (logical, phys_job) in &spec.bindings.jobs {
+        if !caps.allows_job(phys_job) {
+            errs.push(format!(
+                "{label}: binds job '{logical}' -> '{phys_job}' not declared in capabilities.jobs"
+            ));
+        }
+    }
+    for (logical, phys_stream) in &spec.bindings.streams {
+        if !caps.allows_stream(phys_stream, StreamOp::Produce)
+            && !caps.allows_stream(phys_stream, StreamOp::Consume)
+        {
+            errs.push(format!(
+                "{label}: binds stream '{logical}' -> '{}' not declared in capabilities.streams",
+                phys_stream.0
+            ));
+        }
+    }
+    for (logical, phys_svc) in &spec.bindings.services {
+        if !caps.allows_service(phys_svc) {
+            errs.push(format!(
+                "{label}: binds service '{logical}' -> '{}' not declared in capabilities.services",
+                phys_svc.0
+            ));
+        }
+    }
+    for (logical, target) in &spec.bindings.dos {
+        let phys_worker = target.worker.as_ref().unwrap_or(&spec.name);
+        if !caps.allows_do(Some(&spec.name), phys_worker, &target.class, DoOp::Call)
+            && !caps.allows_do(Some(&spec.name), phys_worker, &target.class, DoOp::Cast)
+        {
+            errs.push(format!(
+                "{label}: binds DO '{logical}' -> '{}/{}' not declared in capabilities.dos",
+                phys_worker.0, target.class
+            ));
+        }
+    }
+    errs
+}
+
+/// Pure representation of one DO/Workflow class exported by a Wasm `alakir_manifest()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestDoClassContract {
+    pub name: String,
+    pub workflow: bool,
+    pub idle_hibernate_ms: Option<u64>,
+    pub max_fuel: Option<u64>,
+    pub max_memory_mb: Option<u32>,
+}
+
+/// Pure representation of a Wasm module's declared contract ("what the code needs") for
+/// fail-closed deploy-time validation against a concrete [`WorkerSpec`] ("what it gets").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestContract {
+    pub do_classes: Vec<ManifestDoClassContract>,
+    pub secrets: Vec<String>,
+    pub databases: Vec<String>,
+    pub jobs: Vec<String>,
+    pub streams: Vec<(String, Vec<StreamOp>)>,
+    pub services: Vec<String>,
+    pub dos: Vec<(String, Vec<DoOp>)>,
+    pub cas: Vec<CasOp>,
+    pub leases: Vec<String>,
+    pub egress: Vec<String>,
+}
+
+/// Merge DO/Workflow classes discovered from `alakir_manifest()` with explicit flake `do_classes`.
+///
+/// Manifest classes are auto-populated with their defaults; any flake entry with the same `name`
+/// overrides `idle_hibernate_ms`, `max_fuel`, `max_memory_mb`, and `workflow`. Extra flake entries
+/// (for legacy modules without a complete manifest) are preserved.
+pub fn merge_manifest_do_classes(
+    manifest: &ManifestContract,
+    flake_classes: Vec<crate::types::DoClassSpec>,
+) -> Vec<crate::types::DoClassSpec> {
+    let mut overrides: BTreeMap<String, crate::types::DoClassSpec> = BTreeMap::new();
+    let mut order = Vec::new();
+    for cls in flake_classes {
+        order.push(cls.name.clone());
+        overrides.insert(cls.name.clone(), cls);
+    }
+
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in &manifest.do_classes {
+        seen.insert(m.name.clone());
+        if let Some(ov) = overrides.remove(&m.name) {
+            merged.push(ov);
+        } else {
+            let mut spec = if m.workflow {
+                crate::types::DoClassSpec::workflow(&m.name)
+            } else {
+                crate::types::DoClassSpec::new(&m.name)
+            };
+            if let Some(ms) = m.idle_hibernate_ms {
+                spec.idle_hibernate_ms = ms;
+            }
+            if let Some(fuel) = m.max_fuel {
+                spec.max_fuel = fuel;
+            }
+            if let Some(mem) = m.max_memory_mb {
+                spec.max_memory_mb = mem;
+            }
+            merged.push(spec);
+        }
+    }
+    for name in order {
+        if !seen.contains(&name)
+            && let Some(extra) = overrides.remove(&name)
+        {
+            merged.push(extra);
+        }
+    }
+    merged
+}
+
+/// Fail-closed contract verification: every resource declared in a Wasm module's `alakir_manifest()`
+/// must be satisfied by what `spec` provides (`secret_env`, `bindings`, and `capabilities`).
+pub fn validate_manifest_against_spec(
+    manifest: &ManifestContract,
+    spec: &WorkerSpec,
+) -> Vec<String> {
+    let label = format!("worker:{}", spec.name.0);
+    let mut errs = Vec::new();
+
+    for key in &manifest.secrets {
+        match spec.secret_env.get(key) {
+            None => errs.push(format!(
+                "{label}: wasm requires secret env '{key}', but it is not bound in secret_env"
+            )),
+            Some(sec_name) => {
+                if let Some(caps) = &spec.capabilities
+                    && !caps.allows_secret(sec_name)
+                {
+                    errs.push(format!(
+                        "{label}: wasm requires secret '{key}' (bound to '{}'), but capabilities.secrets does not grant it",
+                        sec_name.0
+                    ));
+                }
+            }
+        }
+    }
+
+    let Some(caps) = &spec.capabilities else {
+        // Legacy unconstrained workers have no capability filter; secret_env bindings were still verified above.
+        return errs;
+    };
+
+    for logical_db in &manifest.databases {
+        let phys = DbName(spec.bindings.resolve_db(logical_db).to_string());
+        if !caps.allows_database(&phys) {
+            errs.push(format!(
+                "{label}: wasm requires database '{logical_db}' (resolved to '{}'), but capabilities.databases does not grant it",
+                phys.0
+            ));
+        }
+    }
+
+    for logical_job in &manifest.jobs {
+        let phys = spec.bindings.resolve_job(logical_job);
+        if !caps.allows_job(phys) {
+            errs.push(format!(
+                "{label}: wasm requires job '{logical_job}' (resolved to '{phys}'), but capabilities.jobs does not grant it"
+            ));
+        }
+    }
+
+    for (logical_stream, ops) in &manifest.streams {
+        let phys = StreamName(spec.bindings.resolve_stream(logical_stream).to_string());
+        let effective = if ops.is_empty() {
+            &[StreamOp::Produce, StreamOp::Consume][..]
+        } else {
+            ops.as_slice()
+        };
+        for &op in effective {
+            if !caps.allows_stream(&phys, op) {
+                errs.push(format!(
+                    "{label}: wasm requires stream '{logical_stream}' (resolved to '{}', op {op:?}), but capabilities.streams does not grant it",
+                    phys.0
+                ));
+            }
+        }
+    }
+
+    for logical_svc in &manifest.services {
+        let phys = ServiceName(spec.bindings.resolve_service(logical_svc).to_string());
+        if !caps.allows_service(&phys) {
+            errs.push(format!(
+                "{label}: wasm requires service '{logical_svc}' (resolved to '{}'), but capabilities.services does not grant it",
+                phys.0
+            ));
+        }
+    }
+
+    for (logical_target, ops) in &manifest.dos {
+        let (raw_w, raw_c) = match logical_target.split_once('/') {
+            Some((w, c)) => (w, c),
+            None => ("", logical_target.as_str()),
+        };
+        let (phys_w, phys_c) = spec.bindings.resolve_do(&spec.name, raw_w, raw_c);
+        let effective = if ops.is_empty() {
+            &[DoOp::Call, DoOp::Cast][..]
+        } else {
+            ops.as_slice()
+        };
+        for &op in effective {
+            if !caps.allows_do(Some(&spec.name), &phys_w, &phys_c, op) {
+                errs.push(format!(
+                    "{label}: wasm requires DO '{logical_target}' (resolved to '{}/{}', op {op:?}), but capabilities.dos does not grant it",
+                    phys_w.0, phys_c
+                ));
+            }
+        }
+    }
+
+    for &op in &manifest.cas {
+        if !caps.allows_cas(op) {
+            errs.push(format!(
+                "{label}: wasm requires CAS {op:?}, but capabilities.cas does not grant it"
+            ));
+        }
+    }
+
+    for lease in &manifest.leases {
+        if !caps.allows_lease(lease) {
+            errs.push(format!(
+                "{label}: wasm requires lease '{lease}', but capabilities.leases does not grant it"
+            ));
+        }
+    }
+
+    for host in &manifest.egress {
+        if !caps.allows_egress_host(host) {
+            errs.push(format!(
+                "{label}: wasm requires egress host '{host}', but capabilities.egress does not grant it"
+            ));
+        }
+    }
+
+    errs
 }
 
 /// Kind of vertex in the live cluster Capability Graph.

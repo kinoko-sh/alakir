@@ -343,6 +343,7 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
         max_memory_mb: None,
         reply_timeout_ms: Some(10_000),
         capabilities: None,
+        bindings: Default::default(),
     };
 
     // Verify CAS GC with grace_window_ms = 0 deletes ONLY the orphan while keeping the worker's Wasm!

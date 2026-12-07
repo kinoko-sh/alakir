@@ -299,6 +299,7 @@ async fn test_capabilities_e2e_app_deploy_alakir_sock_wasm_leases_and_run() {
             max_memory_mb: Some(32),
             reply_timeout_ms: Some(5_000),
             capabilities: Some(worker_caps),
+            bindings: Default::default(),
         }],
         jobs: vec![JobSpec {
             name: "import-dict".into(),
