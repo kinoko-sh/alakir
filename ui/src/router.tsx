@@ -8,6 +8,7 @@ import { AppLogsPage } from './pages/AppLogsPage';
 import { AppOverviewPage } from './pages/AppOverviewPage';
 import { AppSecretsPage } from './pages/AppSecretsPage';
 import { AppWorkflowDetailPage, AppWorkflowsPage } from './pages/AppWorkflowsPage';
+import { SysAlertsPage } from './pages/SysAlertsPage';
 import { SysCiFuzzMockPage, SysCiPage, SysCiRunPage } from './pages/SysCiPage';
 import { SysClusterPage } from './pages/SysClusterPage';
 import { SysCostPage } from './pages/SysCostPage';
@@ -383,6 +384,12 @@ const sysStorageRoute = createRoute({
   component: SysStoragePage,
 });
 
+const sysAlertsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/system/alerts',
+  component: SysAlertsPage,
+});
+
 const sysCostRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/system/cost',
@@ -418,6 +425,7 @@ const routeTree = rootRoute.addChildren([
   sysClusterRoute,
   sysKvRoute,
   sysStorageRoute,
+  sysAlertsRoute,
   sysCostRoute,
 ]);
 

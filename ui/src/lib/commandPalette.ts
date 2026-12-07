@@ -545,6 +545,15 @@ export function buildPaletteIndex({
       scopeLabel: 'Storage & Shards',
     },
     {
+      id: 'sys:alerts',
+      section: 'System',
+      title: 'Alerts',
+      subtitle: 'active alerts, Slack webhook & history',
+      badge: 'alerts',
+      keywords: 'system alerts slack disk cpu memory degraded health',
+      target: { to: '/system/alerts' },
+    },
+    {
       id: 'sys:cost',
       section: 'System',
       title: 'Cost (AWS S3)',

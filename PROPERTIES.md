@@ -169,3 +169,12 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Bounded UCB1 bandit frontier (PBT):** `BanditFrontier` strictly enforces `len() <= max_buckets`, selects every unpulled steering bucket before re-pulling any arm, and prioritizes high-reward arms while maintaining non-zero exploration.
 * **Deterministic replay & trace shrinking (E2E):** Re-running `run_wasm_fuzz` with identical `(wasm, seed, cfg)` yields bit-identical exploration stats and property hit counts; any `Always` or `Eventually` violation is shrunk via deterministic replay into a minimal reproducing `FuzzCounterexample`.
 * **CI Fuzz stage CAS minimalism & gating (PBT + E2E):** `CiNodeKind::Fuzz` runs on every ref (including pull requests, zero cluster secrets), gates downstream impure CD effects, stores full `FuzzReport` JSON strictly in S3 CAS (only a 32-byte `CasDigest` lives in `_ci/Run` DO state), and pins `report_digest` in `CiRunState::collect_cas_roots`.
+
+---
+
+## 15. Operator Alerting (`alakir-core::alerts`, Slack Webhook & Secret Isolation)
+
+* **Zero Core Raft writes & bounded leader memory (PBT):** `AlertTracker` evaluates purely in leader memory with zero Raft mutations, resets cleanly on Raft term changes, and caps retained recent events at `MAX_RECENT_EVENTS` (`100`).
+* **Anti-flapping pending window & hysteresis (PBT):** No condition alert fires unless continuously violated for at least `for_ms`, active percentage-gauge alerts (`DiskHigh`, `CpuHigh`, `MemHigh`) never resolve inside the hysteresis deadband `[clear_below, warn)`, transient peer scrape gaps (`None`) hold prior gauge state without false resolution, and emitted `Firing`/`Escalated`/`Reminder`/`Resolved` transitions stay in exact bijection with `active_alerts()`.
+* **Escalation, Critical reminders & no stale job replay (PBT + E2E):** `Warning → Critical` escalation emits immediately, sustained `Critical` alerts re-emit `Reminder` every `12h`, and one-shot `JobFailed` alerts seed pre-existing terminal failed jobs on the leader's first evaluation so restarts/failovers never replay old job failures.
+* **Operator alert secret isolation (PBT + E2E):** Secrets under `alerts/*` (including `alerts/slack_webhook_url`) are hidden from `KnownResources`, rejected fail-closed by `Capabilities::allows_secret`, `DeployService`/`DeployWorker`/`RunJob`/`UpsertJobDef`/`UpsertCron`, and `ALAKIR_SOCK` `/v1/secrets/*`.
