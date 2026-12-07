@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from './client';
 import type {
+  AlertsResponse,
   CiRepoState,
   ClusterS3CostResponse,
   ClusterSandboxesResponse,
@@ -13,6 +14,7 @@ import type {
 export const queryKeys = {
   state: ['state'] as const,
   metrics: ['metrics'] as const,
+  alerts: ['alerts'] as const,
   doShards: ['do', 'shards'] as const,
   costs: ['costs'] as const,
   sandboxes: ['sandboxes'] as const,
@@ -95,6 +97,16 @@ export function useSandboxes(enabled = true, refetchInterval = 3000) {
     queryKey: queryKeys.sandboxes,
     queryFn: ({ signal }) =>
       apiFetch<ClusterSandboxesResponse>('GET', '/v1/sandboxes', undefined, signal),
+    enabled,
+    refetchInterval,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useAlerts(enabled = true, refetchInterval = 10_000) {
+  return useQuery({
+    queryKey: queryKeys.alerts,
+    queryFn: ({ signal }) => apiFetch<AlertsResponse>('GET', '/v1/alerts', undefined, signal),
     enabled,
     refetchInterval,
     refetchIntervalInBackground: false,

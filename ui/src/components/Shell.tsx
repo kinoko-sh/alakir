@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, type ReactNode
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { getAuthToken, setAuthToken } from '../api/client';
-import { useClusterState, useCosts, useDoShards, useMetrics, useSandboxes } from '../api/queries';
+import { useAlerts, useClusterState, useCosts, useDoShards, useMetrics, useSandboxes } from '../api/queries';
 import { buildAppGroups, buildApps } from '../lib/apps';
 import { fmtUsd } from '../lib/format';
 import { MetricsHistoryProvider } from '../lib/metricsHistory';
@@ -44,6 +44,7 @@ export function Shell() {
   const shardsQuery = useDoShards();
   const costsQuery = useCosts();
   const sandboxesQuery = useSandboxes(true, 5000);
+  const alertsQuery = useAlerts(true, 10_000);
 
   const [showInternal, setShowInternal] = useState<boolean>(readShowInternal);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -90,6 +91,7 @@ export function Shell() {
   const activeSandboxes =
     (sandboxesQuery.data?.sessions?.length ?? 0) +
     Object.values(sandboxesQuery.data?.nodes ?? {}).reduce((a, n) => a + n.active_execs, 0);
+  const activeAlerts = alertsQuery.data?.active?.length ?? 0;
   const estMonthlyUsd =
     costsQuery.data?.cluster_total.estimated_monthly_total_usd ??
     metricsQuery.data?.s3_cost?.estimated_monthly_total_usd ??
@@ -295,6 +297,18 @@ export function Shell() {
                 >
                   <span className="nav-left">Storage &amp; Shards</span>
                   <span className="nav-meta">{shardsQuery.data?.length ?? 0}</span>
+                </Link>
+                <Link
+                  to="/system/alerts"
+                  className={`nav-item${pathname.includes('/system/alerts') ? ' active' : ''}`}
+                >
+                  <span className="nav-left">Alerts</span>
+                  <span
+                    className="nav-meta"
+                    style={activeAlerts > 0 ? { color: 'var(--bad)', fontWeight: 600 } : undefined}
+                  >
+                    {activeAlerts}
+                  </span>
                 </Link>
                 <Link
                   to="/system/cost"

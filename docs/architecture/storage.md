@@ -24,7 +24,8 @@ Alakir enforces a strict separation between **coordination state**, **immutable 
 |---|---|---|---|
 | **Nodes & WireGuard mesh** | Core Raft | `nodes`, `next_node_id`, `next_wg_host` | Essential coordination; strictly monotonic `NodeId`. |
 | **Leases & Fencing Tokens** | Core Raft | `leases`, `lease_generations`, `next_fence_token` | Core Chubby primitive powering PG, cluster leadership, and monotonic concurrency gates (`generation` HWM). |
-| **Encrypted Secrets & TLS Certs** | Core Raft | `secrets`, `certs`, `acme_challenges` | Tiny (<64 KiB cap), needed at bootstrap without S3; AES-256-GCM encrypted at rest. |
+| **Encrypted Secrets & TLS Certs** | Core Raft | `secrets`, `certs`, `acme_challenges` | Tiny (<64 KiB cap), needed at bootstrap without S3; AES-256-GCM encrypted at rest. `alerts/*` (e.g. `alerts/slack_webhook_url`) are reserved operator secrets blocked from user workloads. |
+| **Operator Alerts** | Leader RAM + `_telemetry` stream | **None (0 Core Raft writes)** | Pure `alakir-core::alerts::AlertTracker` evaluates `ClusterState` + `/v1/metrics` on the leader every 30s; transitions log to `_telemetry` (`service="_alerts"`) and deliver to Slack. |
 | **Workload Definitions & History** *(Services, Jobs, Workers, DOs, Workflows)* | **S3 CAS** (target) | `name`, `generation`, `current_digest: CasDigest`, `history: Vec<(gen, CasDigest)>` | *Migration in progress:* move `WorkerSpec.wasm_bytes` and full `ServiceSpec`/`WorkerSpec` histories out of Raft into immutable CAS manifests. |
 | **Static Assets (`public/`)** | **S3 CAS** (target) | Manifest digest inside Worker Definition | Content-addressed per file (`assets.manifest.json`); deduped on deploy; cached on edge nodes. |
 | **Active Allocations, Routes & Crons** | Core Raft | `allocs` (by ref, not full spec copy), active `jobs`, `crons`, active routes | Active scheduling state only; prune terminal jobs & avoid duplicating full specs per alloc. |

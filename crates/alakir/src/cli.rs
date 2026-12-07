@@ -1249,6 +1249,21 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             }
             let st: StateResponse = client.get("/v1/state").await?;
             print_status(&st);
+            if let Ok(alerts) = client.get::<crate::api::AlertsResponse>("/v1/alerts").await {
+                let slack = if alerts.configured { "on" } else { "off" };
+                if alerts.active.is_empty() {
+                    println!("\nAlerts: 0 active (slack={slack})");
+                } else {
+                    println!("\nAlerts ({} active, slack={slack}):", alerts.active.len());
+                    for a in &alerts.active {
+                        let sev = match a.severity {
+                            alakir_core::alerts::AlertSeverity::Critical => "CRIT",
+                            alakir_core::alerts::AlertSeverity::Warning => "WARN",
+                        };
+                        println!("  [{sev}] {}  {}", a.subject, a.summary);
+                    }
+                }
+            }
             Ok(())
         }
         Commands::Costs { api, json } => {
