@@ -162,11 +162,6 @@ fn default_effect_system() -> String {
 }
 
 #[cfg(feature = "serde")]
-fn default_fuzz_steps() -> u64 {
-    2_000
-}
-
-#[cfg(feature = "serde")]
 fn default_fuzz_time_limit_s() -> u64 {
     30
 }
@@ -186,14 +181,50 @@ pub struct FuzzSuiteSpec {
     /// Optional relative `.wasm` path inside a Nix output directory (e.g. `"lib/app.wasm"`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub wasm_rel_path: Option<String>,
-    #[cfg_attr(feature = "serde", serde(default = "default_fuzz_steps"))]
+    /// Target fuzzing duration (e.g. `"30s"`, `"5m"`, `"1h"`). Takes precedence over `time_s`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub time: Option<String>,
+    /// Hard wall-clock time limit including settling & shrinking (e.g. `"45s"`, `"6m"`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub time_limit: Option<String>,
+    /// Optional integer target fuzzing duration in seconds (`0` = derive from `time` or `time_limit`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub time_s: u64,
+    /// Optional step cap (`0` = unlimited, time-driven).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub steps: u64,
     #[cfg_attr(feature = "serde", serde(default))]
     pub seed: Option<u64>,
-    #[cfg_attr(feature = "serde", serde(default = "default_fuzz_time_limit_s"))]
+    /// Optional integer hard wall-clock time limit in seconds (`0` = derive from `time_limit` or `time`).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub time_limit_s: u64,
     #[cfg_attr(feature = "serde", serde(default = "default_effect_system"))]
     pub system: String,
+}
+
+impl FuzzSuiteSpec {
+    /// Resolve effective `(time_s, time_limit_s)` in seconds from `time`/`time_s` and
+    /// `time_limit`/`time_limit_s`.
+    pub fn effective_times_s(&self) -> (u64, u64) {
+        let parsed_time_ms = self
+            .time
+            .as_deref()
+            .and_then(|s| crate::fuzz::parse_duration_ms(s).ok())
+            .or_else(|| (self.time_s > 0).then(|| self.time_s.saturating_mul(1_000)));
+        let parsed_limit_ms = self
+            .time_limit
+            .as_deref()
+            .and_then(|s| crate::fuzz::parse_duration_ms(s).ok())
+            .or_else(|| (self.time_limit_s > 0).then(|| self.time_limit_s.saturating_mul(1_000)));
+        let (t_ms, lim_ms) = crate::fuzz::resolve_time_budget_ms(parsed_time_ms, parsed_limit_ms);
+        (t_ms.div_ceil(1_000).max(1), lim_ms.div_ceil(1_000).max(1))
+    }
 }
 
 /// Specification for an impure post-build CD effect dispatched as an Alakir `JobRun`
@@ -271,7 +302,11 @@ pub enum CiNodeKind {
         wasm_source: String,
         #[cfg_attr(feature = "serde", serde(default))]
         wasm_rel_path: Option<String>,
-        #[cfg_attr(feature = "serde", serde(default = "default_fuzz_steps"))]
+        /// Target fuzzing duration in seconds (`0` on legacy nodes = derive from `time_limit_s`).
+        #[cfg_attr(feature = "serde", serde(default))]
+        time_s: u64,
+        /// Optional step cap (`0` = unlimited, time-driven).
+        #[cfg_attr(feature = "serde", serde(default))]
         steps: u64,
         #[cfg_attr(feature = "serde", serde(default))]
         seed: Option<u64>,
@@ -575,6 +610,7 @@ pub fn attach_fuzz_suites(nodes: &mut BTreeMap<String, CiDagNode>, suites: &[Fuz
                 }
             }
         }
+        let (time_s, time_limit_s) = suite.effective_times_s();
         nodes.insert(
             id.clone(),
             CiDagNode {
@@ -584,9 +620,10 @@ pub fn attach_fuzz_suites(nodes: &mut BTreeMap<String, CiDagNode>, suites: &[Fuz
                     name: suite.name.clone(),
                     wasm_source: suite.wasm_source.clone(),
                     wasm_rel_path: suite.wasm_rel_path.clone(),
-                    steps: suite.steps.max(1),
+                    time_s,
+                    steps: suite.steps,
                     seed: suite.seed,
-                    time_limit_s: suite.time_limit_s.max(1),
+                    time_limit_s,
                     system: suite.system.clone(),
                     report_digest: None,
                 },

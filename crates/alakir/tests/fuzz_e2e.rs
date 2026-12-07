@@ -95,8 +95,9 @@ async fn wasm_fuzz_verifies_bank_ledger_do_db_streams_with_faults_and_determinis
     let wasm = load_actors_wasm();
     let cfg = FuzzConfig {
         seed: 2026_1207,
-        max_steps: 260,
-        time_limit_ms: 120_000,
+        duration_ms: 120_000,
+        time_limit_ms: 180_000,
+        max_steps: Some(260),
         max_frontier_buckets: 32,
         steps_per_branch: 20,
         enable_faults: true,
@@ -196,8 +197,9 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
         &wasm,
         FuzzConfig {
             seed: 4242,
-            max_steps: 250,
-            time_limit_ms: 120_000,
+            duration_ms: 120_000,
+            time_limit_ms: 180_000,
+            max_steps: Some(250),
             max_frontier_buckets: 32,
             steps_per_branch: 20,
             enable_faults: true,
@@ -242,8 +244,9 @@ async fn wasm_fuzz_parallel_merges_coverage_and_stops_on_bug() {
         &wasm,
         FuzzConfig {
             seed: 2026_1207,
-            max_steps: 260,
-            time_limit_ms: 120_000,
+            duration_ms: 120_000,
+            time_limit_ms: 180_000,
+            max_steps: Some(260),
             max_frontier_buckets: 32,
             steps_per_branch: 20,
             enable_faults: true,
@@ -254,4 +257,43 @@ async fn wasm_fuzz_parallel_merges_coverage_and_stops_on_bug() {
     .expect("parallel fuzz run should succeed");
     assert_eq!(merged.status, FuzzStatus::Passed);
     assert!(merged.stats.total_steps >= 400);
+}
+
+#[tokio::test]
+async fn wasm_fuzz_time_driven_mode_runs_for_duration_within_time_limit() {
+    let wasm = load_actors_wasm();
+    let report = run_wasm_fuzz(
+        &wasm,
+        FuzzConfig {
+            seed: 2026_1207,
+            duration_ms: 1_500,
+            time_limit_ms: 15_000,
+            max_steps: None,
+            max_frontier_buckets: 24,
+            steps_per_branch: 20,
+            enable_faults: true,
+        },
+    )
+    .await
+    .expect("time-driven fuzz run should complete");
+    assert!(
+        report.counterexample.is_none(),
+        "unexpected counterexample: {:?}",
+        report.counterexample
+    );
+    assert!(
+        report.stats.elapsed_ms >= 1_400,
+        "expected fuzzing to run for ~duration_ms (1500ms), finished in {}ms",
+        report.stats.elapsed_ms
+    );
+    assert!(
+        report.stats.elapsed_ms <= 15_500,
+        "expected hard time_limit_ms to cap run, took {}ms",
+        report.stats.elapsed_ms
+    );
+    assert!(
+        report.stats.total_steps >= 20,
+        "expected meaningful exploration steps within 1.5s, got {}",
+        report.stats.total_steps
+    );
 }

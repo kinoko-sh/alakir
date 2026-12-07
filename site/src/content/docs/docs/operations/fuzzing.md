@@ -126,14 +126,14 @@ See the full working reference implementation in `crates/alakir-do-actors/src/fu
 # Build your Wasm bundle
 cargo build --target wasm32-unknown-unknown --release
 
-# Single deterministic seed
-alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --steps 500 --seed 20261207
+# Fuzz for 30 seconds (default: 15s fuzz time, 25s hard limit incl. settling & shrinking)
+alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --time 30s --seed 20261207
 
-# Multi-core parallel seeds (stops immediately on first counterexample)
-alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --workers 4 --steps 500
+# Fuzz for 5 minutes across 4 parallel workers with a 6-minute hard wall-clock ceiling
+alakir fuzz target/wasm32-unknown-unknown/release/my_app.wasm --time 5m --time-limit 6m --workers 4
 
 # Save a failing report and replay it deterministically later
-alakir fuzz my_app.wasm --workers 4 --save-trace failure.json
+alakir fuzz my_app.wasm --time 5m --workers 4 --save-trace failure.json
 alakir fuzz my_app.wasm --replay failure.json
 ```
 
@@ -148,9 +148,9 @@ alakirCi.fuzzSuites = [
     needs = [ "checks.x86_64-linux.do-actors-wasm" ];
     wasm_source = "checks.x86_64-linux.do-actors-wasm";
     wasm_rel_path = "lib/alakir_do_actors.wasm";
-    steps = 300;
+    time = "5m";          # target fuzzing duration (e.g. "30s", "5m", "1h")
+    time_limit = "6m";    # hard wall-clock ceiling incl. settling & shrinking
     seed = 20261207;
-    time_limit_s = 30;
     system = "x86_64-linux";
   }
 ];

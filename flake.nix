@@ -669,9 +669,9 @@ REMOTE_DEPLOY
           needs = [ "checks.x86_64-linux.do-actors-wasm" ];
           wasm_source = "checks.x86_64-linux.do-actors-wasm";
           wasm_rel_path = "lib/alakir_do_actors.wasm";
-          steps = 300;
+          time = "15s";
+          time_limit = "30s";
           seed = 20261207;
-          time_limit_s = 30;
           system = "x86_64-linux";
         }
       ];

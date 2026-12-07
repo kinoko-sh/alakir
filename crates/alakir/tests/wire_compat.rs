@@ -260,6 +260,29 @@ fn frozen_legacy_ci_and_sdk_wire_shapes_deserialize_cleanly() {
         }
     ));
 
+    // Legacy CiNodeKind::Fuzz without `time_s` (steps + time_limit_s only).
+    let legacy_fuzz_kind = serde_json::json!({
+        "Fuzz": {
+            "name": "bank-ledger",
+            "wasm_source": "checks.x86_64-linux.do-actors-wasm",
+            "wasm_rel_path": "lib/alakir_do_actors.wasm",
+            "steps": 300,
+            "seed": 42,
+            "time_limit_s": 30,
+            "system": "x86_64-linux"
+        }
+    });
+    let fuzz_kind: CiNodeKind = from_cbor(&to_cbor(&legacy_fuzz_kind));
+    assert!(matches!(
+        fuzz_kind,
+        CiNodeKind::Fuzz {
+            time_s: 0,
+            steps: 300,
+            time_limit_s: 30,
+            ..
+        }
+    ));
+
     // Legacy CiRunState without newer workflow fields.
     let legacy_run = serde_json::json!({
         "run_id": "run-1",

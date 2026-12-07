@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alakir_core::fuzz::{
     BanditConfig, BanditFrontier, DeterministicRng, FuzzCounterexample, FuzzMove, FuzzPropertyKind,
@@ -43,13 +43,21 @@ const FUZZ_MAX_FUEL: u64 = 50_000_000;
 const FUZZ_MAX_MEMORY_MB: u32 = 64;
 
 /// Configuration for [`run_wasm_fuzz`].
+///
+/// Fuzzing is time-driven by default: exploration runs for `duration_ms` and the entire run
+/// (exploration + branch/snapshot settling + counterexample shrinking) is capped at `time_limit_ms`.
+/// Set `max_steps` only when you want an explicit deterministic step ceiling (e.g. unit tests or replay).
 #[derive(Debug, Clone)]
 pub struct FuzzConfig {
     pub seed: u64,
-    pub max_steps: u64,
+    /// Target active fuzzing duration in milliseconds (e.g. 5 minutes = `300_000`).
+    pub duration_ms: u64,
+    /// Hard wall-clock limit in milliseconds including final settling and shrinking.
     pub time_limit_ms: u64,
+    /// Optional deterministic step ceiling (`None` = unlimited, time-driven).
+    pub max_steps: Option<u64>,
     pub max_frontier_buckets: usize,
-    /// Steps per branch before consulting the UCB1 bandit to branch from a frontier snapshot.
+    /// Active steps per branch before settling and consulting the UCB1 bandit to branch.
     pub steps_per_branch: u64,
     /// Enable platform-level fault injection (`FailCmd`, `Ambiguous`, `DuplicateCmd`, `EvictDo`).
     pub enable_faults: bool,
@@ -57,10 +65,12 @@ pub struct FuzzConfig {
 
 impl Default for FuzzConfig {
     fn default() -> Self {
+        let (duration_ms, time_limit_ms) = alakir_core::fuzz::resolve_time_budget_ms(None, None);
         Self {
             seed: 0x5EED_FA22,
-            max_steps: 1_000,
-            time_limit_ms: 15_000,
+            duration_ms,
+            time_limit_ms,
+            max_steps: None,
             max_frontier_buckets: 48,
             steps_per_branch: 24,
             enable_faults: true,
@@ -1346,20 +1356,21 @@ impl FuzzRuntime {
     }
 
     /// Delta-debugging trace shrinker: tries removing chunks then individual steps while preserving
-    /// deterministic reproduction of the exact violated property.
+    /// deterministic reproduction of the exact violated property (stops early at `deadline`).
     async fn shrink_trace(
         &mut self,
         original_steps: &[FuzzTraceStep],
         target_prop_id: &str,
         target_kind: FuzzPropertyKind,
         seed: u64,
+        deadline: Instant,
     ) -> Vec<FuzzTraceStep> {
         let mut best_moves: Vec<FuzzMove> = original_steps.iter().map(|s| s.mv.clone()).collect();
         let mut best_trace: Vec<FuzzTraceStep> = original_steps.to_vec();
 
         // Phase 0: binary-search shortest reproducing prefix (rapidly strips trailing settle noise).
         let (mut lo, mut hi) = (1usize, best_moves.len());
-        while lo < hi {
+        while lo < hi && Instant::now() < deadline {
             let mid = lo + (hi - lo) / 2;
             if let Ok(Some((_, tr))) = self
                 .replay_reproduces(&best_moves[..mid], target_prop_id, target_kind, seed)
@@ -1375,10 +1386,10 @@ impl FuzzRuntime {
 
         // Phase 1: binary chunk removal (fast for long traces).
         let mut chunk = best_moves.len() / 2;
-        while chunk >= 1 && best_moves.len() > 2 {
+        while chunk >= 1 && best_moves.len() > 2 && Instant::now() < deadline {
             let mut idx = 0;
             let mut improved = false;
-            while idx < best_moves.len() {
+            while idx < best_moves.len() && Instant::now() < deadline {
                 let end = (idx + chunk).min(best_moves.len());
                 let mut cand = Vec::with_capacity(best_moves.len() - (end - idx));
                 cand.extend_from_slice(&best_moves[..idx]);
@@ -1704,7 +1715,7 @@ fn pick_move(
         });
     }
 
-    if cfg.enable_faults && has_dos && roll < 74 {
+    if cfg.enable_faults && has_dos && (68..74).contains(&roll) {
         let keys: Vec<String> = world.dos.keys().cloned().collect();
         let key = keys[rng.gen_range(keys.len())].clone();
         return Some(FuzzMove::EvictDo { key });
@@ -1798,6 +1809,9 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
         },
     }
 
+    let hard_deadline = start + Duration::from_millis(cfg.time_limit_ms);
+    let fuzz_start = Instant::now();
+    let fuzz_deadline = (fuzz_start + Duration::from_millis(cfg.duration_ms)).min(hard_deadline);
     let mut active_arm = obs.steering_key.clone();
     let mut branch_reward = 0.0f64;
     let mut steps_on_branch = 0u64;
@@ -1806,8 +1820,13 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
     let mut failure: Option<FuzzFailure> = None;
     let mut step_counter = 0u64;
 
-    for _ in 1..=cfg.max_steps {
-        if start.elapsed().as_millis() as u64 >= cfg.time_limit_ms {
+    loop {
+        if Instant::now() >= fuzz_deadline {
+            break;
+        }
+        if let Some(max_steps) = cfg.max_steps
+            && step_counter >= max_steps
+        {
             break;
         }
 
@@ -2053,7 +2072,7 @@ pub async fn run_wasm_fuzz(wasm_bytes: &[u8], cfg: FuzzConfig) -> Result<FuzzRep
             .unwrap_or_else(|| prop_id.clone());
         let original_steps = orig_trace.len() as u64;
         let minimized_steps = rt
-            .shrink_trace(&orig_trace, &prop_id, prop_kind, cfg.seed)
+            .shrink_trace(&orig_trace, &prop_id, prop_kind, cfg.seed, hard_deadline)
             .await;
         Some(FuzzCounterexample {
             property_id: prop_id,
@@ -2198,13 +2217,13 @@ pub fn format_fuzz_report(report: &FuzzReport, wasm_hint: &str, color: bool) -> 
         dim("────────────────────────────────────────")
     ));
     out.push_str(&format!(
-        "  {}  seed={} · {} steps · {} branches · {} buckets · {}ms\n",
+        "  {}  seed={} · {} · {} steps · {} branches · {} buckets\n",
         verdict,
         bold(&report.seed.to_string()),
+        bold(&alakir_core::fuzz::format_duration_ms(s.elapsed_ms)),
         s.total_steps,
         s.branches_created,
         s.unique_buckets,
-        s.elapsed_ms,
     ));
     out.push_str(&format!(
         "  {}\n\n",
@@ -2337,7 +2356,7 @@ pub fn format_fuzz_report(report: &FuzzReport, wasm_hint: &str, color: bool) -> 
 
     if !report.all_green() {
         out.push_str(&format!(
-            "\n{}\n  alakir fuzz {} --seed {} --steps {}\n",
+            "\n{}\n  alakir fuzz {} --seed {} --max-steps {}\n",
             bold("Replay"),
             wasm_hint,
             report.seed,
