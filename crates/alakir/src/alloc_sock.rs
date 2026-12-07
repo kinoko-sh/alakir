@@ -99,6 +99,10 @@ impl AllocSockManager {
         self.socks_dir.join(format!("a-{}.sock", id.0))
     }
 
+    pub fn has_socket(&self, id: AllocId) -> bool {
+        self.active.contains_key(&id)
+    }
+
     /// Ensure a dedicated identity-bound Unix socket exists for `alloc` and return its path.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_socket(

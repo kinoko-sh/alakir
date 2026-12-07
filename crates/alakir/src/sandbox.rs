@@ -2002,13 +2002,31 @@ impl SandboxEngine {
     }
 }
 
+const DEFAULT_SANDBOX_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
+
 fn build_sandbox_path(store_path: Option<&str>) -> String {
-    let base = std::env::var("PATH")
-        .unwrap_or_else(|_| "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin".into());
-    match store_path {
-        Some(sp) => format!("{sp}/bin:{base}"),
-        None => base,
+    build_sandbox_path_with_env(store_path, std::env::var("PATH").ok().as_deref())
+}
+
+fn build_sandbox_path_with_env(store_path: Option<&str>, env_path: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |dir: &str| {
+        if !dir.is_empty() && !entries.iter().any(|e| e == dir) {
+            entries.push(dir.to_string());
+        }
+    };
+    if let Some(sp) = store_path {
+        push_unique(&format!("{sp}/bin"));
     }
+    if let Some(raw) = env_path {
+        for dir in raw.split(':') {
+            push_unique(dir);
+        }
+    }
+    for dir in DEFAULT_SANDBOX_PATH.split(':') {
+        push_unique(dir);
+    }
+    entries.join(":")
 }
 
 async fn send_http1_over<S>(io: S, req: hyper::Request<Full<Bytes>>) -> io::Result<HttpResponse>
@@ -2161,9 +2179,15 @@ fn bring_up_loopback_linux() {
     let ip_bin = crate::runtime::resolve_bin("ip");
     let _ = std::process::Command::new(&ip_bin)
         .args(["link", "set", "lo", "up"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     let _ = std::process::Command::new(&ip_bin)
-        .args(["addr", "add", "127.0.0.1/8", "dev", "lo"])
+        .args(["addr", "replace", "127.0.0.1/8", "dev", "lo"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
 }
 
@@ -2204,4 +2228,37 @@ fn spawn_unix_to_tcp_bridge(unix_path: PathBuf, port: u16) -> io::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_sandbox_path_with_env;
+
+    #[test]
+    fn sandbox_path_appends_standard_dirs_under_minimal_nixos_env() {
+        let p = build_sandbox_path_with_env(
+            Some("/nix/store/abc-tool"),
+            Some("/nix/store/xyz-iproute2/bin:/usr/local/bin"),
+        );
+        let parts: Vec<&str> = p.split(':').collect();
+        assert_eq!(parts[0], "/nix/store/abc-tool/bin");
+        assert_eq!(parts[1], "/nix/store/xyz-iproute2/bin");
+        assert!(parts.contains(&"/run/current-system/sw/bin"));
+        assert!(parts.contains(&"/usr/local/bin"));
+        assert!(parts.contains(&"/usr/bin"));
+        assert!(parts.contains(&"/bin"));
+        // Deduplicated: `/usr/local/bin` only appears once.
+        assert_eq!(parts.iter().filter(|&&d| d == "/usr/local/bin").count(), 1);
+    }
+
+    #[test]
+    fn sandbox_path_handles_missing_or_empty_env() {
+        let p = build_sandbox_path_with_env(None, None);
+        assert_eq!(p, "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin");
+        let p2 = build_sandbox_path_with_env(None, Some(""));
+        assert_eq!(
+            p2,
+            "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+    }
 }
