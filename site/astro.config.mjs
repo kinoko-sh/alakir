@@ -57,6 +57,12 @@ export default defineConfig({
           ],
         },
         {
+          label: 'First-Party Apps',
+          items: [
+            { label: 'Djinn (Agent Sessions)', slug: 'docs/apps/djinn' },
+          ],
+        },
+        {
           label: 'Security & Operations',
           items: [
             { label: 'Capabilities & Secrets', slug: 'docs/operations/capabilities-and-secrets' },
@@ -71,6 +77,7 @@ export default defineConfig({
           items: [
             { label: 'CLI Reference', slug: 'docs/reference/cli' },
             { label: 'Nix API (lib.alakir)', slug: 'docs/reference/nix-api' },
+            { label: 'Temporal Compatibility', slug: 'docs/reference/temporal' },
             { label: 'Wasm ABI & SDKs', slug: 'docs/reference/wasm-abi' },
           ],
         },

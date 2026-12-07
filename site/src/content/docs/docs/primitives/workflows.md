@@ -56,9 +56,12 @@ TEMPORAL_HOSTPORT=127.0.0.1:7233 ./my-temporal-worker
 
 ### How it works under the hood
 
-- Workflow execution histories, task queues, timers, signals, queries, and activity retries are driven by the pure sans-IO `alakir-temporal` state machine hosted inside Durable Object shards.
+- Workflow execution histories, task queues, timers, signals, child workflows, schedules, and activity retries are driven by the pure sans-IO `alakir-temporal` state machine hosted inside Durable Object shards (`_temporal/Namespace`, `_temporal/Workflow`, `_temporal/TaskQueue`, `_temporal/Schedule`).
 - Long-polling workers wake immediately when new workflow or activity tasks are enqueued, and fail over transparently across cluster nodes.
+- Non-loopback bindings (or `ALAKIR_TEMPORAL_REQUIRE_AUTH=1`) enforce `Bearer` token authentication and HMAC-signed `TaskToken`s.
 - Open `/ui` and switch to the **Temporal** tab to inspect live and completed workflow executions, timelines, and event histories.
+
+See **[Temporal Compatibility](/docs/reference/temporal/)** for the full list of supported `WorkflowService` gRPC RPCs, workflow commands, and current scope.
 
 ### Which should you pick?
 

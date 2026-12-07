@@ -36,4 +36,6 @@ Instead of bolting unrelated services together, Alakir builds a complete backend
 - **[Architecture](/docs/getting-started/architecture/)** — see how the 5 layers compose and where every piece of state lives.
 - **[Apps & Nix Packaging](/docs/workloads/apps/)** — declare an entire app (databases, services, workers, DOs, jobs) in one `flake.nix`.
 - **[Alchemy Compatibility](/docs/alchemy/overview/)** — write and deploy your stack in TypeScript + Effect using `@alchemy.run/alakir` and `@alchemy.run/domain`.
+- **[Temporal Compatibility](/docs/reference/temporal/)** — supported `WorkflowService` gRPC RPCs, workflow commands, and auth for existing Temporal SDKs.
+- **[First-Party Apps: Djinn](/docs/apps/djinn/)** — persistent AI agent sessions built 100% as a standard Alakir `mkApp`.
 - **[Upgrades & Changelog](/docs/operations/upgrades/)** — rolling upgrades, WireGuard PSK cutover, and recovery runbooks.
