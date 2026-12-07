@@ -5635,6 +5635,7 @@ async fn run_loop(
                     && ctx.engine.applied_index() >= ctx.engine.raft.commit_index()
                     && !ctx.engine.state.nodes.contains_key(&ctx.node_cfg.node_id)
                 {
+                    let is_fresh_cluster = ctx.engine.state.nodes.is_empty();
                     let mut labels = ctx.node_cfg.labels.clone();
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
                     labels
@@ -5649,6 +5650,14 @@ async fn run_loop(
                         capacity: detect_host_capacity(),
                     };
                     let _ = ctx.step(NodeEvent::Propose(add_self))?;
+                    if is_fresh_cluster
+                        && ctx.node_cfg.init_wg_psk_enabled
+                        && !ctx.engine.state.wg_psk_enabled
+                    {
+                        let _ = ctx.step(NodeEvent::Propose(Command::SetWgPskEnabled {
+                            enabled: true,
+                        }))?;
+                    }
                 }
 
                 reconcile_counter += 1;

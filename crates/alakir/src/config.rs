@@ -93,6 +93,11 @@ pub struct NodeConfig {
     pub initial_learners: Vec<NodeId>,
     #[serde(default)]
     pub initial_peers: BTreeMap<NodeId, String>,
+    /// Enable HKDF-derived WireGuard preshared keys (`Command::SetWgPskEnabled { enabled: true }`)
+    /// on initial cluster bootstrap. `true` for newly initialized clusters (`alakir init`);
+    /// defaults to `false` when deserializing legacy `node.json` files for rolling-upgrade safety.
+    #[serde(default)]
+    pub init_wg_psk_enabled: bool,
 }
 
 fn default_wg_port() -> u16 {
@@ -143,6 +148,7 @@ impl NodeConfig {
             initial_voters: vec![NodeId(1)],
             initial_learners: Vec::new(),
             initial_peers: BTreeMap::new(),
+            init_wg_psk_enabled: true,
         };
         cfg.save(data_dir)?;
         Ok(cfg)
