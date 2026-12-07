@@ -84,21 +84,28 @@
               '') cratePaths}
             '';
           canarySrc = mkScopedSrc "canary" [ "crates/alakir-canary" ];
-          doActorsSrc = mkScopedSrc "do-actors" [ "crates/alakir-sdk" "crates/alakir-do-actors" ];
+          doActorsSrc = mkScopedSrc "do-actors" [
+            "crates/alakir-sdk"
+            "crates/alakir-sdk-macros"
+            "crates/alakir-do-actors"
+          ];
           apiTypesSrc = mkScopedSrc "api-types" [
             "crates/alakir-core"
             "crates/alakir-sdk"
+            "crates/alakir-sdk-macros"
             "crates/alakir-api"
           ];
           coreTestSrc = mkScopedSrc "core-tests" [
             "crates/alakir-core"
             "crates/alakir-sdk"
+            "crates/alakir-sdk-macros"
             "crates/alakir-api"
             "crates/alakir-temporal"
           ];
           coreClippySrc = mkScopedSrc "core-clippy" [
             "crates/alakir-core"
             "crates/alakir-sdk"
+            "crates/alakir-sdk-macros"
             "crates/alakir-api"
             "crates/alakir-temporal"
             "crates/alakir-canary"

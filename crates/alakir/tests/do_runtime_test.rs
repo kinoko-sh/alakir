@@ -993,7 +993,8 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
     assert!(
         class_names.contains(&"BankAccount")
             && class_names.contains(&"LedgerAccount")
-            && class_names.contains(&"Workflow"),
+            && class_names.contains(&"Workflow")
+            && class_names.contains(&"ElmCounter"),
         "expected manifest DO classes, got {class_names:?}"
     );
 
@@ -1066,6 +1067,8 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         .push(alakir_core::types::DbName("dict-pr-42".into()));
     caps.dos
         .push(alakir_core::capabilities::DoCapability::all("BankAccount"));
+    caps.dos
+        .push(alakir_core::capabilities::DoCapability::all("ElmCounter"));
     caps.cas.push(alakir_core::capabilities::CasOp::Read);
     caps.cas.push(alakir_core::capabilities::CasOp::Write);
 
@@ -1082,7 +1085,10 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         wasm_len: wasm_bytes.len() as u64,
         assets_digest: Some(assets_digest),
         routes: Vec::new(),
-        do_classes: vec![DoClassSpec::new("BankAccount")],
+        do_classes: vec![
+            DoClassSpec::new("BankAccount"),
+            DoClassSpec::new("ElmCounter"),
+        ],
         env: BTreeMap::new(),
         secret_env: BTreeMap::new(),
         required_secrets: Vec::new(),
@@ -1123,6 +1129,51 @@ async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
         serde_json::json!("dict-pr-42"),
         "logical DB name must be rewritten to physical bound DB before execution: {body}"
     );
+
+    // Exercise the compiled True Elm `ElmCounter` DO inside Wasmtime (HTTP body decode,
+    // auto-400 on bad JSON, lock-free view, and typed CallDo).
+    let elm_key = ObjectKey::new("demo-pr-42", "ElmCounter", "c1");
+    let (_, bad_resp) = rt
+        .handle_http_update(
+            &elm_key,
+            HttpRequest::post(0, "/add", b"{bad"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status, 400);
+
+    let (lsn, add_resp) = rt
+        .handle_http_update(
+            &elm_key,
+            HttpRequest::post(0, "/add", br#"{"delta":7}"#),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status, 200);
+    let add_json: serde_json::Value = serde_json::from_slice(&add_resp.body).unwrap();
+    assert_eq!(add_json["value"], 7);
+
+    let (view_lsn, view_resp) = rt
+        .handle_view(&elm_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    assert_eq!(view_lsn, lsn);
+    let view_json: serde_json::Value = serde_json::from_slice(&view_resp.unwrap().body).unwrap();
+    assert_eq!(view_json["value"], 7);
+
+    let (_, call_reply) = rt
+        .handle_call(
+            &elm_key,
+            None,
+            br#"{"Add":5}"#.to_vec(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let total: i64 = serde_json::from_slice(&call_reply).unwrap();
+    assert_eq!(total, 12);
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);

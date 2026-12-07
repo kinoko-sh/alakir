@@ -9,12 +9,27 @@
 //! `state'` and outbound `Cmd`s to Multi-Raft storage and freely evict, hibernate, replay,
 //! or migrate an actor between any two messages.
 
+extern crate self as alakir_sdk;
+
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod elm;
 pub mod fuzz;
+
+pub use alakir_sdk_macros::{Msg, actor};
+pub use elm::{
+    CasDigestStr, CasError, CasGetBuilder, CasGetResult, CasObject, CasPutBuilder, CasPutResult,
+    DbError, DbHandle, DbQueryBuilder, DbResult, DbRows, DecodedMsg, DoBytesResult, DoCallBuilder,
+    DoCallRawBuilder, DoError, DoRawError, DoRef, DoResult, ElmActor, ElmCmd, ElmEnvelope, ElmMsg,
+    ElmTestHarness, Expect, FromEffectOutput, HttpError, HttpFetchBuilder, HttpFetchResponse,
+    HttpReply, HttpResult, JobError, JobResult, JobRunBuilder, JobStarted, LeaseError, LeaseHandle,
+    LeaseOpBuilder, LeaseOutcome, LeaseResult, ReadAssetBuilder, Reply, StreamAppendBuilder,
+    StreamError, StreamHandle, StreamOffset, StreamResult, dispatch_elm_update, dispatch_elm_view,
+    match_http_route, percent_decode,
+};
 
 /// Serde helper that encodes `Vec<u8>` as raw CBOR byte strings (major type 2) in binary
 /// formats like `ciborium`, while still accepting JSON byte arrays `[u8]` for ABI v0 compat.
@@ -1622,5 +1637,245 @@ mod tests {
         let raw = encode_manifest(&manifest);
         let decoded = decode_manifest(&raw).unwrap();
         assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn true_elm_cmd_msg_macros_effects_and_fuzz_envelope_unwrap() {
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        enum ItemCall {
+            Get,
+        }
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        enum ItemCast {
+            Set(String),
+        }
+        do_ref!(ItemDo, call = ItemCall => String, cast = ItemCast);
+
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        struct ItemState {
+            label: String,
+            alarm_hits: u64,
+        }
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct RenameBody {
+            label: String,
+        }
+
+        #[derive(Msg)]
+        enum ItemMsg {
+            #[http("GET /items/{slug}")]
+            Get { slug: String, reply: HttpReply },
+            #[http("POST /rename")]
+            Rename {
+                #[body]
+                body: RenameBody,
+                reply: HttpReply,
+            },
+            #[http_fallback]
+            Other(HttpReply),
+            #[call]
+            Call(ItemCall, Reply<String>),
+            #[cast]
+            Cast(ItemCast),
+            #[alarm("tick")]
+            Tick,
+            #[effect]
+            GotDb {
+                reply: HttpReply,
+                slug: String,
+                res: DbResult,
+            },
+        }
+
+        struct ItemActor;
+
+        #[actor]
+        impl ElmActor for ItemActor {
+            type State = ItemState;
+            type Msg = ItemMsg;
+
+            fn update(
+                mut state: Self::State,
+                msg: Self::Msg,
+                ctx: &mut Ctx,
+            ) -> (Self::State, ElmCmd<Self::Msg>) {
+                match msg {
+                    ItemMsg::Get { slug, reply } => (
+                        state,
+                        ctx.db("main")
+                            .query("SELECT $1")
+                            .param(SqlParam::Text(slug.clone()))
+                            .then(ItemMsg::on_got_db(reply, slug)),
+                    ),
+                    ItemMsg::GotDb { reply, slug, res } => {
+                        let resp = match res {
+                            Ok(rows) => HttpResponse::json(
+                                200,
+                                &serde_json::json!({
+                                    "slug": slug,
+                                    "label": state.label,
+                                    "rows": rows.rows.len(),
+                                }),
+                            ),
+                            Err(e) => HttpResponse::text(500, e.0),
+                        };
+                        (state, reply.response(resp))
+                    }
+                    ItemMsg::Rename { body, reply } => {
+                        state.label = body.label;
+                        let cmd = reply.json(200, &state);
+                        (state, cmd)
+                    }
+                    ItemMsg::Other(reply) => (state, reply.text(404, "nope")),
+                    ItemMsg::Call(ItemCall::Get, reply) => {
+                        let lbl = state.label.clone();
+                        (state, reply.send(&lbl))
+                    }
+                    ItemMsg::Cast(ItemCast::Set(s)) => {
+                        state.label = s;
+                        (state, ElmCmd::none())
+                    }
+                    ItemMsg::Tick => {
+                        state.alarm_hits += 1;
+                        (state, ElmCmd::none())
+                    }
+                }
+            }
+
+            fn view(
+                state: &Self::State,
+                _req: HttpRequest,
+                _ctx: &mut ViewCtx,
+            ) -> Option<HttpResponse> {
+                Some(HttpResponse::json(200, state))
+            }
+        }
+
+        // 1. Typed cast + call + alarm + HTTP body auto-decode + auto-400 on bad JSON.
+        let mut h = ElmTestHarness::<ItemActor>::new();
+        assert!(
+            h.send_raw(Msg::Cast {
+                from: None,
+                payload: serde_json::to_vec(&ItemCast::Set("hello".into())).unwrap(),
+            })
+            .is_empty()
+        );
+        assert_eq!(h.state().label, "hello");
+
+        let bad_cmds = h.send_raw(Msg::Http(HttpRequest::post(7, "/rename", b"{not-json")));
+        assert_eq!(bad_cmds.len(), 1);
+        match &bad_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 7,
+                response,
+            } => assert_eq!(response.status, 400),
+            other => panic!("expected 400 ReplyHttp, got {other:?}"),
+        }
+
+        let rename_cmds = h.send_raw(Msg::Http(HttpRequest::post(
+            8,
+            "/rename",
+            br#"{"label":"world"}"#,
+        )));
+        assert_eq!(rename_cmds.len(), 1);
+        assert_eq!(h.state().label, "world");
+
+        // 2. Async effect continuation with path param capture (percent-decoded) + zero user `pending` map!
+        let db_cmds = h.send_raw(Msg::Http(HttpRequest::get(9, "/items/foo%20bar")));
+        assert_eq!(db_cmds.len(), 1);
+        let eff_id = match &db_cmds[0] {
+            Cmd::QueryDb { id, db, .. } => {
+                assert_eq!(db, "main");
+                *id
+            }
+            other => panic!("expected QueryDb, got {other:?}"),
+        };
+        let reply_cmds = h.deliver_effect(
+            eff_id,
+            EffectOutput::DbRows {
+                columns: vec!["x".into()],
+                rows: vec![vec![Some("1".into())]],
+            },
+        );
+        assert_eq!(reply_cmds.len(), 1);
+        match &reply_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 9,
+                response,
+            } => {
+                assert_eq!(response.status, 200);
+                let v: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(v["slug"], "foo bar");
+                assert_eq!(v["label"], "world");
+                assert_eq!(v["rows"], 1);
+            }
+            other => panic!("expected 200 ReplyHttp, got {other:?}"),
+        }
+
+        // 3. Alarm + Call + fallback + view.
+        h.send_raw(Msg::Alarm {
+            tag: "tick".into(),
+            fired_at_ms: 100,
+        });
+        assert_eq!(h.state().alarm_hits, 1);
+
+        let call_cmds = h.send_raw(Msg::Call {
+            from: None,
+            call_id: 42,
+            payload: serde_json::to_vec(&ItemCall::Get).unwrap(),
+        });
+        assert_eq!(call_cmds.len(), 1);
+        match &call_cmds[0] {
+            Cmd::ReplyCall {
+                call_id: 42,
+                payload,
+            } => {
+                let s: String = serde_json::from_slice(payload).unwrap();
+                assert_eq!(s, "world");
+            }
+            other => panic!("expected ReplyCall, got {other:?}"),
+        }
+
+        let fb_cmds = h.send_raw(Msg::Http(HttpRequest::get(10, "/unknown")));
+        match &fb_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 10,
+                response,
+            } => assert_eq!(response.status, 404),
+            other => panic!("expected 404 fallback, got {other:?}"),
+        }
+
+        // 4. Verify `dispatch_step::<ItemActor>` (via `#[actor]` bridge) is bit-identical AND
+        //    `fuzz::WorldView::do_state` transparently unwraps `ElmEnvelope`!
+        let step_in = encode_cbor(&StepInput {
+            class: "Item".into(),
+            state: Vec::new(),
+            msg: Msg::Cast {
+                from: None,
+                payload: serde_json::to_vec(&ItemCast::Set("fuzzed".into())).unwrap(),
+            },
+            ctx: StepContext {
+                worker: "w".into(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let out_a = dispatch_step::<ItemActor>(&step_in);
+        let out_b = dispatch_step::<ItemActor>(&step_in);
+        assert_eq!(out_a, out_b, "ElmActor CBOR step must be bit-identical");
+        let step_out: StepOutput = decode_cbor(&out_a).unwrap();
+
+        let mut obs_in = crate::fuzz::ObserveInput::default();
+        obs_in.do_states.insert("Item/1".into(), step_out.state);
+        let wv = crate::fuzz::WorldView::new(&obs_in);
+        let unwrapped: ItemState = wv.do_state("Item", "1");
+        assert_eq!(unwrapped.label, "fuzzed");
+
+        // 5. Typed WorldInject helper builds matching cast payload.
+        let inj = crate::fuzz::WorldInject::cast::<ItemDo>("1", &ItemCast::Set("ok".into()));
+        assert!(
+            matches!(inj, crate::fuzz::WorldInject::DoMsg { ref class, .. } if class == "ItemDo")
+        );
     }
 }
