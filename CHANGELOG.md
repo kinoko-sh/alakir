@@ -29,7 +29,7 @@ All notable changes, breaking changes, and cluster upgrade steps for Alakir are 
 
 ### Upgrade Notes
 - **Control API (`:7400`):** If you previously accessed `:7400` directly over a public IP, switch to `https://<control_host>` via Edge Ingress (`system/control_host`), Tailscale/WireGuard, or an SSH tunnel (`ssh -L 7400:127.0.0.1:7400 root@<node>`). To temporarily restore the legacy behavior, pass `--allow-public-http-api`.
-- **WireGuard PSK (Post-Quantum Mesh Protection):** Existing clusters keep WireGuard PSKs disabled during rolling upgrade so `N-1` and `N` peers stay connected. Once **all** nodes have rolled onto this release, enable PSKs cluster-wide with:
+- **WireGuard PSK (Post-Quantum Mesh Protection):** Fresh clusters bootstrapped with `alakir init` automatically enable HKDF-derived 256-bit WireGuard PSKs (`wg_psk_enabled: true`). Existing clusters keep WireGuard PSKs disabled during rolling upgrade so `N-1` and `N` peers stay connected; once **all** nodes have rolled onto this release, enable PSKs cluster-wide with:
   ```bash
   alakir wg-psk --enable --api "$ALAKIR_API"
   ```

@@ -11,11 +11,13 @@ All API-backed commands accept:
 
 | Command | Description | Key flags |
 |---|---|---|
-| `alakir init` | Bootstrap a cluster's first node | `--data-dir`, `--addr`, `--peer-addr`, `--cache`, `--label k=v`, `--join-token`, `--init-api-token` |
+| `alakir --version` | Print the local `alakir` CLI version | — |
+| `alakir init` | Bootstrap a cluster's first node (enables WireGuard PSKs by default) | `--data-dir`, `--addr`, `--peer-addr`, `--cache`, `--label k=v`, `--join-token`, `--init-api-token` |
 | `alakir join` | Join an existing cluster as voter or worker | `--peer`, `--token`, `--role voter\|worker`, `--peer-addr`, `--data-dir`, `--addr`, `--label k=v` |
 | `alakir token` | Print join token (or API bearer token) | `--data-dir`, `--api` |
-| `alakir daemon` | Run the Alakir node daemon | `--data-dir`, `--mock-runtime`, `--ingress-http`, `--ingress-https`, `--redirect-https`, `--acme-email`, `--acme-staging`, `--self-signed-certs`, `--dns-addr`, `--no-vip-forwarder`, `--temporal-addr`, `--no-temporal`, `--cas-cache-mb`, `--neon-page-cache-mb`, `--neon-max-cached-layers`, `--do-max-cached-layers` |
+| `alakir daemon` | Run the Alakir node daemon | `--data-dir`, `--mock-runtime`, `--allow-public-http-api`, `--ingress-http`, `--ingress-https`, `--redirect-https`, `--acme-email`, `--acme-staging`, `--self-signed-certs`, `--dns-addr`, `--no-vip-forwarder`, `--temporal-addr`, `--no-temporal`, `--cas-cache-mb`, `--neon-page-cache-mb`, `--neon-max-cached-layers`, `--do-max-cached-layers` |
 | `alakir status` | Show nodes, services, allocations, and routes | `--json` |
+| `alakir wg-psk` | Enable or disable HKDF-derived 256-bit WireGuard PSKs cluster-wide | `--enable`, `--disable` |
 | `alakir drain <node_id>` | Drain workloads off a node | — |
 | `alakir undrain <node_id>` | Mark a drained node Ready again | — |
 | `alakir costs` | Show per-subsystem S3 op counts & estimated cost | `--json` |

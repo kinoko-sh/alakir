@@ -5,6 +5,10 @@ description: Self-hosted cloud runtime and cluster orchestrator in a single Rust
 
 Alakir is a self-contained, single-binary Rust orchestrator and cloud runtime for small teams who want to self-host production backends without running Kubernetes, Docker registries, managed database SaaS, and a separate workflow engine.
 
+:::caution[Alpha software]
+Alakir (`0.1.x`) is in **active alpha** and moving fast. APIs, CLI flags, and wire/config defaults can change between releases with **no stability guarantees yet**. Check [Upgrades & Changelog](/docs/operations/upgrades/) before upgrading a live cluster. Dual-licensed under `MIT OR Apache-2.0`.
+:::
+
 Instead of bolting unrelated services together, Alakir builds a complete backend stack out of a small set of layered primitives running on standard Linux boxes and S3-compatible object storage.
 
 ## What comes in the binary
@@ -31,3 +35,4 @@ Instead of bolting unrelated services together, Alakir builds a complete backend
 - **[Quickstart](/docs/getting-started/quickstart/)** — boot a node, open `/ui`, deploy a service, and connect with `psql`.
 - **[Architecture](/docs/getting-started/architecture/)** — see how the 5 layers compose and where every piece of state lives.
 - **[Apps & Nix Packaging](/docs/workloads/apps/)** — declare an entire app (databases, services, workers, DOs, jobs) in one `flake.nix`.
+- **[Upgrades & Changelog](/docs/operations/upgrades/)** — rolling upgrades, WireGuard PSK cutover, and recovery runbooks.

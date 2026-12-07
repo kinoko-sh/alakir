@@ -45,7 +45,7 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
     let api1 = h1.api_addr.to_string();
 
     wait_until(&api1, &api_token, Duration::from_secs(5), |st| {
-        st.is_leader && st.state.nodes.len() == 1
+        st.is_leader && st.state.nodes.len() == 1 && st.state.wg_psk_enabled
     })
     .await;
 
@@ -103,12 +103,15 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
         });
     }
 
-    // 3. Verify full-mesh WireGuard (every node has its own wg_ip + 3 peer pubkeys)!
+    // 3. Verify full-mesh WireGuard (every node has its own wg_ip, 3 peer pubkeys, and the
+    //    cluster-wide HKDF-derived 256-bit preshared key enabled by default on fresh clusters)!
+    let mut seen_psks = BTreeSet::new();
     for n in &nodes {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let snap = n.wg.snapshot();
-            if snap.wg_ip.is_some() && snap.peers.len() == 3 {
+            if snap.wg_ip.is_some() && snap.peers.len() == 3 && snap.preshared_key.is_some() {
+                seen_psks.insert(snap.preshared_key.unwrap());
                 break;
             }
             assert!(
@@ -120,6 +123,11 @@ async fn test_4node_mtls_cluster_join_wg_mesh_forwarding_and_leader_failover() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+    assert_eq!(
+        seen_psks.len(),
+        1,
+        "all cluster nodes must derive and apply the exact same WireGuard PSK"
+    );
 
     // 4. Deploy `api` (replicas = 4) by sending POST /v1/deploy to WORKER 4 (tests leader forwarding!).
     let worker4_api = nodes[3].api_addr.clone();

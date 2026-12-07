@@ -21,12 +21,12 @@ Alakir exports a ready-to-use NixOS module from `flake.nix`:
     dnsAddr = "127.0.0.1:5353";
     casCacheMb = 256;
     neonPageCacheMb = 64;
-    openFirewall = true; # opens 80, 443, 7400, 7401 TCP + 51820 UDP
+    openFirewall = true; # opens 80, 443, 7401 TCP + 51820 UDP (7400 stays private by default)
   };
 }
 ```
 
-When `openFirewall = true`, the module trusts the `alakir0` WireGuard interface and opens the ingress (`80`/`443`), Control API (`7400`), mTLS peer (`7401`), and WireGuard (`51820/udp`) ports.
+When `openFirewall = true`, the module trusts the `alakir0` WireGuard interface and opens the ingress (`80`/`443`), mTLS peer (`7401`), and WireGuard (`51820/udp`) ports. Plaintext Control API (`7400`) stays closed on public interfaces by default — reach it via `https://<control_host>`, WireGuard/Tailscale, or an SSH tunnel (or opt in explicitly with `allowPublicHttpApi = true`).
 
 ## Ready-to-run OpenTofu templates
 
@@ -82,6 +82,15 @@ alakir raft-restore \
   --node-id 1
 ```
 
+### Transport security & WireGuard PSKs
+
+- **Peer mTLS (`:7401`):** Uses `aws-lc-rs` with TLS 1.3-only mutual authentication, hybrid post-quantum **`X25519MLKEM768`** key exchange preferred, ECDSA **P-384** CA/node certificates with explicit expiry, and strict `node-<id>.alakir` SAN binding.
+- **WireGuard mesh (`alakir0`):** Mixes an HKDF-derived 256-bit preshared key (PSK) into every peer handshake for post-quantum / Curve25519-break resistance. Fresh clusters bootstrapped with `alakir init` enable PSKs by default (`wg_psk_enabled: true`). Existing clusters upgraded from older releases can flip PSKs on cluster-wide once all nodes are upgraded:
+
+```bash
+alakir wg-psk --enable --api "$ALAKIR_API"
+```
+
 ### Rolling upgrades
 
-Alakir follows expand-and-contract wire and schema evolution rules so `N-1` and `N` binaries can coexist safely in a live cluster while rolling one node at a time (or rolling back mid-upgrade).
+Alakir follows expand-and-contract wire and schema evolution rules so `N-1` and `N` binaries can coexist safely in a live cluster while rolling one node at a time (or rolling back mid-upgrade). See the full [Upgrades & Changelog runbook](/docs/operations/upgrades/).

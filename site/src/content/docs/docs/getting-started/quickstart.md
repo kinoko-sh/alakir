@@ -55,7 +55,7 @@ Pass `--mock-runtime` to `alakir daemon` (with a writable `--data-dir /tmp/alaki
 
 ## 3. Open the Web UI
 
-Visit **`http://<node1-ip>:7400/ui`** and enter your `ALAKIR_TOKEN`. From `/ui` you can inspect cluster nodes, allocations, capability graphs, Durable Objects, Temporal workflows, CI pipelines, and run SQL directly in the Mini-Neon console.
+Visit **`http://127.0.0.1:7400/ui`** locally (or via a private/WireGuard IP, `ssh -L 7400:127.0.0.1:7400 root@<node1>`, or `https://<control_host>` once Edge Ingress is configured — plaintext `:7400` rejects public IPs by default) and enter your `ALAKIR_TOKEN`. From `/ui` you can inspect cluster nodes, allocations, capability graphs, Durable Objects, Temporal workflows, CI pipelines, and run SQL directly in the Mini-Neon console.
 
 ## 4. Deploy a service
 
@@ -73,14 +73,14 @@ Create a Mini-Neon database and connect with any standard Postgres client:
 
 ```bash
 alakir db create demo --pg-port 5433
-psql "postgresql://postgres@127.0.0.1:5433/demo?sslmode=disable"
+psql "$(alakir db url demo)"
 ```
 
-Create an instant O(1) copy-on-write branch and connect straight to it:
+Create an instant O(1) copy-on-write branch and connect straight to it (appending `/preview` to the database name in the URL):
 
 ```bash
 alakir db branch demo preview --from main
-psql "postgresql://postgres@127.0.0.1:5433/demo/preview?sslmode=disable"
+psql "$(alakir db url demo | sed 's|/demo?|/demo/preview?|')"
 ```
 
 ## 6. Join nodes 2 and 3 (HA quorum)

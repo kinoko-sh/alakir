@@ -53,6 +53,7 @@ export default defineConfig({
           items: [
             { label: 'Capabilities & Secrets', slug: 'docs/operations/capabilities-and-secrets' },
             { label: 'Cluster & Infrastructure', slug: 'docs/operations/cluster' },
+            { label: 'Upgrades & Changelog', slug: 'docs/operations/upgrades' },
             { label: 'Built-in CI & Nix Cache', slug: 'docs/operations/ci' },
             { label: 'Testing & Kinoko DST', slug: 'docs/operations/testing' },
           ],

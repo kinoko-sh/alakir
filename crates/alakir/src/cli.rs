@@ -922,6 +922,7 @@ pub async fn join_cluster(opts: JoinOpts) -> io::Result<NodeConfig> {
         initial_voters: joined.voters.clone(),
         initial_learners: joined.learners.clone(),
         initial_peers: joined.peer_addrs.clone(),
+        init_wg_psk_enabled: false,
     };
     NodeConfig::save_joined(&opts.data_dir, &joined, &wg, &cfg)?;
     Ok(cfg)
