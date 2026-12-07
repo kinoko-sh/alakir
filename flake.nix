@@ -653,6 +653,7 @@ REMOTE_DEPLOY
 
           ts-types = b.tsTypesPkg;
           ui = b.uiPkg;
+          do-actors-wasm = b.doActorsWasm;
           build = b.defaultPkg;
           canary = b.canaryPkg;
           deploy = b.deployClusterPkg;
@@ -660,6 +661,20 @@ REMOTE_DEPLOY
           site-server = b.siteServerPkg;
           deploy-site = b.deploySitePkg;
         });
+
+      # First-class Alakir CI sandboxed Wasm fuzzing stages (evaluated by `nix eval --json .#alakirCi.fuzzSuites`).
+      alakirCi.fuzzSuites = [
+        {
+          name = "bank-ledger";
+          needs = [ "checks.x86_64-linux.do-actors-wasm" ];
+          wasm_source = "checks.x86_64-linux.do-actors-wasm";
+          wasm_rel_path = "lib/alakir_do_actors.wasm";
+          steps = 300;
+          seed = 20261207;
+          time_limit_s = 30;
+          system = "x86_64-linux";
+        }
+      ];
 
       # First-class Alakir CI impure post-build CD effects (evaluated by `nix eval --json .#alakirCi.effects`).
       alakirCi.effects = [
@@ -670,6 +685,7 @@ REMOTE_DEPLOY
             "checks.x86_64-linux.fmt"
             "checks.x86_64-linux.ts-types"
             "checks.x86_64-linux.ui"
+            "checks.x86_64-linux.do-actors-wasm"
             "checks.x86_64-linux.clippy-core"
             "checks.x86_64-linux.clippy-alakir"
             "checks.x86_64-linux.tests-core-raft"
@@ -680,6 +696,7 @@ REMOTE_DEPLOY
             "checks.x86_64-linux.build"
             "checks.x86_64-linux.canary"
             "checks.x86_64-linux.deploy"
+            "fuzz:bank-ledger"
           ];
           store_path = "checks.x86_64-linux.deploy";
           exec = [ "bin/alakir-deploy" ];

@@ -182,6 +182,7 @@ impl NixCommandRunner for MockNixRunner {
                 targets,
                 drvs,
                 effects: self.effects.clone(),
+                fuzz_suites: vec![],
                 log: b"eval ok: 2 checks + 1 shared dep\n".to_vec(),
             })
         })
@@ -1166,6 +1167,7 @@ async fn test_ci_hash_level_drv_lease_dedup_and_work_stealing_e2e() {
                     targets,
                     drvs,
                     effects: vec![],
+                    fuzz_suites: vec![],
                     log: b"eval steal ok\n".to_vec(),
                 })
             })

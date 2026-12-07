@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use alakir::fuzz::{FuzzConfig, InMemNeonBackend, run_wasm_fuzz};
+use alakir::fuzz::{FuzzConfig, InMemNeonBackend, run_wasm_fuzz, run_wasm_fuzz_parallel};
 use alakir::neon_compute::NeonCompute;
 use alakir_core::fuzz::{FuzzPropertyStatus, FuzzStatus};
 use alakir_core::types::{BranchName, DbName};
@@ -96,7 +96,7 @@ async fn wasm_fuzz_verifies_bank_ledger_do_db_streams_with_faults_and_determinis
     let cfg = FuzzConfig {
         seed: 2026_1207,
         max_steps: 260,
-        time_limit_ms: 15_000,
+        time_limit_ms: 120_000,
         max_frontier_buckets: 32,
         steps_per_branch: 20,
         enable_faults: true,
@@ -190,7 +190,7 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
         FuzzConfig {
             seed: 4242,
             max_steps: 250,
-            time_limit_ms: 15_000,
+            time_limit_ms: 120_000,
             max_frontier_buckets: 32,
             steps_per_branch: 20,
             enable_faults: true,
@@ -226,4 +226,25 @@ async fn wasm_fuzz_catches_and_shrinks_duplicate_cast_bug() {
         ce.minimized_steps.len(),
         ce.original_steps
     );
+}
+
+#[tokio::test]
+async fn wasm_fuzz_parallel_merges_coverage_and_stops_on_bug() {
+    let wasm = load_actors_wasm();
+    let merged = run_wasm_fuzz_parallel(
+        &wasm,
+        FuzzConfig {
+            seed: 2026_1207,
+            max_steps: 260,
+            time_limit_ms: 120_000,
+            max_frontier_buckets: 32,
+            steps_per_branch: 20,
+            enable_faults: true,
+        },
+        2,
+    )
+    .await
+    .expect("parallel fuzz run should succeed");
+    assert_eq!(merged.status, FuzzStatus::Passed);
+    assert!(merged.stats.total_steps >= 400);
 }
