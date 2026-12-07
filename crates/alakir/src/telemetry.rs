@@ -779,7 +779,15 @@ impl TelemetryHub {
                 let q_sub = tel_qparam(query, "q")
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_ascii_lowercase());
-                let since_ns = tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok());
+                let default_window_ns = 15u64 * 60 * 1_000_000_000;
+                let since_ns =
+                    match tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok()) {
+                        Some(0) => None,
+                        Some(v) => Some(v),
+                        None if trace_key.is_some() => None,
+                        None => Some(now_ns().saturating_sub(default_window_ns)),
+                    };
+                let until_ns = tel_qparam(query, "until_ns").and_then(|v| v.parse::<u64>().ok());
                 let limit = tel_qparam(query, "limit")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(200)
@@ -796,7 +804,7 @@ impl TelemetryHub {
                         None,
                         0,
                         since_ns,
-                        None,
+                        until_ns,
                         trace_key,
                         tags,
                         fetch_limit,
@@ -836,7 +844,14 @@ impl TelemetryHub {
                 let errors_only =
                     matches!(tel_qparam(query, "errors").as_deref(), Some("1" | "true"));
                 let min_ms = tel_qparam(query, "min_ms").and_then(|v| v.parse::<f64>().ok());
-                let since_ns = tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok());
+                let default_window_ns = 15u64 * 60 * 1_000_000_000;
+                let since_ns =
+                    match tel_qparam(query, "since_ns").and_then(|v| v.parse::<u64>().ok()) {
+                        Some(0) => None,
+                        Some(v) => Some(v),
+                        None => Some(now_ns().saturating_sub(default_window_ns)),
+                    };
+                let until_ns = tel_qparam(query, "until_ns").and_then(|v| v.parse::<u64>().ok());
                 let limit = tel_qparam(query, "limit")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(50)
@@ -848,7 +863,7 @@ impl TelemetryHub {
                         None,
                         0,
                         since_ns,
-                        None,
+                        until_ns,
                         None,
                         tags,
                         4_000,
@@ -919,14 +934,20 @@ impl TelemetryHub {
             }
             ("GET", ["v1", "telemetry", "traces", raw_id]) => {
                 let trace_id = percent_decode_segment(raw_id).to_ascii_lowercase();
+                let since_ns = tel_qparam(query, "since_ns")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&v| v > 0);
+                let until_ns = tel_qparam(query, "until_ns")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&v| v > 0);
                 match self
                     .streams
                     .read(
                         &tel_stream,
                         None,
                         0,
-                        None,
-                        None,
+                        since_ns,
+                        until_ns,
                         Some(trace_id.as_bytes().to_vec()),
                         BTreeMap::new(),
                         5_000,

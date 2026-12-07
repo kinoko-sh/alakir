@@ -728,9 +728,10 @@ const S = {
   },
   tel: {
     tab: 'traces', // 'traces' | 'logs'
+    windowMs: 15 * 60 * 1000, // default 15m (fast RAM-ring path)
     service: '', level: '', q: '', errorsOnly: false, minMs: '', showInlineLogs: true,
     logs: [], traces: [], selectedTraceId: null, traceDetail: null,
-    selectedSpanId: null, live: false, liveAbort: null, loading: false,
+    selectedSpanId: null, live: false, liveAbort: null, loading: false, reqId: 0,
   },
   stView: { list: [], selected: '_telemetry', partition: 0, keyQ: '', records: [], groups: {}, nextOffset: null, loading: false },
 };
@@ -3717,13 +3718,20 @@ document.addEventListener('pointerdown', (ev) => {
 window.addEventListener('pointerup', () => { HOLD.holding = false; });
 window.addEventListener('pointercancel', () => { HOLD.holding = false; });
 
+let _lastDitherDraw = 0;
 (function ditherLoop(now) {
+  requestAnimationFrame(ditherLoop);
+  if (document.hidden) return;
   const dt = Math.min(0.05, (now - HOLD.last) / 1000);
   HOLD.last = now;
   const t = now * 0.001;
+  const holdActive = HOLD.holding || HOLD.prog > 0 || now < HOLD.doneUntil;
+  const drawAmbient = (now - _lastDitherDraw) >= 120; // ~8 FPS ambient shimmer (cuts 60fps canvas CPU by ~85%)
+  if (!holdActive && !drawAmbient) return;
+  if (drawAmbient) _lastDitherDraw = now;
 
   // 1. Animated 1:1 stone-halftone KPI sparklines
-  const sparks = document.querySelectorAll('canvas.stone-spark');
+  const sparks = drawAmbient ? document.querySelectorAll('canvas.stone-spark') : [];
   sparks.forEach((canvas, phase) => {
     const step = 3, dot = 1.9;
     const st = fitDitherCanvas(canvas, step);
@@ -3770,7 +3778,7 @@ window.addEventListener('pointercancel', () => { HOLD.holding = false; });
   });
 
   // 2. Slim active rollout stone-dither bars (only mounted while rolling out)
-  document.querySelectorAll('canvas.stone-rollout-canvas').forEach((canvas) => {
+  (drawAmbient ? document.querySelectorAll('canvas.stone-rollout-canvas') : []).forEach((canvas) => {
     const step = 4, dot = 2;
     const st = fitDitherCanvas(canvas, step);
     if (!st) return;
@@ -3850,8 +3858,6 @@ window.addEventListener('pointercancel', () => { HOLD.holding = false; });
       }
     }
   }
-
-  requestAnimationFrame(ditherLoop);
 })(performance.now());
 
 /* ===================== OBSERVABILITY (LOGS, TRACES & STREAMS) ===================== */
@@ -3882,31 +3888,51 @@ function telFmtMs(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+let _telSearchTimer = null;
+function telDebounceSearch(val) {
+  S.tel.q = val.trim();
+  clearTimeout(_telSearchTimer);
+  _telSearchTimer = setTimeout(() => {
+    if (S.page !== 'sys-telemetry') return;
+    if (S.tel.tab === 'logs') fetchTelemetry();
+    else renderMain();
+  }, 220);
+}
+
+function telSinceNsParam() {
+  if (!S.tel.windowMs) return '0';
+  return String(Math.max(0, Math.floor((Date.now() - S.tel.windowMs) * 1e6)));
+}
+
 async function fetchTelemetry() {
+  const myReq = ++S.tel.reqId;
   S.tel.loading = true;
   try {
-    const logQs = new URLSearchParams({ limit: '250' });
-    if (S.tel.service) logQs.set('service', S.tel.service);
-    if (S.tel.level) logQs.set('level', S.tel.level);
-    if (S.tel.q) logQs.set('q', S.tel.q);
+    const sinceNs = telSinceNsParam();
+    if (S.tel.tab === 'logs') {
+      const logQs = new URLSearchParams({ limit: '250', since_ns: sinceNs });
+      if (S.tel.service) logQs.set('service', S.tel.service);
+      if (S.tel.level) logQs.set('level', S.tel.level);
+      if (S.tel.q) logQs.set('q', S.tel.q);
+      const logsRes = await api('GET', `/v1/telemetry/logs?${logQs}`);
+      if (myReq !== S.tel.reqId) return;
+      if (!S.tel.live) S.tel.logs = logsRes.logs || [];
+    } else {
+      const trQs = new URLSearchParams({ limit: '60', since_ns: sinceNs });
+      if (S.tel.service) trQs.set('service', S.tel.service);
+      if (S.tel.errorsOnly) trQs.set('errors', '1');
+      if (S.tel.minMs) trQs.set('min_ms', S.tel.minMs);
+      const trRes = await api('GET', `/v1/telemetry/traces?${trQs}`);
+      if (myReq !== S.tel.reqId) return;
+      S.tel.traces = trRes.traces || [];
 
-    const trQs = new URLSearchParams({ limit: '60' });
-    if (S.tel.service) trQs.set('service', S.tel.service);
-    if (S.tel.errorsOnly) trQs.set('errors', '1');
-    if (S.tel.minMs) trQs.set('min_ms', S.tel.minMs);
-
-    const [logsRes, trRes] = await Promise.all([
-      api('GET', `/v1/telemetry/logs?${logQs}`).catch(() => ({ logs: [] })),
-      api('GET', `/v1/telemetry/traces?${trQs}`).catch(() => ({ traces: [] })),
-    ]);
-    if (!S.tel.live) S.tel.logs = logsRes.logs || [];
-    S.tel.traces = trRes.traces || [];
-
-    if (S.tel.tab === 'traces') {
       const stillPresent = S.tel.traces.some(x => x.trace_id === S.tel.selectedTraceId);
       if ((!S.tel.selectedTraceId || !stillPresent) && S.tel.traces.length > 0) {
         S.tel.selectedTraceId = S.tel.traces[0].trace_id;
         S.tel.selectedSpanId = null;
+      } else if (S.tel.traces.length === 0) {
+        S.tel.selectedTraceId = null;
+        S.tel.traceDetail = null;
       }
       if (S.tel.selectedTraceId) {
         await loadTraceDetail(S.tel.selectedTraceId, { quiet: true });
@@ -3915,8 +3941,10 @@ async function fetchTelemetry() {
   } catch (e) {
     toast('Telemetry error: ' + e.message);
   } finally {
-    S.tel.loading = false;
-    if (S.page === 'sys-telemetry') renderMain();
+    if (myReq === S.tel.reqId) {
+      S.tel.loading = false;
+      if (S.page === 'sys-telemetry') renderMain();
+    }
   }
 }
 
@@ -3926,7 +3954,14 @@ async function loadTraceDetail(traceId, { quiet = false, focusSpan = null } = {}
   S.tel.selectedTraceId = traceId;
   S.tel.selectedSpanId = focusSpan;
   try {
-    S.tel.traceDetail = await api('GET', `/v1/telemetry/traces/${encodeURIComponent(traceId)}`);
+    const summary = (S.tel.traces || []).find(x => x.trace_id === traceId);
+    const qs = new URLSearchParams();
+    if (summary && summary.start_ns) {
+      qs.set('since_ns', String(Math.max(0, Math.floor(summary.start_ns - 60e9))));
+      qs.set('until_ns', String(Math.floor((summary.end_ns || summary.start_ns) + 60e9)));
+    }
+    const qstr = qs.toString() ? `?${qs}` : '';
+    S.tel.traceDetail = await api('GET', `/v1/telemetry/traces/${encodeURIComponent(traceId)}${qstr}`);
     if (!S.tel.selectedSpanId && S.tel.traceDetail?.spans?.length) {
       const errSpan = S.tel.traceDetail.spans.find(s => s.status === 'error');
       S.tel.selectedSpanId = (errSpan || S.tel.traceDetail.spans[0]).span_id;
@@ -4003,7 +4038,22 @@ function renderSysTelemetry() {
   const durSeries = traces.length ? traces.slice(0, 16).reverse().map(x => Math.round(x.duration_ms || 0)) : [0, 0];
   const logSeries = logs.length ? Array.from({ length: 12 }, (_, i) => Math.max(1, Math.round(logs.length / 12) + ((i * 7) % 5))) : [0, 0];
   const nodeCnt = Object.keys(S.data?.state?.nodes || {}).length || 1;
-  const services = [...new Set([...traces.map(x => x.root_service), ...logs.map(x => x.service)].filter(Boolean))].sort();
+  const declaredSvcs = [
+    ...Object.keys(S.data?.state?.services || {}),
+    ...Object.keys(S.data?.state?.workers || {}),
+  ];
+  const traceSvcs = traces.flatMap(x => (Array.isArray(x.services) && x.services.length ? x.services : [x.root_service]));
+  const services = [...new Set([...declaredSvcs, ...traceSvcs, ...logs.map(x => x.service)].filter(Boolean))].sort();
+  const winOpts = [
+    [15 * 60 * 1000, 'Last 15m'],
+    [60 * 60 * 1000, 'Last 1h'],
+    [6 * 60 * 60 * 1000, 'Last 6h'],
+    [24 * 60 * 60 * 1000, 'Last 24h'],
+    [7 * 24 * 60 * 60 * 1000, 'Last 7d'],
+  ];
+  const winSelect = `<select style="width:105px" onchange="S.tel.windowMs=Number(this.value);fetchTelemetry()">
+    ${winOpts.map(([ms, lbl]) => `<option value="${ms}" ${t.windowMs === ms ? 'selected' : ''}>${lbl}</option>`).join('')}
+  </select>`;
 
   const kpis = `
     <div class="spark-grid-4">
@@ -4086,7 +4136,8 @@ function renderSysTelemetry() {
               <option value="">All services</option>
               ${services.map(s => `<option value="${esc(s)}" ${t.service === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
             </select>
-            <input type="text" class="search-input" placeholder="Search log message or trace…" value="${esc(t.q)}" onkeydown="if(event.key==='Enter'){S.tel.q=this.value.trim();fetchTelemetry()}" onchange="S.tel.q=this.value.trim();fetchTelemetry()" />
+            ${winSelect}
+            <input type="text" class="search-input" placeholder="Search log message or trace…" value="${esc(t.q)}" oninput="telDebounceSearch(this.value)" />
           </div>
           <div class="toolbar-right">
             ${t.live ? `<span class="badge b-ok"><span class="tel-pulse"></span> SSE STREAMING</span>` : `<span class="panel-meta">${filteredLogs.length} lines</span>`}
@@ -4105,7 +4156,8 @@ function renderSysTelemetry() {
     const filteredTraces = traces.filter(tr => {
       if (t.q) {
         const ql = t.q.toLowerCase();
-        const hay = `${tr.trace_id} ${tr.root_service} ${tr.root_name}`.toLowerCase();
+        const svcsStr = (tr.services || []).join(' ');
+        const hay = `${tr.trace_id} ${tr.root_service} ${svcsStr} ${tr.root_name}`.toLowerCase();
         if (!hay.includes(ql)) return false;
       }
       return true;
@@ -4115,6 +4167,9 @@ function renderSysTelemetry() {
       const sel = t.selectedTraceId === tr.trace_id;
       const pct = Math.max(4, Math.min(100, ((tr.duration_ms || 0) / maxTraceMs) * 100));
       const ts = tr.start_ns ? fmtAgo(Math.floor(tr.start_ns / 1e6)) : '—';
+      const svcs = Array.isArray(tr.services) && tr.services.length ? tr.services : [tr.root_service];
+      const primarySvc = svcs.find(s => s && s !== 'ingress') || tr.root_service || 'ingress';
+      const flowSub = svcs.length > 1 ? `<div class="mono mut" style="font-size:10px">${esc(svcs.join(' → '))}</div>` : '';
       return `<tr class="clickable" style="${sel ? 'background-color:var(--paper);background-image:var(--dither-stone-sel);font-weight:600' : ''}" onclick="loadTraceDetail('${esc(tr.trace_id)}')">
         <td class="mono" style="font-size:11.5px">${esc(tr.trace_id.slice(0, 14))}…</td>
         <td>${tr.has_error ? '<span class="badge b-bad">ERROR</span>' : '<span class="badge b-ok">OK</span>'}</td>
@@ -4123,7 +4178,7 @@ function renderSysTelemetry() {
           <span class="num">${telFmtMs(tr.duration_ms)}</span>
         </td>
         <td class="num mut">${tr.span_count}</td>
-        <td class="mono" style="font-weight:600">${esc(tr.root_service)}</td>
+        <td><div class="mono" style="font-weight:600">${esc(primarySvc)}</div>${flowSub}</td>
         <td class="mono">${esc(tr.root_name)}</td>
         <td class="num mut" style="text-align:right;font-size:11px">${esc(ts)}</td>
       </tr>`;
@@ -4280,8 +4335,9 @@ function renderSysTelemetry() {
               <option value="">All services</option>
               ${services.map(s => `<option value="${esc(s)}" ${t.service === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
             </select>
+            ${winSelect}
             <input type="text" style="width:92px" placeholder="min ms" value="${esc(t.minMs)}" onchange="S.tel.minMs=this.value.trim();fetchTelemetry()" />
-            <input type="text" class="search-input" placeholder="Filter trace ID or operation…" value="${esc(t.q)}" oninput="S.tel.q=this.value.trim();renderMain()" />
+            <input type="text" class="search-input" placeholder="Filter trace ID or operation…" value="${esc(t.q)}" oninput="telDebounceSearch(this.value)" />
           </div>
           <div class="toolbar-right">
             <span class="panel-meta">${filteredTraces.length} trace(s)</span>
@@ -4289,7 +4345,7 @@ function renderSysTelemetry() {
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Trace ID</th><th>Status</th><th>Duration</th><th>Spans</th><th>Root Service</th><th>Operation</th><th style="text-align:right">When</th></tr></thead>
+            <thead><tr><th>Trace ID</th><th>Status</th><th>Duration</th><th>Spans</th><th>Service</th><th>Operation</th><th style="text-align:right">When</th></tr></thead>
             <tbody>${trRows || '<tr><td colspan="7" class="mut mono" style="padding:18px">No traces captured yet.</td></tr>'}</tbody>
           </table>
         </div>

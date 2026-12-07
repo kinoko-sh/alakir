@@ -266,6 +266,7 @@ struct LocalPartition {
     flush_notify: Notify,
     max_pending_bytes: usize,
     flush_bytes: usize,
+    started_at_ns: u64,
 }
 
 impl LocalPartition {
@@ -287,6 +288,7 @@ impl LocalPartition {
             flush_notify: Notify::new(),
             max_pending_bytes,
             flush_bytes,
+            started_at_ns: now_ns(),
         }
     }
 
@@ -358,9 +360,22 @@ impl LocalPartition {
         guard.pending_bytes = total;
     }
 
-    fn snapshot_ring(&self) -> (Vec<StreamRecord>, u64) {
+    fn snapshot_ring(&self) -> (Vec<StreamRecord>, u64, u64) {
         let guard = self.inner.lock().unwrap();
-        (guard.ring.iter().cloned().collect(), guard.next_offset)
+        let covered_since_ns = if guard.ring.len() < DEFAULT_LOCAL_RING_RECORDS {
+            self.started_at_ns
+        } else {
+            guard
+                .ring
+                .front()
+                .map(|r| r.ts_ns)
+                .unwrap_or(self.started_at_ns)
+        };
+        (
+            guard.ring.iter().cloned().collect(),
+            guard.next_offset,
+            covered_since_ns,
+        )
     }
 
     fn stats(&self) -> (usize, u64, u64) {
@@ -1043,6 +1058,7 @@ impl StreamEngine {
                     records,
                     groups: manifest.groups,
                     partial: false,
+                    ring_covered_since_ns: None,
                 })
             }
             StreamMode::Local => {
@@ -1051,74 +1067,10 @@ impl StreamEngine {
                 let mut by_node_offset: BTreeMap<(u64, u64), StreamRecordJson> = BTreeMap::new();
                 let mut partial = false;
 
-                // 1. Local RAM ring records on this node.
+                // 1. Read own live RAM ring first.
                 let lp = self.get_or_create_local(stream);
-                let (ring_recs, local_next) = lp.snapshot_ring();
+                let (ring_recs, local_next, self_covered_since_ns) = lp.snapshot_ring();
                 let ring_min_off = ring_recs.first().map(|r| r.offset);
-                let ring_min_ts = ring_recs.first().map(|r| r.ts_ns);
-
-                // 2. S3 segment scan (skipped for peer `ring_only=true` fan-out calls).
-                let need_s3 = !ring_only
-                    && (!local_only
-                        || ring_min_off.is_none_or(|m| from_offset < m)
-                        || since_ns.is_some_and(|s| ring_min_ts.is_none_or(|mt| s < mt))
-                        || key_filter.is_some());
-                if need_s3 {
-                    // Cluster-wide reads scan ALL nodes' S3 segments directly so flushed data from
-                    // crashed or S3-partitioned peers stays queryable with a single S3 listing.
-                    let prefix = if local_only {
-                        format!("streams/{}/n{}/", stream.0, self_id.0)
-                    } else {
-                        format!("streams/{}/", stream.0)
-                    };
-                    match list_objects(&self.target, &prefix).await {
-                        Ok(mut objects) => {
-                            objects.sort_by(|a, b| a.key.cmp(&b.key));
-                            for obj in objects {
-                                if !obj.key.ends_with(".alst") {
-                                    continue;
-                                }
-                                let seg_node_id = parse_local_s3_node_id(&stream.0, &obj.key)
-                                    .unwrap_or(self_id.0);
-                                match self.fetch_segment_cached(&obj.key).await {
-                                    Ok(seg_bytes) => {
-                                        if let Ok((hdr, recs)) = decode_segment_filtered(
-                                            &seg_bytes,
-                                            from_offset,
-                                            key_filter.as_deref(),
-                                            &tag_filter,
-                                        ) && hdr.overlaps_time(since_ns, until_ns)
-                                        {
-                                            for r in recs {
-                                                if since_ns.is_none_or(|s| r.ts_ns >= s)
-                                                    && until_ns.is_none_or(|u| r.ts_ns <= u)
-                                                {
-                                                    let off = r.offset;
-                                                    by_node_offset.insert(
-                                                        (seg_node_id, off),
-                                                        record_to_json(
-                                                            Some(seg_node_id),
-                                                            seg_node_id as u32,
-                                                            r,
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        partial = true;
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            partial = true;
-                        }
-                    }
-                }
-
-                // 3. Merge own live RAM ring records.
                 for r in ring_recs {
                     if r.offset >= from_offset
                         && since_ns.is_none_or(|s| r.ts_ns >= s)
@@ -1136,7 +1088,11 @@ impl StreamEngine {
                     }
                 }
 
-                // 4. For cluster-wide reads, fan out `ring_only=1` to live peers for unflushed RAM.
+                // 2. For cluster-wide reads, fan out `ring_only=1` to live peers BEFORE touching S3.
+                //    If every live node's RAM ring already covers `since_ns`, we avoid S3 completely!
+                let mut cluster_ring_covered = self_covered_since_ns;
+                let mut all_rings_cover_since =
+                    since_ns.is_some_and(|s| self_covered_since_ns <= s);
                 if !local_only {
                     let peers: Vec<(NodeId, String)> = snap
                         .nodes
@@ -1167,14 +1123,27 @@ impl StreamEngine {
                             )
                             .await;
                             match res {
-                                Ok(Ok(resp)) => Ok((pid.0, resp.records)),
+                                Ok(Ok(resp)) => {
+                                    Ok((pid.0, resp.records, resp.ring_covered_since_ns))
+                                }
                                 _ => Err(()),
                             }
                         }));
                     }
                     for h in handles {
                         match h.await {
-                            Ok(Ok((pid, recs))) => {
+                            Ok(Ok((pid, recs, peer_covered))) => {
+                                match peer_covered {
+                                    Some(pc) => {
+                                        cluster_ring_covered = cluster_ring_covered.max(pc);
+                                        if since_ns.is_none_or(|s| pc > s) {
+                                            all_rings_cover_since = false;
+                                        }
+                                    }
+                                    None => {
+                                        all_rings_cover_since = false;
+                                    }
+                                }
                                 for rec in recs {
                                     let nid = rec.node_id.unwrap_or(pid);
                                     by_node_offset.insert((nid, rec.offset), rec);
@@ -1182,7 +1151,125 @@ impl StreamEngine {
                             }
                             _ => {
                                 partial = true;
+                                all_rings_cover_since = false;
                             }
+                        }
+                    }
+                }
+
+                // 3. S3 segment scan (only when live RAM rings don't already cover `[since_ns, now]`).
+                let need_s3 = !ring_only
+                    && !all_rings_cover_since
+                    && (!local_only
+                        || ring_min_off.is_none_or(|m| from_offset < m)
+                        || since_ns.is_none_or(|s| self_covered_since_ns > s)
+                        || key_filter.is_some());
+                if need_s3 {
+                    // Cluster-wide reads scan ALL nodes' S3 segments directly so flushed data from
+                    // crashed or S3-partitioned peers stays queryable with a single S3 listing.
+                    let prefix = if local_only {
+                        format!("streams/{}/n{}/", stream.0, self_id.0)
+                    } else {
+                        format!("streams/{}/", stream.0)
+                    };
+                    let since_ms = since_ns.map(|s| s / 1_000_000);
+                    let until_ms = until_ns.map(|u| u / 1_000_000);
+                    // Generous 5-minute segment span pad so a segment whose first record predates
+                    // `since_ms` but whose tail overlaps `since_ms` is never wrongly pruned.
+                    const SEG_SPAN_PAD_MS: u64 = 300_000;
+                    match list_objects(&self.target, &prefix).await {
+                        Ok(objects) => {
+                            let mut candidates: Vec<(u64, String)> = objects
+                                .into_iter()
+                                .filter(|obj| obj.key.ends_with(".alst"))
+                                .filter_map(|obj| {
+                                    let ts_ms = parse_local_s3_ts_ms(&obj.key).unwrap_or(0);
+                                    if let Some(sm) = since_ms
+                                        && ts_ms > 0
+                                        && ts_ms.saturating_add(SEG_SPAN_PAD_MS) < sm
+                                    {
+                                        return None;
+                                    }
+                                    if let Some(um) = until_ms
+                                        && ts_ms > 0
+                                        && ts_ms > um.saturating_add(60_000)
+                                    {
+                                        return None;
+                                    }
+                                    Some((ts_ms, obj.key))
+                                })
+                                .collect();
+                            // Scan NEWEST segments first so bounded `limit` queries stop early!
+                            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+                            const FETCH_CONCURRENCY: usize = 16;
+                            for chunk in candidates.chunks(FETCH_CONCURRENCY) {
+                                // Early stop for non-key queries once we already hold `limit`
+                                // records strictly newer than the newest segment in this chunk.
+                                if key_filter.is_none() && by_node_offset.len() >= limit {
+                                    let chunk_max_ts_ns = chunk[0]
+                                        .0
+                                        .saturating_add(SEG_SPAN_PAD_MS)
+                                        .saturating_mul(1_000_000);
+                                    if chunk[0].0 > 0 {
+                                        let mut ts_list: Vec<u64> =
+                                            by_node_offset.values().map(|r| r.ts_ns).collect();
+                                        ts_list.sort_unstable();
+                                        let cutoff_idx = ts_list.len().saturating_sub(limit);
+                                        if ts_list[cutoff_idx] > chunk_max_ts_ns {
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                let mut futs = Vec::with_capacity(chunk.len());
+                                for (_, key) in chunk {
+                                    let key_owned = key.clone();
+                                    let engine = Arc::clone(self);
+                                    futs.push(tokio::spawn(async move {
+                                        let res = engine.fetch_segment_cached(&key_owned).await;
+                                        (key_owned, res)
+                                    }));
+                                }
+                                for f in futs {
+                                    match f.await {
+                                        Ok((obj_key, Ok(seg_bytes))) => {
+                                            let seg_node_id =
+                                                parse_local_s3_node_id(&stream.0, &obj_key)
+                                                    .unwrap_or(self_id.0);
+                                            if let Ok((hdr, recs)) = decode_segment_filtered(
+                                                &seg_bytes,
+                                                from_offset,
+                                                key_filter.as_deref(),
+                                                &tag_filter,
+                                            ) && hdr.overlaps_time(since_ns, until_ns)
+                                            {
+                                                for r in recs {
+                                                    if since_ns.is_none_or(|s| r.ts_ns >= s)
+                                                        && until_ns.is_none_or(|u| r.ts_ns <= u)
+                                                    {
+                                                        let off = r.offset;
+                                                        by_node_offset.insert(
+                                                            (seg_node_id, off),
+                                                            record_to_json(
+                                                                Some(seg_node_id),
+                                                                seg_node_id as u32,
+                                                                r,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            partial = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            partial = true;
                         }
                     }
                 }
@@ -1202,6 +1289,11 @@ impl StreamEngine {
                     records: all_records,
                     groups: BTreeMap::new(),
                     partial,
+                    ring_covered_since_ns: Some(if local_only {
+                        self_covered_since_ns
+                    } else {
+                        cluster_ring_covered
+                    }),
                 })
             }
         }
@@ -2194,6 +2286,12 @@ fn parse_local_s3_node_id(stream: &str, key: &str) -> Option<u64> {
     let rest = key.strip_prefix(&prefix)?;
     let (num, _) = rest.split_once('/')?;
     num.parse::<u64>().ok()
+}
+
+fn parse_local_s3_ts_ms(key: &str) -> Option<u64> {
+    let fname = key.rsplit('/').next()?;
+    let (ts_str, _) = fname.split_once('-')?;
+    ts_str.parse::<u64>().ok()
 }
 
 fn parse_read_params(query: &str) -> ReadParams {

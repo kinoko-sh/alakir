@@ -240,7 +240,22 @@ async fn handle_http(
     strip_untrusted_proxy_headers(req.headers_mut());
 
     // 3. Match Worker / Durable Object route first (in-process Wasmtime / 1-hop shard leader).
-    let (mut resp, target_service) = if let Some(worker_match) = snap.match_worker(&host, &path)
+    let is_control_host = snap.is_control_host(&host);
+    let skip_control_poll_trace = is_control_host
+        && (path == "/"
+            || path == "/ui"
+            || path.starts_with("/ui/")
+            || path.starts_with("/v1/state")
+            || path.starts_with("/v1/metrics")
+            || path.starts_with("/v1/do/shards")
+            || path.starts_with("/v1/costs")
+            || path.starts_with("/v1/telemetry")
+            || path.starts_with("/v1/streams")
+            || path.starts_with("/v1/ci/repos")
+            || path.starts_with("/nix-cache/pubkey"));
+
+    let (mut resp, target_service, upstream_span) = if let Some(worker_match) =
+        snap.match_worker(&host, &path)
         && let Some(gw) = &state.do_gateway
     {
         let svc_label = match &worker_match {
@@ -250,9 +265,21 @@ async fn handle_http(
         let r = ACTIVE_TRACE
             .scope(trace_ctx.clone(), handle_worker_http(req, worker_match, gw))
             .await;
-        (r, svc_label)
+        (r, svc_label, None)
     } else if let Some(backend) = snap.match_backend(&host, &path) {
-        let svc_label = format!("alloc-{}", backend.alloc_id.0);
+        let is_control_backend = backend.alloc_id.0 == 0;
+        let svc_label = if is_control_backend {
+            "alakir-control".to_string()
+        } else {
+            snap.service_for_alloc(backend.alloc_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("alloc-{}", backend.alloc_id.0))
+        };
+        let upstream_trace = trace_ctx.child();
+        if let Ok(hv) = HeaderValue::from_str(&upstream_trace.to_traceparent()) {
+            req.headers_mut()
+                .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
+        }
         let target_host = state
             .backend_host_override
             .as_deref()
@@ -264,7 +291,8 @@ async fn handle_http(
             .map(|x| x.as_str())
             .unwrap_or("/");
         let upstream_uri = format!("http://{target_host}:{}{pq}", backend.port);
-        let r = match upstream_uri.parse::<Uri>() {
+        let up_start_ns = now_ns();
+        let (r, up_err) = match upstream_uri.parse::<Uri>() {
             Ok(uri) => {
                 *req.uri_mut() = uri;
                 *req.version_mut() = hyper::Version::HTTP_11;
@@ -287,21 +315,70 @@ async fn handle_http(
                 match state.client.request(req).await {
                     Ok(mut resp) => {
                         strip_hop_by_hop(resp.headers_mut());
-                        resp.map(|b| b.boxed())
+                        (resp.map(|b| b.boxed()), None)
                     }
-                    Err(e) => text_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("alakir: upstream error: {e}\n"),
-                    ),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        (
+                            text_response(
+                                StatusCode::BAD_GATEWAY,
+                                format!("alakir: upstream error: {msg}\n"),
+                            ),
+                            Some(msg),
+                        )
+                    }
                 }
             }
-            Err(_) => text_response(StatusCode::BAD_GATEWAY, "alakir: bad upstream uri\n".into()),
+            Err(_) => (
+                text_response(StatusCode::BAD_GATEWAY, "alakir: bad upstream uri\n".into()),
+                Some("bad upstream uri".to_string()),
+            ),
         };
-        (r, svc_label)
+        let up_end_ns = now_ns();
+        let up_span = if !is_control_backend && !skip_control_poll_trace {
+            let up_code = r.status().as_u16();
+            let mut up_attrs = BTreeMap::new();
+            up_attrs.insert("http.method".into(), serde_json::json!(req_method));
+            up_attrs.insert("http.host".into(), serde_json::json!(host));
+            up_attrs.insert("http.path".into(), serde_json::json!(path));
+            up_attrs.insert("http.status".into(), serde_json::json!(up_code));
+            up_attrs.insert("alloc_id".into(), serde_json::json!(backend.alloc_id.0));
+            up_attrs.insert(
+                "backend.node_id".into(),
+                serde_json::json!(backend.node_id.0),
+            );
+            up_attrs.insert(
+                "backend.addr".into(),
+                serde_json::json!(format!("{target_host}:{}", backend.port)),
+            );
+            Some(TelemetrySpan {
+                trace_id: trace_ctx.trace_id.clone(),
+                span_id: upstream_trace.span_id,
+                parent_span_id: Some(trace_ctx.span_id.clone()),
+                links: Vec::new(),
+                service: svc_label.clone(),
+                node_id: backend.node_id.0,
+                kind: "http".to_string(),
+                name: format!("{req_method} {path}"),
+                start_ns: up_start_ns,
+                end_ns: up_end_ns,
+                status: if up_err.is_some() || up_code >= 500 {
+                    "error".into()
+                } else {
+                    "ok".into()
+                },
+                error: up_err.or_else(|| (up_code >= 500).then(|| format!("HTTP {up_code}"))),
+                attrs: up_attrs,
+            })
+        } else {
+            None
+        };
+        (r, svc_label, up_span)
     } else {
         (
             text_response(StatusCode::NOT_FOUND, "alakir: no matching route\n".into()),
             "ingress".to_string(),
+            None,
         )
     };
 
@@ -310,7 +387,10 @@ async fn handle_http(
             .insert(HeaderName::from_static(ALAKIR_TRACE_ID_HEADER), hv);
     }
 
-    if let Some(gw) = &state.do_gateway {
+    if !skip_control_poll_trace && let Some(gw) = &state.do_gateway {
+        if let Some(sp) = upstream_span {
+            gw.telemetry.emit_span(sp);
+        }
         let code = resp.status().as_u16();
         let mut attrs = BTreeMap::new();
         attrs.insert("http.method".into(), serde_json::json!(req_method));

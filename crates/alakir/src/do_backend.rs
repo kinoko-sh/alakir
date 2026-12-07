@@ -1048,6 +1048,9 @@ impl DoClusterBridge for DaemonDoBridge {
         payload: Vec<u8>,
     ) -> BoxFuture<'a, EffectOutput> {
         Box::pin(async move {
+            let start_ns = now_ns();
+            let parent_trace = current_trace();
+            let key_preview = String::from_utf8(key.clone()).ok();
             let ts_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -1058,7 +1061,7 @@ impl DoClusterBridge for DaemonDoBridge {
                 tags,
                 payload,
             };
-            match self.streams.append(&stream, None, vec![rec], false).await {
+            let out = match self.streams.append(&stream, None, vec![rec], false).await {
                 Ok(resp) => match resp.offsets.first().copied() {
                     Some(offset) => EffectOutput::StreamOffset {
                         partition: resp.partition,
@@ -1069,7 +1072,42 @@ impl DoClusterBridge for DaemonDoBridge {
                     }
                 },
                 Err((code, msg)) => EffectOutput::StreamErr(format!("stream HTTP {code}: {msg}")),
+            };
+            if let Some(parent) = parent_trace {
+                let child = parent.child();
+                let mut attrs = BTreeMap::new();
+                attrs.insert("stream.name".into(), serde_json::json!(stream.0));
+                if let Some(k) = key_preview
+                    && !k.is_empty()
+                {
+                    attrs.insert("stream.key".into(), serde_json::json!(k));
+                }
+                let (status, error) = match &out {
+                    EffectOutput::StreamOffset { partition, offset } => {
+                        attrs.insert("stream.partition".into(), serde_json::json!(partition));
+                        attrs.insert("stream.offset".into(), serde_json::json!(offset));
+                        ("ok".to_string(), None)
+                    }
+                    EffectOutput::StreamErr(e) => ("error".to_string(), Some(e.clone())),
+                    _ => ("ok".to_string(), None),
+                };
+                self.telemetry.emit_span(TelemetrySpan {
+                    trace_id: child.trace_id,
+                    span_id: child.span_id,
+                    parent_span_id: Some(parent.span_id),
+                    links: Vec::new(),
+                    service: format!("streams/{}", stream.0),
+                    node_id: self.telemetry.node_id.0,
+                    kind: "stream".to_string(),
+                    name: format!("append {}", stream.0),
+                    start_ns,
+                    end_ns: now_ns(),
+                    status,
+                    error,
+                    attrs,
+                });
             }
+            out
         })
     }
 
