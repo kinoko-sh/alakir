@@ -86,7 +86,11 @@ describe("Alakir Alchemy provider E2E lifecycle", () => {
         `127.0.0.1:${httpPort}`,
         "--no-temporal",
       ],
-      { stdout: "pipe", stderr: "pipe" },
+      {
+        env: { ...process.env, ALAKIR_ALLOW_UNSAFE_JS_WORKERS: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
     );
 
     // Wait for Raft leader readiness.
