@@ -681,6 +681,7 @@ REMOTE_DEPLOY
             streams = [ ];
             dos = [ ];
             services = [ ];
+            jobs = [ ];
             cas = [ ];
             leases = [ ];
             egress = [ ];

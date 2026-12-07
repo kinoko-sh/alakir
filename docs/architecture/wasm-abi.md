@@ -253,6 +253,13 @@ Cmd =
       fence_token: u64,
     }
 
+  // --- Registered One-Shot Jobs ---
+  | RunJob {
+      id:  u64,
+      job: string,            // registered JobDef name (enforced via capabilities.jobs)
+      env: map<string, string>,
+    }
+
   // --- Timers & Ephemeral Lifecycle ---
   | SetAlarm {
       fire_at_ms: u64,

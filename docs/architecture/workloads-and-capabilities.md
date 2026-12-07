@@ -37,6 +37,7 @@ Every Alakir primitive is available to **every** workload type — a native Nix 
 | **Databases** | Parameterized SQL / `pgwire` | `Cmd::QueryDb { id, db, sql, params }` | `DATABASE_URL` + `ALAKIR_SOCK` |
 | **Durable Objects** | Elixir-style sync **`call`** & async **`cast`** | `Cmd::CallDo { id, target, payload, timeout_ms }`, `Cmd::CastDo { target, payload }`, `Cmd::ReplyCall` | `ALAKIR_SOCK` `/v1/do/...` |
 | **Services** | Internal HTTP/TCP (`<svc>.alakir`) | `Cmd::HttpFetch` (with configurable `timeout_ms`) | `<svc>.alakir` DNS/VIP |
+| **Jobs** | Trigger registered one-shot Jobs by name with `env` overrides | `Cmd::RunJob { id, job, env }` (`EffectOutput::JobStarted`) | `ALAKIR_SOCK` `POST /v1/jobs/run/<name>` |
 | **Secrets** | Read declared named secrets | `ctx.secret("KEY")` (resolved from Raft `secret_env`) | Scoped `/run/alakir/creds/` + env |
 | **Egress** | Outbound HTTPS (TLS via `hyper-rustls`) | `Cmd::HttpFetch` (plus detached background fetch for `waitUntil`) | Direct HTTPS (allowlist-enforceable) |
 | **Lifecycle** | Durable timers & self-cleanup | `Cmd::SetAlarm`, `Cmd::CancelAlarm`, `Cmd::DestroySelf` | systemd restart / exit code |
@@ -59,6 +60,7 @@ capabilities = {
   dos       = [ { class = "user"; ops = [ "call" ]; }
                 { class = "content-plan"; ops = [ "call" "cast" ]; } ];
   services  = [ "morphology" ];
+  jobs      = [ "import-dictionary" ];
   cas       = [ "read" "write" ];
   leases    = [ "billing/*" ];
   egress    = [ "gateway.ai.cloudflare.com" "api.typesafe.ai" ];

@@ -390,3 +390,70 @@ fn service_and_job_bundle_digest_validation_and_cas_roots() {
         "job_def bundle_digest must stay rooted"
     );
 }
+
+#[test]
+fn job_run_capability_fail_closed_and_graph_edge() {
+    let mut state = ClusterState::new();
+    let job = sample_job("djinn-runner", None);
+    assert_eq!(
+        state.apply_mut(&Command::UpsertJobDef {
+            spec: job,
+            now_ms: 10,
+        }),
+        CommandOutcome::Ok
+    );
+
+    // Worker referencing a nonexistent job fails closed on deploy validation.
+    let bad_worker = sample_worker(
+        "djinn",
+        Vec::new(),
+        Some(Capabilities {
+            jobs: vec!["missing-job".into()],
+            ..Default::default()
+        }),
+    );
+    let mut known = KnownResources::from_state(&state);
+    known.add_worker(&bad_worker);
+    let errs = validate_worker_capabilities(&bad_worker, &known);
+    assert!(
+        errs.iter().any(|e| e.contains("missing job 'missing-job'")),
+        "expected missing job error, got {errs:?}"
+    );
+
+    // Worker declaring an existing job validates cleanly and produces a `job:run` graph edge.
+    let good_worker = sample_worker(
+        "djinn",
+        Vec::new(),
+        Some(Capabilities {
+            jobs: vec!["djinn-runner".into()],
+            ..Default::default()
+        }),
+    );
+    assert!(
+        good_worker
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .allows_job("djinn-runner")
+    );
+    assert!(
+        !good_worker
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .allows_job("other-job")
+    );
+    assert!(validate_worker_capabilities(&good_worker, &known).is_empty());
+    assert_eq!(
+        state.apply_mut(&Command::DeployWorker {
+            spec: good_worker,
+            now_ms: 20,
+        }),
+        CommandOutcome::Ok
+    );
+
+    let graph = CapabilityGraph::from_state(&state);
+    assert!(graph.edges.iter().any(|e| {
+        e.from == "worker:djinn" && e.to == "job:djinn-runner" && e.capability == "job:run"
+    }));
+}
