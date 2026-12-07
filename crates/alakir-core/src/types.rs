@@ -474,6 +474,11 @@ pub enum UpdateStrategy {
 pub struct Route {
     pub host: Domain,
     pub path_prefix: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub auth: Option<crate::auth::RouteAuth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1102,6 +1107,11 @@ pub struct WorkerRoute {
     pub path_prefix: String,
     #[cfg_attr(feature = "serde", serde(default))]
     pub do_class: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub auth: Option<crate::auth::RouteAuth>,
 }
 
 /// Execution runtime flavour for a deployed Worker / Durable Object module.

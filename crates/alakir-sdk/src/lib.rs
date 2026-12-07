@@ -352,6 +352,54 @@ impl HttpRequest {
     pub fn json_body<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_slice(&self.body)
     }
+
+    /// Parse verified Edge Auth identity headers (`x-alakir-auth-*`) injected by Alakir Ingress.
+    /// Returns `None` if the request was unauthenticated (e.g. `mode = "optional"` or public route).
+    pub fn auth(&self) -> Option<AuthIdentity> {
+        let get = |target: &str| -> Option<String> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        };
+        let user = get("x-alakir-auth-user")?;
+        let realm = get("x-alakir-auth-realm")?;
+        let email = get("x-alakir-auth-email").unwrap_or_default();
+        let method = get("x-alakir-auth-method").unwrap_or_default();
+        let roles = get("x-alakir-auth-roles")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(AuthIdentity {
+            realm,
+            user,
+            email,
+            roles,
+            method,
+        })
+    }
+}
+
+/// Verified end-user / operator identity parsed from trusted Edge Ingress headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+pub struct AuthIdentity {
+    pub realm: String,
+    pub user: String,
+    pub email: String,
+    pub roles: Vec<String>,
+    pub method: String,
+}
+
+impl AuthIdentity {
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r == role)
+    }
 }
 
 /// HTTP response emitted via `Cmd::ReplyHttp` or returned from `Actor::view`.

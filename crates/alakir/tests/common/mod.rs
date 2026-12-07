@@ -71,6 +71,7 @@ pub fn make_spec(name: &str, store: &str, replicas: u32, host: &str) -> ServiceS
         routes: vec![Route {
             host: Domain(host.into()),
             path_prefix: "/".into(),
+            auth: None,
         }],
         healthcheck: Some(HealthCheck::Tcp),
         resources: Resources::new(128, 100),

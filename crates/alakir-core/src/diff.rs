@@ -223,6 +223,9 @@ pub fn derive_service_map(state: &ClusterState) -> BTreeMap<ServiceName, Service
     // Managed Postgres databases: `pg-<name>.alakir:5432` routes EXCLUSIVELY to the single
     // healthy active holder of `Lease("pg/<name>/primary")` (zero split-brain routing!).
     for db in state.databases.values() {
+        if crate::auth::is_system_database(&db.spec.name.0) || db.spec.pg_port == 0 {
+            continue;
+        }
         let svc_name = pg_service_name(&db.spec.name);
         let mut backends = Vec::new();
         if let Some((primary_id, _fence_token)) = active_primary(state, db)

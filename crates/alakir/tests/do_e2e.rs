@@ -310,16 +310,19 @@ async fn test_4node_elm_wasm_durable_objects_ingress_cross_shard_failover_and_fe
                 host: Domain("edge.local".into()),
                 path_prefix: "/".into(),
                 do_class: None,
+                auth: None,
             },
             WorkerRoute {
                 host: Domain("edge.local".into()),
                 path_prefix: "/wf".into(),
                 do_class: Some("Workflow".into()),
+                auth: None,
             },
             WorkerRoute {
                 host: Domain("edge.local".into()),
                 path_prefix: "/bank".into(),
                 do_class: Some("BankAccount".into()),
+                auth: None,
             },
         ],
         do_classes: vec![

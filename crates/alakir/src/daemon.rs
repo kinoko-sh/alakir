@@ -71,7 +71,7 @@ use crate::http::{
     read_http_request_head, write_http_response,
 };
 use crate::ingress::IngressConfig;
-use crate::ingress::proxy::spawn_ingress_with_do;
+use crate::ingress::proxy::spawn_ingress_with_auth;
 use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
 use crate::ingress::tls::{
     CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, cert_retry_backoff_ms,
@@ -571,6 +571,7 @@ async fn spawn_daemon_inner(
         let tel_accept = telemetry.clone();
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
+        let internal_sec_accept = internal_loopback_secret.clone();
         let allow_public_http_api = api_policy.allow_public_http_api;
         let conn_sem = api_conn_sem.clone();
         let reject_log_ms = last_public_reject_log_ms.clone();
@@ -600,6 +601,7 @@ async fn spawn_daemon_inner(
                         let tel_hub = tel_accept.clone();
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
+                        let internal_sec = internal_sec_accept.clone();
                         let reject_log = reject_log_ms.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -664,12 +666,29 @@ async fn spawn_daemon_inner(
                                             && !is_join
                                             && !is_gh_webhook)
                                             || segs.first() == Some(&"nix-cache");
+                                        let has_trusted_cluster_cookie = segs.first() == Some(&"v1")
+                                            && head.headers.iter().any(|(k, v)| {
+                                                k.eq_ignore_ascii_case(
+                                                    crate::do_runtime::INTERNAL_LOOPBACK_HEADER,
+                                                ) && ct_eq(v, &internal_sec)
+                                            })
+                                            && head.headers.iter().any(|(k, v)| {
+                                                k.eq_ignore_ascii_case(
+                                                    alakir_core::auth::HEADER_AUTH_REALM,
+                                                ) && v == alakir_core::auth::CLUSTER_REALM
+                                            })
+                                            && head.headers.iter().any(|(k, v)| {
+                                                k.eq_ignore_ascii_case(
+                                                    alakir_core::auth::HEADER_AUTH_USER,
+                                                ) && !v.is_empty()
+                                            });
                                         if requires_auth
                                             && let Some(expected) = expected_tok.as_deref()
                                             && !ct_token_matches(
                                                 head.auth_token.as_deref(),
                                                 expected,
                                             )
+                                            && !has_trusted_cluster_cookie
                                         {
                                             Err(Some(HttpResponse::error(
                                                 401,
@@ -947,13 +966,23 @@ async fn spawn_daemon_inner(
         Some(api_port),
     ));
     let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
+    let auth_store = Arc::new(crate::auth::AuthStore::new(neon_compute.clone()));
+    let auth_secret_key = Arc::new(secret_key.clone());
+    let auth_gateway = Arc::new(crate::auth::AuthGateway::new(
+        auth_store.clone(),
+        auth_secret_key.clone(),
+        ingress_rx.clone(),
+    ));
     let cert_resolver = Arc::new(ClusterCertResolver::new());
     cert_resolver.sync_from_state(&engine.state.certs, Some(&secret_key));
-    let ingress_addrs = spawn_ingress_with_do(
+    let ingress_addrs = spawn_ingress_with_auth(
         &ingress_cfg,
         ingress_rx,
         cert_resolver.clone(),
         Some(do_gateway.clone()),
+        Some(auth_secret_key),
+        Some(auth_gateway),
+        Some(internal_loopback_secret.clone()),
         shutdown_rx.clone(),
     )
     .await?;
@@ -1080,6 +1109,7 @@ async fn spawn_daemon_inner(
         do_gateway,
         do_state_tx,
         do_req_tx,
+        auth_store,
         internal_loopback_secret,
         ingress_tx,
         discovery_tx,
@@ -1245,6 +1275,7 @@ struct DaemonCtx {
     do_gateway: Arc<DoGateway>,
     do_state_tx: watch::Sender<Arc<DoClusterSnapshot>>,
     do_req_tx: mpsc::Sender<DoDaemonReq>,
+    auth_store: Arc<crate::auth::AuthStore>,
     internal_loopback_secret: String,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
@@ -1278,6 +1309,64 @@ impl DaemonCtx {
             k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER)
                 && ct_eq(v, &self.internal_loopback_secret)
         })
+    }
+
+    /// Authorize a `/v1/*` request coming from `/ui` over Edge Ingress using a verified
+    /// `_cluster` session cookie (with strict H5 CSRF guards on all non-GET/HEAD mutations).
+    fn is_valid_cluster_cookie_api_req(&self, req: &HttpRequest) -> bool {
+        if !self.is_trusted_internal_req(req) {
+            return false;
+        }
+        if !self
+            .engine
+            .state
+            .auth_realms
+            .get(&alakir_core::auth::RealmName::cluster())
+            .is_some_and(|r| r.enforce_ui)
+        {
+            return false;
+        }
+        let header = |target: &str| -> Option<&str> {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.as_str())
+        };
+        if header(alakir_core::auth::HEADER_AUTH_REALM) != Some(alakir_core::auth::CLUSTER_REALM)
+            || header(alakir_core::auth::HEADER_AUTH_USER).is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            let Some(host) = header("host") else {
+                return false;
+            };
+            let proto = header("x-forwarded-proto").unwrap_or("https");
+            let expected_origin = format!("{proto}://{host}");
+            let Some(origin) = header("origin") else {
+                return false;
+            };
+            if !origin.eq_ignore_ascii_case(&expected_origin) {
+                return false;
+            }
+            if let Some(sfs) = header("sec-fetch-site")
+                && !sfs.eq_ignore_ascii_case("same-origin")
+            {
+                return false;
+            }
+            let has_csrf_hdr = header("x-alakir-csrf").is_some_and(|v| v == "1");
+            let has_json_ct = header("content-type").is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+            if !has_csrf_hdr && !has_json_ct {
+                return false;
+            }
+        }
+        true
     }
 
     fn bootstrap_do_shards_if_empty(&mut self) -> Result<(), String> {
@@ -2274,7 +2363,10 @@ impl DaemonCtx {
             //   (`127.0.0.1:<pg_port>`) + WireGuard IP (`10.100.x.y:<pg_port>`) — never `0.0.0.0`,
             //   keeping Postgres strictly inside WireGuard + loopback and avoiding VIP collisions.
             // - With `MockWgRuntime` (Kinoko container DST / macOS dev): bind `0.0.0.0:<pg_port>`.
-            if db.spec.pg_port > 0 && !self.neon_pgwire_addrs.contains_key(&db_name) {
+            if !alakir_core::auth::is_system_database(&db_name.0)
+                && db.spec.pg_port > 0
+                && !self.neon_pgwire_addrs.contains_key(&db_name)
+            {
                 let insecure_no_auth = std::env::var("ALAKIR_INSECURE_NO_PG_AUTH")
                     .ok()
                     .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
@@ -2485,6 +2577,254 @@ impl DaemonCtx {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    async fn handle_auth_admin_api(
+        &mut self,
+        req: &HttpRequest,
+        segs: &[&str],
+        reply: oneshot::Sender<HttpResponse>,
+    ) {
+        use crate::api::{
+            AuthUserView, CreateAuthInviteRequest, CreateAuthInviteResponse, UpdateAuthUserRequest,
+        };
+        use alakir_core::auth::{
+            AUTH_DB_NAME, AuthRealmSpec, RealmName, cluster_supports_auth_v1,
+            validate_auth_realm_spec,
+        };
+        match (req.method.as_str(), segs) {
+            ("GET", ["realms"]) => {
+                let realms: Vec<AuthRealmSpec> =
+                    self.engine.state.auth_realms.values().cloned().collect();
+                let _ = reply.send(HttpResponse::json(200, &realms));
+            }
+            ("PUT", ["realms", raw_realm]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                match parse_json::<AuthRealmSpec>(&req.body, "AuthRealmSpec") {
+                    Ok(mut spec) => {
+                        if spec.name.0.is_empty() {
+                            spec.name = RealmName((*raw_realm).to_string());
+                        }
+                        if spec.name.0 != *raw_realm {
+                            let _ = reply.send(HttpResponse::error(
+                                400,
+                                "realm name in URL does not match body.name",
+                            ));
+                            return;
+                        }
+                        if let Err(e) = validate_auth_realm_spec(&spec, false) {
+                            let _ = reply.send(HttpResponse::error(400, e));
+                            return;
+                        }
+                        if !cluster_supports_auth_v1(&self.engine.state) {
+                            let _ = reply.send(HttpResponse::error(
+                                409,
+                                "cannot upsert auth realm until all Ready nodes advertise _feature_auth_v1",
+                            ));
+                            return;
+                        }
+                        // Ensure reserved `_auth` system DB is bootstrapped before realm activation.
+                        let auth_db = DbName(AUTH_DB_NAME.to_string());
+                        if !self.engine.state.databases.contains_key(&auth_db) {
+                            self.submit_command(Command::BootstrapSystemDatabase {
+                                spec: PgSpec {
+                                    name: auth_db.clone(),
+                                    replicas: 1,
+                                    pg_port: 0,
+                                    lease_ttl_ms: 15_000,
+                                    fence_margin_ms: 2_000,
+                                    placement: BTreeMap::new(),
+                                    archive: None,
+                                    idle_suspend_ms: None,
+                                },
+                                url_secret: db_url_secret_name(&auth_db),
+                                password_secret: db_password_secret_name(&auth_db),
+                                now_ms: now_ms(),
+                            });
+                        }
+                        self.propose_linearizable(Command::UpsertAuthRealm { spec }, reply);
+                    }
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                }
+            }
+            ("DELETE", ["realms", raw_realm]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                self.propose_linearizable(
+                    Command::DeleteAuthRealm {
+                        name: RealmName((*raw_realm).to_string()),
+                    },
+                    reply,
+                );
+            }
+            ("POST", ["realms", raw_realm, "revoke-all"]) => {
+                let Some(reply) = self.try_forward_http_to_leader(req, reply) else {
+                    return;
+                };
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let store = self.auth_store.clone();
+                let r_str = realm_name.0.clone();
+                tokio::spawn(async move {
+                    let _ = store.revoke_realm_sessions(&r_str).await;
+                });
+                self.propose_linearizable(
+                    Command::BumpAuthRevocationEpoch { name: realm_name },
+                    reply,
+                );
+            }
+            ("GET", ["realms", raw_realm, "users"]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let store = self.auth_store.clone();
+                tokio::spawn(async move {
+                    let resp = match store.list_users(&realm_name.0).await {
+                        Ok(users) => {
+                            let views: Vec<AuthUserView> = users
+                                .into_iter()
+                                .map(|u| AuthUserView {
+                                    realm: u.realm,
+                                    id: u.id,
+                                    email: u.email,
+                                    roles: u.roles,
+                                    disabled: u.disabled,
+                                    created_at: u.created_at,
+                                })
+                                .collect();
+                            HttpResponse::json(200, &views)
+                        }
+                        Err(e) => HttpResponse::error(503, format!("auth store error: {e}")),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            ("PATCH", ["realms", raw_realm, "users", user_id]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let body =
+                    match parse_json::<UpdateAuthUserRequest>(&req.body, "UpdateAuthUserRequest") {
+                        Ok(b) => b,
+                        Err(resp) => {
+                            let _ = reply.send(resp);
+                            return;
+                        }
+                    };
+                let store = self.auth_store.clone();
+                let uid = (*user_id).to_string();
+                tokio::spawn(async move {
+                    let resp = match store
+                        .update_user(&realm_name.0, &uid, body.disabled, body.roles.as_deref())
+                        .await
+                    {
+                        Ok(Some(u)) => HttpResponse::json(
+                            200,
+                            &AuthUserView {
+                                realm: u.realm,
+                                id: u.id,
+                                email: u.email,
+                                roles: u.roles,
+                                disabled: u.disabled,
+                                created_at: u.created_at,
+                            },
+                        ),
+                        Ok(None) => HttpResponse::error(404, "user not found"),
+                        Err(e) => HttpResponse::error(400, e),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            ("POST", ["realms", raw_realm, "invites"]) => {
+                let realm_name = RealmName((*raw_realm).to_string());
+                if !self.engine.state.auth_realms.contains_key(&realm_name) {
+                    let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
+                    return;
+                }
+                let body = match parse_json::<CreateAuthInviteRequest>(
+                    &req.body,
+                    "CreateAuthInviteRequest",
+                ) {
+                    Ok(b) => b,
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                        return;
+                    }
+                };
+                let resolved_host = body.host.clone().or_else(|| {
+                    if realm_name.is_cluster() {
+                        crate::ingress::router::control_hosts_from_state(&self.engine.state)
+                            .into_iter()
+                            .next()
+                    } else {
+                        self.engine
+                            .state
+                            .services
+                            .values()
+                            .flat_map(|s| s.spec.routes.iter())
+                            .find(|r| r.auth.as_ref().is_some_and(|a| a.realm == realm_name))
+                            .map(|r| r.host.0.clone())
+                            .or_else(|| {
+                                self.engine
+                                    .state
+                                    .workers
+                                    .values()
+                                    .flat_map(|w| w.spec.routes.iter())
+                                    .find(|r| {
+                                        r.auth.as_ref().is_some_and(|a| a.realm == realm_name)
+                                    })
+                                    .map(|r| r.host.0.clone())
+                            })
+                    }
+                });
+                let store = self.auth_store.clone();
+                let ttl = body.ttl_secs.unwrap_or(86_400);
+                tokio::spawn(async move {
+                    let resp = match store
+                        .create_invite(&realm_name.0, &body.email, &body.roles, ttl)
+                        .await
+                    {
+                        Ok((rec, token)) => {
+                            let url = match resolved_host {
+                                Some(h) => {
+                                    format!("https://{h}/__alakir_auth/invite?token={token}")
+                                }
+                                None => format!("/__alakir_auth/invite?token={token}"),
+                            };
+                            HttpResponse::json(
+                                200,
+                                &CreateAuthInviteResponse {
+                                    id: rec.id,
+                                    realm: rec.realm,
+                                    email: rec.email,
+                                    roles: rec.roles,
+                                    token,
+                                    url,
+                                    expires_at: rec.expires_at,
+                                },
+                            )
+                        }
+                        Err(e) => HttpResponse::error(400, e),
+                    };
+                    let _ = reply.send(resp);
+                });
+            }
+            _ => {
+                let _ = reply.send(HttpResponse::error(404, "unknown /v1/auth endpoint"));
             }
         }
     }
@@ -2839,6 +3179,7 @@ impl DaemonCtx {
         if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
             && !ct_token_matches(req.auth_token.as_deref(), expected)
+            && !(segs.first() == Some(&"v1") && self.is_valid_cluster_cookie_api_req(&req))
         {
             let _ = reply.send(HttpResponse::error(
                 401,
@@ -3059,10 +3400,31 @@ impl DaemonCtx {
             return;
         }
 
+        // Identity & Zero-Trust Edge Auth control-plane API (`/v1/auth/*`).
+        if segs.len() >= 3 && segs[0] == "v1" && segs[1] == "auth" {
+            self.handle_auth_admin_api(&req, &segs[2..], reply).await;
+            return;
+        }
+
         // Mini-Neon async database branch, compute SQL, Safekeeper WAL, PageServer,
         // compaction, GC, and scale-to-zero endpoints (never block the Raft event loop!).
         if segs.len() >= 4 && segs[0] == "v1" && segs[1] == "databases" {
             let db_name = DbName(segs[2].to_string());
+            if alakir_core::auth::is_system_database(&db_name.0)
+                && !matches!(
+                    (req.method.as_str(), &segs[3..]),
+                    ("GET", ["branches"]) | ("GET", ["branches", _, "lsn"])
+                )
+            {
+                let _ = reply.send(HttpResponse::error(
+                    403,
+                    format!(
+                        "database '{}' is reserved for Alakir internal use",
+                        db_name.0
+                    ),
+                ));
+                return;
+            }
             match (req.method.as_str(), &segs[3..]) {
                 ("GET", ["branches"]) => {
                     let want_linearizable = query
@@ -3896,6 +4258,15 @@ impl DaemonCtx {
                                         "error": format!("capability validation failed: {}", cap_errs.join("; ")),
                                         "violations": cap_errs,
                                     }),
+                                ));
+                                return;
+                            }
+                            if spec.routes.iter().any(|r| r.auth.is_some())
+                                && !alakir_core::auth::cluster_supports_auth_v1(&self.engine.state)
+                            {
+                                let _ = reply.send(HttpResponse::error(
+                                    409,
+                                    "cannot enable route auth until all Ready cluster nodes advertise _feature_auth_v1",
                                 ));
                                 return;
                             }
@@ -5290,6 +5661,63 @@ impl DaemonCtx {
                                 c.job.environment = bundle.environment.clone();
                             }
                         }
+                        for r in &mut bundle.auth_realms {
+                            if r.app.is_none() {
+                                r.app = bundle.app.clone();
+                            }
+                            if let Err(e) = alakir_core::auth::validate_auth_realm_spec(r, true) {
+                                violations.push(format!("auth_realm:{}: {e}", r.name.0));
+                            }
+                            for p in &r.oidc {
+                                if !self.engine.state.secrets.contains_key(&p.client_secret) {
+                                    violations.push(format!(
+                                        "auth_realm:{}: missing OIDC client_secret '{}'",
+                                        r.name.0, p.client_secret.0
+                                    ));
+                                }
+                            }
+                        }
+                        let bundle_uses_auth = !bundle.auth_realms.is_empty()
+                            || bundle
+                                .services
+                                .iter()
+                                .any(|s| s.routes.iter().any(|r| r.auth.is_some()))
+                            || bundle
+                                .workers
+                                .iter()
+                                .any(|w| w.routes.iter().any(|r| r.auth.is_some()));
+                        if bundle_uses_auth
+                            && !alakir_core::auth::cluster_supports_auth_v1(&self.engine.state)
+                        {
+                            violations.push(
+                                "cannot deploy auth realms or route auth until all Ready nodes advertise _feature_auth_v1"
+                                    .to_string(),
+                            );
+                        }
+                        for svc in &bundle.services {
+                            for r in &svc.routes {
+                                if let Some(a) = &r.auth
+                                    && a.realm.is_cluster()
+                                {
+                                    violations.push(format!(
+                                        "service:{}: app routes cannot bind reserved '_cluster' realm",
+                                        svc.name.0
+                                    ));
+                                }
+                            }
+                        }
+                        for w in &bundle.workers {
+                            for r in &w.routes {
+                                if let Some(a) = &r.auth
+                                    && a.realm.is_cluster()
+                                {
+                                    violations.push(format!(
+                                        "worker:{}: app routes cannot bind reserved '_cluster' realm",
+                                        w.name.0
+                                    ));
+                                }
+                            }
+                        }
                         // 1. Validate the full cross-resource capability graph fail-closed BEFORE any mutation!
                         let mut known = KnownResources::from_state(&self.engine.state);
                         for db in &bundle.databases {
@@ -5395,6 +5823,35 @@ impl DaemonCtx {
                                     }
                                 }
                             }
+                            if err_resp.is_none() && !bundle.auth_realms.is_empty() {
+                                let auth_db = DbName(alakir_core::auth::AUTH_DB_NAME.to_string());
+                                if !self.engine.state.databases.contains_key(&auth_db) {
+                                    self.submit_command(Command::BootstrapSystemDatabase {
+                                        spec: PgSpec {
+                                            name: auth_db.clone(),
+                                            replicas: 1,
+                                            pg_port: 0,
+                                            lease_ttl_ms: 15_000,
+                                            fence_margin_ms: 2_000,
+                                            placement: BTreeMap::new(),
+                                            archive: None,
+                                            idle_suspend_ms: None,
+                                        },
+                                        url_secret: db_url_secret_name(&auth_db),
+                                        password_secret: db_password_secret_name(&auth_db),
+                                        now_ms: now,
+                                    });
+                                }
+                                for realm in &bundle.auth_realms {
+                                    let r = self.propose_or_forward(Command::UpsertAuthRealm {
+                                        spec: realm.clone(),
+                                    });
+                                    if r.status >= 400 {
+                                        err_resp = Some(r);
+                                        break;
+                                    }
+                                }
+                            }
                             // 3. Ensure DO shards exist if deploying workers.
                             if err_resp.is_none()
                                 && !bundle.workers.is_empty()
@@ -5466,6 +5923,7 @@ impl DaemonCtx {
                                         ok: true,
                                         databases: bundle.databases.len(),
                                         streams: bundle.streams.len(),
+                                        auth_realms: bundle.auth_realms.len(),
                                         services: bundle.services.len(),
                                         workers: bundle.workers.len(),
                                         jobs: bundle.jobs.len(),
@@ -5506,6 +5964,13 @@ impl DaemonCtx {
                                         "error": format!("capability validation failed: {}", cap_errs.join("; ")),
                                         "violations": cap_errs,
                                     }),
+                                )
+                            } else if spec.routes.iter().any(|r| r.auth.is_some())
+                                && !alakir_core::auth::cluster_supports_auth_v1(&self.engine.state)
+                            {
+                                HttpResponse::error(
+                                    409,
+                                    "cannot enable route auth until all Ready cluster nodes advertise _feature_auth_v1",
                                 )
                             } else {
                                 self.propose_or_forward(Command::DeployService { spec })
@@ -5849,33 +6314,48 @@ impl DaemonCtx {
                 }
             }
             ("GET", ["v1", "databases", name, "url"]) => {
-                let db_name = DbName((*name).to_string());
-                match self.engine.state.databases.get(&db_name) {
-                    Some(db) => match self.decrypt_secret_string(&db.url_secret) {
-                        Some(url) => HttpResponse::json(
-                            200,
-                            &DatabaseUrlResponse {
-                                name: db_name.clone(),
-                                url,
-                                vip: service_vip(&pg_service_name(&db_name)),
-                            },
-                        ),
-                        None => {
-                            HttpResponse::error(500, "database URL secret missing or unreadable")
-                        }
-                    },
-                    None => HttpResponse::error(404, format!("database not found: {name}")),
+                if alakir_core::auth::is_system_database(name) {
+                    HttpResponse::error(
+                        403,
+                        format!("database '{name}' is reserved for Alakir internal use"),
+                    )
+                } else {
+                    let db_name = DbName((*name).to_string());
+                    match self.engine.state.databases.get(&db_name) {
+                        Some(db) => match self.decrypt_secret_string(&db.url_secret) {
+                            Some(url) => HttpResponse::json(
+                                200,
+                                &DatabaseUrlResponse {
+                                    name: db_name.clone(),
+                                    url,
+                                    vip: service_vip(&pg_service_name(&db_name)),
+                                },
+                            ),
+                            None => HttpResponse::error(
+                                500,
+                                "database URL secret missing or unreadable",
+                            ),
+                        },
+                        None => HttpResponse::error(404, format!("database not found: {name}")),
+                    }
                 }
             }
             ("DELETE", ["v1", "databases", name]) => {
-                let db_name = DbName((*name).to_string());
-                for sec in [
-                    db_url_secret_name(&db_name),
-                    db_password_secret_name(&db_name),
-                ] {
-                    self.submit_command(Command::DeleteSecret { name: sec });
+                if alakir_core::auth::is_system_database(name) {
+                    HttpResponse::error(
+                        403,
+                        format!("database '{name}' is reserved for Alakir internal use"),
+                    )
+                } else {
+                    let db_name = DbName((*name).to_string());
+                    for sec in [
+                        db_url_secret_name(&db_name),
+                        db_password_secret_name(&db_name),
+                    ] {
+                        self.submit_command(Command::DeleteSecret { name: sec });
+                    }
+                    self.propose_or_forward(Command::DeleteDatabase { name: db_name })
                 }
-                self.propose_or_forward(Command::DeleteDatabase { name: db_name })
             }
             ("POST", ["v1", "nodes", raw_id, action @ ("drain" | "undrain")]) => {
                 match raw_id.parse::<u64>() {
@@ -6284,6 +6764,10 @@ async fn run_loop(
                     let is_fresh_cluster = ctx.engine.state.nodes.is_empty();
                     let mut labels = ctx.node_cfg.labels.clone();
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
+                    labels.insert(
+                        alakir_core::auth::AUTH_FEATURE_LABEL.into(),
+                        "true".into(),
+                    );
                     labels
                         .entry("system".into())
                         .or_insert_with(|| host_nix_system().to_string());
@@ -6313,11 +6797,20 @@ async fn run_loop(
                     && let Some(me) = ctx.engine.state.nodes.get(&ctx.node_cfg.node_id).cloned()
                     && (me.labels.get("_api_addr").map(String::as_str)
                         != Some(ctx.actual_api_addr.as_str())
-                        || me.labels.get("system").map(String::as_str) != Some(host_nix_system()))
+                        || me.labels.get("system").map(String::as_str) != Some(host_nix_system())
+                        || me
+                            .labels
+                            .get(alakir_core::auth::AUTH_FEATURE_LABEL)
+                            .map(String::as_str)
+                            != Some("true"))
                 {
                     let mut labels = me.labels;
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
                     labels.insert("system".into(), host_nix_system().to_string());
+                    labels.insert(
+                        alakir_core::auth::AUTH_FEATURE_LABEL.into(),
+                        "true".into(),
+                    );
                     ctx.submit_command(Command::UpdateNodeCapacity {
                         id: ctx.node_cfg.node_id,
                         capacity: me.capacity,

@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::alerts::is_alert_secret;
+use crate::auth::{
+    AuthRealmSpec, RealmName, RouteAuth, is_system_database, is_system_secret,
+    route_overlaps_auth_prefix, validate_auth_realm_spec,
+};
 use crate::capabilities::KnownResources;
 use crate::pg::{parse_pg_holder, pg_lease_name};
 use crate::streams::{StreamMode, StreamSpec};
@@ -82,6 +86,10 @@ pub struct ClusterState {
     /// before all nodes support PSKs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub wg_psk_enabled: bool,
+    /// Declarative Identity & Zero-Trust Edge Auth realms (`_cluster` + app realms).
+    /// Policy metadata only (no user rows, credentials, or sessions).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub auth_realms: BTreeMap<RealmName, AuthRealmSpec>,
 }
 
 /// Linearizable outcome returned by `ClusterState::apply_mut` at the exact log index where a
@@ -340,6 +348,25 @@ pub enum Command {
     SetWgPskEnabled {
         enabled: bool,
     },
+    /// Create or update an Edge Auth realm policy (preserves monotonic `revocation_epoch`).
+    UpsertAuthRealm {
+        spec: AuthRealmSpec,
+    },
+    /// Delete an Edge Auth realm (fails with `Conflict` if any active route still references it).
+    DeleteAuthRealm {
+        name: RealmName,
+    },
+    /// Atomically increment a realm's `revocation_epoch` to immediately invalidate all issued access tokens.
+    BumpAuthRevocationEpoch {
+        name: RealmName,
+    },
+    /// Internal-only bootstrap for reserved system Mini-Neon databases (e.g. `_auth`, `pg_port = 0`).
+    BootstrapSystemDatabase {
+        spec: PgSpec,
+        url_secret: SecretName,
+        password_secret: SecretName,
+        now_ms: u64,
+    },
 }
 
 impl Command {
@@ -388,6 +415,7 @@ impl ClusterState {
             certs: BTreeMap::new(),
             acme_challenges: BTreeMap::new(),
             wg_psk_enabled: false,
+            auth_realms: BTreeMap::new(),
         }
     }
 
@@ -516,12 +544,22 @@ impl ClusterState {
                 if spec.bundle_digest.as_ref().is_some_and(|d| !d.is_valid()) {
                     return CommandOutcome::Conflict;
                 }
-                if spec
-                    .secrets
-                    .iter()
-                    .chain(spec.secret_env.values())
-                    .any(|s| is_alert_secret(&s.0))
+                if spec.databases.iter().any(|d| is_system_database(&d.0))
+                    || spec
+                        .secrets
+                        .iter()
+                        .chain(spec.secret_env.values())
+                        .any(|s| is_alert_secret(&s.0) || is_system_secret(&s.0))
                 {
+                    return CommandOutcome::Conflict;
+                }
+                if !self.validate_route_auth_bindings(
+                    Some(&spec.name),
+                    None,
+                    spec.routes
+                        .iter()
+                        .map(|r| (r.host.0.as_str(), r.path_prefix.as_str(), r.auth.as_ref())),
+                ) {
                     return CommandOutcome::Conflict;
                 }
                 if let Some(caps) = &spec.capabilities {
@@ -1110,6 +1148,9 @@ impl ClusterState {
                 );
             }
             Command::DeleteDatabase { name } => {
+                if is_system_database(&name.0) {
+                    return CommandOutcome::Conflict;
+                }
                 if let Some(removed) = self.databases.remove(name) {
                     for br in removed.branches.keys() {
                         self.leases
@@ -1130,6 +1171,9 @@ impl ClusterState {
                 fork_lsn,
                 now_ms,
             } => {
+                if is_system_database(&db.0) {
+                    return CommandOutcome::Conflict;
+                }
                 let valid_name = !branch.0.is_empty()
                     && branch.0.len() <= 63
                     && branch.0.bytes().all(|b| {
@@ -1166,6 +1210,9 @@ impl ClusterState {
                 );
             }
             Command::DeleteDbBranch { db, branch } => {
+                if is_system_database(&db.0) {
+                    return CommandOutcome::Conflict;
+                }
                 let Some(database) = self.databases.get_mut(db) else {
                     return CommandOutcome::Conflict;
                 };
@@ -1189,6 +1236,9 @@ impl ClusterState {
                 state,
                 now_ms,
             } => {
+                if is_system_database(&db.0) {
+                    return CommandOutcome::Conflict;
+                }
                 let Some(database) = self.databases.get_mut(db) else {
                     return CommandOutcome::Conflict;
                 };
@@ -1235,8 +1285,24 @@ impl ClusterState {
                     .required_secrets
                     .iter()
                     .chain(spec.secret_env.values())
-                    .any(|s| !self.secrets.contains_key(s) || is_alert_secret(&s.0))
+                    .any(|s| {
+                        !self.secrets.contains_key(s)
+                            || is_alert_secret(&s.0)
+                            || is_system_secret(&s.0)
+                    })
                 {
+                    return CommandOutcome::Conflict;
+                }
+                if spec.databases.iter().any(|d| is_system_database(&d.0)) {
+                    return CommandOutcome::Conflict;
+                }
+                if !self.validate_route_auth_bindings(
+                    None,
+                    Some(&spec.name),
+                    spec.routes
+                        .iter()
+                        .map(|r| (r.host.0.as_str(), r.path_prefix.as_str(), r.auth.as_ref())),
+                ) {
                     return CommandOutcome::Conflict;
                 }
                 if let Some(caps) = &spec.capabilities {
@@ -1348,6 +1414,87 @@ impl ClusterState {
             Command::SetWgPskEnabled { enabled } => {
                 self.wg_psk_enabled = *enabled;
             }
+            Command::UpsertAuthRealm { spec } => {
+                if validate_auth_realm_spec(spec, false).is_err() {
+                    return CommandOutcome::Conflict;
+                }
+                let mut next = spec.clone();
+                let prev_epoch = self
+                    .auth_realms
+                    .get(&spec.name)
+                    .map_or(0, |r| r.revocation_epoch);
+                next.revocation_epoch = next.revocation_epoch.max(prev_epoch).max(1);
+                self.auth_realms.insert(next.name.clone(), next);
+            }
+            Command::DeleteAuthRealm { name } => {
+                let referenced_by_svc = self.services.values().any(|s| {
+                    s.spec
+                        .routes
+                        .iter()
+                        .any(|r| r.auth.as_ref().is_some_and(|a| &a.realm == name))
+                });
+                let referenced_by_worker = self.workers.values().any(|w| {
+                    w.spec
+                        .routes
+                        .iter()
+                        .any(|r| r.auth.as_ref().is_some_and(|a| &a.realm == name))
+                });
+                if referenced_by_svc || referenced_by_worker {
+                    return CommandOutcome::Conflict;
+                }
+                self.auth_realms.remove(name);
+            }
+            Command::BumpAuthRevocationEpoch { name } => {
+                let Some(realm) = self.auth_realms.get_mut(name) else {
+                    return CommandOutcome::Conflict;
+                };
+                realm.revocation_epoch = realm.revocation_epoch.saturating_add(1);
+            }
+            Command::BootstrapSystemDatabase {
+                spec,
+                url_secret,
+                password_secret,
+                now_ms,
+            } => {
+                if !is_system_database(&spec.name.0) {
+                    return CommandOutcome::Conflict;
+                }
+                if self.databases.contains_key(&spec.name) {
+                    return CommandOutcome::Ok;
+                }
+                let mut spec = spec.clone();
+                spec.replicas = spec.replicas.max(1);
+                // System databases NEVER bind a pgwire TCP port or VIP.
+                spec.pg_port = 0;
+                let mut branches = BTreeMap::new();
+                let main = BranchName::main();
+                branches.insert(
+                    main.clone(),
+                    PgBranch {
+                        name: main,
+                        parent: None,
+                        fork_lsn: 0,
+                        compute_state: PgComputeState::Active,
+                        committed_lsn: 0,
+                        disk_consistent_lsn: 0,
+                        last_fence_token: 0,
+                        active_compute: None,
+                        last_activity_ms: *now_ms,
+                        created_at_ms: *now_ms,
+                    },
+                );
+                self.databases.insert(
+                    spec.name.clone(),
+                    Database {
+                        spec,
+                        members: Vec::new(),
+                        url_secret: url_secret.clone(),
+                        password_secret: password_secret.clone(),
+                        branches,
+                        created_at_ms: *now_ms,
+                    },
+                );
+            }
         }
         CommandOutcome::Ok
     }
@@ -1382,6 +1529,59 @@ impl ClusterState {
                 self.jobs.remove(&id);
             }
         }
+    }
+
+    /// Fail-closed validation for route auth bindings across Services and Workers:
+    /// 1. Rejects any route whose `path_prefix` overlaps `/__alakir_auth`.
+    /// 2. Rejects any `RouteAuth` referencing a missing realm in `self.auth_realms`.
+    /// 3. Enforces at most 1 auth realm per host across all active Services, Workers, and
+    ///    the incoming candidate routes (matches cookie & WebAuthn `rpId` scoping).
+    fn validate_route_auth_bindings<'a>(
+        &self,
+        skip_service: Option<&ServiceName>,
+        skip_worker: Option<&WorkerName>,
+        incoming: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a RouteAuth>)>,
+    ) -> bool {
+        let mut host_realms: BTreeMap<String, RealmName> = BTreeMap::new();
+        for (sname, svc) in &self.services {
+            if skip_service == Some(sname) {
+                continue;
+            }
+            for r in &svc.spec.routes {
+                if let Some(a) = &r.auth {
+                    host_realms.insert(r.host.0.to_ascii_lowercase(), a.realm.clone());
+                }
+            }
+        }
+        for (wname, worker) in &self.workers {
+            if skip_worker == Some(wname) {
+                continue;
+            }
+            for r in &worker.spec.routes {
+                if let Some(a) = &r.auth {
+                    host_realms.insert(r.host.0.to_ascii_lowercase(), a.realm.clone());
+                }
+            }
+        }
+        for (host, path_prefix, auth) in incoming {
+            if route_overlaps_auth_prefix(path_prefix) {
+                return false;
+            }
+            if let Some(a) = auth {
+                if !self.auth_realms.contains_key(&a.realm) {
+                    return false;
+                }
+                let norm_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                if let Some(existing) = host_realms.get(&norm_host) {
+                    if existing != &a.realm {
+                        return false;
+                    }
+                } else {
+                    host_realms.insert(norm_host, a.realm.clone());
+                }
+            }
+        }
+        true
     }
 
     /// Pure function: current version map for every secret referenced by `spec`

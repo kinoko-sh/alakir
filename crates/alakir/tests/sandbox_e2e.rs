@@ -69,6 +69,7 @@ async fn test_sandbox_e2e_exec_layers_timeout_caps_preview_db_and_egress() {
         environment: None,
         databases: vec![pg_spec],
         streams: Vec::new(),
+        auth_realms: Vec::new(),
         services: vec![
             ServiceSpec {
                 name: ServiceName("runner".into()),

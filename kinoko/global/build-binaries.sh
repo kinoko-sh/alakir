@@ -17,6 +17,7 @@ echo "==> Building alakir-next from working tree ($TARGET)..."
 CARGO_INCREMENTAL=0 cargo zigbuild --release --bin alakir --target "$TARGET"
 cp "target/${TARGET_DIR}/release/alakir" "kinoko/global/alakir-next"
 cp "target/${TARGET_DIR}/release/alakir" "kinoko/ci/alakir"
+cp "target/${TARGET_DIR}/release/alakir" "kinoko/auth/alakir"
 
 WORKTREE=$(mktemp -d /tmp/alakir-prev-wt.XXXXXX)
 cleanup() {

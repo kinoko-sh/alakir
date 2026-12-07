@@ -2,13 +2,15 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use alakir_core::auth::{AccessClaims, TokenCheck};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::digest::{SHA256, digest};
 use ring::hkdf;
 use ring::hmac;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Constant-time string equality that also hides length differences via HMAC-SHA256 verification.
@@ -235,6 +237,25 @@ impl SecretKey {
         self.derive_subkey("alakir-telemetry-otlp-v1")
     }
 
+    /// Derive a per-realm, versioned 256-bit HMAC-SHA256 key for short-lived Edge Auth
+    /// access tokens (`__Host-alakir_at`), isolated per `(realm, key_version)`.
+    pub fn derive_auth_token_key(&self, realm: &str, key_version: u32) -> AuthTokenKey {
+        let domain = format!("alakir-auth-hs256-v1:{realm}:{key_version}");
+        AuthTokenKey {
+            kid: format!("{realm}-v{key_version}"),
+            key: self.derive_subkey(&domain),
+        }
+    }
+
+    /// Derive a per-realm 256-bit AES-256-GCM key for stateless encrypted transaction cookies
+    /// (`__Host-alakir_tx`) binding WebAuthn/OIDC challenges without unauthenticated DB writes.
+    pub fn derive_auth_tx_key(&self, realm: &str) -> AuthTxKey {
+        let domain = format!("alakir-auth-tx-v1:{realm}");
+        AuthTxKey {
+            key: self.derive_subkey(&domain),
+        }
+    }
+
     /// Derive the cluster's deterministic Ed25519 Nix binary cache signing keypair using
     /// domain-separated HMAC-SHA256 (`"alakir-nix-cache-ed25519-v1:" || key_name`).
     pub fn derive_nix_signing_key(&self, key_name: &str) -> io::Result<NixSigningKey> {
@@ -251,6 +272,159 @@ impl SecretKey {
             key_name: key_name.to_string(),
             keypair,
         })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AccessJwtHeader {
+    alg: String,
+    typ: String,
+    kid: String,
+}
+
+/// Per-realm HKDF-derived HMAC-SHA256 signer/verifier for Edge Auth access tokens.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct AuthTokenKey {
+    #[zeroize(skip)]
+    kid: String,
+    key: [u8; 32],
+}
+
+impl AuthTokenKey {
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// Sign [`AccessClaims`] into a compact JWS (`header.payload.signature`).
+    pub fn sign_access_token(&self, claims: &AccessClaims) -> io::Result<String> {
+        let header = AccessJwtHeader {
+            alg: "HS256".to_string(),
+            typ: AccessClaims::TYP.to_string(),
+            kid: self.kid.clone(),
+        };
+        let header_json = serde_json::to_vec(&header)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let payload_json = serde_json::to_vec(claims)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let h_b64 = URL_SAFE_NO_PAD.encode(header_json);
+        let p_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let mac_key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        let tag = hmac::sign(&mac_key, signing_input.as_bytes());
+        let s_b64 = URL_SAFE_NO_PAD.encode(tag.as_ref());
+        Ok(format!("{signing_input}.{s_b64}"))
+    }
+
+    /// Verify a compact JWS access token in constant time, enforcing strict `alg`, `typ`, `kid`,
+    /// `realm`, `iat` clock-skew (`<= now + 30s`), and `exp`.
+    pub fn verify_access_token(
+        &self,
+        token: &str,
+        expected_realm: &str,
+        now_secs: u64,
+    ) -> TokenCheck {
+        if token.len() > 8192 {
+            return TokenCheck::Invalid;
+        }
+        let mut parts = token.split('.');
+        let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return TokenCheck::Invalid;
+        };
+        let Ok(sig_bytes) = URL_SAFE_NO_PAD.decode(s_b64) else {
+            return TokenCheck::Invalid;
+        };
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let mac_key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        if hmac::verify(&mac_key, signing_input.as_bytes(), &sig_bytes).is_err() {
+            return TokenCheck::Invalid;
+        }
+        let Ok(h_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
+            return TokenCheck::Invalid;
+        };
+        let Ok(header) = serde_json::from_slice::<AccessJwtHeader>(&h_bytes) else {
+            return TokenCheck::Invalid;
+        };
+        if header.alg != "HS256" || header.typ != AccessClaims::TYP || header.kid != self.kid {
+            return TokenCheck::Invalid;
+        }
+        let Ok(p_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
+            return TokenCheck::Invalid;
+        };
+        let Ok(claims) = serde_json::from_slice::<AccessClaims>(&p_bytes) else {
+            return TokenCheck::Invalid;
+        };
+        if claims.typ != AccessClaims::TYP
+            || claims.kid != self.kid
+            || claims.realm != expected_realm
+            || claims.sub.is_empty()
+            || claims.iat > now_secs.saturating_add(30)
+        {
+            return TokenCheck::Invalid;
+        }
+        if claims.exp <= now_secs {
+            return TokenCheck::Expired;
+        }
+        TokenCheck::Valid(claims)
+    }
+}
+
+/// Per-realm HKDF-derived AES-256-GCM key for encrypted `__Host-alakir_tx` challenge cookies.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct AuthTxKey {
+    key: [u8; 32],
+}
+
+impl AuthTxKey {
+    pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> io::Result<String> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        getrandom::getrandom(&mut nonce_bytes).map_err(|e| io::Error::other(e.to_string()))?;
+        let unbound = UnboundKey::new(&AES_256_GCM, &self.key)
+            .map_err(|_| io::Error::other("aead key init"))?;
+        let key = LessSafeKey::new(unbound);
+        let mut in_out = plaintext.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad),
+            &mut in_out,
+        )
+        .map_err(|_| io::Error::other("aead seal failed"))?;
+        let mut out = Vec::with_capacity(NONCE_LEN + in_out.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&in_out);
+        Ok(URL_SAFE_NO_PAD.encode(out))
+    }
+
+    pub fn open(&self, aad: &[u8], token: &str) -> io::Result<Vec<u8>> {
+        if token.len() > 8192 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tx cookie too large",
+            ));
+        }
+        let blob = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if blob.len() < NONCE_LEN + AES_256_GCM.tag_len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tx cookie too short",
+            ));
+        }
+        let nonce_bytes: [u8; NONCE_LEN] = blob[..NONCE_LEN].try_into().unwrap();
+        let mut buf = blob[NONCE_LEN..].to_vec();
+        let unbound = UnboundKey::new(&AES_256_GCM, &self.key)
+            .map_err(|_| io::Error::other("aead key init"))?;
+        let key = LessSafeKey::new(unbound);
+        let plain = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                &mut buf,
+            )
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tx cookie decrypt failed"))?;
+        Ok(plain.to_vec())
     }
 }
 
@@ -299,5 +473,81 @@ mod tests {
         assert!(validate_secret_name("a/../b").is_err());
         assert!(validate_secret_name("a\\b").is_err());
         assert!(validate_secret_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn auth_token_key_signs_verifies_isolates_realms_and_rejects_tamper() {
+        let sk = SecretKey::generate().unwrap();
+        let k_app = sk.derive_auth_token_key("katarineko", 1);
+        let k_other_realm = sk.derive_auth_token_key("_cluster", 1);
+        let k_v2 = sk.derive_auth_token_key("katarineko", 2);
+
+        let claims = AccessClaims {
+            typ: AccessClaims::TYP.into(),
+            kid: k_app.kid().into(),
+            realm: "katarineko".into(),
+            sub: "u-1".into(),
+            email: "marce@example.com".into(),
+            roles: vec!["admin".into()],
+            method: "passkey".into(),
+            epoch: 1,
+            iat: 1_000,
+            exp: 1_900,
+        };
+        let tok = k_app.sign_access_token(&claims).unwrap();
+        assert_eq!(
+            k_app.verify_access_token(&tok, "katarineko", 1_500),
+            TokenCheck::Valid(claims.clone())
+        );
+        // Expired
+        assert_eq!(
+            k_app.verify_access_token(&tok, "katarineko", 1_900),
+            TokenCheck::Expired
+        );
+        // Cross-realm key & expected_realm isolation
+        assert_eq!(
+            k_other_realm.verify_access_token(&tok, "_cluster", 1_500),
+            TokenCheck::Invalid
+        );
+        assert_eq!(
+            k_app.verify_access_token(&tok, "_cluster", 1_500),
+            TokenCheck::Invalid
+        );
+        // Key version isolation
+        assert_eq!(
+            k_v2.verify_access_token(&tok, "katarineko", 1_500),
+            TokenCheck::Invalid
+        );
+        // Future iat > now + 30s rejected
+        assert_eq!(
+            k_app.verify_access_token(&tok, "katarineko", 900),
+            TokenCheck::Invalid
+        );
+        // Tampered token rejected
+        let mut tampered = tok.clone();
+        tampered.push('A');
+        assert_eq!(
+            k_app.verify_access_token(&tampered, "katarineko", 1_500),
+            TokenCheck::Invalid
+        );
+    }
+
+    #[test]
+    fn auth_tx_key_roundtrips_and_enforces_aad() {
+        let sk = SecretKey::generate().unwrap();
+        let tx = sk.derive_auth_tx_key("katarineko");
+        let sealed = tx
+            .seal(b"katarineko|app.com|passkey", b"payload-123")
+            .unwrap();
+        assert_eq!(
+            tx.open(b"katarineko|app.com|passkey", &sealed).unwrap(),
+            b"payload-123"
+        );
+        assert!(tx.open(b"katarineko|evil.com|passkey", &sealed).is_err());
+        assert!(
+            sk.derive_auth_tx_key("_cluster")
+                .open(b"katarineko|app.com|passkey", &sealed)
+                .is_err()
+        );
     }
 }

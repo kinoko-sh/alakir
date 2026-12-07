@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+DATA_DIR="${DATA_DIR:-/data}"
+NODE_NAME="${NODE_NAME:-n1}"
+BOOTSTRAP="${BOOTSTRAP:-0}"
+JOIN_TOKEN="${JOIN_TOKEN:-kinoko-auth-join-0001}"
+API_TOKEN="${API_TOKEN:-kinoko-auth-api-0001}"
+SEED_PEER="${SEED_PEER:-n1:7400}"
+
+mkdir -p "$DATA_DIR"
+
+# Run the local echo backend on port 20000 (first port allocated by Alakir scheduler)
+# so `--mock-runtime` ingress (`backend_host_override = 127.0.0.1`) reaches it on every node.
+PORT=20000 python3 /usr/local/bin/echo_app.py &
+
+if [ ! -f "$DATA_DIR/node.json" ]; then
+  if [ "$BOOTSTRAP" = "1" ]; then
+    alakir init \
+      --data-dir "$DATA_DIR" \
+      --addr "0.0.0.0:7400" \
+      --peer-addr "${NODE_NAME}:7401" \
+      --join-token "$JOIN_TOKEN" \
+      --init-api-token "$API_TOKEN"
+  else
+    until alakir join \
+      --peer "$SEED_PEER" \
+      --token "$JOIN_TOKEN" \
+      --role voter \
+      --data-dir "$DATA_DIR" \
+      --addr "0.0.0.0:7400" \
+      --peer-addr "${NODE_NAME}:7401"; do
+      sleep 0.3
+    done
+  fi
+fi
+
+exec alakir daemon \
+  --data-dir "$DATA_DIR" \
+  --mock-runtime \
+  --ingress-http "0.0.0.0:8080"

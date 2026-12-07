@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use alakir_core::auth::{AuthMode, AuthRealmSpec, RealmName, RouteAuth, realm_secret_allowed};
 use alakir_core::diff::{Backend, derive_routes};
 use alakir_core::state::ClusterState;
-use alakir_core::types::{AllocId, Domain, NodeId, ServiceName, WgIp, WorkerName};
+use alakir_core::types::{
+    AllocId, Domain, NodeId, SecretEntry, SecretName, ServiceName, WgIp, WorkerName,
+};
 
 /// Reserved Raft CAS-KV key exposing Alakir's own control plane (`/ui`, `/v1/*`,
 /// `/v1/ci/webhooks/github`, `/nix-cache/*`) over automatic ACME HTTPS ingress.
@@ -32,6 +35,7 @@ pub fn control_hosts_from_state(state: &ClusterState) -> Vec<String> {
 struct HostRoute {
     path_prefix: String,
     backends: Vec<Backend>,
+    auth: Option<RouteAuth>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +43,7 @@ struct WorkerHostRoute {
     path_prefix: String,
     worker: WorkerName,
     do_class: Option<String>,
+    auth: Option<RouteAuth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +66,9 @@ pub struct IngressSnapshot {
     worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>>,
     alloc_services: BTreeMap<AllocId, ServiceName>,
     control_hosts: BTreeSet<String>,
+    auth_realms: BTreeMap<RealmName, AuthRealmSpec>,
+    host_realms: BTreeMap<String, RealmName>,
+    oidc_client_secrets: BTreeMap<SecretName, SecretEntry>,
     pub acme_challenges: BTreeMap<String, String>,
     rr: AtomicUsize,
 }
@@ -71,24 +79,45 @@ impl IngressSnapshot {
     }
 
     pub fn from_state_with_control_port(state: &ClusterState, control_port: Option<u16>) -> Self {
+        let mut service_route_auth: BTreeMap<(String, String), RouteAuth> = BTreeMap::new();
+        let mut host_realms: BTreeMap<String, RealmName> = BTreeMap::new();
+        for svc in state.services.values() {
+            for r in &svc.spec.routes {
+                if let Some(auth) = &r.auth {
+                    let host = normalize_host(&r.host.0);
+                    if !host.is_empty() {
+                        service_route_auth
+                            .insert((host.clone(), r.path_prefix.clone()), auth.clone());
+                        host_realms.insert(host, auth.realm.clone());
+                    }
+                }
+            }
+        }
+
         let table = derive_routes(state);
         let mut routes_by_host: BTreeMap<String, Vec<HostRoute>> = BTreeMap::new();
         for ((domain, path_prefix), backends) in table.routes {
             if backends.is_empty() {
                 continue;
             }
-            routes_by_host
-                .entry(domain.0.to_ascii_lowercase())
-                .or_default()
-                .push(HostRoute {
-                    path_prefix,
-                    backends,
-                });
+            let host = domain.0.to_ascii_lowercase();
+            let auth = service_route_auth
+                .get(&(host.clone(), path_prefix.clone()))
+                .cloned();
+            routes_by_host.entry(host).or_default().push(HostRoute {
+                path_prefix,
+                backends,
+                auth,
+            });
         }
         let mut control_hosts = BTreeSet::new();
+        let cluster_realm_exists = state.auth_realms.contains_key(&RealmName::cluster());
         if let Some(port) = control_port {
             for host in control_hosts_from_state(state) {
                 control_hosts.insert(host.clone());
+                if cluster_realm_exists {
+                    host_realms.insert(host.clone(), RealmName::cluster());
+                }
                 // Replace any service route on the control-plane domain so deployed workloads
                 // cannot shadow `system/control_host` and intercept admin Bearer tokens.
                 routes_by_host.insert(
@@ -101,6 +130,7 @@ impl IngressSnapshot {
                             wg_ip: WgIp([127, 0, 0, 1]),
                             port,
                         }],
+                        auth: None,
                     }],
                 );
             }
@@ -122,6 +152,9 @@ impl IngressSnapshot {
                 if host.is_empty() || control_hosts.contains(&host) {
                     continue;
                 }
+                if let Some(auth) = &r.auth {
+                    host_realms.insert(host.clone(), auth.realm.clone());
+                }
                 worker_routes_by_host
                     .entry(host)
                     .or_default()
@@ -129,6 +162,7 @@ impl IngressSnapshot {
                         path_prefix: r.path_prefix.clone(),
                         worker: worker.name.clone(),
                         do_class: r.do_class.clone(),
+                        auth: r.auth.clone(),
                     });
             }
         }
@@ -147,11 +181,25 @@ impl IngressSnapshot {
             .map(|(id, a)| (*id, a.service.clone()))
             .collect();
 
+        let mut oidc_client_secrets = BTreeMap::new();
+        for realm in state.auth_realms.values() {
+            for p in &realm.oidc {
+                if realm_secret_allowed(&realm.name, &p.client_secret)
+                    && let Some(entry) = state.secrets.get(&p.client_secret)
+                {
+                    oidc_client_secrets.insert(p.client_secret.clone(), entry.clone());
+                }
+            }
+        }
+
         Self {
             routes_by_host,
             worker_routes_by_host,
             alloc_services,
             control_hosts,
+            auth_realms: state.auth_realms.clone(),
+            host_realms,
+            oidc_client_secrets,
             acme_challenges: state.acme_challenges.clone(),
             rr: AtomicUsize::new(0),
         }
@@ -177,15 +225,24 @@ impl IngressSnapshot {
 
     /// Longest-prefix match on `(Host, path)` for deployed Elm-Wasm Workers & DO classes.
     pub fn match_worker(&self, host_header: &str, path: &str) -> Option<MatchedWorkerRoute> {
+        self.match_worker_with_auth(host_header, path)
+            .map(|(m, _)| m)
+    }
+
+    pub fn match_worker_with_auth(
+        &self,
+        host_header: &str,
+        path: &str,
+    ) -> Option<(MatchedWorkerRoute, Option<RouteAuth>)> {
         let host = normalize_host(host_header);
         let candidates = self.worker_routes_by_host.get(&host)?;
         let route = candidates
             .iter()
             .find(|r| path_matches(&r.path_prefix, path))?;
-        match &route.do_class {
-            None => Some(MatchedWorkerRoute::Stateless {
+        let matched = match &route.do_class {
+            None => MatchedWorkerRoute::Stateless {
                 worker: route.worker.clone(),
-            }),
+            },
             Some(class) => {
                 let prefix = route.path_prefix.trim_end_matches('/');
                 let rest = if prefix.is_empty() {
@@ -205,25 +262,79 @@ impl IngressSnapshot {
                 if id.is_empty() {
                     return None;
                 }
-                Some(MatchedWorkerRoute::Do {
+                MatchedWorkerRoute::Do {
                     worker: route.worker.clone(),
                     class: class.clone(),
                     id,
                     sub_path: sub,
-                })
+                }
             }
-        }
+        };
+        Some((matched, route.auth.clone()))
     }
 
     /// Longest-prefix match on `(Host, path)` with lock-free round-robin backend selection.
     pub fn match_backend(&self, host_header: &str, path: &str) -> Option<&Backend> {
+        self.match_backend_with_auth(host_header, path)
+            .map(|(b, _)| b)
+    }
+
+    pub fn match_backend_with_auth(
+        &self,
+        host_header: &str,
+        path: &str,
+    ) -> Option<(&Backend, Option<RouteAuth>)> {
         let host = normalize_host(host_header);
         let candidates = self.routes_by_host.get(&host)?;
         let route = candidates
             .iter()
             .find(|r| path_matches(&r.path_prefix, path))?;
         let idx = self.rr.fetch_add(1, Ordering::Relaxed) % route.backends.len();
-        route.backends.get(idx)
+        let backend = route.backends.get(idx)?;
+        let mut auth = route.auth.clone();
+        // Gate control-host UI routes (`/`, `/ui`, `/ui/*`) with `_cluster` `Required`,
+        // and verify optional `_cluster` cookies on `/v1/*` so `/ui` works without static
+        // `localStorage` tokens while preserving Bearer `api_token` break-glass auth.
+        if auth.is_none()
+            && backend.alloc_id.0 == 0
+            && self.control_hosts.contains(&host)
+            && self
+                .auth_realms
+                .get(&RealmName::cluster())
+                .is_some_and(|r| r.enforce_ui)
+        {
+            if path == "/" || path == "/ui" || path.starts_with("/ui/") {
+                auth = Some(RouteAuth {
+                    realm: RealmName::cluster(),
+                    mode: AuthMode::Required,
+                    roles: Vec::new(),
+                });
+            } else if path == "/v1" || path.starts_with("/v1/") {
+                auth = Some(RouteAuth {
+                    realm: RealmName::cluster(),
+                    mode: AuthMode::Optional,
+                    roles: Vec::new(),
+                });
+            }
+        }
+        Some((backend, auth))
+    }
+
+    pub fn auth_realm(&self, name: &RealmName) -> Option<&AuthRealmSpec> {
+        self.auth_realms.get(name)
+    }
+
+    pub fn realm_for_host(&self, host_header: &str) -> Option<&AuthRealmSpec> {
+        let host = normalize_host(host_header);
+        let realm = self.host_realms.get(&host)?;
+        self.auth_realms.get(realm)
+    }
+
+    pub fn oidc_client_secret(&self, realm: &RealmName, name: &SecretName) -> Option<&SecretEntry> {
+        if !realm_secret_allowed(realm, name) {
+            return None;
+        }
+        self.oidc_client_secrets.get(name)
     }
 
     pub fn acme_challenge(&self, token: &str) -> Option<&str> {
@@ -373,6 +484,7 @@ mod tests {
                     host: Domain("ci.alakir.sh".into()),
                     path_prefix: "/v1".into(),
                     do_class: None,
+                    auth: None,
                 }],
                 do_classes: Vec::new(),
                 env: BTreeMap::new(),

@@ -40,6 +40,7 @@ Every Alakir primitive is available to **every** workload type — a native Nix 
 | **Services** | Internal HTTP/TCP (`<svc>.alakir`) | `Cmd::HttpFetch` (with configurable `timeout_ms`) | `<svc>.alakir` DNS/VIP |
 | **Jobs** | Trigger registered one-shot Jobs by name with `env` overrides | `Cmd::RunJob { id, job, env }` (`EffectOutput::JobStarted`) | `ALAKIR_SOCK` `POST /v1/jobs/run/<name>` |
 | **Secrets** | Read declared named secrets | `ctx.secret("KEY")` (resolved from Raft `secret_env`) | Scoped `/run/alakir/creds/` + env |
+| **Edge Auth** | First-party Passkeys / OIDC realms (`_cluster` & app realms) | `req.auth()` over edge-verified `x-alakir-auth-*` headers | Trusted `x-alakir-auth-*` headers (spoof-stripped at ingress & `HttpFetch`) |
 | **Egress** | Outbound HTTPS (TLS via `hyper-rustls`) | `Cmd::HttpFetch` (plus detached background fetch for `waitUntil`) | Direct HTTPS (allowlist-enforceable) |
 | **Lifecycle** | Durable timers & self-cleanup | `Cmd::SetAlarm`, `Cmd::CancelAlarm`, `Cmd::DestroySelf` | systemd restart / exit code |
 
