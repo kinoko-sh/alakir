@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 const apiTarget = process.env.ALAKIR_API_URL || 'http://127.0.0.1:7400';
 
 export default defineConfig({
-  base: '/ui/next/',
+  base: '/ui/',
   plugins: [react()],
   server: {
     port: 5173,
@@ -17,5 +17,14 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react')) return 'vendor-react';
+          if (id.includes('node_modules/@tanstack')) return 'vendor-tanstack';
+          return undefined;
+        },
+      },
+    },
   },
 });

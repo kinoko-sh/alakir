@@ -40,19 +40,42 @@ let
     in
     { inherit name version tarballBase; };
 
-  rawEntries = builtins.filter (e: matchesPlatform (builtins.elemAt e 2)) (builtins.attrValues lock.packages);
-  bySpec = builtins.listToAttrs (
-    builtins.map (entry: {
-      name = builtins.elemAt entry 0;
-      value = {
-        spec = builtins.elemAt entry 0;
-        urlOverride = builtins.elemAt entry 1;
-        hash = builtins.elemAt entry 3;
-      };
-    }) rawEntries
-  );
+  # Convert a bun.lock package key into package-name segments.
+  # Example: "@types/node/undici-types" -> [ "@types/node" "undici-types" ]
+  keyToPkgList = key:
+    let
+      segs = lib.splitString "/" key;
+      step = acc: seg:
+        if acc.scope != null then
+          { scope = null; pkgs = acc.pkgs ++ [ "${acc.scope}/${seg}" ]; }
+        else if lib.hasPrefix "@" seg then
+          { scope = seg; pkgs = acc.pkgs; }
+        else
+          { scope = null; pkgs = acc.pkgs ++ [ seg ]; };
+    in
+    (builtins.foldl' step { scope = null; pkgs = [ ]; } segs).pkgs;
 
-  fetchPkg = { spec, urlOverride, hash }:
+  packageEntries =
+    let
+      all = lib.mapAttrsToList (key: entry:
+        let
+          pkgList = keyToPkgList key;
+          meta = builtins.elemAt entry 2;
+        in
+        {
+          inherit key pkgList meta;
+          relPath = lib.concatStringsSep "/node_modules/" pkgList;
+          depth = builtins.length pkgList;
+          spec = builtins.elemAt entry 0;
+          urlOverride = builtins.elemAt entry 1;
+          hash = builtins.elemAt entry 3;
+        }
+      ) lock.packages;
+      filtered = builtins.filter (p: matchesPlatform p.meta) all;
+    in
+    builtins.sort (a: b: if a.depth != b.depth then a.depth < b.depth else a.key < b.key) filtered;
+
+  fetchPkg = { spec, urlOverride, hash, ... }:
     let
       p = parseSpec spec;
       url =
@@ -64,24 +87,66 @@ let
       inherit url hash;
     };
 
+  binCommands = pkg:
+    if pkg.depth != 1 || !(pkg.meta ? bin) then ""
+    else
+      let
+        bins =
+          if builtins.isAttrs pkg.meta.bin then pkg.meta.bin
+          else { "${lib.last (lib.splitString "/" pkg.relPath)}" = pkg.meta.bin; };
+      in
+      lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (binName: binTarget:
+          let
+            clean = lib.removePrefix "./" binTarget;
+          in
+          ''
+            chmod +x "$out/${pkg.relPath}/${clean}"
+            ln -sf "../${pkg.relPath}/${clean}" "$out/.bin/${binName}"
+          ''
+        ) bins
+      );
+
+  # Assembled directly from bun.lock without `bun install`, so Bun's internal
+  # prerelease cache-key hashing can never break offline Nix builds.
   # Cached once per bun.lock; UI source or api.ts edits never re-unpack npm deps.
-  bunCache = pkgs.runCommand "alakir-ui-bun-cache"
+  nodeModules = pkgs.runCommand "alakir-ui-node-modules"
     {
-      nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
+      nativeBuildInputs = [ pkgs.gnutar pkgs.gzip pkgs.nodejs_22 ]
+        ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.patchelf ];
     }
     ''
-      mkdir -p "$out"
+      mkdir -p "$out/.bin"
       ${lib.concatMapStringsSep "\n" (pkg:
         let
           tarball = fetchPkg pkg;
         in
         ''
-          dir="$out/${pkg.spec}@@@1"
+          dir="$out/${pkg.relPath}"
           mkdir -p "$dir"
           tar -xzf ${tarball} --strip-components=1 -C "$dir"
           chmod -R u+rwX "$dir"
+          ${binCommands pkg}
         ''
-      ) (builtins.attrValues bySpec)}
+      ) packageEntries}
+
+      for b in "$out"/.bin/*; do
+        target="$(readlink -f "$b")"
+        if [ -f "$target" ]; then
+          chmod +x "$target"
+          patchShebangs "$target"
+        fi
+      done
+
+      ${lib.optionalString pkgs.stdenv.isLinux ''
+        interp="$(cat "${pkgs.stdenv.cc}/nix-support/dynamic-linker")"
+        find "$out" -type f \( -path '*/@esbuild/*/bin/*' -o -path '*/@rollup/*/bin/*' \) | while IFS= read -r bin; do
+          chmod +x "$bin"
+          if patchelf --print-interpreter "$bin" >/dev/null 2>&1; then
+            patchelf --set-interpreter "$interp" "$bin"
+          fi
+        done
+      ''}
     '';
 
   uiSrc = lib.cleanSourceWith {
@@ -103,40 +168,27 @@ pkgs.stdenv.mkDerivation {
   version = "0.1.0";
   src = uiSrc;
 
-  nativeBuildInputs = [ pkgs.bun pkgs.nodejs_22 ] ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.patchelf ];
+  nativeBuildInputs = [ pkgs.bun pkgs.nodejs_22 ];
 
   buildPhase = ''
     runHook preBuild
     export HOME="$TMPDIR/home"
     mkdir -p "$HOME"
-    export BUN_INSTALL_CACHE_DIR="$TMPDIR/bun-cache"
-    cp -r "${bunCache}" "$BUN_INSTALL_CACHE_DIR"
-    chmod -R u+w "$BUN_INSTALL_CACHE_DIR"
 
-    bun install --offline --frozen-lockfile --ignore-scripts --backend=copyfile --no-progress
-    for b in node_modules/.bin/*; do
-      target="$(readlink -f "$b")"
-      if [ -f "$target" ]; then
-        patchShebangs "$target"
-      fi
-    done
-    ${lib.optionalString pkgs.stdenv.isLinux ''
-      interp="$(cat "$NIX_CC/nix-support/dynamic-linker")"
-      find node_modules -type f \( -path '*/@esbuild/*/bin/*' -o -path '*/@rollup/*/bin/*' \) | while IFS= read -r bin; do
-        if patchelf --print-interpreter "$bin" >/dev/null 2>&1; then
-          patchelf --set-interpreter "$interp" "$bin"
-        fi
-      done
-      export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}"
-    ''}
+    cp -r "${nodeModules}" node_modules
+    chmod -R u+w node_modules
 
     mkdir -p src/api
     cp "${tsTypes}/api.ts" src/api/generated.ts
 
+    ${lib.optionalString pkgs.stdenv.isLinux ''
+      export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}"
+    ''}
+
     export PATH="$PWD/node_modules/.bin:$PATH"
-    bun --bun run typecheck
+    tsc --noEmit
     bun test
-    bun --bun run build
+    vite build
     runHook postBuild
   '';
 

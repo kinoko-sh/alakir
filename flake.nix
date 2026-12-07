@@ -582,25 +582,6 @@ REMOTE_DEPLOY
             version = "0.1.0";
           };
 
-          ui-syntax = pkgs.runCommand "alakir-ui-syntax"
-            {
-              nativeBuildInputs = [ pkgs.python3 pkgs.nodejs_22 ];
-            }
-            ''
-              python3 -c '
-              import re, subprocess, tempfile
-              html = open("${./crates/alakir/src/ui.html}").read()
-              scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
-              assert scripts, "no <script> block found in ui.html"
-              for s in scripts:
-                  with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-                      f.write(s)
-                      path = f.name
-                  subprocess.run(["node", "--check", path], check=True)
-              '
-              touch "$out"
-            '';
-
           clippy-core = b.craneLib.cargoClippy (b.workspaceCommon // {
             src = b.coreClippySrc;
             cargoArtifacts = b.cargoArtifactsDev;
@@ -670,8 +651,8 @@ REMOTE_DEPLOY
           only_ref = "refs/heads/main";
           needs = [
             "checks.x86_64-linux.fmt"
-            "checks.x86_64-linux.ui-syntax"
             "checks.x86_64-linux.ts-types"
+            "checks.x86_64-linux.ui"
             "checks.x86_64-linux.clippy-core"
             "checks.x86_64-linux.clippy-alakir"
             "checks.x86_64-linux.tests-core-raft"

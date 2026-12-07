@@ -470,7 +470,7 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
     };
     let content_len = resp.head_content_length.unwrap_or(resp.body.len() as u64);
     let security_headers = if resp.content_type.starts_with("text/html") {
-        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
+        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n"
     } else {
         "X-Content-Type-Options: nosniff\r\n"
     };
@@ -1057,5 +1057,7 @@ mod tests {
         assert!(out.contains("X-Frame-Options: DENY"));
         assert!(out.contains("X-Content-Type-Options: nosniff"));
         assert!(out.contains("Content-Security-Policy:"));
+        assert!(out.contains("script-src 'self';"));
+        assert!(!out.contains("script-src 'self' 'unsafe-inline'"));
     }
 }

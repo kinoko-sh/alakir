@@ -9,7 +9,7 @@ const NO_CACHE: &str = "no-cache";
 
 const DEV_STUB_HTML: &str = r#"<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>Alakir UI (dev stub)</title></head>
+<head><meta charset="utf-8" /><title>ALAKIR — Console (dev stub)</title></head>
 <body style="font-family:monospace;padding:24px;background:#f6f4ee;color:#10263a">
 <h3>Alakir UI bundle not embedded in this build</h3>
 <p>Build with <code>ALAKIR_UI_DIST=ui/dist cargo build</code>, run <code>cd ui &amp;&amp; bun run dev</code>, or build via <code>nix build</code>.</p>
