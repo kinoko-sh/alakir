@@ -156,6 +156,10 @@ pub enum DoDaemonReq {
         db: DbName,
         reply: oneshot::Sender<crate::http::HttpResponse>,
     },
+    ResolveDbEndpoint {
+        db: DbName,
+        reply: oneshot::Sender<Option<(std::net::SocketAddr, Option<String>)>>,
+    },
 }
 
 pub type DoWakeupMap = Arc<std::sync::Mutex<BTreeMap<ObjectKey, Arc<tokio::sync::Notify>>>>;

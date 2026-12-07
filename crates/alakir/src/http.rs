@@ -79,6 +79,8 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
     /// Optional explicit `Content-Length` override for `HEAD` responses (body remains empty).
     pub head_content_length: Option<u64>,
+    /// Optional additional HTTP response headers (e.g. proxied sandbox preview responses).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
@@ -89,6 +91,7 @@ impl HttpResponse {
             content_type: "application/json",
             body,
             head_content_length: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -98,6 +101,7 @@ impl HttpResponse {
             content_type: "text/html; charset=utf-8",
             body: body.into(),
             head_content_length: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -107,6 +111,7 @@ impl HttpResponse {
             content_type,
             body: body.into(),
             head_content_length: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -116,6 +121,7 @@ impl HttpResponse {
             content_type,
             body,
             head_content_length: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -125,6 +131,7 @@ impl HttpResponse {
             content_type,
             body: Vec::new(),
             head_content_length: Some(content_length),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -455,9 +462,28 @@ pub async fn write_http_response_stream<S: AsyncWrite + Unpin>(
     } else {
         "X-Content-Type-Options: nosniff\r\n"
     };
+    let mut extra = String::new();
+    let mut has_custom_ct = false;
+    for (k, v) in &resp.extra_headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            has_custom_ct = true;
+        }
+        extra.push_str(k);
+        extra.push_str(": ");
+        extra.push_str(v);
+        extra.push_str("\r\n");
+    }
+    let ct_line = if has_custom_ct {
+        String::new()
+    } else {
+        format!("Content-Type: {}\r\n", resp.content_type)
+    };
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-        resp.status, reason, resp.content_type, content_len, security_headers
+        "HTTP/1.1 {} {}\r\n{}Content-Length: {}\r\n{}{}Connection: close\r\n\r\n",
+        resp.status, reason, ct_line, content_len, security_headers, extra
     );
     let mut buf = Vec::with_capacity(header.len() + resp.body.len());
     buf.extend_from_slice(header.as_bytes());
@@ -749,6 +775,7 @@ async fn http_roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
         } else {
             None
         },
+        extra_headers: hdrs.headers.into_iter().collect(),
     })
 }
 

@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alakir_core::capabilities::{Capabilities, CasOp, DoOp, StreamOp};
 use alakir_core::do_shard::ObjectKey;
+use alakir_core::sandbox::{SandboxExecRequest, SandboxStartRequest};
 use alakir_core::state::Command;
 use alakir_core::types::{
     Alloc, AllocId, BranchName, CasDigest, DbName, SecretName, ServiceName, StreamName, WorkerName,
@@ -33,6 +34,7 @@ use crate::http::{
     HttpRequest, HttpResponse, read_http_request_stream, write_http_response_stream,
 };
 use crate::neon_compute::NeonCompute;
+use crate::sandbox::SandboxEngine;
 use crate::streams::StreamEngine;
 use crate::telemetry::{ACTIVE_TRACE, TelemetryHub, TelemetrySpan, TraceContext, now_ns};
 
@@ -48,6 +50,7 @@ pub struct AllocSockContext {
     pub telemetry: Arc<TelemetryHub>,
     pub neon_compute: Arc<NeonCompute>,
     pub do_gateway: Arc<DoGateway>,
+    pub sandbox: Arc<SandboxEngine>,
     pub do_req_tx: mpsc::Sender<DoDaemonReq>,
 }
 
@@ -107,6 +110,7 @@ impl AllocSockManager {
         telemetry: Arc<TelemetryHub>,
         neon_compute: Arc<NeonCompute>,
         do_gateway: Arc<DoGateway>,
+        sandbox: Arc<SandboxEngine>,
         do_req_tx: mpsc::Sender<DoDaemonReq>,
     ) -> io::Result<PathBuf> {
         if let Some((path, _)) = self.active.get(&alloc.id) {
@@ -128,6 +132,7 @@ impl AllocSockManager {
             telemetry,
             neon_compute,
             do_gateway,
+            sandbox,
             do_req_tx,
         };
 
@@ -214,16 +219,17 @@ impl AllocSockManager {
         }
     }
 
-    pub fn retain_allocs(&mut self, keep: impl Fn(AllocId) -> bool) {
+    pub fn retain_allocs(&mut self, keep: impl Fn(AllocId) -> bool) -> Vec<AllocId> {
         let to_remove: Vec<AllocId> = self
             .active
             .keys()
             .copied()
             .filter(|id| !keep(*id))
             .collect();
-        for id in to_remove {
+        for &id in &to_remove {
             self.remove_socket(id);
         }
+        to_remove
     }
 
     pub fn shutdown_all(&mut self) {
@@ -733,6 +739,62 @@ async fn handle_alloc_sock_request(ctx: &AllocSockContext, req: HttpRequest) -> 
                 ),
                 Err(e) => HttpResponse::error(503, e.to_string()),
             }
+        }
+
+        // ── Ephemeral Sandboxes ──
+        ("POST", ["v1", "sandbox", "exec"]) => {
+            let body: SandboxExecRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(400, format!("invalid SandboxExecRequest: {e}"));
+                }
+            };
+            match ctx
+                .sandbox
+                .exec(ctx.alloc_id, ctx.capabilities.as_ref(), body)
+                .await
+            {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((status, msg)) => HttpResponse::error(status, msg),
+            }
+        }
+        ("POST", ["v1", "sandbox", "start"]) => {
+            let body: SandboxStartRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(400, format!("invalid SandboxStartRequest: {e}"));
+                }
+            };
+            match ctx
+                .sandbox
+                .start(ctx.alloc_id, ctx.capabilities.as_ref(), body)
+                .await
+            {
+                Ok(resp) => HttpResponse::json(200, &resp),
+                Err((status, msg)) => HttpResponse::error(status, msg),
+            }
+        }
+        ("DELETE", ["v1", "sandbox", raw_id]) => {
+            let id = percent_decode_segment(raw_id);
+            match ctx.sandbox.stop(ctx.alloc_id, &id).await {
+                Ok(()) => HttpResponse::json(200, &serde_json::json!({ "ok": true, "id": id })),
+                Err((status, msg)) => HttpResponse::error(status, msg),
+            }
+        }
+        (_, ["v1", "sandbox", raw_id, "http", rest @ ..]) => {
+            let id = percent_decode_segment(raw_id);
+            let mut sub_path = if rest.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", rest.join("/"))
+            };
+            if !query_str.is_empty() {
+                sub_path.push('?');
+                sub_path.push_str(query_str);
+            }
+            ctx.sandbox
+                .proxy_http(ctx.alloc_id, &id, &sub_path, &req)
+                .await
         }
 
         // ── Secrets ──

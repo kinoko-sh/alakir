@@ -293,6 +293,7 @@
               "alakir__test__peer_transport_test"
               "alakir__test__runtime_test"
               "alakir__test__s3_conditional_test"
+              "alakir__test__sandbox_e2e"
               "alakir__test__streams_e2e"
               "alakir__test__telemetry_e2e"
               "alakir__test__tls_wg_test"

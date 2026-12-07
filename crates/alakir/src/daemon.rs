@@ -87,6 +87,7 @@ use crate::nix_cache::{
 use crate::peer::{AuthenticatedPeerFrame, PeerFrame, PeerTransport};
 use crate::pg_archive::{ArchiveTarget, S3Credentials};
 use crate::runtime::{UnitRuntime, UnitState, collect_host_metrics, detect_host_capacity};
+use crate::sandbox::{DbEndpointResolver, SandboxEngine};
 use crate::streams::{StreamClusterSnapshot, StreamEngine};
 use crate::telemetry::{
     OTLP_ALLOC_HEADER, TelemetryHub, register_global_tracing_hub, spawn_journald_tailer,
@@ -983,6 +984,28 @@ async fn spawn_daemon_inner(
 
     let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(64);
     let alloc_socks = AllocSockManager::new(&data_dir)?;
+    let sandbox_db_resolver: DbEndpointResolver = {
+        let tx = do_req_tx.clone();
+        Arc::new(move |db: DbName| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let (rtx, rrx) = oneshot::channel();
+                tx.send(DoDaemonReq::ResolveDbEndpoint { db, reply: rtx })
+                    .await
+                    .ok()?;
+                tokio::time::timeout(Duration::from_secs(2), rrx)
+                    .await
+                    .ok()?
+                    .ok()?
+            })
+        })
+    };
+    let sandbox = SandboxEngine::new(
+        &data_dir,
+        cas.clone(),
+        Some(sandbox_db_resolver),
+        cfg!(target_os = "linux"),
+    );
     let raft_backup_target = crate::raft_backup::default_raft_backup_target(&data_dir);
 
     let ctx = DaemonCtx {
@@ -1002,6 +1025,7 @@ async fn spawn_daemon_inner(
         peer_transport,
         runtime,
         alloc_socks,
+        sandbox,
         wg_runtime,
         neon,
         neon_compute,
@@ -1192,6 +1216,7 @@ struct DaemonCtx {
     peer_transport: PeerTransport,
     runtime: Arc<dyn UnitRuntime>,
     alloc_socks: AllocSockManager,
+    sandbox: Arc<SandboxEngine>,
     wg_runtime: Arc<dyn WgRuntime>,
     neon: SharedNeonStorage,
     neon_compute: Arc<NeonCompute>,
@@ -1851,6 +1876,7 @@ impl DaemonCtx {
                             self.telemetry.clone(),
                             self.neon_compute.clone(),
                             self.do_gateway.clone(),
+                            self.sandbox.clone(),
                             self.do_req_tx.clone(),
                         ) {
                             Ok(sock_path) => {
@@ -1947,6 +1973,7 @@ impl DaemonCtx {
                 UnitAction::StopAndClean(id) => {
                     let _ = self.runtime.stop_unit(id).await;
                     self.alloc_socks.remove_socket(id);
+                    self.sandbox.drain_alloc(id).await;
                     self.probe_states.remove(&id);
                     stopped_now.insert(id);
                 }
@@ -1957,8 +1984,12 @@ impl DaemonCtx {
         self.probe_states
             .retain(|id, _| self.engine.state.allocs.contains_key(id));
         let engine_allocs = &self.engine.state.allocs;
-        self.alloc_socks
+        let removed_allocs = self
+            .alloc_socks
             .retain_allocs(|id| engine_allocs.contains_key(&id));
+        for id in removed_allocs {
+            self.sandbox.drain_alloc(id).await;
+        }
         let mut observed: BTreeMap<AllocId, AllocObserved> = BTreeMap::new();
 
         for (id, err) in failed_starts {
@@ -6385,6 +6416,21 @@ async fn run_loop(
                         });
                     }
                 }
+                DoDaemonReq::ResolveDbEndpoint { db, reply } => {
+                    let addr = ctx.neon_pgwire_addrs.get(&db).copied();
+                    let out = addr.map(|a| {
+                        let sec_name = db_password_secret_name(&db);
+                        let password = ctx.engine.state.secrets.get(&sec_name).and_then(|entry| {
+                            let aad = format!("secret:{}", sec_name.0);
+                            ctx.secret_key
+                                .decrypt(aad.as_bytes(), &entry.ciphertext)
+                                .ok()
+                                .and_then(|b| String::from_utf8(b).ok())
+                        });
+                        (a, password)
+                    });
+                    let _ = reply.send(out);
+                }
             },
             Some(nreq) = neon_req_rx.recv() => match nreq {
                 NeonDaemonReq::SubmitCommand(cmd) => {
@@ -6441,6 +6487,7 @@ async fn run_loop(
             }
         }
     }
+    ctx.sandbox.shutdown_all().await;
     Ok(())
 }
 
