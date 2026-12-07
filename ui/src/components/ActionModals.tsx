@@ -161,7 +161,8 @@ export function SetSecretModal({
     setBusy(true);
     try {
       const bytes = Array.from(new TextEncoder().encode(value));
-      await apiFetch('PUT', `/v1/secrets/${encodeURIComponent(clean)}`, { value: bytes });
+      const enc = clean.split('/').map(encodeURIComponent).join('/');
+      await apiFetch('PUT', `/v1/secrets/${enc}`, { value: bytes });
       toast(`Saved secret ${clean}`);
       void qc.invalidateQueries();
       onClose();
