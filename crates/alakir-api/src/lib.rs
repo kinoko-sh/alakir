@@ -260,6 +260,9 @@ pub struct HostMetrics {
     pub load_avg: [f64; 3],
     pub uptime_secs: u64,
     pub cpu_cores: u32,
+    /// Host-wide CPU utilization percentage (`0.0..=100.0`) derived from `/proc/stat` deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_pct: Option<f64>,
 }
 
 /// Live usage and capacity snapshot for a single bounded LRU cache on a node.

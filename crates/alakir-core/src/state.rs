@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::alerts::is_alert_secret;
 use crate::capabilities::KnownResources;
 use crate::pg::{parse_pg_holder, pg_lease_name};
 use crate::streams::{StreamMode, StreamSpec};
@@ -515,6 +516,14 @@ impl ClusterState {
                 if spec.bundle_digest.as_ref().is_some_and(|d| !d.is_valid()) {
                     return CommandOutcome::Conflict;
                 }
+                if spec
+                    .secrets
+                    .iter()
+                    .chain(spec.secret_env.values())
+                    .any(|s| is_alert_secret(&s.0))
+                {
+                    return CommandOutcome::Conflict;
+                }
                 if let Some(caps) = &spec.capabilities {
                     let known = KnownResources::from_state(self);
                     // Enforce secrets, databases, and binding consistency fail-closed in Raft.
@@ -696,6 +705,14 @@ impl ClusterState {
                 trigger,
                 now_ms,
             } => {
+                if spec
+                    .secrets
+                    .iter()
+                    .chain(spec.secret_env.values())
+                    .any(|s| is_alert_secret(&s.0))
+                {
+                    return CommandOutcome::Conflict;
+                }
                 match trigger {
                     JobTrigger::PreDeploy {
                         service,
@@ -746,6 +763,11 @@ impl ClusterState {
                 if spec.name.is_empty()
                     || spec.exec.is_empty()
                     || spec.bundle_digest.as_ref().is_some_and(|d| !d.is_valid())
+                    || spec
+                        .secrets
+                        .iter()
+                        .chain(spec.secret_env.values())
+                        .any(|s| is_alert_secret(&s.0))
                 {
                     return CommandOutcome::Conflict;
                 }
@@ -894,6 +916,15 @@ impl ClusterState {
                 self.prune_old_terminal_jobs();
             }
             Command::UpsertCron { cron } => {
+                if cron
+                    .job
+                    .secrets
+                    .iter()
+                    .chain(cron.job.secret_env.values())
+                    .any(|s| is_alert_secret(&s.0))
+                {
+                    return CommandOutcome::Conflict;
+                }
                 let mut next = cron.clone();
                 // Preserve last_scheduled_slot_ms across schedule/spec updates so slots aren't re-fired.
                 if let Some(prev) = self.crons.get(&cron.name)
@@ -1204,7 +1235,7 @@ impl ClusterState {
                     .required_secrets
                     .iter()
                     .chain(spec.secret_env.values())
-                    .any(|s| !self.secrets.contains_key(s))
+                    .any(|s| !self.secrets.contains_key(s) || is_alert_secret(&s.0))
                 {
                     return CommandOutcome::Conflict;
                 }

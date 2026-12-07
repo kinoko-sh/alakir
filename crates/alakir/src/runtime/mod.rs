@@ -229,12 +229,82 @@ pub fn collect_host_metrics() -> HostMetrics {
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
         .map(|v| v as u64)
         .unwrap_or(0);
+    let cpu_usage_pct = sample_host_cpu_pct();
     HostMetrics {
         mem_total_bytes,
         mem_used_bytes,
         load_avg,
         uptime_secs,
         cpu_cores,
+        cpu_usage_pct,
+    }
+}
+
+/// Parse aggregate `(busy_jiffies, total_jiffies)` from Linux `/proc/stat`.
+///
+/// Uses the first 8 columns (`user nice system idle iowait irq softirq steal`); `guest` and
+/// `guest_nice` are already accounted for inside `user`/`nice` by the Linux kernel.
+pub fn parse_proc_stat_cpu(contents: &str) -> Option<(u64, u64)> {
+    let line = contents.lines().find(|l| l.starts_with("cpu "))?;
+    let cols: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|s| s.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if cols.len() < 4 {
+        return None;
+    }
+    let idle = cols[3].saturating_add(cols.get(4).copied().unwrap_or(0));
+    let total: u64 = cols.iter().copied().fold(0u64, u64::saturating_add);
+    let busy = total.saturating_sub(idle);
+    Some((busy, total))
+}
+
+/// Compute rounded host CPU usage percentage (`0.0..=100.0`) from two `(busy, total)` samples.
+pub fn cpu_pct_from_samples(prev: (u64, u64), cur: (u64, u64)) -> Option<f64> {
+    let dt = cur.1.saturating_sub(prev.1);
+    if dt == 0 {
+        return None;
+    }
+    let db = cur.0.saturating_sub(prev.0).min(dt);
+    let pct = ((db as f64 / dt as f64) * 100.0 * 10.0).round() / 10.0;
+    Some(pct.clamp(0.0, 100.0))
+}
+
+struct CpuStatBaseline {
+    sample: (u64, u64),
+    at: std::time::Instant,
+    last_pct: Option<f64>,
+}
+
+fn sample_host_cpu_pct() -> Option<f64> {
+    static BASELINE: std::sync::OnceLock<std::sync::Mutex<Option<CpuStatBaseline>>> =
+        std::sync::OnceLock::new();
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let cur = parse_proc_stat_cpu(&raw)?;
+    let now = std::time::Instant::now();
+    let lock = BASELINE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    match guard.as_mut() {
+        None => {
+            *guard = Some(CpuStatBaseline {
+                sample: cur,
+                at: now,
+                last_pct: None,
+            });
+            None
+        }
+        Some(prev) => {
+            if now.duration_since(prev.at) < std::time::Duration::from_millis(500) {
+                return prev.last_pct;
+            }
+            let pct = cpu_pct_from_samples(prev.sample, cur).or(prev.last_pct);
+            prev.sample = cur;
+            prev.at = now;
+            prev.last_pct = pct;
+            pct
+        }
     }
 }
 
@@ -502,5 +572,19 @@ mod disk_metrics_tests {
         assert!(validate_relative_exec_bin("/bin/sh").is_err());
         assert!(validate_relative_exec_bin("../../../bin/sh").is_err());
         assert!(validate_relative_exec_bin("./bin/sh").is_err());
+    }
+
+    #[test]
+    fn parse_proc_stat_cpu_and_delta() {
+        let s1 = "cpu  100 10 40 800 50 0 0 0 0 0\ncpu0 50 5 20 400 25 0 0 0\n";
+        let s2 = "cpu  190 10 50 800 50 0 0 0 0 0\n";
+        let p1 = parse_proc_stat_cpu(s1).expect("parse s1");
+        let p2 = parse_proc_stat_cpu(s2).expect("parse s2");
+        assert_eq!(p1, (150, 1000));
+        assert_eq!(p2, (250, 1100));
+        // 100 busy / 100 total delta => 100.0%
+        assert_eq!(cpu_pct_from_samples(p1, p2), Some(100.0));
+        assert_eq!(cpu_pct_from_samples(p1, p1), None);
+        assert_eq!(cpu_pct_from_samples((100, 1000), (125, 1100)), Some(25.0));
     }
 }
