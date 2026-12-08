@@ -33,15 +33,21 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use super::IngressConfig;
-use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host};
+use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host_and_port};
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
 use crate::auth::AuthGateway;
 use crate::crypto::SecretKey;
 use crate::do_backend::DoGateway;
-use crate::do_runtime::{DoExecError, INTERNAL_LOOPBACK_HEADER};
+use crate::do_runtime::DoExecError;
 use crate::telemetry::{
     ACTIVE_TRACE, ALAKIR_TRACE_ID_HEADER, TRACEPARENT_HEADER, TelemetrySpan, TraceContext, now_ns,
 };
+
+/// HTTP header carrying the daemon's per-process random Edge Ingress proxy secret, attached ONLY
+/// by Edge Ingress when forwarding `control_host` traffic to the local control API so the daemon
+/// can trust Ingress-verified `x-alakir-auth-*` headers without granting `alakir.internal`
+/// system-worker privileges (`INTERNAL_LOOPBACK_HEADER`).
+pub const INTERNAL_INGRESS_HEADER: &str = "x-alakir-ingress-secret";
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpConnector, Incoming>;
@@ -56,11 +62,12 @@ struct ProxyState {
     snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
     client: HttpClient,
     backend_host_override: Option<String>,
+    https_enabled: bool,
     redirect_https: bool,
     do_gateway: Option<Arc<DoGateway>>,
     auth_secret_key: Option<Arc<SecretKey>>,
     auth_gateway: Option<Arc<AuthGateway>>,
-    internal_secret: Option<String>,
+    ingress_secret: Option<String>,
 }
 
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
@@ -104,22 +111,24 @@ pub async fn spawn_ingress_with_auth(
     do_gateway: Option<Arc<DoGateway>>,
     auth_secret_key: Option<Arc<SecretKey>>,
     auth_gateway: Option<Arc<AuthGateway>>,
-    internal_secret: Option<String>,
+    ingress_secret: Option<String>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<IngressAddrs> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(true);
     let client: HttpClient = Client::builder(TokioExecutor::new()).build(connector);
 
+    let https_enabled = cfg.https_addr.is_some();
     let state = Arc::new(ProxyState {
         snapshot_rx,
         client,
         backend_host_override: cfg.backend_host_override.clone(),
-        redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
+        https_enabled,
+        redirect_https: cfg.redirect_https && https_enabled,
         do_gateway,
         auth_secret_key,
         auth_gateway,
-        internal_secret,
+        ingress_secret,
     });
 
     let http_addr = match &cfg.http_addr {
@@ -245,15 +254,28 @@ async fn handle_http(
         );
     }
     let raw_host = hdr_host.or(uri_auth).unwrap_or("").to_string();
-    let host = if raw_host.is_empty() {
-        String::new()
-    } else if let Some(valid) = parse_valid_host(&raw_host) {
+    let (host, req_port) = if raw_host.is_empty() {
+        (String::new(), None)
+    } else if let Some(valid) = parse_valid_host_and_port(&raw_host) {
         valid
     } else {
         return text_response(
             StatusCode::BAD_REQUEST,
             "alakir: invalid Host header\n".into(),
         );
+    };
+    let authority = if host.is_empty() {
+        String::new()
+    } else {
+        let base = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        match req_port {
+            Some(p) if (is_https && p != 443) || (!is_https && p != 80) => format!("{base}:{p}"),
+            _ => base,
+        }
     };
 
     // Strict canonical path check BEFORE auth & route matching (rejects `//`, `/./`, `/../`,
@@ -262,11 +284,14 @@ async fn handle_http(
         return text_response(StatusCode::BAD_REQUEST, "alakir: invalid path\n".into());
     }
 
-    // 2. HTTP -> HTTPS redirect (only for matched routes / control_host, using validated host
-    //    without `:80` or raw unvalidated authority to prevent open redirects).
+    // 2. HTTP -> HTTPS redirect (for control_host, any auth-enabled host whenever HTTPS is
+    //    configured so `__Host-` cookies and auth endpoints are never served over plaintext HTTP,
+    //    and all matched hosts when `redirect_https` is enabled).
     if !is_https
         && !host.is_empty()
-        && (snap.is_control_host(&host) || (state.redirect_https && snap.has_host(&host)))
+        && (snap.is_control_host(&host)
+            || (state.https_enabled && snap.realm_for_host(&host).is_some())
+            || (state.redirect_https && snap.has_host(&host)))
     {
         let raw_pq = req
             .uri()
@@ -325,7 +350,10 @@ async fn handle_http(
         && snap.realm_for_host(&host).is_some()
     {
         return match &state.auth_gateway {
-            Some(gw) => gw.handle_request(req, remote.ip(), &host, is_https).await,
+            Some(gw) => {
+                gw.handle_request(req, remote.ip(), &host, &authority, is_https)
+                    .await
+            }
             None => json_response(
                 StatusCode::NOT_FOUND,
                 r#"{"error":"auth endpoint not configured"}"#,
@@ -445,8 +473,8 @@ async fn handle_http(
                 *req.uri_mut() = uri;
                 *req.version_mut() = hyper::Version::HTTP_11;
 
-                if !host.is_empty()
-                    && let Ok(val) = HeaderValue::from_str(&host)
+                if !authority.is_empty()
+                    && let Ok(val) = HeaderValue::from_str(&authority)
                 {
                     req.headers_mut().insert(HOST, val);
                 }
@@ -459,11 +487,11 @@ async fn handle_http(
                     HeaderValue::from_static(if is_https { "https" } else { "http" }),
                 );
                 if is_control_backend
-                    && let Some(sec) = &state.internal_secret
+                    && let Some(sec) = &state.ingress_secret
                     && let Ok(val) = HeaderValue::from_str(sec)
                 {
                     req.headers_mut()
-                        .insert(HeaderName::from_static(INTERNAL_LOOPBACK_HEADER), val);
+                        .insert(HeaderName::from_static(INTERNAL_INGRESS_HEADER), val);
                 }
                 if let Some(claims) = &verified_claims {
                     inject_auth_headers(req.headers_mut(), claims);
@@ -600,6 +628,7 @@ fn extract_and_strip_auth_cookies(headers: &mut hyper::HeaderMap) -> Result<Auth
         return Ok(AuthCookies::default());
     }
     let mut out = AuthCookies::default();
+    let mut seen_refresh = false;
     let mut kept = Vec::new();
     for raw in &raw_values {
         for pair in raw.split(';') {
@@ -618,9 +647,10 @@ fn extract_and_strip_auth_cookies(headers: &mut hyper::HeaderMap) -> Result<Auth
                     continue;
                 }
                 if name == COOKIE_REFRESH_TOKEN {
-                    if out.has_refresh_cookie {
+                    if seen_refresh {
                         return Err(());
                     }
+                    seen_refresh = true;
                     out.has_refresh_cookie = !val.is_empty();
                     continue;
                 }
@@ -825,6 +855,7 @@ pub fn strip_untrusted_proxy_headers(headers: &mut hyper::HeaderMap) {
                         | "true-client-ip"
                         | "cf-connecting-ip"
                         | "x-alakir-internal-secret"
+                        | "x-alakir-ingress-secret"
                         | "x-alakir-alloc"
                 )
         })

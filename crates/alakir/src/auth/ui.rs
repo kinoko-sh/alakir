@@ -1,6 +1,6 @@
 //! Minimal, CSP-locked first-party login & invite onboarding HTML + inline-free JS.
 
-use alakir_core::auth::{AuthRealmSpec, SignupPolicy};
+use alakir_core::auth::AuthRealmSpec;
 
 use super::gateway::{escape_html, url_encode};
 
@@ -134,15 +134,6 @@ pub fn render_login_page(realm: &AuthRealmSpec, next: &str) -> String {
             escape_html(&href),
             escape_html(label)
         ));
-    }
-    if realm.passkeys && matches!(realm.signup, SignupPolicy::Open) {
-        actions.push_str(
-            r#"<div class="sep">or create an account</div>
-            <form id="form-signup">
-              <input id="signup-email" type="email" required placeholder="you@example.com" autocomplete="username webauthn" />
-              <button type="submit">Register with Passkey</button>
-            </form>"#,
-        );
     }
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\

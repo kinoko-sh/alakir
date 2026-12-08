@@ -11,11 +11,14 @@ Continuously verifies under node crashes, SIGSTOP pauses, partitions, S3 outages
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import base64
+import hashlib
 import http.client
 import http.server
 import json
 import os
 import socketserver
+import struct
 import threading
 import time
 import urllib.error
@@ -329,6 +332,74 @@ def observe():
 
 # ── Actions ───────────────────────────────────────────────────────────────────
 
+def _b64u(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _cbor_head(major: int, n: int) -> bytes:
+    m = major << 5
+    if n < 24:
+        return bytes([m | n])
+    if n < 256:
+        return bytes([m | 24, n])
+    if n < 65536:
+        return bytes([m | 25]) + struct.pack(">H", n)
+    return bytes([m | 26]) + struct.pack(">I", n)
+
+
+def _cbor_int(n: int) -> bytes:
+    return _cbor_head(0, n) if n >= 0 else _cbor_head(1, -1 - n)
+
+
+def _cbor_bytes(b: bytes) -> bytes:
+    return _cbor_head(2, len(b)) + b
+
+
+def _cbor_text(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return _cbor_head(3, len(raw)) + raw
+
+
+def _cbor_map(pairs) -> bytes:
+    return _cbor_head(5, len(pairs)) + b"".join(k + v for k, v in pairs)
+
+
+def _build_passkey_reg_body(challenge: str, seq: int) -> bytes:
+    # Build valid WebAuthn `attestation: "none"` Ed25519 COSE key registration payload.
+    pubkey = hashlib.sha256(f"kinoko-ed25519-{seq}".encode("utf-8")).digest()
+    cose = _cbor_map([
+        (_cbor_int(1), _cbor_int(1)),       # kty = OKP
+        (_cbor_int(3), _cbor_int(-8)),      # alg = EdDSA
+        (_cbor_int(-1), _cbor_int(6)),      # crv = Ed25519
+        (_cbor_int(-2), _cbor_bytes(pubkey)),
+    ])
+    cred_id = f"kinoko-cred-{seq}".encode("utf-8")
+    auth_data = (
+        hashlib.sha256(APP_HOST.encode("utf-8")).digest()
+        + bytes([0x01 | 0x04 | 0x40])  # UP | UV | AT
+        + struct.pack(">I", 0)         # sign_count = 0
+        + b"\x00" * 16                 # AAGUID
+        + struct.pack(">H", len(cred_id))
+        + cred_id
+        + cose
+    )
+    att_obj = _cbor_map([
+        (_cbor_text("fmt"), _cbor_text("none")),
+        (_cbor_text("authData"), _cbor_bytes(auth_data)),
+        (_cbor_text("attStmt"), _cbor_map([])),
+    ])
+    cdj = json.dumps({
+        "type": "webauthn.create",
+        "challenge": challenge,
+        "origin": f"http://{APP_HOST}",
+        "crossOrigin": False,
+    }).encode("utf-8")
+    return json.dumps({
+        "client_data_json": _b64u(cdj),
+        "attestation_object": _b64u(att_obj),
+    }).encode("utf-8")
+
+
 def action_mint_and_accept_invite(node: int):
     leader, st = find_leader_addr()
     if not leader or not st:
@@ -358,8 +429,8 @@ def action_mint_and_accept_invite(node: int):
     if st2 != 303:
         return (st2 if st2 in (404, 429, 503, 504) else 503), {"error": f"invite get2={st2}"}
 
-    # Accept invite via POST with same-origin headers.
-    st_acc, _, sc_acc, raw_acc = ingress_req(
+    # H3: Legacy passwordless `POST /__alakir_auth/invite/accept` MUST NEVER succeed!
+    st_legacy, _, _, _ = ingress_req(
         node,
         "POST",
         "/__alakir_auth/invite/accept",
@@ -370,8 +441,48 @@ def action_mint_and_accept_invite(node: int):
             "Content-Length": "0",
         },
     )
+    if st_legacy == 200:
+        with LOCK:
+            VIOLATIONS["invite_replay_violation"] += 1
+
+    # Enroll via real WebAuthn Passkey registration (`/passkey/register/start` -> `/finish`).
+    st_start, _, sc_start, raw_start = ingress_req(
+        node,
+        "POST",
+        "/__alakir_auth/passkey/register/start",
+        headers={
+            "Origin": f"http://{APP_HOST}",
+            "Sec-Fetch-Site": "same-origin",
+            "Cookie": f"__Host-alakir_tx={tx_cookie}",
+            "Content-Type": "application/json",
+        },
+        body=b"{}",
+    )
+    if st_start != 200:
+        return (st_start if st_start in (400, 403, 409, 410, 429, 503, 504) else 503), {"error": f"reg_start={st_start}"}
+    reg_tx = extract_cookie(sc_start, "__Host-alakir_tx")
+    try:
+        challenge = json.loads(raw_start)["challenge"]
+    except Exception:
+        return 503, {"error": "malformed reg_start json"}
+    if not reg_tx or not challenge:
+        return 503, {"error": "missing reg challenge"}
+
+    finish_body = _build_passkey_reg_body(challenge, seq)
+    st_acc, _, sc_acc, raw_acc = ingress_req(
+        node,
+        "POST",
+        "/__alakir_auth/passkey/register/finish",
+        headers={
+            "Origin": f"http://{APP_HOST}",
+            "Sec-Fetch-Site": "same-origin",
+            "Cookie": f"__Host-alakir_tx={reg_tx}",
+            "Content-Type": "application/json",
+        },
+        body=finish_body,
+    )
     if st_acc != 200:
-        return (st_acc if st_acc in (400, 403, 410, 429, 503, 504) else 503), {"error": f"accept={st_acc}"}
+        return (st_acc if st_acc in (400, 403, 409, 410, 429, 503, 504) else 503), {"error": f"reg_finish={st_acc}"}
     at = extract_cookie(sc_acc, "__Host-alakir_at")
     rt = extract_cookie(sc_acc, "__Host-alakir_rt")
     try:
@@ -382,18 +493,19 @@ def action_mint_and_accept_invite(node: int):
     if not at or not rt:
         return 503, {"error": "missing issued cookies"}
 
-    # Replay accept on a peer node -> MUST NEVER return 200 (must be 410 Gone)!
+    # Replay registration finish on a peer node -> MUST NEVER return 200 (single-use invite + tx)!
     peer = (node + 1) % len(INGRESS)
     st_rep, _, _, _ = ingress_req(
         peer,
         "POST",
-        "/__alakir_auth/invite/accept",
+        "/__alakir_auth/passkey/register/finish",
         headers={
             "Origin": f"http://{APP_HOST}",
             "Sec-Fetch-Site": "same-origin",
-            "Cookie": f"__Host-alakir_tx={tx_cookie}",
-            "Content-Length": "0",
+            "Cookie": f"__Host-alakir_tx={reg_tx}",
+            "Content-Type": "application/json",
         },
+        body=finish_body,
     )
     if st_rep == 200:
         with LOCK:
@@ -584,11 +696,11 @@ def action_revoke_all(node: int):
         if new_ep > MAX_REVOCATION_EPOCH:
             for s in SESSIONS.values():
                 if s["epoch"] < new_ep:
-                    OLD_TOKENS.append({"at": s["at"], "epoch": s["epoch"]})
+                    OLD_TOKENS.append({"at": s["at"], "rt": s["rt"], "epoch": s["epoch"]})
             OLD_TOKENS[:] = OLD_TOKENS[-8:]
             MAX_REVOCATION_EPOCH = new_ep
 
-    # Verify any node whose applied epoch >= new_ep rejects old tokens on `/__alakir_auth/me`!
+    # Verify any node whose applied epoch >= new_ep rejects BOTH old access AND old refresh tokens!
     node_state = fetch_node_state(NODES[node % len(NODES)], timeout=0.8)
     node_ep = int((((node_state or {}).get("state") or {}).get("auth_realms") or {}).get(REALM, {}).get("revocation_epoch", 0))
     with LOCK:
@@ -601,6 +713,20 @@ def action_revoke_all(node: int):
             headers={"Cookie": f"__Host-alakir_at={old['at']}"},
         )
         if st_me == 200:
+            with LOCK:
+                VIOLATIONS["revocation_violation"] += 1
+        st_rt, _, _, _ = ingress_req(
+            node,
+            "POST",
+            "/__alakir_auth/refresh",
+            headers={
+                "Origin": f"http://{APP_HOST}",
+                "Sec-Fetch-Site": "same-origin",
+                "Cookie": f"__Host-alakir_rt={old['rt']}",
+                "Content-Length": "0",
+            },
+        )
+        if st_rt == 200:
             with LOCK:
                 VIOLATIONS["revocation_violation"] += 1
 

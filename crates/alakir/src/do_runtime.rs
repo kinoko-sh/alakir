@@ -1717,6 +1717,11 @@ impl DoRuntime {
     }
 
     fn check_lease_cap(&self, worker: &WorkerName, lease_name: &str) -> Result<(), String> {
+        if alakir_core::auth::is_system_lease(lease_name) {
+            return Err(format!(
+                "capability denied: lease '{lease_name}' is reserved for Alakir"
+            ));
+        }
         match self.worker_capabilities(worker) {
             Some(caps) if !caps.allows_lease(lease_name) => Err(format!(
                 "capability denied: lease '{lease_name}' not declared in capabilities.leases"

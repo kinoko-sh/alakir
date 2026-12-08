@@ -723,6 +723,7 @@ impl DoClusterBridge for DaemonDoBridge {
             let mut has_traceparent = false;
             for (k, v) in &headers {
                 if k.eq_ignore_ascii_case(crate::do_runtime::INTERNAL_LOOPBACK_HEADER)
+                    || k.eq_ignore_ascii_case(crate::ingress::proxy::INTERNAL_INGRESS_HEADER)
                     || alakir_core::auth::is_auth_header_name(k)
                 {
                     continue;

@@ -9,7 +9,7 @@
 //! - Zero logging of tokens, cookies, query strings, or emails to `_telemetry`
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -43,6 +43,9 @@ type AuthBody = BoxBody<Bytes, hyper::Error>;
 pub const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
 const RATE_LIMIT_BURST: f64 = 30.0;
 const RATE_LIMIT_REFILL_PER_SEC: f64 = 1.0;
+const MAX_RATE_BUCKETS: usize = 8192;
+const MAX_USED_TX_IDS: usize = 8192;
+const PASSKEY_LOGIN_TX_TTL_SECS: u64 = 120;
 
 #[derive(Debug, Clone)]
 struct RateBucket {
@@ -60,19 +63,18 @@ pub(crate) struct InviteTxPayload {
 enum PasskeyRegMode {
     ExistingUser {
         user_id: String,
+        epoch: u64,
     },
     Invite {
         token: String,
         email: String,
         roles: Vec<String>,
     },
-    OpenSignup {
-        email: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PasskeyRegTx {
+    tx_id: String,
     challenge: String,
     mode: PasskeyRegMode,
     label: String,
@@ -81,14 +83,13 @@ struct PasskeyRegTx {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PasskeyLoginTx {
+    tx_id: String,
     challenge: String,
     exp: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct PasskeyRegStartReq {
-    #[serde(default)]
-    email: Option<String>,
     #[serde(default)]
     label: Option<String>,
 }
@@ -109,6 +110,7 @@ struct PasskeyLoginFinishReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OidcTxPayload {
+    tx_id: String,
     provider: String,
     state: String,
     nonce: String,
@@ -116,6 +118,8 @@ struct OidcTxPayload {
     next: String,
     invite_token: Option<String>,
     link_user_id: Option<String>,
+    #[serde(default)]
+    link_epoch: Option<u64>,
     exp: u64,
 }
 
@@ -126,6 +130,7 @@ pub struct AuthGateway {
     snapshot_rx: watch::Receiver<Arc<IngressSnapshot>>,
     oidc: Arc<OidcClient>,
     rate_buckets: Mutex<HashMap<(IpAddr, String), RateBucket>>,
+    used_tx_ids: Mutex<HashMap<String, u64>>,
 }
 
 impl AuthGateway {
@@ -149,20 +154,54 @@ impl AuthGateway {
             snapshot_rx,
             oidc,
             rate_buckets: Mutex::new(HashMap::new()),
+            used_tx_ids: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Record `tx_id` as single-use until `exp`. Returns `false` if already consumed (replay).
+    fn consume_tx_id(&self, tx_id: &str, exp: u64, now: u64) -> bool {
+        let Ok(mut used) = self.used_tx_ids.lock() else {
+            return false;
+        };
+        if used.contains_key(tx_id) {
+            return false;
+        }
+        if used.len() >= MAX_USED_TX_IDS {
+            used.retain(|_, &mut e| e > now);
+            if used.len() >= MAX_USED_TX_IDS {
+                // Evict soonest-expiring quarter to keep memory strictly bounded.
+                let mut entries: Vec<(String, u64)> =
+                    used.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                entries.sort_by_key(|&(_, e)| e);
+                for (k, _) in entries.into_iter().take(MAX_USED_TX_IDS / 4) {
+                    used.remove(&k);
+                }
+            }
+        }
+        used.insert(tx_id.to_string(), exp);
+        true
+    }
+
     fn check_rate_limit(&self, ip: IpAddr, realm: &str) -> bool {
+        let key_ip = normalize_rate_limit_ip(ip);
         let Ok(mut map) = self.rate_buckets.lock() else {
             return true;
         };
-        if map.len() > 8192 {
-            let cutoff = Instant::now() - std::time::Duration::from_secs(300);
-            map.retain(|_, b| b.last >= cutoff);
-        }
         let now = Instant::now();
+        if map.len() >= MAX_RATE_BUCKETS {
+            let cutoff = now - std::time::Duration::from_secs(300);
+            map.retain(|_, b| b.last >= cutoff);
+            if map.len() >= MAX_RATE_BUCKETS {
+                let mut entries: Vec<((IpAddr, String), Instant)> =
+                    map.iter().map(|(k, b)| (k.clone(), b.last)).collect();
+                entries.sort_by_key(|&(_, t)| t);
+                for (k, _) in entries.into_iter().take(MAX_RATE_BUCKETS / 4) {
+                    map.remove(&k);
+                }
+            }
+        }
         let entry = map
-            .entry((ip, realm.to_string()))
+            .entry((key_ip, realm.to_string()))
             .or_insert_with(|| RateBucket {
                 tokens: RATE_LIMIT_BURST,
                 last: now,
@@ -218,7 +257,13 @@ impl AuthGateway {
         let access_cookie = self.mint_access_cookie(realm, user, method)?;
         let (_sid, raw_rt) = self
             .store
-            .create_session(&realm.name.0, &user.id, method, realm.session_ttl_secs)
+            .create_session(
+                &realm.name.0,
+                &user.id,
+                method,
+                realm.session_ttl_secs,
+                realm.revocation_epoch,
+            )
             .await?;
         let refresh_cookie =
             build_host_cookie(COOKIE_REFRESH_TOKEN, &raw_rt, realm.session_ttl_secs);
@@ -231,6 +276,7 @@ impl AuthGateway {
         req: Request<Incoming>,
         remote_ip: IpAddr,
         host: &str,
+        authority: &str,
         is_https: bool,
     ) -> Response<AuthBody> {
         let snap = self.snapshot_rx.borrow().clone();
@@ -255,7 +301,7 @@ impl AuthGateway {
         let method = req.method().clone();
 
         // Enforce strict same-origin CSRF checks on every state-changing POST endpoint.
-        if method == Method::POST && !verify_same_origin(req.headers(), host, is_https) {
+        if method == Method::POST && !verify_same_origin(req.headers(), authority, is_https) {
             return auth_json(
                 StatusCode::FORBIDDEN,
                 r#"{"error":"cross-origin auth request rejected"}"#,
@@ -270,28 +316,55 @@ impl AuthGateway {
             (Method::POST, "/refresh") => self.handle_refresh_post(&req, &realm).await,
             (Method::POST, "/logout") => self.handle_logout(&req, &realm).await,
             (Method::GET, "/invite") => self.handle_invite_get(&req, &realm, host).await,
-            (Method::POST, "/invite/accept") => self.handle_invite_accept(req, &realm, host).await,
             (Method::POST, "/passkey/register/start") => {
                 self.handle_passkey_register_start(req, &realm, host).await
             }
             (Method::POST, "/passkey/register/finish") => {
-                self.handle_passkey_register_finish(req, &realm, host, is_https)
+                self.handle_passkey_register_finish(req, &realm, host, authority, is_https)
                     .await
             }
             (Method::POST, "/passkey/login/start") => {
                 self.handle_passkey_login_start(req, &realm, host).await
             }
             (Method::POST, "/passkey/login/finish") => {
-                self.handle_passkey_login_finish(req, &realm, host, is_https)
+                self.handle_passkey_login_finish(req, &realm, host, authority, is_https)
                     .await
+            }
+            (Method::POST, p) if p.starts_with("/oidc/") => {
+                let rest = &p["/oidc/".len()..];
+                if let Some((provider_id, "start")) = rest.split_once('/') {
+                    self.handle_oidc_start(
+                        &req,
+                        &realm,
+                        provider_id,
+                        host,
+                        authority,
+                        is_https,
+                        true,
+                    )
+                    .await
+                } else {
+                    auth_json(
+                        StatusCode::NOT_FOUND,
+                        r#"{"error":"unknown oidc endpoint"}"#,
+                    )
+                }
             }
             (Method::GET, p) if p.starts_with("/oidc/") => {
                 let rest = &p["/oidc/".len()..];
                 if let Some((provider_id, action)) = rest.split_once('/') {
                     match action {
                         "start" => {
-                            self.handle_oidc_start(&req, &realm, provider_id, host, is_https)
-                                .await
+                            self.handle_oidc_start(
+                                &req,
+                                &realm,
+                                provider_id,
+                                host,
+                                authority,
+                                is_https,
+                                false,
+                            )
+                            .await
                         }
                         "callback" => {
                             self.handle_oidc_callback(
@@ -300,6 +373,7 @@ impl AuthGateway {
                                 &realm,
                                 provider_id,
                                 host,
+                                authority,
                                 is_https,
                             )
                             .await
@@ -363,6 +437,29 @@ impl AuthGateway {
         req: &Request<Incoming>,
         realm: &AuthRealmSpec,
     ) -> Response<AuthBody> {
+        // Block cross-site subresource/iframe/fetch CSRF triggers on GET /refresh while still
+        // allowing legitimate top-level browser navigations (e.g. clicking a link -> 302 refresh).
+        let hdr = |name: &str| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_ascii_lowercase)
+        };
+        let sfs = hdr("sec-fetch-site");
+        let sfm = hdr("sec-fetch-mode");
+        let sfd = hdr("sec-fetch-dest");
+        if sfm.as_deref().is_some_and(|m| m != "navigate")
+            || sfd.as_deref().is_some_and(|d| d != "document")
+            || (sfs
+                .as_deref()
+                .is_some_and(|s| s != "same-origin" && s != "none")
+                && !(sfm.as_deref() == Some("navigate") && sfd.as_deref() == Some("document")))
+        {
+            return auth_json(
+                StatusCode::FORBIDDEN,
+                r#"{"error":"cross-site refresh request rejected"}"#,
+            );
+        }
         let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
         let next = query
             .get("next")
@@ -377,7 +474,7 @@ impl AuthGateway {
         };
         match self
             .store
-            .rotate_session(&realm.name.0, &rt, now_secs())
+            .rotate_session(&realm.name.0, &rt, realm.revocation_epoch, now_secs())
             .await
         {
             Ok(RefreshOutcome::Rotated {
@@ -436,7 +533,7 @@ impl AuthGateway {
         };
         match self
             .store
-            .rotate_session(&realm.name.0, &rt, now_secs())
+            .rotate_session(&realm.name.0, &rt, realm.revocation_epoch, now_secs())
             .await
         {
             Ok(RefreshOutcome::Rotated {
@@ -499,12 +596,10 @@ impl AuthGateway {
         req: &Request<Incoming>,
         realm: &AuthRealmSpec,
     ) -> Response<AuthBody> {
-        if let Some(rt) = extract_cookie(req.headers(), COOKIE_REFRESH_TOKEN)
-            && let Some((sid, _)) = rt.split_once('.')
-        {
+        if let Some(rt) = extract_cookie(req.headers(), COOKIE_REFRESH_TOKEN) {
             let _ = self
                 .store
-                .revoke_session(&realm.name.0, sid, now_secs())
+                .revoke_session_with_cookie(&realm.name.0, &rt, now_secs())
                 .await;
         }
         let mut resp = auth_json(StatusCode::OK, r#"{"ok":true}"#);
@@ -630,117 +725,6 @@ impl AuthGateway {
         }
     }
 
-    /// Consume the sealed invite token via atomic `DELETE ... RETURNING` and create the user + session.
-    /// (Slices 3 & 4 attach a Passkey or OIDC identity before/during invite consumption.)
-    async fn handle_invite_accept(
-        &self,
-        req: Request<Incoming>,
-        realm: &AuthRealmSpec,
-        host: &str,
-    ) -> Response<AuthBody> {
-        let tx_aad = format!("{}|{}|invite", realm.name.0, host);
-        let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
-        let Some(sealed) = extract_cookie(req.headers(), COOKIE_TX) else {
-            return auth_json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"missing invite cookie"}"#,
-            );
-        };
-        let Ok(plain) = tx_key.open(tx_aad.as_bytes(), &sealed) else {
-            return auth_json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"invalid invite cookie"}"#,
-            );
-        };
-        let Ok(payload) = serde_json::from_slice::<InviteTxPayload>(&plain) else {
-            return auth_json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"invalid invite cookie"}"#,
-            );
-        };
-        // Bound & drain request body even if unused to prevent h1 keep-alive desync.
-        if Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
-            .collect()
-            .await
-            .is_err()
-        {
-            return auth_json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                r#"{"error":"request body too large"}"#,
-            );
-        }
-        let now = now_secs();
-        let invite = match self
-            .store
-            .consume_invite(&realm.name.0, &payload.token, now)
-            .await
-        {
-            Ok(Some(inv)) => inv,
-            Ok(None) => {
-                return auth_json(
-                    StatusCode::GONE,
-                    r#"{"error":"invite already used or expired"}"#,
-                );
-            }
-            Err(_) => {
-                return auth_json(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    r#"{"error":"auth store unavailable"}"#,
-                );
-            }
-        };
-        let user = match self
-            .store
-            .get_user_by_email(&realm.name.0, &invite.email)
-            .await
-        {
-            Ok(Some(existing)) => existing,
-            Ok(None) => match self
-                .store
-                .create_user(&realm.name.0, &invite.email, &invite.roles)
-                .await
-            {
-                Ok(u) => u,
-                Err(_) => {
-                    return auth_json(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        r#"{"error":"failed to create user"}"#,
-                    );
-                }
-            },
-            Err(_) => {
-                return auth_json(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    r#"{"error":"auth store unavailable"}"#,
-                );
-            }
-        };
-        if user.disabled {
-            return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
-        }
-        match self.issue_session_cookies(realm, &user, "invite").await {
-            Ok((at_cookie, rt_cookie)) => {
-                let mut resp = auth_json_value(
-                    StatusCode::OK,
-                    &serde_json::json!({
-                        "user": user.id,
-                        "email": user.email,
-                        "roles": user.roles,
-                    }),
-                );
-                append_cookies(
-                    &mut resp,
-                    &[at_cookie, rt_cookie, clear_host_cookie(COOKIE_TX)],
-                );
-                resp
-            }
-            Err(_) => auth_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                r#"{"error":"failed to issue session"}"#,
-            ),
-        }
-    }
-
     fn effective_rp_id<'a>(&self, realm: &'a AuthRealmSpec, host: &'a str) -> &'a str {
         if let Some(rp) = realm.rp_id.as_deref()
             && rp_id_matches_host(rp, host)
@@ -795,8 +779,9 @@ impl AuthGateway {
         let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
         // Determine who is authorized to register a passkey:
         // 1) Already authenticated user adding a passkey
-        // 2) Active sealed invite cookie (read-only peek; consumed on /finish)
-        // 3) SignupPolicy::Open with an unclaimed email
+        // 2) Active sealed invite cookie (read-only peek; consumed on /finish; never merges into existing user)
+        // Unauthenticated passkey-only signup without email verification is disallowed to prevent
+        // unverified email spoofing (`x-alakir-auth-email`) and pre-ATO account squatting.
         let (mode, display_email, user_handle_id) = if let Some(at) =
             extract_cookie(&headers, COOKIE_ACCESS_TOKEN)
             && let TokenCheck::Valid(c) = self
@@ -808,6 +793,7 @@ impl AuthGateway {
             (
                 PasskeyRegMode::ExistingUser {
                     user_id: c.sub.clone(),
+                    epoch: c.epoch,
                 },
                 c.email,
                 c.sub,
@@ -834,28 +820,15 @@ impl AuthGateway {
             .peek_invite(&realm.name.0, &invite_token, now)
             .await
         {
-            let handle = format!("inv_{}", inv.id);
-            (
-                PasskeyRegMode::Invite {
-                    token: invite_token,
-                    email: inv.email.clone(),
-                    roles: inv.roles,
-                },
-                inv.email,
-                handle,
-            )
-        } else if matches!(realm.signup, SignupPolicy::Open) {
-            let Some(email) = req_body.email.as_deref().and_then(canonicalize_email) else {
-                return auth_json(
-                    StatusCode::BAD_REQUEST,
-                    r#"{"error":"valid email required for registration"}"#,
-                );
-            };
-            match self.store.get_user_by_email(&realm.name.0, &email).await {
+            match self
+                .store
+                .get_user_by_email(&realm.name.0, &inv.email)
+                .await
+            {
                 Ok(Some(_)) => {
                     return auth_json(
                         StatusCode::CONFLICT,
-                        r#"{"error":"account already exists; sign in instead"}"#,
+                        r#"{"error":"account already exists for this email; sign in to add a passkey"}"#,
                     );
                 }
                 Ok(None) => {}
@@ -866,12 +839,16 @@ impl AuthGateway {
                     );
                 }
             }
-            let handle = format!("reg_{email}");
+            let Ok(handle) = random_token_b64url(16) else {
+                return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
+            };
             (
-                PasskeyRegMode::OpenSignup {
-                    email: email.clone(),
+                PasskeyRegMode::Invite {
+                    token: invite_token,
+                    email: inv.email.clone(),
+                    roles: inv.roles,
                 },
-                email,
+                inv.email,
                 handle,
             )
         } else {
@@ -881,10 +858,11 @@ impl AuthGateway {
             );
         };
 
-        let Ok(challenge) = random_token_b64url(32) else {
+        let (Ok(tx_id), Ok(challenge)) = (random_token_b64url(16), random_token_b64url(32)) else {
             return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
         };
         let tx = PasskeyRegTx {
+            tx_id,
             challenge: challenge.clone(),
             mode,
             label,
@@ -933,6 +911,7 @@ impl AuthGateway {
         req: Request<Incoming>,
         realm: &AuthRealmSpec,
         host: &str,
+        authority: &str,
         is_https: bool,
     ) -> Response<AuthBody> {
         if !realm.passkeys {
@@ -969,6 +948,20 @@ impl AuthGateway {
                 r#"{"error":"passkey registration challenge expired"}"#,
             );
         }
+        if let PasskeyRegMode::ExistingUser { epoch, .. } = &tx.mode
+            && *epoch < realm.revocation_epoch
+        {
+            return auth_json(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"session revoked; sign in again"}"#,
+            );
+        }
+        if !self.consume_tx_id(&tx.tx_id, tx.exp, now) {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"passkey registration challenge already used"}"#,
+            );
+        }
         let body_bytes = match Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
             .collect()
             .await
@@ -994,7 +987,7 @@ impl AuthGateway {
                 r#"{"error":"invalid base64url encoding"}"#,
             );
         };
-        let expected_origin = format!("{}://{host}", if is_https { "https" } else { "http" });
+        let expected_origin = format!("{}://{authority}", if is_https { "https" } else { "http" });
         let rp_id = self.effective_rp_id(realm, host);
         let verified = match webauthn::verify_registration(
             &cdj,
@@ -1014,7 +1007,7 @@ impl AuthGateway {
         };
 
         let (user, issue_new_session) = match tx.mode {
-            PasskeyRegMode::ExistingUser { user_id } => {
+            PasskeyRegMode::ExistingUser { user_id, .. } => {
                 match self.store.get_user_by_id(&realm.name.0, &user_id).await {
                     Ok(Some(u)) if !u.disabled => (u, false),
                     Ok(_) => {
@@ -1031,7 +1024,23 @@ impl AuthGateway {
                     }
                 }
             }
-            PasskeyRegMode::Invite { token, .. } => {
+            PasskeyRegMode::Invite { token, email, .. } => {
+                // Fail closed before consuming invite: never merge an invite onto an existing user.
+                match self.store.get_user_by_email(&realm.name.0, &email).await {
+                    Ok(Some(_)) => {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"account already exists for this email"}"#,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return auth_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":"auth store unavailable"}"#,
+                        );
+                    }
+                }
                 let invite = match self.store.consume_invite(&realm.name.0, &token, now).await {
                     Ok(Some(inv)) => inv,
                     Ok(None) => {
@@ -1049,48 +1058,18 @@ impl AuthGateway {
                 };
                 let u = match self
                     .store
-                    .get_user_by_email(&realm.name.0, &invite.email)
+                    .create_user(&realm.name.0, &invite.email, &invite.roles)
                     .await
                 {
-                    Ok(Some(existing)) => existing,
-                    Ok(None) => match self
-                        .store
-                        .create_user(&realm.name.0, &invite.email, &invite.roles)
-                        .await
-                    {
-                        Ok(created) => created,
-                        Err(_) => {
-                            return auth_json(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                r#"{"error":"failed to create user"}"#,
-                            );
-                        }
-                    },
-                    Err(_) => {
-                        return auth_json(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            r#"{"error":"auth store unavailable"}"#,
-                        );
-                    }
-                };
-                if u.disabled {
-                    return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
-                }
-                (u, true)
-            }
-            PasskeyRegMode::OpenSignup { email } => {
-                if !matches!(realm.signup, SignupPolicy::Open) {
-                    return auth_json(StatusCode::FORBIDDEN, r#"{"error":"signup closed"}"#);
-                }
-                match self.store.create_user(&realm.name.0, &email, &[]).await {
-                    Ok(u) => (u, true),
+                    Ok(created) => created,
                     Err(_) => {
                         return auth_json(
                             StatusCode::CONFLICT,
-                            r#"{"error":"account already exists"}"#,
+                            r#"{"error":"account already exists for this email"}"#,
                         );
                     }
-                }
+                };
+                (u, true)
             }
         };
 
@@ -1162,12 +1141,13 @@ impl AuthGateway {
             );
         }
         let now = now_secs();
-        let Ok(challenge) = random_token_b64url(32) else {
+        let (Ok(tx_id), Ok(challenge)) = (random_token_b64url(16), random_token_b64url(32)) else {
             return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"rng"}"#);
         };
         let tx = PasskeyLoginTx {
+            tx_id,
             challenge: challenge.clone(),
-            exp: now.saturating_add(300),
+            exp: now.saturating_add(PASSKEY_LOGIN_TX_TTL_SECS),
         };
         let Ok(tx_bytes) = serde_json::to_vec(&tx) else {
             return auth_json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"encode"}"#);
@@ -1186,11 +1166,18 @@ impl AuthGateway {
         let opts = serde_json::json!({
             "challenge": challenge,
             "rpId": rp_id,
-            "timeout": 300000,
+            "timeout": PASSKEY_LOGIN_TX_TTL_SECS * 1000,
             "userVerification": uv,
         });
         let mut resp = auth_json_value(StatusCode::OK, &opts);
-        append_cookies(&mut resp, &[build_host_cookie(COOKIE_TX, &sealed, 300)]);
+        append_cookies(
+            &mut resp,
+            &[build_host_cookie(
+                COOKIE_TX,
+                &sealed,
+                PASSKEY_LOGIN_TX_TTL_SECS,
+            )],
+        );
         resp
     }
 
@@ -1199,6 +1186,7 @@ impl AuthGateway {
         req: Request<Incoming>,
         realm: &AuthRealmSpec,
         host: &str,
+        authority: &str,
         is_https: bool,
     ) -> Response<AuthBody> {
         if !realm.passkeys {
@@ -1233,6 +1221,12 @@ impl AuthGateway {
             return auth_json(
                 StatusCode::BAD_REQUEST,
                 r#"{"error":"passkey login challenge expired"}"#,
+            );
+        }
+        if !self.consume_tx_id(&tx.tx_id, tx.exp, now) {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"passkey login challenge already used"}"#,
             );
         }
         let body_bytes = match Limited::new(req.into_body(), MAX_AUTH_BODY_BYTES)
@@ -1301,7 +1295,7 @@ impl AuthGateway {
             }
         };
 
-        let expected_origin = format!("{}://{host}", if is_https { "https" } else { "http" });
+        let expected_origin = format!("{}://{authority}", if is_https { "https" } else { "http" });
         let rp_id = self.effective_rp_id(realm, host);
         let new_sign_count = match webauthn::verify_assertion(
             &cdj,
@@ -1324,10 +1318,25 @@ impl AuthGateway {
             }
         };
         if new_sign_count != passkey.sign_count {
-            let _ = self
+            match self
                 .store
                 .update_passkey_sign_count(&realm.name.0, &passkey.cred_id, new_sign_count)
-                .await;
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return auth_json(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":"passkey assertion replayed"}"#,
+                    );
+                }
+                Err(_) => {
+                    return auth_json(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"error":"auth store unavailable"}"#,
+                    );
+                }
+            }
         }
         match self.issue_session_cookies(realm, &user, "passkey").await {
             Ok((at, rt)) => {
@@ -1350,13 +1359,16 @@ impl AuthGateway {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_oidc_start(
         &self,
         req: &Request<Incoming>,
         realm: &AuthRealmSpec,
         provider_id: &str,
         host: &str,
+        authority: &str,
         is_https: bool,
+        is_post: bool,
     ) -> Response<AuthBody> {
         let Some(provider) = realm.oidc.iter().find(|p| p.id == provider_id) else {
             return auth_json(
@@ -1364,6 +1376,14 @@ impl AuthGateway {
                 r#"{"error":"unknown OIDC provider"}"#,
             );
         };
+        let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
+        let mode = query.get("mode").map(String::as_str);
+        if mode == Some("link") && !is_post {
+            return auth_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                r#"{"error":"OIDC account linking requires POST"}"#,
+            );
+        }
         let disc = match self
             .oidc
             .discover(&realm.name.0, &provider.id, &provider.issuer)
@@ -1379,7 +1399,6 @@ impl AuthGateway {
         };
 
         let now = now_secs();
-        let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
         let next = query
             .get("next")
             .and_then(|n| validate_next_path(n))
@@ -1387,7 +1406,7 @@ impl AuthGateway {
             .to_string();
         let tx_key = self.secret_key.derive_auth_tx_key(&realm.name.0);
 
-        let invite_token = if query.get("mode").map(String::as_str) == Some("invite")
+        let invite_token = if mode == Some("invite")
             && let Some(sealed) = extract_cookie(req.headers(), COOKIE_TX)
             && let Ok(plain) = tx_key.open(
                 format!("{}|{}|invite", realm.name.0, host).as_bytes(),
@@ -1401,21 +1420,28 @@ impl AuthGateway {
             None
         };
 
-        // If user is already signed in and explicitly requests `?mode=link`, bind link_user_id.
-        let link_user_id = if query.get("mode").map(String::as_str) == Some("link")
-            && let Some(at) = extract_cookie(req.headers(), COOKIE_ACCESS_TOKEN)
-            && let TokenCheck::Valid(c) = self
-                .secret_key
-                .derive_auth_token_key(&realm.name.0, realm.key_version)
-                .verify_access_token(&at, &realm.name.0, now)
-            && c.epoch >= realm.revocation_epoch
-        {
-            Some(c.sub)
+        // Explicit account linking requires `POST` (verified same-origin) + valid active session.
+        let (link_user_id, link_epoch) = if mode == Some("link") {
+            if let Some(at) = extract_cookie(req.headers(), COOKIE_ACCESS_TOKEN)
+                && let TokenCheck::Valid(c) = self
+                    .secret_key
+                    .derive_auth_token_key(&realm.name.0, realm.key_version)
+                    .verify_access_token(&at, &realm.name.0, now)
+                && c.epoch >= realm.revocation_epoch
+            {
+                (Some(c.sub), Some(c.epoch))
+            } else {
+                return auth_json(
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"error":"active session required to link OIDC provider"}"#,
+                );
+            }
         } else {
-            None
+            (None, None)
         };
 
-        let (Ok(state), Ok(nonce), Ok(code_verifier)) = (
+        let (Ok(tx_id), Ok(state), Ok(nonce), Ok(code_verifier)) = (
+            random_token_b64url(16),
             random_token_b64url(24),
             random_token_b64url(24),
             random_token_b64url(32),
@@ -1425,6 +1451,7 @@ impl AuthGateway {
         let code_challenge = oidc::pkce_s256_challenge(&code_verifier);
 
         let tx = OidcTxPayload {
+            tx_id,
             provider: provider.id.clone(),
             state: state.clone(),
             nonce: nonce.clone(),
@@ -1432,6 +1459,7 @@ impl AuthGateway {
             next,
             invite_token,
             link_user_id,
+            link_epoch,
             exp: now.saturating_add(300),
         };
         let Ok(tx_bytes) = serde_json::to_vec(&tx) else {
@@ -1444,7 +1472,7 @@ impl AuthGateway {
 
         let scheme = if is_https { "https" } else { "http" };
         let redirect_uri = format!(
-            "{scheme}://{host}/__alakir_auth/oidc/{}/callback",
+            "{scheme}://{authority}/__alakir_auth/oidc/{}/callback",
             url_encode(&provider.id)
         );
         let sep = if disc.authorization_endpoint.contains('?') {
@@ -1461,13 +1489,34 @@ impl AuthGateway {
             url_encode(&nonce),
             url_encode(&code_challenge),
         );
-        auth_redirect(
-            StatusCode::FOUND,
-            &auth_url,
-            &[build_host_cookie(COOKIE_TX, &sealed_tx, 300)],
-        )
+        let tx_cookie = build_host_cookie(COOKIE_TX, &sealed_tx, 300);
+        if is_post
+            && req
+                .headers()
+                .get(ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.contains("application/json"))
+        {
+            let mut resp = auth_json_value(
+                StatusCode::OK,
+                &serde_json::json!({ "authorize_url": auth_url }),
+            );
+            append_cookies(&mut resp, &[tx_cookie]);
+            resp
+        } else {
+            auth_redirect(
+                if is_post {
+                    StatusCode::SEE_OTHER
+                } else {
+                    StatusCode::FOUND
+                },
+                &auth_url,
+                &[tx_cookie],
+            )
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_oidc_callback(
         &self,
         req: &Request<Incoming>,
@@ -1475,6 +1524,7 @@ impl AuthGateway {
         realm: &AuthRealmSpec,
         provider_id: &str,
         host: &str,
+        authority: &str,
         is_https: bool,
     ) -> Response<AuthBody> {
         let Some(provider) = realm.oidc.iter().find(|p| p.id == provider_id) else {
@@ -1510,6 +1560,12 @@ impl AuthGateway {
                 r#"{"error":"OIDC transaction expired or mismatched"}"#,
             );
         }
+        if tx.link_user_id.is_some() && tx.link_epoch.is_none_or(|e| e < realm.revocation_epoch) {
+            return auth_json(
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"session revoked; sign in again before linking"}"#,
+            );
+        }
 
         let query = crate::do_backend::parse_query_string(req.uri().query().unwrap_or(""));
         let (Some(code), Some(state)) = (query.get("code"), query.get("state")) else {
@@ -1524,8 +1580,15 @@ impl AuthGateway {
                 r#"{"error":"OIDC state mismatch"}"#,
             );
         }
+        if !self.consume_tx_id(&tx.tx_id, tx.exp, now) {
+            return auth_json(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"OIDC transaction already used"}"#,
+            );
+        }
 
-        // Resolve client secret strictly from realm-scoped encrypted secret entry.
+        // Resolve client secret strictly from realm-scoped encrypted secret entry using the
+        // canonical `secret:<name>` AAD written by `POST /v1/secrets`.
         let Some(secret_entry) = snap.oidc_client_secret(&realm.name, &provider.client_secret)
         else {
             return auth_json(
@@ -1533,10 +1596,11 @@ impl AuthGateway {
                 r#"{"error":"OIDC client secret unavailable"}"#,
             );
         };
-        let Ok(secret_bytes) = self.secret_key.decrypt(
-            provider.client_secret.0.as_bytes(),
-            &secret_entry.ciphertext,
-        ) else {
+        let secret_aad = format!("secret:{}", provider.client_secret.0);
+        let Ok(secret_bytes) = self
+            .secret_key
+            .decrypt(secret_aad.as_bytes(), &secret_entry.ciphertext)
+        else {
             return auth_json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 r#"{"error":"OIDC client secret decrypt failed"}"#,
@@ -1564,7 +1628,7 @@ impl AuthGateway {
         };
         let scheme = if is_https { "https" } else { "http" };
         let redirect_uri = format!(
-            "{scheme}://{host}/__alakir_auth/oidc/{}/callback",
+            "{scheme}://{authority}/__alakir_auth/oidc/{}/callback",
             url_encode(&provider.id)
         );
         let id_token = match self
@@ -1650,10 +1714,17 @@ impl AuthGateway {
                             );
                         }
                     };
-                    let _ = self
+                    if self
                         .store
                         .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"OIDC identity already linked or store error"}"#,
+                        );
+                    }
                     u
                 } else if let Some(inv_tok) = &tx.invite_token {
                     let Some(email) = verified
@@ -1685,6 +1756,22 @@ impl AuthGateway {
                             r#"{"error":"OIDC email does not match invite"}"#,
                         );
                     }
+                    // Fail closed: never merge an invite onto an already-existing user account.
+                    match self.store.get_user_by_email(&realm.name.0, &email).await {
+                        Ok(Some(_)) => {
+                            return auth_json(
+                                StatusCode::CONFLICT,
+                                r#"{"error":"account already exists for this email"}"#,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return auth_json(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":"auth store unavailable"}"#,
+                            );
+                        }
+                    }
                     let Some(inv) = self
                         .store
                         .consume_invite(&realm.name.0, inv_tok, now)
@@ -1699,37 +1786,28 @@ impl AuthGateway {
                     };
                     let u = match self
                         .store
-                        .get_user_by_email(&realm.name.0, &inv.email)
+                        .create_user(&realm.name.0, &inv.email, &inv.roles)
                         .await
                     {
-                        Ok(Some(existing)) => existing,
-                        Ok(None) => match self
-                            .store
-                            .create_user(&realm.name.0, &inv.email, &inv.roles)
-                            .await
-                        {
-                            Ok(u) => u,
-                            Err(_) => {
-                                return auth_json(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    r#"{"error":"failed to create user"}"#,
-                                );
-                            }
-                        },
+                        Ok(u) => u,
                         Err(_) => {
                             return auth_json(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                r#"{"error":"auth store unavailable"}"#,
+                                StatusCode::CONFLICT,
+                                r#"{"error":"account already exists for this email"}"#,
                             );
                         }
                     };
-                    if u.disabled {
-                        return auth_json(StatusCode::FORBIDDEN, r#"{"error":"account disabled"}"#);
-                    }
-                    let _ = self
+                    if self
                         .store
                         .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"OIDC identity already linked or store error"}"#,
+                        );
+                    }
                     u
                 } else {
                     let Some(email) = verified
@@ -1779,10 +1857,17 @@ impl AuthGateway {
                             );
                         }
                     };
-                    let _ = self
+                    if self
                         .store
                         .insert_identity(&realm.name.0, &provider.id, &verified.sub, &u.id)
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return auth_json(
+                            StatusCode::CONFLICT,
+                            r#"{"error":"OIDC identity already linked or store error"}"#,
+                        );
+                    }
                     u
                 }
             }
@@ -1808,6 +1893,22 @@ impl AuthGateway {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 r#"{"error":"failed to issue session"}"#,
             ),
+        }
+    }
+}
+
+/// Normalize rate-limit keys so IPv6 clients are bucketed by `/64` prefix (prevents trivial
+/// bypass by rotating interface identifiers inside a single ISP-assigned `/64`).
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
         }
     }
 }

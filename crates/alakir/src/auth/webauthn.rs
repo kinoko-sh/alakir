@@ -24,6 +24,7 @@ pub const COSE_ALG_ES256: i64 = -7;
 pub const COSE_ALG_EDDSA: i64 = -8;
 pub const MAX_WEBAUTHN_CBOR_BYTES: usize = 16 * 1024;
 const MAX_CBOR_DEPTH: usize = 16;
+const MAX_CBOR_ITEMS: usize = 512;
 
 const FLAG_UP: u8 = 0x01;
 const FLAG_UV: u8 = 0x04;
@@ -224,11 +225,201 @@ fn decode_cbor_checked(bytes: &[u8]) -> Result<CborValue, String> {
     if bytes.is_empty() || bytes.len() > MAX_WEBAUTHN_CBOR_BYTES {
         return Err("CBOR payload empty or exceeds 16 KiB limit".into());
     }
+    // Pre-scan the raw CBOR stream iteratively BEFORE calling `ciborium::from_reader` so deeply
+    // nested attacker payloads (e.g. thousands of nested 0x81 array headers) can never exhaust
+    // the Rust call stack during deserialization.
+    prescan_cbor_first_item(bytes)?;
     let mut cursor = std::io::Cursor::new(bytes);
     let val: CborValue =
         ciborium::from_reader(&mut cursor).map_err(|_| "invalid CBOR payload".to_string())?;
     validate_cbor_value(&val, 0)?;
     Ok(val)
+}
+
+/// Iterative, zero-recursion RFC 8949 CBOR pre-validator for the first complete CBOR data item
+/// in `bytes`. Enforces `MAX_CBOR_DEPTH` and `MAX_CBOR_ITEMS` before `ciborium::from_reader`.
+fn prescan_cbor_first_item(bytes: &[u8]) -> Result<(), String> {
+    enum Frame {
+        Definite(usize),
+        IndefContainer,
+        IndefStr(u8),
+    }
+
+    let mut pos: usize = 0;
+    let mut items: usize = 0;
+    // Start expecting exactly 1 top-level CBOR item.
+    let mut stack: Vec<Frame> = vec![Frame::Definite(1)];
+
+    while let Some(top) = stack.last_mut() {
+        let indef_str_major = match top {
+            Frame::Definite(0) => {
+                stack.pop();
+                continue;
+            }
+            Frame::Definite(rem) => {
+                *rem -= 1;
+                None
+            }
+            Frame::IndefContainer => {
+                if pos >= bytes.len() {
+                    return Err("truncated indefinite CBOR container".into());
+                }
+                if bytes[pos] == 0xff {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                None
+            }
+            Frame::IndefStr(expected_major) => {
+                if pos >= bytes.len() {
+                    return Err("truncated indefinite CBOR string".into());
+                }
+                if bytes[pos] == 0xff {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                Some(*expected_major)
+            }
+        };
+
+        if pos >= bytes.len() {
+            return Err("truncated CBOR payload".into());
+        }
+        items += 1;
+        if items > MAX_CBOR_ITEMS {
+            return Err("CBOR item count exceeded".into());
+        }
+
+        let head = bytes[pos];
+        pos += 1;
+        let major = head >> 5;
+        let ai = head & 0x1f;
+
+        if let Some(exp) = indef_str_major
+            && (major != exp || ai == 31)
+        {
+            return Err("invalid chunk inside indefinite CBOR string".into());
+        }
+
+        if ai == 31 {
+            match major {
+                2 | 3 => {
+                    // Depth excludes the root sentinel frame.
+                    if stack.len() > MAX_CBOR_DEPTH {
+                        return Err("CBOR nesting depth exceeded".into());
+                    }
+                    stack.push(Frame::IndefStr(major));
+                }
+                4 | 5 => {
+                    if stack.len() > MAX_CBOR_DEPTH {
+                        return Err("CBOR nesting depth exceeded".into());
+                    }
+                    stack.push(Frame::IndefContainer);
+                }
+                _ => return Err("invalid CBOR break/indefinite marker".into()),
+            }
+            continue;
+        }
+
+        let arg: u64 = match ai {
+            0..=23 => ai as u64,
+            24 => {
+                if pos + 1 > bytes.len() {
+                    return Err("truncated CBOR 1-byte arg".into());
+                }
+                let v = bytes[pos] as u64;
+                pos += 1;
+                v
+            }
+            25 => {
+                if pos + 2 > bytes.len() {
+                    return Err("truncated CBOR 2-byte arg".into());
+                }
+                let v = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as u64;
+                pos += 2;
+                v
+            }
+            26 => {
+                if pos + 4 > bytes.len() {
+                    return Err("truncated CBOR 4-byte arg".into());
+                }
+                let v = u32::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as u64;
+                pos += 4;
+                v
+            }
+            27 => {
+                if pos + 8 > bytes.len() {
+                    return Err("truncated CBOR 8-byte arg".into());
+                }
+                let v = u64::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]);
+                pos += 8;
+                v
+            }
+            _ => return Err("reserved CBOR additional info".into()),
+        };
+
+        match major {
+            0 | 1 | 7 => {}
+            2 | 3 => {
+                let len = usize::try_from(arg).map_err(|_| "CBOR string length overflow")?;
+                if pos.checked_add(len).is_none_or(|end| end > bytes.len()) {
+                    return Err("truncated CBOR byte/text string".into());
+                }
+                pos += len;
+            }
+            4 => {
+                let count = usize::try_from(arg).map_err(|_| "CBOR array length overflow")?;
+                if count > MAX_CBOR_ITEMS {
+                    return Err("CBOR array too large".into());
+                }
+                if count > 0 {
+                    if stack.len() > MAX_CBOR_DEPTH {
+                        return Err("CBOR nesting depth exceeded".into());
+                    }
+                    stack.push(Frame::Definite(count));
+                }
+            }
+            5 => {
+                let pairs = usize::try_from(arg).map_err(|_| "CBOR map length overflow")?;
+                let count = pairs
+                    .checked_mul(2)
+                    .ok_or_else(|| "CBOR map length overflow".to_string())?;
+                if count > MAX_CBOR_ITEMS {
+                    return Err("CBOR map too large".into());
+                }
+                if count > 0 {
+                    if stack.len() > MAX_CBOR_DEPTH {
+                        return Err("CBOR nesting depth exceeded".into());
+                    }
+                    stack.push(Frame::Definite(count));
+                }
+            }
+            6 => {
+                if stack.len() > MAX_CBOR_DEPTH {
+                    return Err("CBOR nesting depth exceeded".into());
+                }
+                stack.push(Frame::Definite(1));
+            }
+            _ => return Err("unknown CBOR major type".into()),
+        }
+    }
+    Ok(())
 }
 
 fn validate_cbor_value(val: &CborValue, depth: usize) -> Result<(), String> {
@@ -702,5 +893,15 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn deeply_nested_cbor_rejected_before_recursive_decode() {
+        // 4000 nested 1-element CBOR arrays (0x81) would overflow the stack if passed straight to
+        // ciborium::from_reader; iterative pre-scan must reject it cleanly in O(MAX_CBOR_DEPTH).
+        let mut bomb = vec![0x81u8; 4000];
+        bomb.push(0x00);
+        let err = decode_cbor_checked(&bomb).unwrap_err();
+        assert!(err.contains("depth"), "unexpected err: {err}");
     }
 }
