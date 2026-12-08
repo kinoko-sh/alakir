@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { getAuthToken, setAuthToken } from '../api/client';
@@ -50,8 +50,32 @@ export function Shell() {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [authOpen, setAuthOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [sysMenuOpen, setSysMenuOpen] = useState(false);
+  const sysMenuRef = useRef<HTMLDivElement>(null);
   const [tokenDraft, setTokenDraft] = useState(getAuthToken);
   const [topbar, setTopbar] = useState<TopbarSlot>({ crumb: 'Apps' });
+
+  useEffect(() => {
+    setSysMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!sysMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (sysMenuRef.current && !sysMenuRef.current.contains(e.target as Node)) {
+        setSysMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSysMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sysMenuOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -96,6 +120,19 @@ export function Shell() {
     costsQuery.data?.cluster_total.estimated_monthly_total_usd ??
     metricsQuery.data?.s3_cost?.estimated_monthly_total_usd ??
     0;
+
+  const systemItems: Array<{ to: string; label: string; meta: ReactNode; alert?: boolean }> = [
+    { to: '/system/ci', label: 'CI Pipelines', meta: 'nix' },
+    { to: '/system/sandboxes', label: 'Sandboxes', meta: activeSandboxes },
+    { to: '/system/telemetry', label: 'Logs & Traces', meta: 'otel' },
+    { to: '/system/streams', label: 'Streams', meta: streamCount },
+    { to: '/system/cluster', label: 'Cluster & Nodes', meta: `${readyNodes}/${nodes.length}` },
+    { to: '/system/kv', label: 'KV & Leases', meta: kvCount },
+    { to: '/system/storage', label: 'Storage & Shards', meta: shardsQuery.data?.length ?? 0 },
+    { to: '/system/alerts', label: 'Alerts', meta: activeAlerts, alert: activeAlerts > 0 },
+    { to: '/system/cost', label: 'Cost (AWS S3)', meta: `${fmtUsd(estMonthlyUsd)}/mo` },
+  ];
+  const activeSystemItem = systemItems.find((item) => pathname.includes(item.to)) ?? null;
 
   const toggleInternal = () => {
     const next = !showInternal;
@@ -243,82 +280,48 @@ export function Shell() {
                 );
               })}
 
-              <div className="nav-spacer" />
-
-              <div className="sys-block">
-                <div className="nav-sec">System (Operator)</div>
-                <Link
-                  to="/system/ci"
-                  className={`nav-item${pathname.includes('/system/ci') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">CI Pipelines</span>
-                  <span className="nav-meta">nix</span>
-                </Link>
-                <Link
-                  to="/system/sandboxes"
-                  className={`nav-item${pathname.includes('/system/sandboxes') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Sandboxes</span>
-                  <span className="nav-meta">{activeSandboxes}</span>
-                </Link>
-                <Link
-                  to="/system/telemetry"
-                  className={`nav-item${pathname.includes('/system/telemetry') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Logs &amp; Traces</span>
-                  <span className="nav-meta">otel</span>
-                </Link>
-                <Link
-                  to="/system/streams"
-                  className={`nav-item${pathname.includes('/system/streams') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Streams</span>
-                  <span className="nav-meta">{streamCount}</span>
-                </Link>
-                <Link
-                  to="/system/cluster"
-                  className={`nav-item${pathname.includes('/system/cluster') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Cluster &amp; Nodes</span>
-                  <span className="nav-meta">
-                    {readyNodes}/{nodes.length}
-                  </span>
-                </Link>
-                <Link
-                  to="/system/kv"
-                  className={`nav-item${pathname.includes('/system/kv') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">KV &amp; Leases</span>
-                  <span className="nav-meta">{kvCount}</span>
-                </Link>
-                <Link
-                  to="/system/storage"
-                  className={`nav-item${pathname.includes('/system/storage') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Storage &amp; Shards</span>
-                  <span className="nav-meta">{shardsQuery.data?.length ?? 0}</span>
-                </Link>
-                <Link
-                  to="/system/alerts"
-                  className={`nav-item${pathname.includes('/system/alerts') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Alerts</span>
-                  <span
-                    className="nav-meta"
-                    style={activeAlerts > 0 ? { color: 'var(--bad)', fontWeight: 600 } : undefined}
-                  >
-                    {activeAlerts}
-                  </span>
-                </Link>
-                <Link
-                  to="/system/cost"
-                  className={`nav-item${pathname.includes('/system/cost') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Cost (AWS S3)</span>
-                  <span className="nav-meta">{fmtUsd(estMonthlyUsd)}/mo</span>
-                </Link>
-              </div>
             </nav>
+
+            <div className="sys-menu" ref={sysMenuRef}>
+              {sysMenuOpen && (
+                <div className="sys-popover" role="menu" aria-label="System">
+                  <div className="nav-sec">System (Operator)</div>
+                  {systemItems.map((item) => (
+                    <Link
+                      key={item.to}
+                      to={item.to}
+                      role="menuitem"
+                      className={`nav-item${pathname.includes(item.to) ? ' active' : ''}`}
+                      onClick={() => setSysMenuOpen(false)}
+                    >
+                      <span className="nav-left">{item.label}</span>
+                      <span className={`nav-meta${item.alert ? ' alert' : ''}`}>{item.meta}</span>
+                    </Link>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className={`nav-item sys-trigger${activeSystemItem ? ' active' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={sysMenuOpen}
+                onClick={() => setSysMenuOpen((v) => !v)}
+              >
+                <span className="nav-left">
+                  <span className="nav-name">
+                    {activeSystemItem ? `System · ${activeSystemItem.label}` : 'System'}
+                  </span>
+                </span>
+                <span className="sys-trigger-right">
+                  {activeAlerts > 0 && (
+                    <span className="nav-meta alert">
+                      {activeAlerts} {activeAlerts === 1 ? 'alert' : 'alerts'}
+                    </span>
+                  )}
+                  <span className="nav-chev">{sysMenuOpen ? '▾' : '▴'}</span>
+                </span>
+              </button>
+            </div>
 
             <div className="sidebar-foot">
               {isConnected ? (
