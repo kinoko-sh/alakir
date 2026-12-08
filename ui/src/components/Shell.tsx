@@ -1,12 +1,20 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
-import { getAuthToken, setAuthToken } from '../api/client';
-import { useAlerts, useClusterState, useCosts, useDoShards, useMetrics, useSandboxes } from '../api/queries';
+import { edgeLoginUrl, getAuthToken, logoutEdgeSession, setAuthToken } from '../api/client';
+import {
+  useAlerts,
+  useAuthMe,
+  useClusterState,
+  useCosts,
+  useDoShards,
+  useMetrics,
+  useSandboxes,
+} from '../api/queries';
 import { buildAppGroups, buildApps } from '../lib/apps';
 import { fmtUsd } from '../lib/format';
 import { MetricsHistoryProvider } from '../lib/metricsHistory';
-import { BrandLogo, Modal, useToast } from './Primitives';
+import { Badge, BrandLogo, Modal, useToast } from './Primitives';
 import { CommandPalette } from './CommandPalette';
 
 interface TopbarSlot {
@@ -45,6 +53,8 @@ export function Shell() {
   const costsQuery = useCosts();
   const sandboxesQuery = useSandboxes(true, 5000);
   const alertsQuery = useAlerts(true, 10_000);
+  const authMeQuery = useAuthMe();
+  const me = authMeQuery.data ?? null;
 
   const [showInternal, setShowInternal] = useState<boolean>(readShowInternal);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -116,6 +126,7 @@ export function Shell() {
     (sandboxesQuery.data?.sessions?.length ?? 0) +
     Object.values(sandboxesQuery.data?.nodes ?? {}).reduce((a, n) => a + n.active_execs, 0);
   const activeAlerts = alertsQuery.data?.active?.length ?? 0;
+  const authRealmCount = Object.keys(stateQuery.data?.state.auth_realms ?? {}).length;
   const estMonthlyUsd =
     costsQuery.data?.cluster_total.estimated_monthly_total_usd ??
     metricsQuery.data?.s3_cost?.estimated_monthly_total_usd ??
@@ -130,6 +141,7 @@ export function Shell() {
     { to: '/system/kv', label: 'KV & Leases', meta: kvCount },
     { to: '/system/storage', label: 'Storage & Shards', meta: shardsQuery.data?.length ?? 0 },
     { to: '/system/alerts', label: 'Alerts', meta: activeAlerts, alert: activeAlerts > 0 },
+    { to: '/system/auth', label: 'Edge Auth', meta: authRealmCount },
     { to: '/system/cost', label: 'Cost (AWS S3)', meta: `${fmtUsd(estMonthlyUsd)}/mo` },
   ];
   const activeSystemItem = systemItems.find((item) => pathname.includes(item.to)) ?? null;
@@ -171,13 +183,24 @@ export function Shell() {
               <button
                 type="button"
                 className="env-tag"
+                title={
+                  me
+                    ? `Signed in as ${me.email} (${me.method}) — click for session & token`
+                    : 'Click to sign in or configure API token'
+                }
                 style={{ color: isConnected ? 'var(--ok)' : authError ? 'var(--bad)' : 'var(--mut)' }}
                 onClick={() => {
                   setTokenDraft(getAuthToken());
                   setAuthOpen(true);
                 }}
               >
-                {isConnected ? 'connected' : authError ? 'auth?' : 'token'}
+                {me
+                  ? me.email.split('@')[0].slice(0, 14)
+                  : isConnected
+                    ? 'connected'
+                    : authError
+                      ? 'sign in'
+                      : 'token'}
               </button>
             </div>
 
@@ -363,16 +386,21 @@ export function Shell() {
               {authError && (
                 <div className="err-banner">
                   <span>{authError}</span>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => {
-                      setTokenDraft(getAuthToken());
-                      setAuthOpen(true);
-                    }}
-                  >
-                    Set Auth Token
-                  </button>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <a href={edgeLoginUrl()} className="btn btn-xs btn-ink">
+                      Sign In
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setTokenDraft(getAuthToken());
+                        setAuthOpen(true);
+                      }}
+                    >
+                      Set Auth Token
+                    </button>
+                  </div>
                 </div>
               )}
               <Outlet />
@@ -390,12 +418,12 @@ export function Shell() {
 
         {authOpen && (
           <Modal
-            title="Cluster API Bearer Token"
+            title="Authentication & Session"
             onClose={() => setAuthOpen(false)}
             footer={
               <>
                 <button type="button" className="btn" onClick={() => setAuthOpen(false)}>
-                  Cancel
+                  Close
                 </button>
                 <button type="button" className="btn btn-ink" onClick={saveToken}>
                   Save Token
@@ -403,13 +431,75 @@ export function Shell() {
               </>
             }
           >
+            <div className="field" style={{ marginBottom: 16 }}>
+              <label>Edge Auth Session (Passkey / OIDC)</label>
+              {me ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    border: '1px solid var(--line)',
+                    background: 'var(--bg-2)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="mono" style={{ fontWeight: 600 }}>
+                      {me.email}
+                    </span>
+                    <Badge tone="ok">{me.method}</Badge>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span className="mut" style={{ fontSize: 12 }}>
+                      realm: <span className="mono">{me.realm}</span>
+                    </span>
+                    {me.roles.map((r) => (
+                      <Badge key={r} tone="type">
+                        {r}
+                      </Badge>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                    <Link
+                      to="/system/auth"
+                      className="btn btn-xs"
+                      onClick={() => setAuthOpen(false)}
+                    >
+                      Manage Realms &amp; Users
+                    </Link>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ color: 'var(--bad)' }}
+                      onClick={() => void logoutEdgeSession()}
+                    >
+                      Sign Out
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <a href={edgeLoginUrl()} className="btn btn-ink">
+                    Sign in with Passkey / OIDC
+                  </a>
+                  <span className="mut" style={{ fontSize: 12 }}>
+                    Uses short-lived cookie with automatic 14-day refresh
+                  </span>
+                </div>
+              )}
+            </div>
+
             <div className="field">
-              <label htmlFor="alakir-token-input">Bearer Token (stored in localStorage)</label>
+              <label htmlFor="alakir-token-input">
+                Break-Glass API Bearer Token (optional, stored in localStorage)
+              </label>
               <input
                 id="alakir-token-input"
                 type="password"
                 value={tokenDraft}
-                placeholder="Leave blank if API auth is disabled"
+                placeholder="Leave blank when using Edge Auth cookie session"
                 onChange={(e) => setTokenDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') saveToken();

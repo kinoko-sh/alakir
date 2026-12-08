@@ -9,6 +9,7 @@ import { AppOverviewPage } from './pages/AppOverviewPage';
 import { AppSecretsPage } from './pages/AppSecretsPage';
 import { AppWorkflowDetailPage, AppWorkflowsPage } from './pages/AppWorkflowsPage';
 import { SysAlertsPage } from './pages/SysAlertsPage';
+import { SysAuthPage } from './pages/SysAuthPage';
 import { SysCiFuzzMockPage, SysCiPage, SysCiRunPage } from './pages/SysCiPage';
 import { SysClusterPage } from './pages/SysClusterPage';
 import { SysCostPage } from './pages/SysCostPage';
@@ -390,6 +391,12 @@ const sysAlertsRoute = createRoute({
   component: SysAlertsPage,
 });
 
+const sysAuthRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/system/auth',
+  component: SysAuthPage,
+});
+
 const sysCostRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/system/cost',
@@ -426,6 +433,7 @@ const routeTree = rootRoute.addChildren([
   sysKvRoute,
   sysStorageRoute,
   sysAlertsRoute,
+  sysAuthRoute,
   sysCostRoute,
 ]);
 

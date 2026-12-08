@@ -32,6 +32,123 @@ export class ApiError extends Error {
   }
 }
 
+export interface AuthSessionMe {
+  realm: string;
+  user: string;
+  email: string;
+  roles: string[];
+  method: string;
+}
+
+const REFRESH_BACKOFF_MS = 15_000;
+let inflightRefresh: Promise<boolean> | null = null;
+let refreshFailedAt = 0;
+
+/**
+ * Reset the negative refresh backoff (used by tests or after interactive login).
+ */
+export function resetAuthRefreshState(): void {
+  inflightRefresh = null;
+  refreshFailedAt = 0;
+}
+
+/**
+ * Silently rotate `__Host-alakir_rt` -> fresh `__Host-alakir_at` via single-flight POST.
+ * Deduplicates concurrent 401s across polling queries and avoids hammering when logged out.
+ */
+export async function refreshEdgeSession(force = false): Promise<boolean> {
+  if (!force && refreshFailedAt > 0 && Date.now() - refreshFailedAt < REFRESH_BACKOFF_MS) {
+    return false;
+  }
+  if (inflightRefresh) return inflightRefresh;
+
+  inflightRefresh = (async () => {
+    try {
+      const res = await fetch('/__alakir_auth/refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Alakir-Csrf': '1' },
+      });
+      if (res.ok) {
+        refreshFailedAt = 0;
+        return true;
+      }
+      refreshFailedAt = Date.now();
+      return false;
+    } catch {
+      refreshFailedAt = Date.now();
+      return false;
+    } finally {
+      inflightRefresh = null;
+    }
+  })();
+
+  return inflightRefresh;
+}
+
+/**
+ * Fetch the active Edge Auth cookie session (`GET /__alakir_auth/me`), transparently
+ * attempting a single refresh if the short-lived access cookie just expired.
+ */
+export async function fetchEdgeSession(signal?: AbortSignal): Promise<AuthSessionMe | null> {
+  try {
+    let res = await fetch('/__alakir_auth/me', {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal,
+    });
+    if (res.status === 401) {
+      const refreshed = await refreshEdgeSession();
+      if (refreshed) {
+        res = await fetch('/__alakir_auth/me', {
+          method: 'GET',
+          credentials: 'same-origin',
+          signal,
+        });
+      }
+    }
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<AuthSessionMe>;
+    if (!data || typeof data.email !== 'string' || typeof data.user !== 'string') {
+      return null;
+    }
+    return {
+      realm: typeof data.realm === 'string' ? data.realm : '_cluster',
+      user: data.user,
+      email: data.email,
+      roles: Array.isArray(data.roles) ? data.roles.map(String) : [],
+      method: typeof data.method === 'string' ? data.method : 'passkey',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function edgeLoginUrl(nextPath?: string): string {
+  const target =
+    nextPath ??
+    (typeof window !== 'undefined'
+      ? `${window.location.pathname}${window.location.search}`
+      : '/ui');
+  return `/__alakir_auth/login?next=${encodeURIComponent(target || '/ui')}`;
+}
+
+export async function logoutEdgeSession(): Promise<void> {
+  try {
+    await fetch('/__alakir_auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Alakir-Csrf': '1' },
+    });
+  } catch {
+    // Best-effort clear; redirect to login either way.
+  }
+  resetAuthRefreshState();
+  if (typeof window !== 'undefined') {
+    window.location.assign(edgeLoginUrl('/ui'));
+  }
+}
+
 export async function apiFetch<T>(
   method: string,
   path: string,
@@ -45,12 +162,22 @@ export async function apiFetch<T>(
   if (token) headers['Authorization'] = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
-  });
+  const doFetch = () =>
+    fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
+    });
+
+  let res = await doFetch();
+  if (res.status === 401 && !token && !path.startsWith('/__alakir_auth/')) {
+    const refreshed = await refreshEdgeSession();
+    if (refreshed) {
+      res = await doFetch();
+    }
+  }
   const text = await res.text();
   let parsed: unknown = null;
   if (text) {
@@ -160,7 +287,13 @@ export function useSse<T>({
         const token = getAuthToken();
         if (token) headers['Authorization'] = `Bearer ${token}`;
 
-        const resp = await fetch(url, { headers, signal: ac.signal });
+        let resp = await fetch(url, { headers, credentials: 'same-origin', signal: ac.signal });
+        if (resp.status === 401 && !token) {
+          const refreshed = await refreshEdgeSession();
+          if (refreshed) {
+            resp = await fetch(url, { headers, credentials: 'same-origin', signal: ac.signal });
+          }
+        }
         if (!resp.ok || !resp.body) {
           throw new Error(`SSE HTTP ${resp.status}`);
         }

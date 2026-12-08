@@ -1,7 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
-import { apiFetch } from './client';
+import { apiFetch, fetchEdgeSession } from './client';
 import type {
   AlertsResponse,
+  AuthRealmSpec,
+  AuthUserView,
   CiRepoState,
   ClusterS3CostResponse,
   ClusterSandboxesResponse,
@@ -15,6 +17,9 @@ export const queryKeys = {
   state: ['state'] as const,
   metrics: ['metrics'] as const,
   alerts: ['alerts'] as const,
+  authMe: ['auth', 'me'] as const,
+  authRealms: ['auth', 'realms'] as const,
+  authUsers: (realm: string) => ['auth', 'users', realm] as const,
   doShards: ['do', 'shards'] as const,
   costs: ['costs'] as const,
   sandboxes: ['sandboxes'] as const,
@@ -108,6 +113,43 @@ export function useAlerts(enabled = true, refetchInterval = 10_000) {
     queryKey: queryKeys.alerts,
     queryFn: ({ signal }) => apiFetch<AlertsResponse>('GET', '/v1/alerts', undefined, signal),
     enabled,
+    refetchInterval,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useAuthMe(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.authMe,
+    queryFn: ({ signal }) => fetchEdgeSession(signal),
+    enabled,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+}
+
+export function useAuthRealms(enabled = true, refetchInterval = 10_000) {
+  return useQuery({
+    queryKey: queryKeys.authRealms,
+    queryFn: ({ signal }) => apiFetch<AuthRealmSpec[]>('GET', '/v1/auth/realms', undefined, signal),
+    enabled,
+    refetchInterval,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useAuthUsers(realm: string | null, enabled = true, refetchInterval = 10_000) {
+  return useQuery({
+    queryKey: queryKeys.authUsers(realm ?? ''),
+    queryFn: ({ signal }) =>
+      apiFetch<AuthUserView[]>(
+        'GET',
+        `/v1/auth/realms/${encodeURIComponent(realm ?? '')}/users`,
+        undefined,
+        signal,
+      ),
+    enabled: enabled && !!realm,
     refetchInterval,
     refetchIntervalInBackground: false,
   });
