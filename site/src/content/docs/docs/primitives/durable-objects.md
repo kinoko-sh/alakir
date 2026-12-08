@@ -20,49 +20,67 @@ view(&state, req, ctx)   ──►  Option<HttpResponse>
 
 ## Example Durable Object (`alakir-sdk`)
 
+Write a flat domain `Msg` enum with `#[derive(Msg)]` and one pure `update(state, msg, ctx) -> (state, ElmCmd<Msg>)` — zero manual byte decoding, zero `next_id` / `PendingEffect` maps, and automatic `alakir_manifest()` export:
+
 ```rust
 use alakir_sdk::{
-    Actor, Cmd, Ctx, HttpRequest, HttpResponse, Msg, ObjectKey, ViewCtx, export_worker,
+    Ctx, ElmActor, ElmCmd, HttpReply, HttpRequest, HttpResponse, Msg, Reply, ViewCtx, actor,
+    do_ref, export_worker,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub enum AccountCall { Balance }
+
+#[derive(Serialize, Deserialize)]
+pub enum AccountCast { Credit(i64) }
+
+do_ref!(pub BankAccount, call = AccountCall => i64, cast = AccountCast);
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Account {
     pub balance: i64,
 }
 
-pub struct BankAccount;
+#[derive(Msg)]
+pub enum AccountMsg {
+    #[http("POST /deposit")]
+    Deposit(HttpReply),
+    #[call]
+    Call(AccountCall, Reply<i64>),
+    #[cast]
+    Cast(AccountCast),
+    #[alarm("audit")]
+    Audit,
+}
 
-impl Actor for BankAccount {
+pub struct BankAccountActor;
+
+#[actor]
+impl ElmActor for BankAccountActor {
     type State = Account;
+    type Msg = AccountMsg;
 
-    fn update(mut state: Self::State, msg: Msg, ctx: &mut Ctx) -> (Self::State, Vec<Cmd>) {
+    fn update(mut state: Self::State, msg: Self::Msg, ctx: &mut Ctx) -> (Self::State, ElmCmd<Self::Msg>) {
         match msg {
-            Msg::Http(req) if req.path == "/deposit" => {
+            AccountMsg::Deposit(reply) => {
                 state.balance += 100;
                 ctx.info(format!("deposited at {}", ctx.now_ms()));
-                (
-                    state,
-                    vec![Cmd::reply_http(req.id, HttpResponse::json(200, &state.balance))],
-                )
+                let cmd = reply.json(200, &state.balance);
+                (state, cmd)
             }
-            // Synchronous Elixir-style call from another DO, Worker, or Nix service
-            Msg::Call { call_id, .. } => {
-                let payload = state.balance.to_string().into_bytes();
-                (state, vec![Cmd::reply_call(call_id, payload)])
+            AccountMsg::Call(AccountCall::Balance, reply) => {
+                let bal = state.balance;
+                (state, reply.send(&bal))
             }
-            // Fire-and-forget durable cast (deduplicated at-most-once)
-            Msg::Cast { payload, .. } => {
-                if let Ok(delta) = String::from_utf8_lossy(&payload).trim().parse::<i64>() {
-                    state.balance += delta;
-                }
-                (state, vec![])
+            AccountMsg::Cast(AccountCast::Credit(delta)) => {
+                state.balance += delta;
+                (state, ElmCmd::none())
             }
-            Msg::Alarm { tag, .. } => {
-                ctx.info(format!("alarm fired: {tag}"));
-                (state, vec![])
+            AccountMsg::Audit => {
+                ctx.info("audit alarm fired");
+                (state, ElmCmd::none())
             }
-            _ => (state, vec![]),
         }
     }
 
@@ -72,9 +90,12 @@ impl Actor for BankAccount {
 }
 
 export_worker! {
-    default: BankAccount,
+    default: BankAccountActor,
     classes: {
-        "BankAccount" => BankAccount,
+        "BankAccount" => BankAccountActor,
+    },
+    needs: {
+        dos: ["BankAccount"],
     }
 }
 ```

@@ -169,3 +169,12 @@ Properties to verify continuously via **pure swarm PBTs** (`alakir-core`) and **
 * **Bounded UCB1 bandit frontier (PBT):** `BanditFrontier` strictly enforces `len() <= max_buckets`, selects every unpulled steering bucket before re-pulling any arm, and prioritizes high-reward arms while maintaining non-zero exploration.
 * **Deterministic replay & trace shrinking (E2E):** Re-running `run_wasm_fuzz` with identical `(wasm, seed, cfg)` yields bit-identical exploration stats and property hit counts; any `Always` or `Eventually` violation is shrunk via deterministic replay into a minimal reproducing `FuzzCounterexample`.
 * **CI Fuzz stage CAS minimalism & gating (PBT + E2E):** `CiNodeKind::Fuzz` runs on every ref (including pull requests, zero cluster secrets), gates downstream impure CD effects, stores full `FuzzReport` JSON strictly in S3 CAS (only a 32-byte `CasDigest` lives in `_ci/Run` DO state), and pins `report_digest` in `CiRunState::collect_cas_roots`.
+
+---
+
+## 15. Wasm Manifest Contract, Logical Bindings & True Elm SDK (PBT + E2E)
+
+* **Fail-closed manifest contract (`validate_manifest_against_spec`, PBT + E2E):** Every logical resource declared in a Wasm module's `alakir_manifest()` (`secrets`, `databases`, `jobs`, `streams`, `services`, `dos`, `cas`, `leases`, `egress`) must resolve via `WorkerSpec.secret_env` / `WorkerSpec.bindings` to a concrete resource granted by `WorkerSpec.capabilities`; any unsatisfied need rejects deploy fail-closed.
+* **Binding-before-capability isolation (PBT + E2E):** `DoRuntime` resolves `WorkerSpec.bindings` (logical → physical DB, job, stream, `<svc>.alakir` host, and DO target) strictly **before** running deny-by-default capability checks, and `validate_worker_capabilities` rejects any DO binding aliasing to reserved system workers (`_ci`, `_temporal`).
+* **Deterministic True Elm `ElmEnvelope` & fuzz compatibility (Unit + E2E):** `ElmActor` continuation IDs (`next_id`, `pending`) live purely inside CBOR-serialized actor state (`ElmEnvelope`) with zero host imports; identical `StepInput` produces bit-identical `StepOutput` bytes, and `fuzz::WorldView::do_state` transparently unwraps `ElmEnvelope` back to user `State`.
+* **Expand-and-contract wire safety (PBT / `wire_compat`):** `WorkerSpec.bindings` uses `skip_serializing_if = "ResourceBindings::is_empty"` and `StepContext.worker` / `ViewContext.worker` use `#[serde(default)]`, so `N-1` nodes and guests remain 100% compatible across rolling upgrades and rollbacks.
