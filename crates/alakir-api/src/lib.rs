@@ -1596,6 +1596,11 @@ pub mod ts_export {
             .register::<ClusterSandboxesResponse>()
             .register::<AlertsResponse>()
             .register::<AlertTestResponse>()
+            .register::<alakir_core::auth::AuthRealmSpec>()
+            .register::<AuthUserView>()
+            .register::<CreateAuthInviteRequest>()
+            .register::<CreateAuthInviteResponse>()
+            .register::<UpdateAuthUserRequest>()
     }
 
     /// Render every registered Alakir API DTO into one self-contained TypeScript module.
