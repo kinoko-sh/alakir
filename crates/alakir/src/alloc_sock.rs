@@ -273,6 +273,12 @@ fn check_cas(ctx: &AllocSockContext, op: CasOp) -> Result<(), HttpResponse> {
 }
 
 fn check_lease(ctx: &AllocSockContext, lease_name: &str) -> Result<(), HttpResponse> {
+    if alakir_core::auth::is_system_lease(lease_name) {
+        return Err(HttpResponse::error(
+            403,
+            format!("capability denied: lease '{lease_name}' is reserved for Alakir"),
+        ));
+    }
     if let Some(caps) = &ctx.capabilities
         && !caps.allows_lease(lease_name)
     {

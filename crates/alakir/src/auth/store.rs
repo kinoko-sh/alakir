@@ -61,6 +61,7 @@ pub struct AuthSessionRecord {
     pub expires_at: u64,
     pub revoked_at: u64,
     pub created_at: u64,
+    pub revocation_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,8 +162,10 @@ impl AuthStore {
                 expires_at BIGINT NOT NULL,
                 revoked_at BIGINT NOT NULL,
                 created_at BIGINT NOT NULL,
+                revocation_epoch BIGINT NOT NULL DEFAULT 1,
                 PRIMARY KEY (realm, id)
             )",
+            "ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS revocation_epoch BIGINT NOT NULL DEFAULT 1",
             "CREATE TABLE IF NOT EXISTS auth_invites (
                 id TEXT NOT NULL PRIMARY KEY,
                 realm TEXT NOT NULL,
@@ -318,13 +321,15 @@ impl AuthStore {
 
     // ── Sessions & Refresh Rotation ──────────────────────────────────────────
 
-    /// Create a new refresh session and return `(session_id, cookie_value = "<id>.<secret>")`.
+    /// Create a new refresh session bound to `revocation_epoch` and return
+    /// `(session_id, cookie_value = "<id>.<secret>")`.
     pub async fn create_session(
         &self,
         realm: &str,
         user_id: &str,
         method: &str,
         ttl_secs: u64,
+        revocation_epoch: u64,
     ) -> Result<(String, String), String> {
         let realm = sanitize_sql_text(realm, 64)?;
         let user_id = sanitize_sql_text(user_id, 128)?;
@@ -339,8 +344,8 @@ impl AuthStore {
         let expires_at = now.saturating_add(ttl_secs);
         self.query(
             "INSERT INTO auth_sessions \
-             (realm, id, user_id, token_hash, prev_token_hash, rotated_at, method, expires_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, '', 0, $5, $6, 0, $7)",
+             (realm, id, user_id, token_hash, prev_token_hash, rotated_at, method, expires_at, revoked_at, created_at, revocation_epoch) \
+             VALUES ($1, $2, $3, $4, '', 0, $5, $6, 0, $7, $8)",
             &[
                 SqlParam::Text(realm.to_string()),
                 SqlParam::Text(id.clone()),
@@ -349,18 +354,39 @@ impl AuthStore {
                 SqlParam::Text(method.to_string()),
                 SqlParam::Int(expires_at as i64),
                 SqlParam::Int(now as i64),
+                SqlParam::Int(revocation_epoch.max(1) as i64),
             ],
         )
         .await?;
         Ok((id.clone(), format!("{id}.{secret}")))
     }
 
-    /// Verify and rotate a refresh cookie (`<session_id>.<secret>`) with a 10s grace window
-    /// for concurrent browser tabs, post-grace reuse revocation, and live `auth_users` reload.
+    async fn get_session(
+        &self,
+        realm: &str,
+        sid: &str,
+    ) -> Result<Option<AuthSessionRecord>, String> {
+        let res = self
+            .query(
+                "SELECT realm, id, user_id, token_hash, prev_token_hash, rotated_at, method, expires_at, revoked_at, created_at, revocation_epoch \
+                 FROM auth_sessions WHERE realm = $1 AND id = $2",
+                &[
+                    SqlParam::Text(realm.to_string()),
+                    SqlParam::Text(sid.to_string()),
+                ],
+            )
+            .await?;
+        Ok(res.rows.first().and_then(|r| parse_session_row(r)))
+    }
+
+    /// Atomically verify and rotate a refresh cookie (`<session_id>.<secret>`) with a 10s grace
+    /// window for concurrent browser tabs, post-grace reuse revocation, `min_epoch` enforcement,
+    /// and live `auth_users` reload.
     pub async fn rotate_session(
         &self,
         realm: &str,
         cookie_val: &str,
+        min_epoch: u64,
         now: u64,
     ) -> Result<RefreshOutcome, String> {
         let realm = sanitize_sql_text(realm, 64)?;
@@ -371,20 +397,14 @@ impl AuthStore {
             return Ok(RefreshOutcome::Rejected);
         }
         let sid = sanitize_sql_text(sid, 128)?;
-        let res = self
-            .query(
-                "SELECT realm, id, user_id, token_hash, prev_token_hash, rotated_at, method, expires_at, revoked_at, created_at \
-                 FROM auth_sessions WHERE realm = $1 AND id = $2",
-                &[
-                    SqlParam::Text(realm.to_string()),
-                    SqlParam::Text(sid.to_string()),
-                ],
-            )
-            .await?;
-        let Some(sess) = res.rows.first().and_then(|r| parse_session_row(r)) else {
+        let Some(sess) = self.get_session(realm, sid).await? else {
             return Ok(RefreshOutcome::Rejected);
         };
         if sess.revoked_at > 0 || sess.expires_at <= now {
+            return Ok(RefreshOutcome::Rejected);
+        }
+        if sess.revocation_epoch < min_epoch {
+            let _ = self.revoke_session(realm, &sess.id, now).await;
             return Ok(RefreshOutcome::Rejected);
         }
         let presented_hash = sha256_hex(secret.as_bytes());
@@ -426,24 +446,83 @@ impl AuthStore {
 
         let new_secret = random_token_b64url(32).map_err(|e| e.to_string())?;
         let new_hash = sha256_hex(new_secret.as_bytes());
-        self.query(
-            "UPDATE auth_sessions SET prev_token_hash = $1, token_hash = $2, rotated_at = $3 \
-             WHERE realm = $4 AND id = $5 AND revoked_at = 0",
-            &[
-                SqlParam::Text(sess.token_hash),
-                SqlParam::Text(new_hash),
-                SqlParam::Int(now as i64),
-                SqlParam::Text(realm.to_string()),
-                SqlParam::Text(sess.id.clone()),
-            ],
-        )
-        .await?;
-        Ok(RefreshOutcome::Rotated {
-            user,
-            method: sess.method,
-            new_refresh_cookie: format!("{}.{new_secret}", sess.id),
-            session_ttl_remaining: sess.expires_at.saturating_sub(now),
-        })
+        // Atomic CAS update: only one concurrent caller can rotate `token_hash` from `$1` to `$2`.
+        let cas = self
+            .query(
+                "UPDATE auth_sessions SET prev_token_hash = $1, token_hash = $2, rotated_at = $3 \
+                 WHERE realm = $4 AND id = $5 AND token_hash = $1 AND revoked_at = 0 AND revocation_epoch >= $6 \
+                 RETURNING id",
+                &[
+                    SqlParam::Text(sess.token_hash.clone()),
+                    SqlParam::Text(new_hash),
+                    SqlParam::Int(now as i64),
+                    SqlParam::Text(realm.to_string()),
+                    SqlParam::Text(sess.id.clone()),
+                    SqlParam::Int(min_epoch as i64),
+                ],
+            )
+            .await?;
+        if !cas.rows.is_empty() {
+            return Ok(RefreshOutcome::Rotated {
+                user,
+                method: sess.method,
+                new_refresh_cookie: format!("{}.{new_secret}", sess.id),
+                session_ttl_remaining: sess.expires_at.saturating_sub(now),
+            });
+        }
+
+        // CAS lost to a concurrent rotation or revocation: re-read and classify accurately.
+        let Some(latest) = self.get_session(realm, sid).await? else {
+            return Ok(RefreshOutcome::Rejected);
+        };
+        if latest.revoked_at > 0 || latest.expires_at <= now || latest.revocation_epoch < min_epoch
+        {
+            return Ok(RefreshOutcome::Rejected);
+        }
+        if !latest.prev_token_hash.is_empty() && ct_eq(&presented_hash, &latest.prev_token_hash) {
+            if now <= latest.rotated_at.saturating_add(REFRESH_GRACE_SECS) {
+                return Ok(RefreshOutcome::GraceReuse {
+                    user,
+                    method: latest.method,
+                });
+            }
+            let _ = self.revoke_session(realm, &latest.id, now).await;
+        }
+        Ok(RefreshOutcome::Rejected)
+    }
+
+    /// Revoke a session ONLY when the presented refresh cookie `<sid>.<secret>` matches the
+    /// stored `token_hash` or `prev_token_hash` (prevents DoS logout by knowing only `sid`).
+    pub async fn revoke_session_with_cookie(
+        &self,
+        realm: &str,
+        cookie_val: &str,
+        now: u64,
+    ) -> Result<bool, String> {
+        let realm = sanitize_sql_text(realm, 64)?;
+        let Some((sid, secret)) = cookie_val.split_once('.') else {
+            return Ok(false);
+        };
+        if sid.is_empty() || secret.len() < 16 || sid.len() > 128 || secret.len() > 256 {
+            return Ok(false);
+        }
+        let sid = sanitize_sql_text(sid, 128)?;
+        let presented_hash = sha256_hex(secret.as_bytes());
+        let res = self
+            .query(
+                "UPDATE auth_sessions SET revoked_at = $1 \
+                 WHERE realm = $2 AND id = $3 AND revoked_at = 0 \
+                 AND (token_hash = $4 OR prev_token_hash = $4) \
+                 RETURNING id",
+                &[
+                    SqlParam::Int(now as i64),
+                    SqlParam::Text(realm.to_string()),
+                    SqlParam::Text(sid.to_string()),
+                    SqlParam::Text(presented_hash),
+                ],
+            )
+            .await?;
+        Ok(!res.rows.is_empty())
     }
 
     pub async fn revoke_session(
@@ -663,24 +742,30 @@ impl AuthStore {
         Ok(res.rows.first().and_then(|r| parse_passkey_row(r)))
     }
 
+    /// Atomically advance a passkey's `sign_count` (strictly monotonic when `new_sign_count > 0`).
+    /// Returns `Ok(true)` if updated, `Ok(false)` if a concurrent assertion already reached or
+    /// surpassed `new_sign_count`.
     pub async fn update_passkey_sign_count(
         &self,
         realm: &str,
         cred_id: &str,
         new_sign_count: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let realm = sanitize_sql_text(realm, 64)?;
         let cred_id = sanitize_sql_text(cred_id, 512)?;
-        self.query(
-            "UPDATE auth_passkeys SET sign_count = $1 WHERE realm = $2 AND cred_id = $3",
-            &[
-                SqlParam::Int(new_sign_count as i64),
-                SqlParam::Text(realm.to_string()),
-                SqlParam::Text(cred_id.to_string()),
-            ],
-        )
-        .await?;
-        Ok(())
+        let res = self
+            .query(
+                "UPDATE auth_passkeys SET sign_count = $1 \
+                 WHERE realm = $2 AND cred_id = $3 AND sign_count < $1 \
+                 RETURNING cred_id",
+                &[
+                    SqlParam::Int(new_sign_count as i64),
+                    SqlParam::Text(realm.to_string()),
+                    SqlParam::Text(cred_id.to_string()),
+                ],
+            )
+            .await?;
+        Ok(!res.rows.is_empty())
     }
 
     pub async fn get_identity(
@@ -795,6 +880,11 @@ fn parse_session_row(row: &[Option<String>]) -> Option<AuthSessionRecord> {
         expires_at: row.get(7)?.as_deref()?.parse::<u64>().ok()?,
         revoked_at: row.get(8)?.as_deref()?.parse::<u64>().ok()?,
         created_at: row.get(9)?.as_deref()?.parse::<u64>().ok()?,
+        revocation_epoch: row
+            .get(10)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1),
     })
 }
 

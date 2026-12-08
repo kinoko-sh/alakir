@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::alerts::is_alert_secret;
 use crate::auth::{
-    AuthRealmSpec, RealmName, RouteAuth, is_system_database, is_system_secret,
-    route_overlaps_auth_prefix, validate_auth_realm_spec,
+    AUTH_FEATURE_LABEL, AuthRealmSpec, RealmName, RouteAuth, cluster_supports_auth_v1,
+    is_system_database, is_system_secret, route_overlaps_auth_prefix, validate_auth_realm_spec,
 };
 use crate::capabilities::KnownResources;
 use crate::pg::{parse_pg_holder, pg_lease_name};
@@ -505,6 +505,11 @@ impl ClusterState {
                 if self.nodes.contains_key(id) {
                     return CommandOutcome::Conflict;
                 }
+                if !self.auth_realms.is_empty()
+                    && !labels.get(AUTH_FEATURE_LABEL).is_some_and(|v| v == "true")
+                {
+                    return CommandOutcome::Conflict;
+                }
                 let wg_ip = alloc_wg_ip(self.next_wg_host);
                 self.next_wg_host = self.next_wg_host.saturating_add(1);
                 self.next_node_id = self.next_node_id.max(id.0.saturating_add(1));
@@ -527,6 +532,15 @@ impl ClusterState {
             }
             Command::SetNodeStatus { id, status } => {
                 if let Some(node) = self.nodes.get_mut(id) {
+                    if matches!(*status, NodeStatus::Ready | NodeStatus::Draining)
+                        && !self.auth_realms.is_empty()
+                        && !node
+                            .labels
+                            .get(AUTH_FEATURE_LABEL)
+                            .is_some_and(|v| v == "true")
+                    {
+                        return CommandOutcome::Conflict;
+                    }
                     node.status = *status;
                 }
             }
@@ -536,6 +550,12 @@ impl ClusterState {
                 labels,
             } => {
                 if let Some(node) = self.nodes.get_mut(id) {
+                    if matches!(node.status, NodeStatus::Ready | NodeStatus::Draining)
+                        && !self.auth_realms.is_empty()
+                        && !labels.get(AUTH_FEATURE_LABEL).is_some_and(|v| v == "true")
+                    {
+                        return CommandOutcome::Conflict;
+                    }
                     node.capacity = *capacity;
                     node.labels = labels.clone();
                 }
@@ -551,6 +571,9 @@ impl ClusterState {
                         .chain(spec.secret_env.values())
                         .any(|s| is_alert_secret(&s.0) || is_system_secret(&s.0))
                 {
+                    return CommandOutcome::Conflict;
+                }
+                if spec.routes.iter().any(|r| r.auth.is_some()) && !cluster_supports_auth_v1(self) {
                     return CommandOutcome::Conflict;
                 }
                 if !self.validate_route_auth_bindings(
@@ -624,7 +647,7 @@ impl ClusterState {
                         None => svc.history.last().map(|r| r.spec.clone()),
                     });
                 if let Some(spec) = target_spec {
-                    self.apply_mut(&Command::DeployService { spec });
+                    return self.apply_mut(&Command::DeployService { spec });
                 }
             }
             Command::DeleteService { name } => {
@@ -1296,6 +1319,9 @@ impl ClusterState {
                 if spec.databases.iter().any(|d| is_system_database(&d.0)) {
                     return CommandOutcome::Conflict;
                 }
+                if spec.routes.iter().any(|r| r.auth.is_some()) && !cluster_supports_auth_v1(self) {
+                    return CommandOutcome::Conflict;
+                }
                 if !self.validate_route_auth_bindings(
                     None,
                     Some(&spec.name),
@@ -1353,29 +1379,46 @@ impl ClusterState {
                 name,
                 target_generation,
             } => {
-                if let Some(worker) = self.workers.get_mut(name) {
-                    let target = match target_generation {
+                let target = self
+                    .workers
+                    .get(name)
+                    .and_then(|worker| match target_generation {
                         Some(target_gen) => worker
                             .history
                             .iter()
                             .find(|r| r.generation == *target_gen)
                             .cloned(),
                         None => worker.history.last().cloned(),
-                    };
-                    if let Some(rev) = target {
-                        worker.history.push(WorkerRevision {
-                            generation: worker.generation,
-                            spec: worker.spec.clone(),
-                        });
-                        if worker.history.len() > MAX_SERVICE_HISTORY {
-                            let excess = worker.history.len() - MAX_SERVICE_HISTORY;
-                            worker.history.drain(0..excess);
-                        }
-                        worker.generation = worker.generation.saturating_add(1);
-                        worker.spec = rev.spec;
-                    } else {
-                        return CommandOutcome::Conflict;
+                    });
+                let Some(rev) = target else {
+                    return CommandOutcome::Conflict;
+                };
+                if rev.spec.routes.iter().any(|r| r.auth.is_some())
+                    && !cluster_supports_auth_v1(self)
+                {
+                    return CommandOutcome::Conflict;
+                }
+                if !self.validate_route_auth_bindings(
+                    None,
+                    Some(name),
+                    rev.spec
+                        .routes
+                        .iter()
+                        .map(|r| (r.host.0.as_str(), r.path_prefix.as_str(), r.auth.as_ref())),
+                ) {
+                    return CommandOutcome::Conflict;
+                }
+                if let Some(worker) = self.workers.get_mut(name) {
+                    worker.history.push(WorkerRevision {
+                        generation: worker.generation,
+                        spec: worker.spec.clone(),
+                    });
+                    if worker.history.len() > MAX_SERVICE_HISTORY {
+                        let excess = worker.history.len() - MAX_SERVICE_HISTORY;
+                        worker.history.drain(0..excess);
                     }
+                    worker.generation = worker.generation.saturating_add(1);
+                    worker.spec = rev.spec;
                 } else {
                     return CommandOutcome::Conflict;
                 }
@@ -1415,18 +1458,25 @@ impl ClusterState {
                 self.wg_psk_enabled = *enabled;
             }
             Command::UpsertAuthRealm { spec } => {
+                if !cluster_supports_auth_v1(self) {
+                    return CommandOutcome::Conflict;
+                }
                 if validate_auth_realm_spec(spec, false).is_err() {
                     return CommandOutcome::Conflict;
                 }
                 let mut next = spec.clone();
-                let prev_epoch = self
+                let (prev_epoch, prev_kv) = self
                     .auth_realms
                     .get(&spec.name)
-                    .map_or(0, |r| r.revocation_epoch);
+                    .map_or((0, 1), |r| (r.revocation_epoch, r.key_version));
                 next.revocation_epoch = next.revocation_epoch.max(prev_epoch).max(1);
+                next.key_version = next.key_version.max(prev_kv).max(1);
                 self.auth_realms.insert(next.name.clone(), next);
             }
             Command::DeleteAuthRealm { name } => {
+                if name.is_cluster() && self.auth_realms.get(name).is_some_and(|r| r.enforce_ui) {
+                    return CommandOutcome::Conflict;
+                }
                 let referenced_by_svc = self.services.values().any(|s| {
                     s.spec
                         .routes
@@ -1555,7 +1605,10 @@ impl ClusterState {
             }
             for r in &svc.spec.routes {
                 if let Some(a) = &r.auth {
-                    host_realms.insert(r.host.0.to_ascii_lowercase(), a.realm.clone());
+                    host_realms.insert(
+                        r.host.0.trim().trim_end_matches('.').to_ascii_lowercase(),
+                        a.realm.clone(),
+                    );
                 }
             }
         }
@@ -1565,7 +1618,10 @@ impl ClusterState {
             }
             for r in &worker.spec.routes {
                 if let Some(a) = &r.auth {
-                    host_realms.insert(r.host.0.to_ascii_lowercase(), a.realm.clone());
+                    host_realms.insert(
+                        r.host.0.trim().trim_end_matches('.').to_ascii_lowercase(),
+                        a.realm.clone(),
+                    );
                 }
             }
         }

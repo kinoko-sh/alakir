@@ -50,6 +50,121 @@ fn extract_set_cookie(resp: &str, cookie_name: &str) -> Option<String> {
     None
 }
 
+fn build_passkey_reg_payload(
+    rp_id: &str,
+    origin: &str,
+    challenge: &str,
+    cred_id_raw: &[u8],
+    sign_count: u32,
+) -> (ring::signature::EcdsaKeyPair, String) {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ciborium::Value as CborValue;
+    use ring::digest::{SHA256, digest};
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    let cose = CborValue::Map(vec![
+        (CborValue::Integer(1.into()), CborValue::Integer(2.into())),
+        (
+            CborValue::Integer(3.into()),
+            CborValue::Integer((-7).into()),
+        ),
+        (
+            CborValue::Integer((-1).into()),
+            CborValue::Integer(1.into()),
+        ),
+        (
+            CborValue::Integer((-2).into()),
+            CborValue::Bytes(pub_bytes[1..33].to_vec()),
+        ),
+        (
+            CborValue::Integer((-3).into()),
+            CborValue::Bytes(pub_bytes[33..65].to_vec()),
+        ),
+    ]);
+    let mut cose_buf = Vec::new();
+    ciborium::into_writer(&cose, &mut cose_buf).unwrap();
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(digest(&SHA256, rp_id.as_bytes()).as_ref());
+    auth_data.push(0x01 | 0x04 | 0x40); // UP | UV | AT
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+    auth_data.extend_from_slice(&[0u8; 16]);
+    auth_data.extend_from_slice(&(cred_id_raw.len() as u16).to_be_bytes());
+    auth_data.extend_from_slice(cred_id_raw);
+    auth_data.extend_from_slice(&cose_buf);
+    let mut att_buf = Vec::new();
+    ciborium::into_writer(
+        &CborValue::Map(vec![
+            (
+                CborValue::Text("fmt".into()),
+                CborValue::Text("none".into()),
+            ),
+            (
+                CborValue::Text("authData".into()),
+                CborValue::Bytes(auth_data),
+            ),
+            (CborValue::Text("attStmt".into()), CborValue::Map(vec![])),
+        ]),
+        &mut att_buf,
+    )
+    .unwrap();
+    let reg_cdj = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": challenge,
+        "origin": origin,
+        "crossOrigin": false
+    })
+    .to_string();
+    let payload = serde_json::json!({
+        "client_data_json": URL_SAFE_NO_PAD.encode(reg_cdj.as_bytes()),
+        "attestation_object": URL_SAFE_NO_PAD.encode(&att_buf),
+    })
+    .to_string();
+    (kp, payload)
+}
+
+fn build_passkey_assertion_payload(
+    kp: &ring::signature::EcdsaKeyPair,
+    rp_id: &str,
+    origin: &str,
+    challenge: &str,
+    cred_id_raw: &[u8],
+    sign_count: u32,
+) -> String {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::digest::{SHA256, digest};
+    use ring::rand::SystemRandom;
+
+    let cdj = serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": challenge,
+        "origin": origin,
+        "crossOrigin": false
+    })
+    .to_string();
+    let mut ad = Vec::new();
+    ad.extend_from_slice(digest(&SHA256, rp_id.as_bytes()).as_ref());
+    ad.push(0x01 | 0x04); // UP | UV
+    ad.extend_from_slice(&sign_count.to_be_bytes());
+    let mut msg = ad.clone();
+    msg.extend_from_slice(digest(&SHA256, cdj.as_bytes()).as_ref());
+    let sig = kp.sign(&SystemRandom::new(), &msg).unwrap();
+    serde_json::json!({
+        "credential_id": URL_SAFE_NO_PAD.encode(cred_id_raw),
+        "client_data_json": URL_SAFE_NO_PAD.encode(cdj.as_bytes()),
+        "authenticator_data": URL_SAFE_NO_PAD.encode(&ad),
+        "signature": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+    })
+    .to_string()
+}
+
 #[tokio::test]
 async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
     let dir = TempDir::new("auth-e2e");
@@ -87,12 +202,7 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
 
     // Wait for leader & `_feature_auth_v1` self-registration.
     wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
-        st.is_leader
-            && st
-                .state
-                .nodes
-                .values()
-                .any(|n| n.labels.get(AUTH_FEATURE_LABEL).map(String::as_str) == Some("true"))
+        st.is_leader && alakir_core::auth::cluster_supports_auth_v1(&st.state)
     })
     .await;
 
@@ -198,26 +308,8 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
     .await;
     assert!(get_inv_2.starts_with("HTTP/1.1 303"), "got: {get_inv_2}");
 
-    // 5. Cross-origin POST `/__alakir_auth/invite/accept` MUST be rejected (403).
-    let cross_origin = send_raw(
-        ingress_addr,
-        &format!(
-            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
-             Host: app.test\r\n\
-             Origin: http://evil.test\r\n\
-             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
-             Content-Length: 0\r\n\
-             Connection: close\r\n\r\n"
-        ),
-    )
-    .await;
-    assert!(
-        cross_origin.starts_with("HTTP/1.1 403"),
-        "got: {cross_origin}"
-    );
-
-    // 6. Same-origin POST `/__alakir_auth/invite/accept` consumes invite, creates user, sets cookies!
-    let accept_ok = send_raw(
+    // 5. Legacy `POST /__alakir_auth/invite/accept` MUST be removed (404, H3).
+    let removed_accept = send_raw(
         ingress_addr,
         &format!(
             "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
@@ -230,6 +322,71 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         ),
     )
     .await;
+    assert!(
+        removed_accept.starts_with("HTTP/1.1 404"),
+        "expected 404 for removed /invite/accept, got: {removed_accept}"
+    );
+
+    // 5b. Cross-origin POST `/__alakir_auth/passkey/register/start` MUST be rejected (403).
+    let cross_origin = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Origin: http://evil.test\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        cross_origin.starts_with("HTTP/1.1 403"),
+        "got: {cross_origin}"
+    );
+
+    // 6. Same-origin Passkey enrollment consumes invite, creates user, sets cookies!
+    let reg_start = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Origin: http://app.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(reg_start.starts_with("HTTP/1.1 200 OK"), "got: {reg_start}");
+    let reg_tx = extract_set_cookie(&reg_start, COOKIE_TX).expect("expected reg tx cookie");
+    let reg_opts: serde_json::Value =
+        serde_json::from_str(reg_start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let (_, finish_body) = build_passkey_reg_payload(
+        "app.test",
+        "http://app.test",
+        reg_opts["challenge"].as_str().unwrap(),
+        b"marce-pk-1",
+        0,
+    );
+    let accept_ok = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Origin: http://app.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={reg_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{finish_body}",
+            finish_body.len()
+        ),
+    )
+    .await;
     assert!(accept_ok.starts_with("HTTP/1.1 200 OK"), "got: {accept_ok}");
     let at1 = extract_set_cookie(&accept_ok, COOKIE_ACCESS_TOKEN).expect("missing access cookie");
     let rt1 = extract_set_cookie(&accept_ok, COOKIE_REFRESH_TOKEN).expect("missing refresh cookie");
@@ -239,22 +396,79 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         "expected RFC 6265bis __Host- cookie attrs, got: {accept_ok}"
     );
 
-    // 7. Replaying invite accept MUST fail with 410 Gone (single-use DELETE ... RETURNING).
+    // 7. Replaying registration finish (same tx) MUST fail with 400; starting again with used invite fails!
     let accept_replay = send_raw(
         ingress_addr,
         &format!(
-            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Origin: http://app.test\r\n\
+             Cookie: {COOKIE_TX}={reg_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{finish_body}",
+            finish_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        accept_replay.starts_with("HTTP/1.1 400"),
+        "got: {accept_replay}"
+    );
+    let restart_used_invite = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
              Host: app.test\r\n\
              Origin: http://app.test\r\n\
              Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        restart_used_invite.starts_with("HTTP/1.1 403"),
+        "got: {restart_used_invite}"
+    );
+
+    // 7b. M2: Logout with valid `sid` and WRONG secret MUST NOT revoke the real session!
+    let sid_only = rt1.split('.').next().unwrap();
+    let bad_logout = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/logout HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Origin: http://app.test\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={sid_only}.wrongsecretwrongsecretwrongsecret\r\n\
              Content-Length: 0\r\n\
              Connection: close\r\n\r\n"
         ),
     )
     .await;
     assert!(
-        accept_replay.starts_with("HTTP/1.1 410"),
-        "got: {accept_replay}"
+        bad_logout.starts_with("HTTP/1.1 200 OK"),
+        "got: {bad_logout}"
+    );
+
+    // 7c. M3: Cross-site subresource GET `/__alakir_auth/refresh` MUST return 403 without rotating!
+    let cross_site_ref = send_raw(
+        ingress_addr,
+        &format!(
+            "GET /__alakir_auth/refresh?next=%2F HTTP/1.1\r\n\
+             Host: app.test\r\n\
+             Sec-Fetch-Site: cross-site\r\n\
+             Sec-Fetch-Mode: no-cors\r\n\
+             Sec-Fetch-Dest: image\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={rt1}\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        cross_site_ref.starts_with("HTTP/1.1 403"),
+        "expected 403 on cross-site subresource refresh, got: {cross_site_ref}"
     );
 
     // 8. `GET /__alakir_auth/me` returns verified identity.
@@ -408,12 +622,7 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
     let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
 
     wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
-        st.is_leader
-            && st
-                .state
-                .nodes
-                .values()
-                .any(|n| n.labels.get(AUTH_FEATURE_LABEL).map(String::as_str) == Some("true"))
+        st.is_leader && alakir_core::auth::cluster_supports_auth_v1(&st.state)
     })
     .await;
 
@@ -950,20 +1159,25 @@ async fn oidc_pkce_jwks_flow_and_no_email_autolink_ato_e2e() {
         display_name: Some("Mock IdP".into()),
     });
 
+    let mut labels = BTreeMap::new();
+    labels.insert(AUTH_FEATURE_LABEL.into(), "true".into());
     let mut state = ClusterState::new();
     state = state.apply(&Command::AddNode {
         id: NodeId(1),
         role: NodeRole::Voter,
         wg_pubkey: "k1".into(),
         control_addr: "127.0.0.1:7401".into(),
-        labels: BTreeMap::new(),
+        labels,
         capacity: Resources::new(1024, 1000),
     });
     state.auth_realms.insert(realm.name.clone(), realm.clone());
+    // H6: production `/v1/secrets` encrypts with `secret:<name>` AAD!
     state.secrets.insert(
         sec_name.clone(),
         SecretEntry {
-            ciphertext: sk.encrypt(sec_name.0.as_bytes(), b"super-secret").unwrap(),
+            ciphertext: sk
+                .encrypt(format!("secret:{}", sec_name.0).as_bytes(), b"super-secret")
+                .unwrap(),
             version: 1,
         },
     );
@@ -1163,12 +1377,7 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
     let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
 
     wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
-        st.is_leader
-            && st
-                .state
-                .nodes
-                .values()
-                .any(|n| n.labels.get(AUTH_FEATURE_LABEL).map(String::as_str) == Some("true"))
+        st.is_leader && alakir_core::auth::cluster_supports_auth_v1(&st.state)
     })
     .await;
 
@@ -1355,7 +1564,7 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
         "got: {r_api_unauth}"
     );
 
-    // 7. Bootstrap `_cluster` admin via one-time invite -> get `_cluster` session cookie!
+    // 7. Bootstrap `_cluster` admin via one-time invite + Passkey -> get `_cluster` session cookie!
     let inv: CreateAuthInviteResponse = client
         .post(
             "/v1/auth/realms/_cluster/invites",
@@ -1379,18 +1588,47 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
     )
     .await;
     let tx_cookie = extract_set_cookie(&inv_get, COOKIE_TX).unwrap();
+    let reg_start = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(reg_start.starts_with("HTTP/1.1 200 OK"), "got: {reg_start}");
+    let reg_tx = extract_set_cookie(&reg_start, COOKIE_TX).unwrap();
+    let reg_opts: serde_json::Value =
+        serde_json::from_str(reg_start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let (_, finish_body) = build_passkey_reg_payload(
+        "panel.test",
+        "https://panel.test",
+        reg_opts["challenge"].as_str().unwrap(),
+        b"ops-pk-1",
+        0,
+    );
     let inv_accept = send_tls(
         https_addr,
         &tls_cfg,
         "panel.test",
         &format!(
-            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
              Host: panel.test\r\n\
              Origin: https://panel.test\r\n\
              Sec-Fetch-Site: same-origin\r\n\
-             Cookie: {COOKIE_TX}={tx_cookie}\r\n\
-             Content-Length: 0\r\n\
-             Connection: close\r\n\r\n"
+             Cookie: {COOKIE_TX}={reg_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{finish_body}",
+            finish_body.len()
         ),
     )
     .await;
@@ -1399,6 +1637,100 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
         "got: {inv_accept}"
     );
     let cluster_at = extract_set_cookie(&inv_accept, COOKIE_ACCESS_TOKEN).unwrap();
+
+    // 7b. H1: Non-admin `_cluster` user MUST get 403 on BOTH `/ui` AND `/v1/state`!
+    let viewer_inv: CreateAuthInviteResponse = client
+        .post(
+            "/v1/auth/realms/_cluster/invites",
+            &CreateAuthInviteRequest {
+                email: "viewer@panel.test".into(),
+                roles: vec!["viewer".into()],
+                ttl_secs: Some(3600),
+                host: Some("panel.test".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let v_get = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /__alakir_auth/invite?token={} HTTP/1.1\r\nHost: panel.test\r\nConnection: close\r\n\r\n",
+            viewer_inv.token
+        ),
+    )
+    .await;
+    let v_tx = extract_set_cookie(&v_get, COOKIE_TX).unwrap();
+    let v_start = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Cookie: {COOKIE_TX}={v_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    let v_reg_tx = extract_set_cookie(&v_start, COOKIE_TX).unwrap();
+    let v_opts: serde_json::Value =
+        serde_json::from_str(v_start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let (_, v_finish_body) = build_passkey_reg_payload(
+        "panel.test",
+        "https://panel.test",
+        v_opts["challenge"].as_str().unwrap(),
+        b"viewer-pk-1",
+        0,
+    );
+    let v_finish = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Cookie: {COOKIE_TX}={v_reg_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{v_finish_body}",
+            v_finish_body.len()
+        ),
+    )
+    .await;
+    assert!(v_finish.starts_with("HTTP/1.1 200 OK"), "got: {v_finish}");
+    let viewer_at = extract_set_cookie(&v_finish, COOKIE_ACCESS_TOKEN).unwrap();
+    let v_ui = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /ui HTTP/1.1\r\nHost: panel.test\r\nAccept: text/html\r\nCookie: {COOKIE_ACCESS_TOKEN}={viewer_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        v_ui.starts_with("HTTP/1.1 403"),
+        "non-admin _cluster user must be 403 on /ui, got: {v_ui}"
+    );
+    let v_api = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /v1/state HTTP/1.1\r\nHost: panel.test\r\nCookie: {COOKIE_ACCESS_TOKEN}={viewer_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        v_api.starts_with("HTTP/1.1 403"),
+        "non-admin _cluster user must be 403 on /v1/state, got: {v_api}"
+    );
 
     // 8. Authenticated HTTPS GET `/ui` and `/v1/state` succeed WITHOUT static Bearer token!
     let r_ui_ok = send_tls(
@@ -1470,6 +1802,58 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
     )
     .await;
     assert!(r_csrf_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_csrf_ok}");
+
+    // 10. C1: Authenticated `_cluster` admin over Edge Ingress MUST NEVER pass
+    //     `is_trusted_internal_req` (internal-only `/v1/ci/internal/cache-check` MUST return 403)!
+    let ci_internal = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "POST /v1/ci/internal/cache-check HTTP/1.1\r\n\
+             Host: panel.test\r\n\
+             Origin: https://panel.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             X-Alakir-Csrf: 1\r\n\
+             Content-Type: application/json\r\n\
+             Cookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        ci_internal.starts_with("HTTP/1.1 403"),
+        "C1 regression: Edge Ingress request bypassed is_trusted_internal_req! got: {ci_internal}"
+    );
+
+    // 11. L2: `_cluster` admin cookie works on `/v1/telemetry/logs` and `/v1/streams`!
+    let tel_ok = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /v1/telemetry/logs HTTP/1.1\r\nHost: panel.test\r\nCookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        tel_ok.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 on /v1/telemetry/logs with _cluster cookie, got: {tel_ok}"
+    );
+    let streams_ok = send_tls(
+        https_addr,
+        &tls_cfg,
+        "panel.test",
+        &format!(
+            "GET /v1/streams HTTP/1.1\r\nHost: panel.test\r\nCookie: {COOKIE_ACCESS_TOKEN}={cluster_at}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        streams_ok.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 on /v1/streams with _cluster cookie, got: {streams_ok}"
+    );
 
     let _ = handle.shutdown().await;
 }
@@ -1684,16 +2068,43 @@ async fn three_node_auth_db_ha_and_cross_node_forwarding_e2e() {
     .await;
     assert!(inv_get.starts_with("HTTP/1.1 303"), "got: {inv_get}");
     let tx_cookie = extract_set_cookie(&inv_get, COOKIE_TX).unwrap();
-    let accept = send_raw(
+    let reg_start = send_raw(
         ing2,
         &format!(
-            "POST /__alakir_auth/invite/accept HTTP/1.1\r\n\
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
              Host: ha.test\r\n\
              Origin: http://ha.test\r\n\
              Sec-Fetch-Site: same-origin\r\n\
              Cookie: {COOKIE_TX}={tx_cookie}\r\n\
-             Content-Length: 0\r\n\
-             Connection: close\r\n\r\n"
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(reg_start.starts_with("HTTP/1.1 200 OK"), "got: {reg_start}");
+    let reg_tx = extract_set_cookie(&reg_start, COOKIE_TX).unwrap();
+    let reg_opts: serde_json::Value =
+        serde_json::from_str(reg_start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let (_, finish_body) = build_passkey_reg_payload(
+        "ha.test",
+        "http://ha.test",
+        reg_opts["challenge"].as_str().unwrap(),
+        b"ha-pk-1",
+        0,
+    );
+    let accept = send_raw(
+        ing2,
+        &format!(
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
+             Host: ha.test\r\n\
+             Origin: http://ha.test\r\n\
+             Sec-Fetch-Site: same-origin\r\n\
+             Cookie: {COOKIE_TX}={reg_tx}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{finish_body}",
+            finish_body.len()
         ),
     )
     .await;
@@ -1744,4 +2155,346 @@ async fn three_node_auth_db_ha_and_cross_node_forwarding_e2e() {
     let _ = h3.shutdown().await;
     let _ = h2.shutdown().await;
     let _ = h1.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_security_hardening_regression_e2e() {
+    use alakir_core::auth::SignupPolicy;
+
+    let dir = TempDir::new("auth-hardening-e2e");
+    let cfg = NodeConfig::init_cluster(
+        &dir.0,
+        "127.0.0.1:0".into(),
+        "127.0.0.1:0".into(),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let api_token = cfg.api_token.clone().unwrap();
+    let ingress_cfg = IngressConfig {
+        http_addr: Some("127.0.0.1:0".into()),
+        https_addr: None,
+        redirect_https: false,
+        backend_host_override: Some("127.0.0.1".into()),
+        cert_issuer: None,
+        temporal_addr: None,
+    };
+    let handle = spawn_daemon_with_ingress(
+        &dir.0,
+        Arc::new(MockRuntime::new()),
+        Arc::new(MockWgRuntime::new()),
+        engine_cfg(),
+        ingress_cfg,
+    )
+    .await
+    .unwrap();
+    let api_addr = handle.api_addr.to_string();
+    let ingress_addr = handle.ingress_http_addr.unwrap();
+    let client = ApiClient::new(&api_addr).with_token(Some(api_token.clone()));
+
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.is_leader && alakir_core::auth::cluster_supports_auth_v1(&st.state)
+    })
+    .await;
+
+    let mut realm = AuthRealmSpec::default_cluster();
+    realm.name = RealmName("hardened".into());
+    realm.enforce_ui = false;
+    realm.signup = SignupPolicy::Open;
+    client
+        .put("/v1/auth/realms/hardened", &realm)
+        .await
+        .unwrap();
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.state
+            .databases
+            .get(&DbName(AUTH_DB_NAME.into()))
+            .is_some_and(|db| !db.members.is_empty())
+    })
+    .await;
+
+    let spec = ServiceSpec {
+        name: ServiceName("hardened-web".into()),
+        app: None,
+        environment: None,
+        store_path: StorePath("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hd".into()),
+        bundle_digest: None,
+        exec: vec!["bin/web".into()],
+        replicas: 1,
+        routes: vec![Route {
+            host: Domain("hd.test".into()),
+            path_prefix: "/".into(),
+            auth: Some(RouteAuth {
+                realm: RealmName("hardened".into()),
+                mode: AuthMode::Required,
+                roles: vec![],
+            }),
+        }],
+        healthcheck: None,
+        resources: Resources::new(64, 100),
+        env: BTreeMap::new(),
+        secrets: Vec::new(),
+        secret_env: BTreeMap::new(),
+        databases: Vec::new(),
+        placement: BTreeMap::new(),
+        strategy: UpdateStrategy::Rolling,
+        internal_port: Some(8080),
+        pre_deploy: None,
+        capabilities: None,
+        internal_ci: false,
+    };
+    client.post_json("/v1/deploy", &spec).await.unwrap();
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.state
+            .services
+            .contains_key(&ServiceName("hardened-web".into()))
+    })
+    .await;
+
+    // 1. H2: Unauthenticated passkey signup on `SignupPolicy::Open` without invite MUST be 403!
+    let open_pk_body = r#"{"email":"spoof@hd.test","label":"Spoof"}"#;
+    let open_pk = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{open_pk_body}",
+            open_pk_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        open_pk.starts_with("HTTP/1.1 403"),
+        "unverified Open passkey signup must be 403, got: {open_pk}"
+    );
+
+    // 2. Enroll `alice@hd.test` with a synced passkey (`sign_count = 0`).
+    let inv1: CreateAuthInviteResponse = client
+        .post(
+            "/v1/auth/realms/hardened/invites",
+            &CreateAuthInviteRequest {
+                email: "alice@hd.test".into(),
+                roles: vec!["admin".into()],
+                ttl_secs: Some(3600),
+                host: Some("hd.test".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let g1 = send_raw(
+        ingress_addr,
+        &format!(
+            "GET /__alakir_auth/invite?token={} HTTP/1.1\r\nHost: hd.test\r\nConnection: close\r\n\r\n",
+            inv1.token
+        ),
+    )
+    .await;
+    let tx1 = extract_set_cookie(&g1, COOKIE_TX).unwrap();
+    let s1 = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_TX}={tx1}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    let rtx1 = extract_set_cookie(&s1, COOKIE_TX).unwrap();
+    let ropts1: serde_json::Value =
+        serde_json::from_str(s1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let (kp, fbody1) = build_passkey_reg_payload(
+        "hd.test",
+        "http://hd.test",
+        ropts1["challenge"].as_str().unwrap(),
+        b"alice-synced-pk",
+        0,
+    );
+    let f1 = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/finish HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_TX}={rtx1}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{fbody1}",
+            fbody1.len()
+        ),
+    )
+    .await;
+    assert!(f1.starts_with("HTTP/1.1 200 OK"), "got: {f1}");
+    let rt1 = extract_set_cookie(&f1, COOKIE_REFRESH_TOKEN).unwrap();
+
+    // 3. H2: Second invite for ALREADY-EXISTING `alice@hd.test` MUST fail with 409 (no merge)!
+    let inv_dup: CreateAuthInviteResponse = client
+        .post(
+            "/v1/auth/realms/hardened/invites",
+            &CreateAuthInviteRequest {
+                email: "alice@hd.test".into(),
+                roles: vec!["admin".into()],
+                ttl_secs: Some(3600),
+                host: Some("hd.test".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let g_dup = send_raw(
+        ingress_addr,
+        &format!(
+            "GET /__alakir_auth/invite?token={} HTTP/1.1\r\nHost: hd.test\r\nConnection: close\r\n\r\n",
+            inv_dup.token
+        ),
+    )
+    .await;
+    let tx_dup = extract_set_cookie(&g_dup, COOKIE_TX).unwrap();
+    let s_dup = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/passkey/register/start HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_TX}={tx_dup}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(
+        s_dup.starts_with("HTTP/1.1 409"),
+        "invite for existing email must fail with 409, got: {s_dup}"
+    );
+
+    // 4. M1: Synced passkey (`sign_count == 0`) assertion replay with same tx MUST fail (400)!
+    let lstart = send_raw(
+        ingress_addr,
+        "POST /__alakir_auth/passkey/login/start HTTP/1.1\r\n\
+         Host: hd.test\r\n\
+         Origin: http://hd.test\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 2\r\n\
+         Connection: close\r\n\r\n{}",
+    )
+    .await;
+    assert!(lstart.starts_with("HTTP/1.1 200 OK"), "got: {lstart}");
+    let ltx = extract_set_cookie(&lstart, COOKIE_TX).unwrap();
+    let lopts: serde_json::Value =
+        serde_json::from_str(lstart.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let lbody = build_passkey_assertion_payload(
+        &kp,
+        "hd.test",
+        "http://hd.test",
+        lopts["challenge"].as_str().unwrap(),
+        b"alice-synced-pk",
+        0,
+    );
+    let lreq = format!(
+        "POST /__alakir_auth/passkey/login/finish HTTP/1.1\r\n\
+         Host: hd.test\r\n\
+         Origin: http://hd.test\r\n\
+         Cookie: {COOKIE_TX}={ltx}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{lbody}",
+        lbody.len()
+    );
+    let lfin1 = send_raw(ingress_addr, &lreq).await;
+    assert!(lfin1.starts_with("HTTP/1.1 200 OK"), "got: {lfin1}");
+    let lfin2 = send_raw(ingress_addr, &lreq).await;
+    assert!(
+        lfin2.starts_with("HTTP/1.1 400"),
+        "synced passkey assertion replay must be 400, got: {lfin2}"
+    );
+
+    // 5. H4: Concurrent refresh rotation race — 6 parallel POST /refresh with `rt1`:
+    //    ALL succeed (200), EXACTLY 1 rotates `rt1 -> rt2` (others get GraceReuse without clobbering),
+    //    and `rt2` subsequently rotates cleanly!
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        let req = format!(
+            "POST /__alakir_auth/refresh HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={rt1}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        futs.push(tokio::spawn(
+            async move { send_raw(ingress_addr, &req).await },
+        ));
+    }
+    let mut rotated_rts = Vec::new();
+    for f in futs {
+        let resp = f.await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "concurrent refresh failed: {resp}"
+        );
+        if let Some(new_rt) = extract_set_cookie(&resp, COOKIE_REFRESH_TOKEN) {
+            rotated_rts.push(new_rt);
+        }
+    }
+    assert_eq!(
+        rotated_rts.len(),
+        1,
+        "H4 CAS race: expected exactly 1 rotated refresh cookie, got {}",
+        rotated_rts.len()
+    );
+    let rt2 = rotated_rts.pop().unwrap();
+    let ref_after_race = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/refresh HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={rt2}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        ref_after_race.starts_with("HTTP/1.1 200 OK"),
+        "winning rotated refresh token failed: {ref_after_race}"
+    );
+    let rt3 = extract_set_cookie(&ref_after_race, COOKIE_REFRESH_TOKEN).unwrap();
+
+    // 6. H5: `revoke-all` bumps epoch AND revokes sessions -> `rt3` immediately rejected (401)!
+    client
+        .post_empty("/v1/auth/realms/hardened/revoke-all")
+        .await
+        .unwrap();
+    wait_until(&api_addr, &api_token, Duration::from_secs(5), |st| {
+        st.state
+            .auth_realms
+            .get(&RealmName("hardened".into()))
+            .is_some_and(|r| r.revocation_epoch >= 2)
+    })
+    .await;
+    let ref_after_revoke = send_raw(
+        ingress_addr,
+        &format!(
+            "POST /__alakir_auth/refresh HTTP/1.1\r\n\
+             Host: hd.test\r\n\
+             Origin: http://hd.test\r\n\
+             Cookie: {COOKIE_REFRESH_TOKEN}={rt3}\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        ref_after_revoke.starts_with("HTTP/1.1 401"),
+        "H5: refresh token survived revoke-all! got: {ref_after_revoke}"
+    );
+
+    let _ = handle.shutdown().await;
 }

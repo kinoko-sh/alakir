@@ -358,8 +358,18 @@ pub fn is_system_database(name: &str) -> bool {
 }
 
 /// Returns `true` for reserved internal system secrets that user workloads may never read.
+/// Covers `_auth` database credentials and ALL `auth/*` OIDC client secrets across every realm.
 pub fn is_system_secret(name: &str) -> bool {
-    name.starts_with("db/_auth/") || name == "pg-_auth-url" || name.starts_with("auth/_cluster/")
+    name.starts_with("db/_auth/")
+        || name == "pg-_auth-url"
+        || name.starts_with("auth/")
+        || name.starts_with("system/")
+}
+
+/// Returns `true` for reserved internal system leases (e.g. `_auth` database compute fencing)
+/// that user workloads may never acquire, renew, or release.
+pub fn is_system_lease(name: &str) -> bool {
+    name.starts_with("pg/_auth/")
 }
 
 /// Returns `true` if `secret` is properly scoped to `realm` (`auth/<realm>/<key>`).
@@ -523,19 +533,26 @@ pub fn email_matches_domains(email: &str, domains: &[String]) -> bool {
         .any(|d| d.trim().to_ascii_lowercase() == domain)
 }
 
-/// Returns `true` when every `Ready` node in the cluster advertises [`AUTH_FEATURE_LABEL`].
+/// Returns `true` when there is at least one active (`Ready` or `Draining`) node in the cluster
+/// and EVERY active node advertises [`AUTH_FEATURE_LABEL`].
 /// Enforces fail-closed mixed-version `N-1 <-> N` rolling upgrades: `RouteAuth` and
-/// `UpsertAuthRealm` cannot be activated while any `N-1` edge node would ignore auth policy.
+/// `UpsertAuthRealm` cannot be activated while any `N-1` edge node (including a draining node
+/// still serving connections) would ignore auth policy.
 pub fn cluster_supports_auth_v1(state: &ClusterState) -> bool {
-    state
-        .nodes
-        .values()
-        .filter(|n| n.status == NodeStatus::Ready)
-        .all(|n| {
-            n.labels
+    let mut has_active = false;
+    for n in state.nodes.values() {
+        if matches!(n.status, NodeStatus::Ready | NodeStatus::Draining) {
+            has_active = true;
+            if !n
+                .labels
                 .get(AUTH_FEATURE_LABEL)
                 .is_some_and(|v| v == "true")
-        })
+            {
+                return false;
+            }
+        }
+    }
+    has_active
 }
 
 /// Validate an [`AuthRealmSpec`] fail-closed before proposing or applying it.
@@ -546,6 +563,9 @@ pub fn validate_auth_realm_spec(spec: &AuthRealmSpec, is_app_deploy: bool) -> Re
     if is_app_deploy && spec.name.is_cluster() {
         return Err("app deployments cannot create or modify reserved '_cluster' realm".into());
     }
+    if spec.name.is_cluster() && matches!(spec.signup, SignupPolicy::Open) {
+        return Err("'_cluster' realm cannot use SignupPolicy::Open".into());
+    }
     if spec.enforce_ui && !spec.name.is_cluster() {
         return Err("enforce_ui is only valid on '_cluster' realm".into());
     }
@@ -555,14 +575,26 @@ pub fn validate_auth_realm_spec(spec: &AuthRealmSpec, is_app_deploy: bool) -> Re
     if spec.session_ttl_secs < 300 || spec.session_ttl_secs > 90 * 86_400 {
         return Err("auth realm session_ttl_secs must be between 300 and 7776000".into());
     }
-    if let Some(rp_id) = &spec.rp_id
-        && (rp_id.is_empty()
-            || rp_id.len() > 253
-            || !rp_id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'))
-    {
-        return Err(format!("invalid WebAuthn rp_id '{rp_id}'"));
+    if let Some(rp_id) = &spec.rp_id {
+        let valid_rp = rp_id == "localhost"
+            || (!rp_id.is_empty()
+                && rp_id.len() <= 253
+                && rp_id.contains('.')
+                && !rp_id.starts_with('.')
+                && !rp_id.ends_with('.')
+                && !rp_id.contains("..")
+                && rp_id.split('.').all(|lbl| {
+                    !lbl.is_empty()
+                        && lbl.len() <= 63
+                        && !lbl.starts_with('-')
+                        && !lbl.ends_with('-')
+                        && lbl
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                }));
+        if !valid_rp {
+            return Err(format!("invalid WebAuthn rp_id '{rp_id}'"));
+        }
     }
     if let SignupPolicy::Domains { domains } = &spec.signup {
         if domains.is_empty() {
@@ -694,7 +726,10 @@ mod tests {
         assert!(is_system_secret("db/_auth/url"));
         assert!(is_system_secret("pg-_auth-url"));
         assert!(is_system_secret("auth/_cluster/google"));
-        assert!(!is_system_secret("auth/katarineko/google"));
+        assert!(is_system_secret("auth/katarineko/google"));
+        assert!(!is_system_secret("app/api-key"));
+        assert!(is_system_lease("pg/_auth/main"));
+        assert!(!is_system_lease("pg/app/main"));
         assert!(realm_secret_allowed(
             &RealmName("katarineko".into()),
             &SecretName("auth/katarineko/google".into())
