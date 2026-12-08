@@ -359,7 +359,10 @@ pub fn is_system_database(name: &str) -> bool {
 
 /// Returns `true` for reserved internal system secrets that user workloads may never read.
 pub fn is_system_secret(name: &str) -> bool {
-    name.starts_with("db/_auth/") || name == "pg-_auth-url" || name.starts_with("auth/_cluster/")
+    name.starts_with("db/_auth/")
+        || name == "pg-_auth-url"
+        || name.starts_with("auth/_cluster/")
+        || name.starts_with("system/")
 }
 
 /// Returns `true` if `secret` is properly scoped to `realm` (`auth/<realm>/<key>`).

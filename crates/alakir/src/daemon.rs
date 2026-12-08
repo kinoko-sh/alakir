@@ -72,7 +72,10 @@ use crate::http::{
 };
 use crate::ingress::IngressConfig;
 use crate::ingress::proxy::spawn_ingress_with_auth;
-use crate::ingress::router::{IngressSnapshot, domains_needing_cert};
+use crate::ingress::router::{IngressSnapshot, domains_needing_cert_with_tailscale};
+use crate::ingress::tailscale::{
+    TailscaleClusterCtx, resolve_tailscale_creds, run_tailscale_reconciler,
+};
 use crate::ingress::tls::{
     CertIssuer, ClusterCertResolver, DEFAULT_RENEW_BEFORE_MS, cert_retry_backoff_ms,
 };
@@ -115,6 +118,7 @@ pub struct DaemonHandle {
     pub peer_addr: SocketAddr,
     pub ingress_http_addr: Option<SocketAddr>,
     pub ingress_https_addr: Option<SocketAddr>,
+    pub ingress_tailscale_addr: Option<SocketAddr>,
     pub temporal_addr: Option<SocketAddr>,
     pub otlp_addr: SocketAddr,
     pub discovery: DiscoveryHandle,
@@ -987,6 +991,31 @@ async fn spawn_daemon_inner(
     )
     .await?;
 
+    // Opt-in Tailscale Services edge reconciler (purely out-of-band; never blocks Raft).
+    let tailscale_suffix = ingress_addrs.tailscale_suffix.clone();
+    let tailscale_ctx_tx = if let (Some(ts_cfg), Some(ts_addr), Some(suffix)) = (
+        ingress_cfg.tailscale.clone(),
+        ingress_addrs.tailscale_addr,
+        tailscale_suffix.clone(),
+    ) {
+        let initial_ctx = TailscaleClusterCtx {
+            is_leader: engine.is_leader(),
+            creds: resolve_tailscale_creds(&engine.state.secrets, &secret_key),
+        };
+        let (tx, rx) = watch::channel(initial_ctx);
+        tokio::spawn(run_tailscale_reconciler(
+            ts_cfg,
+            ts_addr,
+            suffix,
+            ingress_tx.subscribe(),
+            rx,
+            shutdown_rx.clone(),
+        ));
+        Some(tx)
+    } else {
+        None
+    };
+
     // Spawn embedded Temporal gRPC HTTP/2 frontend if configured.
     let temporal_addr = if let Some(addr_str) = ingress_cfg.temporal_addr.as_deref() {
         let bind_addr: SocketAddr = addr_str.parse().map_err(|e| {
@@ -1112,6 +1141,8 @@ async fn spawn_daemon_inner(
         auth_store,
         internal_loopback_secret,
         ingress_tx,
+        tailscale_ctx_tx,
+        tailscale_suffix,
         discovery_tx,
         cert_resolver,
         cert_issuer: ingress_cfg.cert_issuer,
@@ -1149,6 +1180,7 @@ async fn spawn_daemon_inner(
         peer_addr,
         ingress_http_addr: ingress_addrs.http_addr,
         ingress_https_addr: ingress_addrs.https_addr,
+        ingress_tailscale_addr: ingress_addrs.tailscale_addr,
         temporal_addr,
         otlp_addr,
         discovery,
@@ -1278,6 +1310,8 @@ struct DaemonCtx {
     auth_store: Arc<crate::auth::AuthStore>,
     internal_loopback_secret: String,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
+    tailscale_ctx_tx: Option<watch::Sender<TailscaleClusterCtx>>,
+    tailscale_suffix: Option<Arc<std::sync::RwLock<Option<String>>>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
     cert_issuer: Option<Arc<dyn CertIssuer>>,
@@ -1786,6 +1820,20 @@ impl DaemonCtx {
                 &self.engine.state,
                 Some(self.api_port),
             )));
+        if let Some(ts_tx) = &self.tailscale_ctx_tx {
+            let next = TailscaleClusterCtx {
+                is_leader: self.engine.is_leader(),
+                creds: resolve_tailscale_creds(&self.engine.state.secrets, &self.secret_key),
+            };
+            ts_tx.send_if_modified(|cur| {
+                if *cur != next {
+                    *cur = next;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         let _ = self
             .discovery_tx
             .send(Arc::new(DiscoverySnapshot::from_state(&self.engine.state)));
@@ -1853,7 +1901,16 @@ impl DaemonCtx {
         let Some(issuer) = self.cert_issuer.clone() else {
             return;
         };
-        for domain in domains_needing_cert(&self.engine.state, now, DEFAULT_RENEW_BEFORE_MS) {
+        let ts_suffix = self
+            .tailscale_suffix
+            .as_ref()
+            .and_then(|s| s.read().ok().and_then(|g| g.clone()));
+        for domain in domains_needing_cert_with_tailscale(
+            &self.engine.state,
+            now,
+            DEFAULT_RENEW_BEFORE_MS,
+            ts_suffix.as_deref(),
+        ) {
             if self
                 .cert_backoff
                 .get(&domain)

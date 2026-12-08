@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,7 @@ use tokio_rustls::TlsAcceptor;
 
 use super::IngressConfig;
 use super::router::{IngressSnapshot, MatchedWorkerRoute, parse_valid_host};
+use super::tailscale::validate_strict_loopback_addr;
 use super::tls::{ClusterCertResolver, build_ingress_tls_config};
 use crate::auth::AuthGateway;
 use crate::crypto::SecretKey;
@@ -46,10 +47,14 @@ use crate::telemetry::{
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpConnector, Incoming>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IngressAddrs {
     pub http_addr: Option<SocketAddr>,
     pub https_addr: Option<SocketAddr>,
+    /// Dedicated strict-loopback listener for TLS-terminated Tailscale Serve traffic.
+    pub tailscale_addr: Option<SocketAddr>,
+    /// Shared active MagicDNS suffix populated by the Tailscale reconciler to host-scope `:7481`.
+    pub tailscale_suffix: Option<Arc<RwLock<Option<String>>>>,
 }
 
 struct ProxyState {
@@ -61,6 +66,10 @@ struct ProxyState {
     auth_secret_key: Option<Arc<SecretKey>>,
     auth_gateway: Option<Arc<AuthGateway>>,
     internal_secret: Option<String>,
+    /// Shared active tailnet MagicDNS suffix (when `--tailscale-ingress` is enabled).
+    /// Public listeners reject `*.<suffix>` hosts (`404`); the dedicated `:7481` listener
+    /// serves exclusively `<svc>.<suffix>` hosts.
+    tailscale_suffix: Option<Arc<RwLock<Option<String>>>>,
 }
 
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
@@ -111,6 +120,11 @@ pub async fn spawn_ingress_with_auth(
     connector.enforce_http(true);
     let client: HttpClient = Client::builder(TokioExecutor::new()).build(connector);
 
+    let tailscale_suffix = cfg
+        .tailscale
+        .as_ref()
+        .map(|ts| Arc::new(RwLock::new(ts.initial_suffix.clone())));
+
     let state = Arc::new(ProxyState {
         snapshot_rx,
         client,
@@ -120,6 +134,7 @@ pub async fn spawn_ingress_with_auth(
         auth_secret_key,
         auth_gateway,
         internal_secret,
+        tailscale_suffix: tailscale_suffix.clone(),
     });
 
     let http_addr = match &cfg.http_addr {
@@ -132,7 +147,15 @@ pub async fn spawn_ingress_with_auth(
     let https_addr = match &cfg.https_addr {
         Some(addr) => {
             let acceptor = TlsAcceptor::from(build_ingress_tls_config(cert_resolver));
-            Some(spawn_listener(addr, 1, Some(acceptor), state, shutdown_rx).await?)
+            Some(spawn_listener(addr, 1, Some(acceptor), state.clone(), shutdown_rx.clone()).await?)
+        }
+        None => None,
+    };
+
+    let tailscale_addr = match &cfg.tailscale {
+        Some(ts_cfg) => {
+            let bind_addr = validate_strict_loopback_addr(&ts_cfg.listen_addr)?;
+            Some(spawn_tailscale_listener(bind_addr, state, shutdown_rx).await?)
         }
         None => None,
     };
@@ -140,6 +163,8 @@ pub async fn spawn_ingress_with_auth(
     Ok(IngressAddrs {
         http_addr,
         https_addr,
+        tailscale_addr,
+        tailscale_suffix,
     })
 }
 
@@ -180,10 +205,44 @@ async fn spawn_listener(
                             else {
                                 return;
                             };
-                            serve_conn(tls_stream, remote, state, true, builder).await;
+                            serve_conn(tls_stream, remote, state, true, false, builder).await;
                         } else {
-                            serve_conn(stream, remote, state, false, builder).await;
+                            serve_conn(stream, remote, state, false, false, builder).await;
                         }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(bound)
+}
+
+async fn spawn_tailscale_listener(
+    addr: SocketAddr,
+    state: Arc<ProxyState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
+    tokio::spawn(async move {
+        let builder = AutoBuilder::new(TokioExecutor::new());
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(INGRESS_MAX_CONNS));
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, remote)) = accepted else { continue };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else { continue };
+                    let state = state.clone();
+                    let builder = builder.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        // Tailscale Serve already terminated TLS on :443, so treat traffic as
+                        // `is_https = true` (X-Forwarded-Proto: https, Secure cookies, no 308 loop)
+                        // while strictly scoping Host to `*.<tailnet_suffix>`.
+                        serve_conn(stream, remote, state, true, true, builder).await;
                     });
                 }
             }
@@ -198,13 +257,18 @@ async fn serve_conn<I>(
     remote: SocketAddr,
     state: Arc<ProxyState>,
     is_https: bool,
+    is_tailscale_listener: bool,
     builder: AutoBuilder<TokioExecutor>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let svc = service_fn(move |req: Request<Incoming>| {
         let state = state.clone();
-        async move { Ok::<_, Infallible>(handle_http(req, remote, &state, is_https).await) }
+        async move {
+            Ok::<_, Infallible>(
+                handle_http(req, remote, &state, is_https, is_tailscale_listener).await,
+            )
+        }
     });
     let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
 }
@@ -214,6 +278,7 @@ async fn handle_http(
     remote: SocketAddr,
     state: &ProxyState,
     is_https: bool,
+    is_tailscale_listener: bool,
 ) -> Response<ProxyBody> {
     let snap = state.snapshot_rx.borrow().clone();
     let path = req.uri().path().to_string();
@@ -255,6 +320,33 @@ async fn handle_http(
             "alakir: invalid Host header\n".into(),
         );
     };
+
+    // Strict network-plane separation when `--tailscale-ingress` is active:
+    // - Dedicated `:7481` listener serves ONLY single-label `<svc>.<suffix>` hosts (fail-closed
+    //   until `tailscale status --json` reports `MagicDNSSuffix`).
+    // - Public `:80`/`:443` listeners refuse (`404`) any `*.<suffix>` host so tailnet-only apps
+    //   and `system/control_host` on `.ts.net` can never be reached via public ingress.
+    if let Some(suffix_lock) = &state.tailscale_suffix {
+        let suffix_opt = suffix_lock.read().ok().and_then(|g| g.clone());
+        if is_tailscale_listener {
+            let allowed = suffix_opt.as_deref().is_some_and(|suffix| {
+                alakir_core::tailscale::service_name_for_host(&host, suffix).is_some()
+            });
+            if !allowed {
+                return text_response(
+                    StatusCode::NOT_FOUND,
+                    "alakir: host not served on tailscale ingress\n".into(),
+                );
+            }
+        } else if let Some(suffix) = suffix_opt.as_deref()
+            && (host == suffix || host.ends_with(&format!(".{suffix}")))
+        {
+            return text_response(
+                StatusCode::NOT_FOUND,
+                "alakir: tailscale host not served on public ingress\n".into(),
+            );
+        }
+    }
 
     // Strict canonical path check BEFORE auth & route matching (rejects `//`, `/./`, `/../`,
     // `\`, `;`, `\0`, percent-encoded `.`/`/`/`\`/unreserved ASCII).

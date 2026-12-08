@@ -301,6 +301,7 @@
               "alakir-core__test__pack_pbt"
               "alakir-core__test__sandbox_pbt"
               "alakir-core__test__streams_pbt"
+              "alakir-core__test__tailscale_pbt"
               "alakir-sdk__lib__alakir_sdk"
               "alakir-api__lib__alakir_api"
               "alakir-temporal__lib__alakir_temporal"
@@ -349,6 +350,7 @@
               "alakir__test__s3_conditional_test"
               "alakir__test__sandbox_e2e"
               "alakir__test__streams_e2e"
+              "alakir__test__tailscale_e2e"
               "alakir__test__telemetry_e2e"
               "alakir__test__tls_wg_test"
               "alakir__test__wire_compat"
@@ -1040,6 +1042,9 @@ REMOTE_DEPLOY
             ingressHttp = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "0.0.0.0:80"; };
             ingressHttps = lib.mkOption { type = lib.types.nullOr lib.types.str; default = "0.0.0.0:443"; };
             redirectHttps = lib.mkOption { type = lib.types.bool; default = false; };
+            tailscaleIngress = lib.mkOption { type = lib.types.bool; default = false; };
+            tailscaleIngressAddr = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
+            tailscaleServiceTag = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
             acmeEmail = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
             acmeStaging = lib.mkOption { type = lib.types.bool; default = false; };
             selfSignedCerts = lib.mkOption { type = lib.types.bool; default = false; };
@@ -1073,7 +1078,8 @@ REMOTE_DEPLOY
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
               unitConfig.StartLimitIntervalSec = 0;
-              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux pkgs.bun ];
+              path = [ pkgs.nix pkgs.git pkgs.iproute2 pkgs.systemd pkgs.util-linux pkgs.bun ]
+                ++ lib.optionals cfg.tailscaleIngress [ pkgs.tailscale ];
               environment.SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               serviceConfig = {
                 ExecStart = lib.concatStringsSep " " (
@@ -1081,6 +1087,9 @@ REMOTE_DEPLOY
                   ++ lib.optionals (cfg.ingressHttp != null) [ "--ingress-http" cfg.ingressHttp ]
                   ++ lib.optionals (cfg.ingressHttps != null) [ "--ingress-https" cfg.ingressHttps ]
                   ++ lib.optionals cfg.redirectHttps [ "--redirect-https" ]
+                  ++ lib.optionals cfg.tailscaleIngress [ "--tailscale-ingress" ]
+                  ++ lib.optionals (cfg.tailscaleIngressAddr != null) [ "--tailscale-ingress-addr" cfg.tailscaleIngressAddr ]
+                  ++ lib.optionals (cfg.tailscaleServiceTag != null) [ "--tailscale-service-tag" cfg.tailscaleServiceTag ]
                   ++ lib.optionals (cfg.acmeEmail != null) [ "--acme-email" cfg.acmeEmail ]
                   ++ lib.optionals cfg.acmeStaging [ "--acme-staging" ]
                   ++ lib.optionals cfg.selfSignedCerts [ "--self-signed-certs" ]

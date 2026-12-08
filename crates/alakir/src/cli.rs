@@ -201,6 +201,16 @@ pub enum Commands {
         /// Enable in-process HTTP edge ingress (e.g. `0.0.0.0:80`).
         #[arg(long)]
         ingress_http: Option<String>,
+        /// Enable opt-in Tailscale Services edge ingress (reconciles `<svc>.<tailnet>.ts.net` routes
+        /// and exposes a dedicated strict-loopback TLS-terminated ingress listener).
+        #[arg(long)]
+        tailscale_ingress: bool,
+        /// Strict loopback address for Tailscale Serve traffic (default `127.0.0.1:7481`).
+        #[arg(long)]
+        tailscale_ingress_addr: Option<String>,
+        /// Ownership tag applied to Tailscale Services managed by `--tailscale-ingress`.
+        #[arg(long, default_value = alakir_core::tailscale::DEFAULT_SERVICE_TAG)]
+        tailscale_service_tag: String,
         /// Enable in-process HTTPS edge ingress (e.g. `0.0.0.0:443`).
         #[arg(long)]
         ingress_https: Option<String>,
@@ -1145,6 +1155,9 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             mock_runtime,
             local_exec,
             ingress_http,
+            tailscale_ingress,
+            tailscale_ingress_addr,
+            tailscale_service_tag,
             ingress_https,
             redirect_https,
             acme_email,
@@ -1190,6 +1203,16 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             } else {
                 None
             };
+            let tailscale = if tailscale_ingress {
+                Some(
+                    crate::ingress::tailscale::TailscaleIngressConfig::from_flags_and_env(
+                        tailscale_ingress_addr,
+                        tailscale_service_tag,
+                    )?,
+                )
+            } else {
+                None
+            };
             let ingress_cfg = IngressConfig {
                 http_addr: ingress_http,
                 https_addr: ingress_https,
@@ -1197,6 +1220,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                 backend_host_override: (mock_runtime || local_exec).then(|| "127.0.0.1".into()),
                 cert_issuer,
                 temporal_addr: (!no_temporal).then_some(temporal_addr),
+                tailscale,
             };
             let discovery_cfg = DiscoveryConfig {
                 dns_addr,
