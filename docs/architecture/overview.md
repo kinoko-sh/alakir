@@ -70,6 +70,7 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
   - **Elm-Wasm Actor Runtime (`wasmtime`)** for fine-grained, hibernating, zero-cold-start workloads: Request Workers (multi-turn edge handlers), Durable Objects (single-writer state machines), and Workflows (ephemeral self-deleting DOs).
 - **Pure Elm-style actors:** `Actor::update(state, msg, ctx) -> (state', Vec<Cmd>)` has zero host imports; `ctx` supplies deterministic `now_ms`, seeded entropy, resolved secrets/env, and log collection, while `Cmd` describes durable side effects (`CallDo`, `CastDo`, `HttpFetch`, `QueryDb`, `CasPut`/`CasGet`/`CasPin`/`CasUnpin`, `SetAlarm`, `DestroySelf`).
 - **Primitive parity:** Every Layer 0–2 primitive (CAS, Leases, Databases + CoW Branches, DO `call`/`cast`, Ephemeral Sandboxes, Services, Secrets) is exposed equally across Wasm actors (`Ctx`/`Cmd`) and Nix services (per-allocation Unix socket `ALAKIR_SOCK`).
+- **Edge ingress:** An in-process HTTP/HTTPS reverse proxy with dynamic SNI, leader-only ACME, and optional **Tailscale Services edge ingress** (`--tailscale-ingress`) that maps exact `<service>.<tailnet>.ts.net` routes to native `svc:<service>` VIPs proxying TLS-terminated traffic to a dedicated strict-loopback listener (`127.0.0.1:7481`).
 - **Why:** You never have to pick between "serverless ergonomics" and "real Linux processes" — an app can run a Rust Sudachi service alongside Wasm Durable Objects and a Mini-Neon database on the same 3-node cluster with one mental model.
 
 ### Layer 4 — Declarative Apps, Definition vs Deployment & Capability Graph
@@ -94,4 +95,5 @@ Alakir is a single-binary, pure-Rust cluster orchestrator and cloud runtime buil
 - **[workloads-and-capabilities.md](./workloads-and-capabilities.md)** — Definition vs Deployment, Unified Primitives (`Ctx`/`Cmd` & `ALAKIR_SOCK`), Elixir `call`/`cast`, Capability Graph, and `alakir deploy`.
 - **[wasm-abi.md](./wasm-abi.md)** — Language-agnostic Wasm ABI specification so any language targeting `wasm32-unknown-unknown` can build a Workers/DO SDK.
 - **[mini-neon.md](./mini-neon.md)** — Managed Postgres (Mini-Neon) separated storage and SQL engine internals.
+- **[tailscale-services.md](./tailscale-services.md)** — Opt-in native Tailscale Services edge ingress (`--tailscale-ingress`): leader-only Service creation, dedicated strict-loopback `:7481` listener, bounded ownership, and encrypted cluster secrets.
 - **[PROPERTIES.md](../../PROPERTIES.md)** — Safety and liveness invariants continuously verified by PBTs and Kinoko DST.

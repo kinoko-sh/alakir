@@ -64,6 +64,7 @@ pub enum MatchedWorkerRoute {
 pub struct IngressSnapshot {
     routes_by_host: BTreeMap<String, Vec<HostRoute>>,
     worker_routes_by_host: BTreeMap<String, Vec<WorkerHostRoute>>,
+    declared_hosts: BTreeSet<String>,
     alloc_services: BTreeMap<AllocId, ServiceName>,
     control_hosts: BTreeSet<String>,
     auth_realms: BTreeMap<RealmName, AuthRealmSpec>,
@@ -81,11 +82,13 @@ impl IngressSnapshot {
     pub fn from_state_with_control_port(state: &ClusterState, control_port: Option<u16>) -> Self {
         let mut service_route_auth: BTreeMap<(String, String), RouteAuth> = BTreeMap::new();
         let mut host_realms: BTreeMap<String, RealmName> = BTreeMap::new();
+        let mut declared_hosts: BTreeSet<String> = BTreeSet::new();
         for svc in state.services.values() {
             for r in &svc.spec.routes {
-                if let Some(auth) = &r.auth {
-                    let host = normalize_host(&r.host.0);
-                    if !host.is_empty() {
+                let host = normalize_host(&r.host.0);
+                if !host.is_empty() {
+                    declared_hosts.insert(host.clone());
+                    if let Some(auth) = &r.auth {
                         service_route_auth
                             .insert((host.clone(), r.path_prefix.clone()), auth.clone());
                         host_realms.insert(host, auth.realm.clone());
@@ -114,6 +117,7 @@ impl IngressSnapshot {
         let cluster_realm_exists = state.auth_realms.contains_key(&RealmName::cluster());
         if let Some(port) = control_port {
             for host in control_hosts_from_state(state) {
+                declared_hosts.insert(host.clone());
                 control_hosts.insert(host.clone());
                 if cluster_realm_exists {
                     host_realms.insert(host.clone(), RealmName::cluster());
@@ -152,6 +156,7 @@ impl IngressSnapshot {
                 if host.is_empty() || control_hosts.contains(&host) {
                     continue;
                 }
+                declared_hosts.insert(host.clone());
                 if let Some(auth) = &r.auth {
                     host_realms.insert(host.clone(), auth.realm.clone());
                 }
@@ -195,6 +200,7 @@ impl IngressSnapshot {
         Self {
             routes_by_host,
             worker_routes_by_host,
+            declared_hosts,
             alloc_services,
             control_hosts,
             auth_realms: state.auth_realms.clone(),
@@ -340,6 +346,33 @@ impl IngressSnapshot {
     pub fn acme_challenge(&self, token: &str) -> Option<&str> {
         self.acme_challenges.get(token).map(String::as_str)
     }
+
+    /// All declared route hosts across Services, Workers, and `system/control_host`.
+    ///
+    /// Unlike `routes_by_host`, this reflects declared cluster intent rather than transient
+    /// healthy allocations so external edge reconcilers never flap during single-replica restarts.
+    pub fn declared_route_hosts(&self) -> BTreeSet<String> {
+        self.declared_hosts.clone()
+    }
+}
+
+/// Pure function: returns every domain referenced in active service routes that has no cert
+/// or whose cert expires within `renew_before_ms`, skipping hosts managed by Tailscale Services
+/// when `tailscale_suffix` is active.
+pub fn domains_needing_cert_with_tailscale(
+    state: &ClusterState,
+    now_ms: u64,
+    renew_before_ms: u64,
+    tailscale_suffix: Option<&str>,
+) -> Vec<Domain> {
+    domains_needing_cert(state, now_ms, renew_before_ms)
+        .into_iter()
+        .filter(|d| {
+            tailscale_suffix.is_none_or(|suffix| {
+                alakir_core::tailscale::service_name_for_host(&d.0, suffix).is_none()
+            })
+        })
+        .collect()
 }
 
 /// Pure function: returns every domain referenced in active service routes that has no cert

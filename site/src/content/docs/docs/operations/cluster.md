@@ -94,3 +94,31 @@ alakir wg-psk --enable --api "$ALAKIR_API"
 ### Rolling upgrades
 
 Alakir follows expand-and-contract wire and schema evolution rules so `N-1` and `N` binaries can coexist safely in a live cluster while rolling one node at a time (or rolling back mid-upgrade). See the full [Upgrades & Changelog runbook](/docs/operations/upgrades/).
+
+### Private Tailscale Services edge ingress (`--tailscale-ingress`)
+
+For private clusters with no public IP or public DNS — or to keep Alakir's admin plane off the public internet — Alakir can expose every declared `<service>.<tailnet>.ts.net` route (including `system/control_host`) as a native Tailscale Service (`svc:<service>`):
+
+1. In the Tailscale Admin Console, enable **MagicDNS** + **HTTPS Certificates** (**DNS**), add `tag:alakir-access` / `tag:alakir-svc` + `autoApprovers.services` + `grants` in **Access Controls**, and create an OAuth client with **Services → Write** scope under **Settings → Trust credentials → Credential → OAuth**.
+2. Enable `services.tailscale.enable = true;` on each edge node and join it tagged as `tag:alakir-access`:
+
+```bash
+tailscale up --auth-key=tskey-auth-... --advertise-tags=tag:alakir-access
+```
+
+3. Store the OAuth credentials once cluster-wide (encrypted in Raft, shielded from user workloads), then enable `services.alakir.tailscaleIngress = true;` (or `--tailscale-ingress`):
+
+```bash
+# Store Tailscale OAuth credentials once cluster-wide
+alakir secret set system/tailscale_oauth_client_id
+alakir secret set system/tailscale_oauth_client_secret
+
+# Optional: expose Alakir's own UI/API over Tailscale Services using existing _cluster auth
+# (use comma-separated hosts if public GitHub webhooks also need a public hostname)
+alakir kv set system/control_host alakir.<tailnet>.ts.net
+
+# Start each tagged edge node with --tailscale-ingress (binds strict loopback 127.0.0.1:7481)
+alakir daemon --data-dir /var/lib/alakir --tailscale-ingress
+```
+
+Only the Raft leader creates/updates `tag:alakir-svc` Service definitions via Tailscale's API; every `--tailscale-ingress` node wires local `tailscale serve` to `127.0.0.1:7481` (host-scoped to `*.<tailnet>.ts.net`, `X-Forwarded-Proto: https`, and `Tailscale-User-*` stripped unconditionally so Bearer/`_cluster` auth stays authoritative). Public `:80`/`:443` listeners return `404` for `*.<tailnet>.ts.net` hosts.

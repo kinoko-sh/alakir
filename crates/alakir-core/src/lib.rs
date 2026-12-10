@@ -21,4 +21,5 @@ pub mod sandbox;
 pub mod schedule;
 pub mod state;
 pub mod streams;
+pub mod tailscale;
 pub mod types;
