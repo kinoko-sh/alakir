@@ -61,6 +61,8 @@ struct ProxyState {
     auth_secret_key: Option<Arc<SecretKey>>,
     auth_gateway: Option<Arc<AuthGateway>>,
     internal_secret: Option<String>,
+    /// Forward Tailscale Serve's identity headers from loopback peers (`--tailscale-ingress`).
+    trust_tailscale_serve: bool,
 }
 
 /// Spawn in-process HTTP and/or HTTPS edge proxy listeners backed by Raft state snapshots.
@@ -116,6 +118,7 @@ pub async fn spawn_ingress_with_auth(
         client,
         backend_host_override: cfg.backend_host_override.clone(),
         redirect_https: cfg.redirect_https && cfg.https_addr.is_some(),
+        trust_tailscale_serve: cfg.tailscale.is_some(),
         do_gateway,
         auth_secret_key,
         auth_gateway,
@@ -317,7 +320,19 @@ async fn handle_http(
     // untrusted reverse-proxy identity headers BEFORE auth evaluation so clients can neither
     // spoof `x-alakir-auth-*` nor use `Connection: x-alakir-auth-roles` to strip injected ones.
     strip_hop_by_hop(req.headers_mut());
+    // Tailscale Serve (`--tailscale-ingress`) terminates TLS and proxies to this loopback HTTP
+    // listener, replacing any client-supplied `Tailscale-User-*` with the verified identity.
+    // When that integration is enabled, keep exactly those from loopback plain-HTTP peers;
+    // strip them from everyone else (and always when it is disabled).
+    let serve_identity = if state.trust_tailscale_serve {
+        tailscale_serve_identity(req.headers(), remote, is_https)
+    } else {
+        Vec::new()
+    };
     strip_untrusted_proxy_headers(req.headers_mut());
+    for (name, value) in serve_identity {
+        req.headers_mut().insert(name, value);
+    }
 
     // Intercept `/__alakir_auth/*` BEFORE stripping `__Host-alakir_*` cookies so the first-party
     // AuthGateway can read access/refresh/tx cookies directly, while upstreams never see them.
@@ -780,6 +795,25 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
     headers.remove(HeaderName::from_static("trailers"));
     headers.remove(HeaderName::from_static("proxy-authenticate"));
     headers.remove(HeaderName::from_static("proxy-authorization"));
+}
+
+/// Tailscale Serve identity headers that may be forwarded to upstreams: only from a loopback,
+/// plain-HTTP peer (the node's own Tailscale Serve proxy), never over TLS or from the network.
+pub fn tailscale_serve_identity(
+    headers: &hyper::HeaderMap,
+    remote: SocketAddr,
+    is_https: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
+    if is_https || !remote.ip().is_loopback() {
+        return Vec::new();
+    }
+    ["tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic"]
+        .into_iter()
+        .filter_map(|n| {
+            let v = headers.get(n)?.clone();
+            Some((HeaderName::from_static(n), v))
+        })
+        .collect()
 }
 
 /// Strip client-supplied trusted-proxy identity, forwarding, and internal Alakir headers on

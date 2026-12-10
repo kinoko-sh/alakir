@@ -12,7 +12,7 @@ alakir-temporal = { path = "../alakir-temporal" }
 base64 = "0.22"
 bytes = "1"
 ciborium = "0.2"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
