@@ -47,7 +47,7 @@ fn dummy_service(name: &str, routes: Vec<Route>) -> ServiceSpec {
 fn dummy_worker(name: &str, routes: Vec<WorkerRoute>) -> WorkerSpec {
     WorkerSpec {
         name: WorkerName(name.into()),
-        wasm_digest: CasDigest("a".repeat(64)),
+        wasm_digest: CasDigest(format!("sha256:{}", "a".repeat(64))),
         wasm_len: 1024,
         assets_digest: None,
         routes,
@@ -202,6 +202,19 @@ fn system_auth_db_is_shielded_from_all_workloads_and_vip_export() {
 #[test]
 fn single_realm_per_host_and_auth_prefix_and_epoch_monotonicity() {
     let mut state = ClusterState::new();
+    let mut labels_v1 = BTreeMap::new();
+    labels_v1.insert(AUTH_FEATURE_LABEL.into(), "true".into());
+    assert_eq!(
+        state.apply_mut(&Command::AddNode {
+            id: NodeId(1),
+            role: NodeRole::Voter,
+            wg_pubkey: "k1".into(),
+            control_addr: "127.0.0.1:7401".into(),
+            labels: labels_v1,
+            capacity: Resources::new(1024, 1000),
+        }),
+        CommandOutcome::Ok
+    );
     let mut r1 = AuthRealmSpec::default_cluster();
     r1.name = RealmName("app-a".into());
     r1.enforce_ui = false;
@@ -408,4 +421,213 @@ fn deterministic_fuzz_ingress_path_and_next_and_oidc_validation() {
         ..AuthRealmSpec::default_cluster()
     };
     assert!(validate_auth_realm_spec(&realm, true).is_err());
+}
+
+#[test]
+fn security_hardening_core_invariants() {
+    use alakir_core::auth::{is_system_lease, is_system_secret};
+    use alakir_core::capabilities::{Capabilities, extract_url_host};
+    use alakir_core::types::NodeStatus;
+
+    // L2: ALL `auth/*` secrets & `pg/_auth/*` leases are system-reserved.
+    assert!(is_system_secret("auth/my-app/google"));
+    assert!(is_system_secret("auth/_cluster/okta"));
+    assert!(is_system_secret("db/_auth/url"));
+    assert!(is_system_lease("pg/_auth/main"));
+    let wild_caps = Capabilities {
+        leases: vec!["*".into()],
+        ..Capabilities::default()
+    };
+    assert!(!wild_caps.allows_lease("pg/_auth/main"));
+    assert!(wild_caps.allows_lease("billing/lock"));
+
+    // L2: `extract_url_host` rejects backslashes & control chars in authority.
+    assert!(extract_url_host("https://evil.com\\@allowed.com/path").is_none());
+    assert!(extract_url_host("https://allowed.com\r\n/path").is_none());
+    assert_eq!(
+        extract_url_host("https://api.example.com:8443/v1"),
+        Some("api.example.com".into())
+    );
+
+    // H1: `_cluster` forbids `SignupPolicy::Open`.
+    let mut open_cluster = AuthRealmSpec::default_cluster();
+    open_cluster.signup = SignupPolicy::Open;
+    assert!(validate_auth_realm_spec(&open_cluster, false).is_err());
+
+    // L2: `rp_id` syntax rejects single-label TLDs, leading/trailing/double dots.
+    for bad_rp in ["com", ".example.com", "example.com.", "a..b.com", "-a.com"] {
+        let mut r = AuthRealmSpec::default_cluster();
+        r.rp_id = Some(bad_rp.into());
+        assert!(
+            validate_auth_realm_spec(&r, false).is_err(),
+            "bad rp_id accepted: {bad_rp}"
+        );
+    }
+    let mut ok_rp = AuthRealmSpec::default_cluster();
+    ok_rp.rp_id = Some("example.com".into());
+    assert!(validate_auth_realm_spec(&ok_rp, false).is_ok());
+
+    // M4: Empty cluster & Draining N-1 node fail `cluster_supports_auth_v1` inside Raft `apply_mut`.
+    let mut state = ClusterState::new();
+    assert!(!cluster_supports_auth_v1(&state));
+    let mut cluster_realm = AuthRealmSpec::default_cluster();
+    cluster_realm.enforce_ui = true;
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm {
+            spec: cluster_realm.clone()
+        }),
+        CommandOutcome::Conflict
+    );
+
+    let mut labels_v1 = BTreeMap::new();
+    labels_v1.insert(AUTH_FEATURE_LABEL.into(), "true".into());
+    assert_eq!(
+        state.apply_mut(&Command::AddNode {
+            id: NodeId(1),
+            role: NodeRole::Voter,
+            wg_pubkey: "k1".into(),
+            control_addr: "127.0.0.1:7401".into(),
+            labels: labels_v1.clone(),
+            capacity: Resources::new(1024, 1000),
+        }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(
+        state.apply_mut(&Command::AddNode {
+            id: NodeId(2),
+            role: NodeRole::Voter,
+            wg_pubkey: "k2".into(),
+            control_addr: "127.0.0.1:7402".into(),
+            labels: BTreeMap::new(),
+            capacity: Resources::new(1024, 1000),
+        }),
+        CommandOutcome::Ok
+    );
+    // Draining N-1 node still blocks auth activation!
+    assert_eq!(
+        state.apply_mut(&Command::SetNodeStatus {
+            id: NodeId(2),
+            status: NodeStatus::Draining,
+        }),
+        CommandOutcome::Ok
+    );
+    assert!(!cluster_supports_auth_v1(&state));
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm {
+            spec: cluster_realm.clone()
+        }),
+        CommandOutcome::Conflict
+    );
+    // Marking N-1 node Down opens the gate; once auth realm exists, N-1 node cannot rejoin/become Ready.
+    assert_eq!(
+        state.apply_mut(&Command::SetNodeStatus {
+            id: NodeId(2),
+            status: NodeStatus::Down,
+        }),
+        CommandOutcome::Ok
+    );
+    assert!(cluster_supports_auth_v1(&state));
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm {
+            spec: cluster_realm.clone()
+        }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(
+        state.apply_mut(&Command::SetNodeStatus {
+            id: NodeId(2),
+            status: NodeStatus::Ready,
+        }),
+        CommandOutcome::Conflict
+    );
+    assert_eq!(
+        state.apply_mut(&Command::AddNode {
+            id: NodeId(3),
+            role: NodeRole::Voter,
+            wg_pubkey: "k3".into(),
+            control_addr: "127.0.0.1:7403".into(),
+            labels: BTreeMap::new(),
+            capacity: Resources::new(1024, 1000),
+        }),
+        CommandOutcome::Conflict
+    );
+
+    // M5: Cannot delete `_cluster` while `enforce_ui == true`, and `key_version` is monotonic.
+    assert_eq!(
+        state.apply_mut(&Command::DeleteAuthRealm {
+            name: RealmName::cluster()
+        }),
+        CommandOutcome::Conflict
+    );
+    let mut bumped_kv = cluster_realm.clone();
+    bumped_kv.key_version = 3;
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm { spec: bumped_kv }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(state.auth_realms[&RealmName::cluster()].key_version, 3);
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm {
+            spec: cluster_realm.clone()
+        }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(state.auth_realms[&RealmName::cluster()].key_version, 3);
+
+    // M4: `RollbackWorker` re-validates route auth bindings (cannot resurrect deleted realm or conflicting host).
+    let mut r_a = AuthRealmSpec::default_cluster();
+    r_a.name = RealmName("r-a".into());
+    r_a.enforce_ui = false;
+    let mut r_b = r_a.clone();
+    r_b.name = RealmName("r-b".into());
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm { spec: r_a }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(
+        state.apply_mut(&Command::UpsertAuthRealm { spec: r_b }),
+        CommandOutcome::Ok
+    );
+    let w_v1 = dummy_worker(
+        "w-rb",
+        vec![WorkerRoute {
+            host: Domain("rb.example.com.".into()),
+            path_prefix: "/".into(),
+            do_class: None,
+            auth: Some(RouteAuth {
+                realm: RealmName("r-a".into()),
+                mode: AuthMode::Required,
+                roles: vec![],
+            }),
+        }],
+    );
+    assert_eq!(
+        state.apply_mut(&Command::DeployWorker {
+            spec: w_v1,
+            now_ms: 1
+        }),
+        CommandOutcome::Ok
+    );
+    let w_v2 = dummy_worker("w-rb", vec![]);
+    assert_eq!(
+        state.apply_mut(&Command::DeployWorker {
+            spec: w_v2,
+            now_ms: 2
+        }),
+        CommandOutcome::Ok
+    );
+    // Delete `r-a` now that `w-rb` no longer references it; rolling `w-rb` back MUST fail!
+    assert_eq!(
+        state.apply_mut(&Command::DeleteAuthRealm {
+            name: RealmName("r-a".into())
+        }),
+        CommandOutcome::Ok
+    );
+    assert_eq!(
+        state.apply_mut(&Command::RollbackWorker {
+            name: WorkerName("w-rb".into()),
+            target_generation: Some(1),
+        }),
+        CommandOutcome::Conflict
+    );
 }

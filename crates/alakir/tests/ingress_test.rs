@@ -604,13 +604,18 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
     realm.enforce_ui = false;
     realm.revocation_epoch = 2;
 
+    let mut labels = BTreeMap::new();
+    labels.insert(
+        alakir_core::auth::AUTH_FEATURE_LABEL.to_string(),
+        "true".to_string(),
+    );
     let mut s = ClusterState::new();
     s = s.apply(&Command::AddNode {
         id: NodeId(1),
         role: NodeRole::Voter,
         wg_pubkey: "k1".into(),
         control_addr: "127.0.0.1:7401".into(),
-        labels: BTreeMap::new(),
+        labels,
         capacity: Resources::new(1024, 1000),
     });
     s = s.apply(&Command::UpsertAuthRealm {
@@ -794,7 +799,7 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
         "upstream leaked auth cookies: {r_ok}"
     );
 
-    // 5. Duplicate auth cookie -> 400.
+    // 5. Duplicate auth cookie (including empty-first refresh cookie) -> 400.
     let r_dup = send_raw(
         addr,
         &format!(
@@ -803,6 +808,14 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
     )
     .await;
     assert!(r_dup.starts_with("HTTP/1.1 400"), "got: {r_dup}");
+    let r_dup_rt = send_raw(
+        addr,
+        &format!(
+            "GET /admin HTTP/1.1\r\nHost: app.example.com\r\nCookie: {COOKIE_REFRESH_TOKEN}=; {COOKIE_REFRESH_TOKEN}=real\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(r_dup_rt.starts_with("HTTP/1.1 400"), "got: {r_dup_rt}");
 
     // 6. Wrong role -> 403 Forbidden.
     let member_tok = signer

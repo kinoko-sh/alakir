@@ -101,6 +101,8 @@ struct RawIdTokenClaims {
     azp: Option<String>,
     exp: u64,
     #[serde(default)]
+    nbf: Option<u64>,
+    #[serde(default)]
     iat: Option<u64>,
     #[serde(default)]
     nonce: Option<String>,
@@ -533,7 +535,7 @@ pub fn verify_id_token(
     if claims.sub.trim().is_empty() || claims.sub.len() > 256 {
         return Err("ID token missing valid sub".into());
     }
-    // Validate `aud` (string or array) + OIDC Core §3.1.3.7 `azp` check when multiple audiences.
+    // Validate `aud` (string or array) + OIDC Core §3.1.3.7 `azp` check.
     match &claims.aud {
         serde_json::Value::String(s) => {
             if s != expected_client_id {
@@ -551,8 +553,18 @@ pub fn verify_id_token(
         }
         _ => return Err("ID token invalid aud claim".into()),
     }
+    if let Some(azp) = claims.azp.as_deref()
+        && azp != expected_client_id
+    {
+        return Err("ID token azp mismatch".into());
+    }
     if claims.exp <= now_secs {
         return Err("ID token expired".into());
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now_secs.saturating_add(60)
+    {
+        return Err("ID token not yet valid (nbf)".into());
     }
     if let Some(iat) = claims.iat
         && iat > now_secs.saturating_add(60)
@@ -722,7 +734,9 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
-    let seg0 = v6.segments()[0];
+    let s = v6.segments();
+    let seg0 = s[0];
+    let seg1 = s[1];
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
@@ -730,6 +744,22 @@ fn is_forbidden_v6(v6: Ipv6Addr) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         // Link-local `fe80::/10`
         || (seg0 & 0xffc0) == 0xfe80
+        // Deprecated site-local `fec0::/10`
+        || (seg0 & 0xffc0) == 0xfec0
+        // IPv4-compatible `::/96`
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+        // NAT64 well-known `64:ff9b::/96` & local-use `64:ff9b:1::/48`
+        || (seg0 == 0x0064 && seg1 == 0xff9b && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 0x0001))
+        // Discard-only `100::/64`
+        || (seg0 == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        // Teredo `2001::/32`
+        || (seg0 == 0x2001 && seg1 == 0x0000)
+        // Benchmarking `2001:2::/48`
+        || (seg0 == 0x2001 && seg1 == 0x0002 && s[2] == 0x0000)
+        // Documentation `2001:db8::/32`
+        || (seg0 == 0x2001 && seg1 == 0x0db8)
+        // 6to4 `2002::/16`
+        || seg0 == 0x2002
 }
 
 fn url_form_encode(s: &str) -> String {
@@ -762,10 +792,20 @@ mod tests {
             "100.100.1.1",
             "0.0.0.0",
             "::1",
+            "::",
             "fc00::1",
             "fd12::1",
             "fe80::1",
+            "fec0::1",
             "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378::1",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(is_forbidden_ip(ip), "expected forbidden IP {bad}");
@@ -934,5 +974,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev.sub, "u9");
+
+        // Single-aud with mismatched `azp` rejected, and future `nbf` (>60s) rejected.
+        let single_bad_azp = make_jwt(
+            serde_json::json!({ "alg": "ES256", "kid": "k1" }),
+            serde_json::json!({
+                "iss": "https://idp.example.com",
+                "sub": "sub-123",
+                "aud": "client-1",
+                "azp": "other-client",
+                "exp": 2000,
+                "nonce": "nonce-abc"
+            }),
+        );
+        assert!(
+            verify_id_token(
+                &single_bad_azp,
+                &jwks,
+                "https://idp.example.com",
+                "client-1",
+                "nonce-abc",
+                1500
+            )
+            .is_err()
+        );
+        let future_nbf = make_jwt(
+            serde_json::json!({ "alg": "ES256", "kid": "k1" }),
+            serde_json::json!({
+                "iss": "https://idp.example.com",
+                "sub": "sub-123",
+                "aud": "client-1",
+                "nbf": 1700,
+                "exp": 2000,
+                "nonce": "nonce-abc"
+            }),
+        );
+        assert!(
+            verify_id_token(
+                &future_nbf,
+                &jwks,
+                "https://idp.example.com",
+                "client-1",
+                "nonce-abc",
+                1500
+            )
+            .is_err()
+        );
     }
 }

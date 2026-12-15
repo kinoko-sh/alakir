@@ -100,7 +100,10 @@ impl IngressSnapshot {
             if backends.is_empty() {
                 continue;
             }
-            let host = domain.0.to_ascii_lowercase();
+            let host = normalize_host(&domain.0);
+            if host.is_empty() {
+                continue;
+            }
             let auth = service_route_auth
                 .get(&(host.clone(), path_prefix.clone()))
                 .cloned();
@@ -117,6 +120,9 @@ impl IngressSnapshot {
                 control_hosts.insert(host.clone());
                 if cluster_realm_exists {
                     host_realms.insert(host.clone(), RealmName::cluster());
+                } else {
+                    // Never allow an app route to attach an app realm onto a control_host.
+                    host_realms.remove(&host);
                 }
                 // Replace any service route on the control-plane domain so deployed workloads
                 // cannot shadow `system/control_host` and intercept admin Bearer tokens.
@@ -307,13 +313,13 @@ impl IngressSnapshot {
                 auth = Some(RouteAuth {
                     realm: RealmName::cluster(),
                     mode: AuthMode::Required,
-                    roles: Vec::new(),
+                    roles: vec!["admin".to_string()],
                 });
             } else if path == "/v1" || path.starts_with("/v1/") {
                 auth = Some(RouteAuth {
                     realm: RealmName::cluster(),
                     mode: AuthMode::Optional,
-                    roles: Vec::new(),
+                    roles: vec!["admin".to_string()],
                 });
             }
         }
@@ -383,7 +389,7 @@ pub fn domains_needing_cert(
 /// Strictly validate an HTTP `Host` / `:authority` header and return the lowercase host
 /// without port or trailing DNS dot. Rejects userinfo (`@`), invalid ports, whitespace,
 /// control characters, paths, and malformed IPv6 literals.
-pub fn parse_valid_host(raw: &str) -> Option<String> {
+pub fn parse_valid_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
@@ -397,21 +403,25 @@ pub fn parse_valid_host(raw: &str) -> Option<String> {
         if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
-        if !tail.is_empty() {
+        let port = if !tail.is_empty() {
             let port_str = tail.strip_prefix(':')?;
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            if port_str.is_empty() {
                 return None;
             }
-        }
-        return Some(ipv6.to_ascii_lowercase());
+            Some(port_str.parse::<u16>().ok()?)
+        } else {
+            None
+        };
+        return Some((ipv6.to_ascii_lowercase(), port));
     }
-    let host_part = if let Some((h, port_str)) = trimmed.split_once(':') {
-        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+    let (host_part, port) = if let Some((h, port_str)) = trimmed.split_once(':') {
+        if port_str.is_empty() {
             return None;
         }
-        h
+        let p = port_str.parse::<u16>().ok()?;
+        (h, Some(p))
     } else {
-        trimmed
+        (trimmed, None)
     };
     let host_no_dot = host_part.strip_suffix('.').unwrap_or(host_part);
     if host_no_dot.is_empty()
@@ -421,7 +431,13 @@ pub fn parse_valid_host(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(host_no_dot.to_ascii_lowercase())
+    Some((host_no_dot.to_ascii_lowercase(), port))
+}
+
+/// Strictly validate an HTTP `Host` / HTTP/2 `:authority` value and return the normalized
+/// lowercase host without port or trailing dot.
+pub fn parse_valid_host(raw: &str) -> Option<String> {
+    parse_valid_host_and_port(raw).map(|(h, _)| h)
 }
 
 pub fn normalize_host(raw: &str) -> String {

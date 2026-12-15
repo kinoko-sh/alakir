@@ -29,6 +29,7 @@ on:
           - temporal
           - ci
           - sandbox
+          - auth
 
 concurrency:
   group: kinoko-${{ github.workflow }}-${{ github.ref }}
@@ -61,7 +62,7 @@ jobs:
       - name: Validate all Kinoko workloads
         run: |
           set -euo pipefail
-          for w in chubby postgres durable-objects temporal ci sandbox; do
+          for w in chubby postgres durable-objects temporal ci sandbox auth; do
             kinoko check "kinoko/$w"
           done
 
@@ -84,14 +85,14 @@ jobs:
           echo "enabled=true" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "$DISPATCH_WORKLOAD" ] && [ "$DISPATCH_WORKLOAD" != "all" ]; then
             case "$DISPATCH_WORKLOAD" in
-              chubby|postgres|durable-objects|temporal|ci|sandbox) ;;
+              chubby|postgres|durable-objects|temporal|ci|sandbox|auth) ;;
               *) echo "invalid workload: $DISPATCH_WORKLOAD" >&2; exit 1 ;;
             esac
             printf 'workloads=["%s"]\n' "$DISPATCH_WORKLOAD" >> "$GITHUB_OUTPUT"
             [ "$DISPATCH_WORKLOAD" = "durable-objects" ] && echo "build_wasm=true" >> "$GITHUB_OUTPUT" || echo "build_wasm=false" >> "$GITHUB_OUTPUT"
             [ "$DISPATCH_WORKLOAD" = "temporal" ] && echo "build_temporal=true" >> "$GITHUB_OUTPUT" || echo "build_temporal=false" >> "$GITHUB_OUTPUT"
           else
-            echo 'workloads=["chubby","postgres","durable-objects","temporal","ci","sandbox"]' >> "$GITHUB_OUTPUT"
+            echo 'workloads=["chubby","postgres","durable-objects","temporal","ci","sandbox","auth"]' >> "$GITHUB_OUTPUT"
             echo "build_wasm=true" >> "$GITHUB_OUTPUT"
             echo "build_temporal=true" >> "$GITHUB_OUTPUT"
           fi

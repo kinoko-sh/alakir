@@ -391,6 +391,9 @@ impl Capabilities {
     }
 
     pub fn allows_lease(&self, lease_name: &str) -> bool {
+        if crate::auth::is_system_lease(lease_name) {
+            return false;
+        }
         self.leases.iter().any(|pat| {
             if pat == "*" {
                 true
@@ -458,7 +461,11 @@ pub fn extract_url_host(url: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\')
+    {
         return None;
     }
     let hostport = authority.rsplit('@').next()?;
@@ -693,6 +700,14 @@ fn validate_capabilities_inner(
             errs.push(format!(
                 "{workload_label}: capability references missing stream '{}'",
                 st_cap.stream.0
+            ));
+        }
+    }
+    for lease_pat in &caps.leases {
+        let bare = lease_pat.strip_suffix('*').unwrap_or(lease_pat);
+        if crate::auth::is_system_lease(bare) {
+            errs.push(format!(
+                "{workload_label}: capability cannot target reserved system lease '{lease_pat}'"
             ));
         }
     }

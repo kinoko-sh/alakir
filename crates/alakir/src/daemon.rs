@@ -500,7 +500,7 @@ async fn spawn_daemon_inner(
     ));
 
     // Elm-Wasm Durable Objects & Workers: RF=3 sharded Multi-Raft + bounded-LRU S3 PageServer + Wasmtime.
-    let internal_loopback_secret: String = {
+    let gen_internal_secret = || -> io::Result<String> {
         use ring::rand::{SecureRandom, SystemRandom};
         let mut raw = [0u8; 32];
         SystemRandom::new()
@@ -511,8 +511,16 @@ async fn spawn_daemon_inner(
             use std::fmt::Write;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        hex
+        Ok(hex)
     };
+    let internal_loopback_secret = gen_internal_secret()?;
+    let internal_ingress_secret = gen_internal_secret()?;
+    let api_port = api_addr.port();
+    let initial_snap = Arc::new(IngressSnapshot::from_state_with_control_port(
+        &engine.state,
+        Some(api_port),
+    ));
+    let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
     let do_shards: SharedDoShardManager = Arc::new(tokio::sync::Mutex::new(
         DoShardManager::with_cache_cap(node_cfg.node_id, &data_dir, cache_cfg.do_max_cached_layers),
     ));
@@ -571,7 +579,8 @@ async fn spawn_daemon_inner(
         let tel_accept = telemetry.clone();
         let sse_shutdown_base = shutdown_rx.clone();
         let api_token_accept = node_cfg.api_token.clone();
-        let internal_sec_accept = internal_loopback_secret.clone();
+        let ingress_sec_accept = internal_ingress_secret.clone();
+        let ingress_rx_accept = ingress_rx.clone();
         let allow_public_http_api = api_policy.allow_public_http_api;
         let conn_sem = api_conn_sem.clone();
         let reject_log_ms = last_public_reject_log_ms.clone();
@@ -601,7 +610,8 @@ async fn spawn_daemon_inner(
                         let tel_hub = tel_accept.clone();
                         let sse_sd = sse_shutdown_base.clone();
                         let expected_tok = api_token_accept.clone();
-                        let internal_sec = internal_sec_accept.clone();
+                        let ingress_sec = ingress_sec_accept.clone();
+                        let ingress_snap_rx = ingress_rx_accept.clone();
                         let reject_log = reject_log_ms.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -666,22 +676,17 @@ async fn spawn_daemon_inner(
                                             && !is_join
                                             && !is_gh_webhook)
                                             || segs.first() == Some(&"nix-cache");
+                                        let cluster_ui_enforced = ingress_snap_rx
+                                            .borrow()
+                                            .auth_realm(&alakir_core::auth::RealmName::cluster())
+                                            .is_some_and(|r| r.enforce_ui);
                                         let has_trusted_cluster_cookie = segs.first() == Some(&"v1")
-                                            && head.headers.iter().any(|(k, v)| {
-                                                k.eq_ignore_ascii_case(
-                                                    crate::do_runtime::INTERNAL_LOOPBACK_HEADER,
-                                                ) && ct_eq(v, &internal_sec)
-                                            })
-                                            && head.headers.iter().any(|(k, v)| {
-                                                k.eq_ignore_ascii_case(
-                                                    alakir_core::auth::HEADER_AUTH_REALM,
-                                                ) && v == alakir_core::auth::CLUSTER_REALM
-                                            })
-                                            && head.headers.iter().any(|(k, v)| {
-                                                k.eq_ignore_ascii_case(
-                                                    alakir_core::auth::HEADER_AUTH_USER,
-                                                ) && !v.is_empty()
-                                            });
+                                            && cluster_ui_enforced
+                                            && is_valid_cluster_cookie_headers(
+                                                &head.method,
+                                                &head.headers,
+                                                &ingress_sec,
+                                            );
                                         if requires_auth
                                             && let Some(expected) = expected_tok.as_deref()
                                             && !ct_token_matches(
@@ -754,8 +759,18 @@ async fn spawn_daemon_inner(
                                         io_timeout = Duration::from_secs(120);
                                         handle_nix_cache_http(&nc, expected_tok.as_deref(), &req, &segs).await
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "telemetry" {
+                                        let cookie_authed = ingress_snap_rx
+                                            .borrow()
+                                            .auth_realm(&alakir_core::auth::RealmName::cluster())
+                                            .is_some_and(|r| r.enforce_ui)
+                                            && is_valid_cluster_cookie_headers(
+                                                &req.method,
+                                                &req.headers,
+                                                &ingress_sec,
+                                            );
                                         if let Some(expected) = expected_tok.as_deref()
                                             && !ct_token_matches(req.auth_token.as_deref(), expected)
+                                            && !cookie_authed
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.as_slice() == ["v1", "telemetry", "stream"] {
@@ -767,8 +782,18 @@ async fn spawn_daemon_inner(
                                             HttpResponse::error(404, format!("unknown telemetry route: {} {}", req.method, req.path))
                                         }
                                     } else if segs.len() >= 2 && segs[0] == "v1" && segs[1] == "streams" {
+                                        let cookie_authed = ingress_snap_rx
+                                            .borrow()
+                                            .auth_realm(&alakir_core::auth::RealmName::cluster())
+                                            .is_some_and(|r| r.enforce_ui)
+                                            && is_valid_cluster_cookie_headers(
+                                                &req.method,
+                                                &req.headers,
+                                                &ingress_sec,
+                                            );
                                         if let Some(expected) = expected_tok.as_deref()
                                             && !ct_token_matches(req.auth_token.as_deref(), expected)
+                                            && !cookie_authed
                                         {
                                             HttpResponse::error(401, "unauthorized: missing or invalid bearer token")
                                         } else if req.method == "GET" && segs.len() == 4 && segs[3] == "tail" {
@@ -960,12 +985,6 @@ async fn spawn_daemon_inner(
     }
 
     // Spawn in-process HTTP / HTTPS ingress listeners if configured.
-    let api_port = api_addr.port();
-    let initial_snap = Arc::new(IngressSnapshot::from_state_with_control_port(
-        &engine.state,
-        Some(api_port),
-    ));
-    let (ingress_tx, ingress_rx) = watch::channel(initial_snap);
     let auth_store = Arc::new(crate::auth::AuthStore::new(neon_compute.clone()));
     let auth_secret_key = Arc::new(secret_key.clone());
     let auth_gateway = Arc::new(crate::auth::AuthGateway::new(
@@ -982,7 +1001,7 @@ async fn spawn_daemon_inner(
         Some(do_gateway.clone()),
         Some(auth_secret_key),
         Some(auth_gateway),
-        Some(internal_loopback_secret.clone()),
+        Some(internal_ingress_secret.clone()),
         shutdown_rx.clone(),
     )
     .await?;
@@ -1111,6 +1130,7 @@ async fn spawn_daemon_inner(
         do_req_tx,
         auth_store,
         internal_loopback_secret,
+        internal_ingress_secret,
         ingress_tx,
         discovery_tx,
         cert_resolver,
@@ -1277,6 +1297,7 @@ struct DaemonCtx {
     do_req_tx: mpsc::Sender<DoDaemonReq>,
     auth_store: Arc<crate::auth::AuthStore>,
     internal_loopback_secret: String,
+    internal_ingress_secret: String,
     ingress_tx: watch::Sender<Arc<IngressSnapshot>>,
     discovery_tx: watch::Sender<Arc<DiscoverySnapshot>>,
     cert_resolver: Arc<ClusterCertResolver>,
@@ -1303,6 +1324,66 @@ struct DaemonCtx {
     neon_s3_sync_inflight: Arc<AtomicBool>,
 }
 
+fn is_valid_cluster_cookie_headers(
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    ingress_secret: &str,
+) -> bool {
+    let has_ingress_secret = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case(crate::ingress::proxy::INTERNAL_INGRESS_HEADER)
+            && ct_eq(v, ingress_secret)
+    });
+    if !has_ingress_secret {
+        return false;
+    }
+    let header = |target: &str| -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.as_str())
+    };
+    if header(alakir_core::auth::HEADER_AUTH_REALM) != Some(alakir_core::auth::CLUSTER_REALM)
+        || header(alakir_core::auth::HEADER_AUTH_USER).is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    let has_admin_role = header(alakir_core::auth::HEADER_AUTH_ROLES)
+        .is_some_and(|roles| roles.split(',').any(|r| r.trim() == "admin"));
+    if !has_admin_role {
+        return false;
+    }
+    if !matches!(method, "GET" | "HEAD") {
+        let Some(host) = header("host") else {
+            return false;
+        };
+        let proto = header("x-forwarded-proto").unwrap_or("https");
+        let expected_origin = format!("{proto}://{host}");
+        let Some(origin) = header("origin") else {
+            return false;
+        };
+        if !origin.eq_ignore_ascii_case(&expected_origin) {
+            return false;
+        }
+        if let Some(sfs) = header("sec-fetch-site")
+            && !sfs.eq_ignore_ascii_case("same-origin")
+        {
+            return false;
+        }
+        let has_csrf_hdr = header("x-alakir-csrf").is_some_and(|v| v == "1");
+        let has_json_ct = header("content-type").is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+        if !has_csrf_hdr && !has_json_ct {
+            return false;
+        }
+    }
+    true
+}
+
 impl DaemonCtx {
     fn is_trusted_internal_req(&self, req: &HttpRequest) -> bool {
         req.headers.iter().any(|(k, v)| {
@@ -1312,11 +1393,10 @@ impl DaemonCtx {
     }
 
     /// Authorize a `/v1/*` request coming from `/ui` over Edge Ingress using a verified
-    /// `_cluster` session cookie (with strict H5 CSRF guards on all non-GET/HEAD mutations).
+    /// `_cluster` admin session cookie (with strict CSRF guards on all non-GET/HEAD mutations).
+    /// Uses `internal_ingress_secret` (`x-alakir-ingress-secret`), NEVER `internal_loopback_secret`,
+    /// so external callers on `control_host` can never pass `is_trusted_internal_req`.
     fn is_valid_cluster_cookie_api_req(&self, req: &HttpRequest) -> bool {
-        if !self.is_trusted_internal_req(req) {
-            return false;
-        }
         if !self
             .engine
             .state
@@ -1326,47 +1406,7 @@ impl DaemonCtx {
         {
             return false;
         }
-        let header = |target: &str| -> Option<&str> {
-            req.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(target))
-                .map(|(_, v)| v.as_str())
-        };
-        if header(alakir_core::auth::HEADER_AUTH_REALM) != Some(alakir_core::auth::CLUSTER_REALM)
-            || header(alakir_core::auth::HEADER_AUTH_USER).is_none_or(str::is_empty)
-        {
-            return false;
-        }
-        if !matches!(req.method.as_str(), "GET" | "HEAD") {
-            let Some(host) = header("host") else {
-                return false;
-            };
-            let proto = header("x-forwarded-proto").unwrap_or("https");
-            let expected_origin = format!("{proto}://{host}");
-            let Some(origin) = header("origin") else {
-                return false;
-            };
-            if !origin.eq_ignore_ascii_case(&expected_origin) {
-                return false;
-            }
-            if let Some(sfs) = header("sec-fetch-site")
-                && !sfs.eq_ignore_ascii_case("same-origin")
-            {
-                return false;
-            }
-            let has_csrf_hdr = header("x-alakir-csrf").is_some_and(|v| v == "1");
-            let has_json_ct = header("content-type").is_some_and(|ct| {
-                ct.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/json")
-            });
-            if !has_csrf_hdr && !has_json_ct {
-                return false;
-            }
-        }
-        true
+        is_valid_cluster_cookie_headers(&req.method, &req.headers, &self.internal_ingress_secret)
     }
 
     fn bootstrap_do_shards_if_empty(&mut self) -> Result<(), String> {
@@ -2692,15 +2732,43 @@ impl DaemonCtx {
                     let _ = reply.send(HttpResponse::error(404, "auth realm not found"));
                     return;
                 }
-                let store = self.auth_store.clone();
-                let r_str = realm_name.0.clone();
-                tokio::spawn(async move {
-                    let _ = store.revoke_realm_sessions(&r_str).await;
-                });
+                let (raft_tx, raft_rx) = oneshot::channel();
                 self.propose_linearizable(
-                    Command::BumpAuthRevocationEpoch { name: realm_name },
-                    reply,
+                    Command::BumpAuthRevocationEpoch {
+                        name: realm_name.clone(),
+                    },
+                    raft_tx,
                 );
+                let store = self.auth_store.clone();
+                let r_str = realm_name.0;
+                tokio::spawn(async move {
+                    let raft_resp = match raft_rx.await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            let _ = reply.send(HttpResponse::error(503, "daemon shutting down"));
+                            return;
+                        }
+                    };
+                    if raft_resp.status >= 400 {
+                        let _ = reply.send(raft_resp);
+                        return;
+                    }
+                    if let Err(e) = store.revoke_realm_sessions(&r_str).await {
+                        tracing::warn!(
+                            realm = %r_str,
+                            error = %e,
+                            "revoke-all: revocation epoch bumped in Raft, but failed to revoke _auth session rows"
+                        );
+                        let _ = reply.send(HttpResponse::error(
+                            500,
+                            format!(
+                                "revocation epoch bumped, but failed to clear _auth sessions: {e}"
+                            ),
+                        ));
+                        return;
+                    }
+                    let _ = reply.send(raft_resp);
+                });
             }
             ("GET", ["realms", raw_realm, "users"]) => {
                 let realm_name = RealmName((*raw_realm).to_string());

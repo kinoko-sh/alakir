@@ -239,6 +239,11 @@ impl NodeEngine {
                             LogPayload::Command(cmd) => {
                                 let is_durable = !cmd.is_ephemeral_lease_op();
                                 let ok = self.state.apply_mut(&cmd);
+                                if ok == CommandOutcome::Ok
+                                    && let Command::AddNode { id, .. } = &cmd
+                                {
+                                    self.liveness.record_heartbeat(*id, now_ms);
+                                }
                                 self.applied_results.insert(entry.index, ok);
                                 if self.applied_results.len() > 1024
                                     && let Some(&oldest) = self.applied_results.keys().next()
