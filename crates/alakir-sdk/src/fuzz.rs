@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{Msg, bytes_serde, decode_actor_state, decode_cbor, encode_cbor};
+use crate::{
+    DoRef, HttpRequest, Msg, bytes_serde, decode_cbor, elm::decode_elm_or_raw_state, encode_cbor,
+};
 
 /// Temporal kind for a declared model property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +186,49 @@ pub enum WorldInject {
     },
 }
 
+impl WorldInject {
+    /// Inject a typed fire-and-forget `Msg::Cast` targeting Durable Object `D/<id>`.
+    pub fn cast<D: DoRef>(id: impl Into<String>, msg: &D::Cast) -> Self {
+        Self::DoMsg {
+            class: D::CLASS.to_string(),
+            id: id.into(),
+            msg: Msg::Cast {
+                from: None,
+                payload: serde_json::to_vec(msg).unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Inject a typed synchronous `Msg::Call` targeting Durable Object `D/<id>`.
+    pub fn call<D: DoRef>(id: impl Into<String>, call_id: u64, req: &D::Call) -> Self {
+        Self::DoMsg {
+            class: D::CLASS.to_string(),
+            id: id.into(),
+            msg: Msg::Call {
+                from: None,
+                call_id,
+                payload: serde_json::to_vec(req).unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Inject an HTTP POST with JSON body into Durable Object `<class>/<id>`.
+    pub fn http_post<T: Serialize>(
+        class: impl Into<String>,
+        id: impl Into<String>,
+        req_id: u64,
+        path: impl Into<String>,
+        body: &T,
+    ) -> Self {
+        let bytes = serde_json::to_vec(body).unwrap_or_default();
+        Self::DoMsg {
+            class: class.into(),
+            id: id.into(),
+            msg: Msg::Http(HttpRequest::post(req_id, path, bytes)),
+        }
+    }
+}
+
 /// Complete model specification returned by `alakir_fuzz_spec()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuzzModelSpec {
@@ -310,11 +355,12 @@ impl<'a> WorldView<'a> {
         &self.raw.in_flight_kinds
     }
 
-    /// Deserialize the typed `Actor::State` of DO `(class, id)` (returns `S::default()` if empty).
+    /// Deserialize the typed `Actor::State` or `ElmActor::State` of DO `(class, id)`
+    /// (transparently unwraps [`crate::ElmEnvelope`] when present; returns `S::default()` if empty).
     pub fn do_state<S: Default + DeserializeOwned>(&self, class: &str, id: &str) -> S {
         let key = format!("{class}/{id}");
         match self.raw.do_states.get(&key) {
-            Some(bytes) => decode_actor_state(bytes),
+            Some(bytes) => decode_elm_or_raw_state(bytes),
             None => S::default(),
         }
     }

@@ -11,6 +11,10 @@ kinoko/postgres/alakir
 kinoko/postgres-l2/alakir
 kinoko/durable-objects/alakir
 kinoko/durable-objects/alakir_do_actors.wasm
+kinoko/sdk-upgrade/alakir
+kinoko/sdk-upgrade/alakir_sdk_v1.wasm
+kinoko/sdk-upgrade/alakir_sdk_v2.wasm
+kinoko/sdk-upgrade/images.tar
 kinoko/temporal/alakir
 kinoko/temporal/temporal_driver
 kinoko/ci/alakir

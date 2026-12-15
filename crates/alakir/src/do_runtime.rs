@@ -27,8 +27,8 @@ use alakir_core::types::{
 use alakir_sdk::fuzz::{ActionInput, ActionOutput, FuzzModelSpec, ObserveInput, ObserveOutput};
 use alakir_sdk::{
     Cmd, EffectOutput, HttpRequest, HttpResponse, LogEntry, Msg, ObjectKey as SdkObjectKey,
-    SqlParam, StepContext, StepInput, StepOutput, ViewContext, ViewInput, ViewOutput, decode_cbor,
-    encode_cbor,
+    SqlParam, StepContext, StepInput, StepOutput, ViewContext, ViewInput, ViewOutput,
+    WorkerManifest, decode_cbor, decode_manifest, encode_cbor,
 };
 use serde::Deserialize;
 use tokio::sync::{Mutex, oneshot};
@@ -322,6 +322,34 @@ impl WasmActorEngine {
         Ok(out_bytes)
     }
 
+    /// Probe optional `alakir_manifest()` export from raw Wasm bytes without caching.
+    /// Returns `Ok(None)` for legacy modules that do not export `alakir_manifest`.
+    pub fn probe_manifest(
+        &self,
+        wasm_bytes: &[u8],
+    ) -> Result<Option<WorkerManifest>, WasmExecError> {
+        if wasm_bytes.len() > HARD_MAX_WASM_BYTES {
+            return Err(WasmExecError::Compile(format!(
+                "wasm module ({} bytes) exceeds maximum {HARD_MAX_WASM_BYTES} bytes",
+                wasm_bytes.len()
+            )));
+        }
+        let digest = crate::cas::CasStore::compute_digest(wasm_bytes);
+        let compiled = self.get_or_compile(&digest, wasm_bytes)?;
+        if compiled.module.get_export("alakir_manifest").is_none() {
+            return Ok(None);
+        }
+        let raw_out = self.invoke_abi_noargs(
+            &compiled.module,
+            "alakir_manifest",
+            DEFAULT_MAX_FUEL,
+            DEFAULT_MAX_MEMORY_MB,
+        )?;
+        decode_manifest(&raw_out)
+            .map(Some)
+            .map_err(WasmExecError::InvalidOutput)
+    }
+
     /// Check whether this compiled module exports Alakir's 3-function Wasm Fuzz ABI.
     pub fn has_fuzz_abi(&self, compiled: &CompiledModule) -> bool {
         compiled.module.get_export("alakir_fuzz_spec").is_some()
@@ -511,6 +539,170 @@ pub fn classify_cmds(cmds: Vec<Cmd>) -> ClassifiedCmds {
         }
     }
     out
+}
+
+fn rewrite_service_url(bindings: &alakir_core::types::ResourceBindings, url: &str) -> String {
+    if bindings.services.is_empty() {
+        return url.to_string();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    let suffix = &rest[host_end..];
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    let (host, port_part) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        _ => (hostport, None),
+    };
+    let host_lc = host.to_ascii_lowercase();
+    let Some(logical) = host_lc.strip_suffix(".alakir") else {
+        return url.to_string();
+    };
+    let phys = bindings.resolve_service(logical);
+    if phys == logical {
+        return url.to_string();
+    }
+    let prefix = match userinfo {
+        Some(u) => format!("{scheme}://{u}@"),
+        None => format!("{scheme}://"),
+    };
+    match port_part {
+        Some(p) => format!("{prefix}{phys}.alakir:{p}{suffix}"),
+        None => format!("{prefix}{phys}.alakir{suffix}"),
+    }
+}
+
+/// Probe `alakir_manifest()` from a Wasm binary using a lazily-initialized shared `WasmActorEngine`.
+/// Returns `Ok(None)` for non-Wasm payloads (e.g. JS bundles) or legacy Wasm without `alakir_manifest`.
+pub type ManifestProbeResult = Result<Option<alakir_sdk::WorkerManifest>, String>;
+
+static MANIFEST_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, ManifestProbeResult>>,
+> = std::sync::OnceLock::new();
+
+const MAX_MANIFEST_CACHE_ENTRIES: usize = 256;
+
+/// Instant O(1) lookup of a previously probed Wasm manifest by CAS digest (`sha256:<hex>`).
+pub fn cached_wasm_manifest(digest: &str) -> Option<ManifestProbeResult> {
+    let cache =
+        MANIFEST_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    cache.lock().ok().and_then(|g| g.get(digest).cloned())
+}
+
+/// Probe `alakir_manifest()` if `wasm_bytes` is a Wasm module, caching the pure result by `digest`
+/// so repeated checks (and control-plane Raft handlers after async HTTP pre-warming) are O(1).
+pub fn probe_wasm_manifest_cached(digest: &str, wasm_bytes: &[u8]) -> ManifestProbeResult {
+    if let Some(hit) = cached_wasm_manifest(digest) {
+        return hit;
+    }
+    let res = probe_wasm_manifest_if_wasm(wasm_bytes);
+    let cache =
+        MANIFEST_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= MAX_MANIFEST_CACHE_ENTRIES {
+            g.clear();
+        }
+        g.insert(digest.to_string(), res.clone());
+    }
+    res
+}
+
+/// Process-wide shared `WasmActorEngine` so `POST /v1/workers` manifest pre-warming,
+/// `DoRuntime` execution, and `FuzzRuntime` share one compiled-module cache per `CasDigest`.
+pub fn shared_wasm_engine() -> Result<Arc<WasmActorEngine>, String> {
+    static ENGINE: std::sync::OnceLock<Result<Arc<WasmActorEngine>, String>> =
+        std::sync::OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            WasmActorEngine::new()
+                .map(Arc::new)
+                .map_err(|e| format!("init wasm engine: {e}"))
+        })
+        .clone()
+}
+
+pub fn probe_wasm_manifest_if_wasm(
+    wasm_bytes: &[u8],
+) -> Result<Option<alakir_sdk::WorkerManifest>, String> {
+    if !wasm_bytes.starts_with(b"\0asm") {
+        return Ok(None);
+    }
+    let engine = shared_wasm_engine()?;
+    engine.probe_manifest(wasm_bytes).map_err(|e| e.to_string())
+}
+
+/// Convert an SDK `WorkerManifest` into `alakir-core`'s pure `ManifestContract` for validation.
+pub fn sdk_manifest_to_contract(
+    manifest: &alakir_sdk::WorkerManifest,
+) -> alakir_core::capabilities::ManifestContract {
+    use alakir_core::capabilities::{
+        CasOp, DoOp, ManifestContract, ManifestDoClassContract, StreamOp,
+    };
+    ManifestContract {
+        do_classes: manifest
+            .do_classes
+            .iter()
+            .map(|c| ManifestDoClassContract {
+                name: c.name.clone(),
+                workflow: c.workflow,
+                idle_hibernate_ms: c.idle_hibernate_ms,
+                max_fuel: c.max_fuel,
+                max_memory_mb: c.max_memory_mb,
+            })
+            .collect(),
+        secrets: manifest.needs.secrets.clone(),
+        databases: manifest.needs.databases.clone(),
+        jobs: manifest.needs.jobs.clone(),
+        streams: manifest
+            .needs
+            .streams
+            .iter()
+            .map(|st| {
+                let ops = st
+                    .ops
+                    .iter()
+                    .map(|op| match op {
+                        alakir_sdk::StreamNeedOp::Produce => StreamOp::Produce,
+                        alakir_sdk::StreamNeedOp::Consume => StreamOp::Consume,
+                    })
+                    .collect();
+                (st.stream.clone(), ops)
+            })
+            .collect(),
+        services: manifest.needs.services.clone(),
+        dos: manifest
+            .needs
+            .dos
+            .iter()
+            .map(|d| {
+                let ops = d
+                    .ops
+                    .iter()
+                    .map(|op| match op {
+                        alakir_sdk::DoNeedOp::Call => DoOp::Call,
+                        alakir_sdk::DoNeedOp::Cast => DoOp::Cast,
+                    })
+                    .collect();
+                (d.target.clone(), ops)
+            })
+            .collect(),
+        cas: manifest
+            .needs
+            .cas
+            .iter()
+            .map(|op| match op {
+                alakir_sdk::CasNeedOp::Read => CasOp::Read,
+                alakir_sdk::CasNeedOp::Write => CasOp::Write,
+            })
+            .collect(),
+        leases: manifest.needs.leases.clone(),
+        egress: manifest.needs.egress.clone(),
+    }
 }
 
 pub fn sdk_to_core_key(k: &SdkObjectKey) -> ObjectKey {
@@ -1384,6 +1576,7 @@ impl DoRuntime {
                     rng_seed: self.fresh_rng_seed(now_ms),
                     env: env.clone(),
                     self_key: None,
+                    worker: worker.0.clone(),
                 },
             };
             let step_out = self.exec_worker_step(&spec, "", input).await?;
@@ -1412,6 +1605,7 @@ impl DoRuntime {
                         let rt = self.clone();
                         let w = worker.clone();
                         let wt = worker_trace.clone();
+                        let url = rewrite_service_url(&spec.bindings, &url);
                         if let Err(reason) = rt.check_http_cap(&w, &url) {
                             if !detached {
                                 inflight.spawn(async move { (id, EffectOutput::HttpErr(reason)) });
@@ -1442,6 +1636,7 @@ impl DoRuntime {
                     } => {
                         let rt = self.clone();
                         let wt = worker_trace.clone();
+                        let db = spec.bindings.resolve_db(&db).to_string();
                         if let Err(reason) = rt.check_db_cap(worker, &db) {
                             inflight.spawn(async move { (id, EffectOutput::DbErr(reason)) });
                         } else {
@@ -1459,7 +1654,14 @@ impl DoRuntime {
                     } => {
                         let rt = self.clone();
                         let wt = worker_trace.clone();
-                        let core_target = sdk_to_core_key(&target);
+                        let (phys_w, phys_c) =
+                            spec.bindings
+                                .resolve_do(worker, &target.worker, &target.class);
+                        let core_target = ObjectKey {
+                            worker: phys_w,
+                            class: phys_c,
+                            id: target.id,
+                        };
                         if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Call) {
                             inflight.spawn(async move { (id, EffectOutput::DoErr(reason)) });
                         } else {
@@ -1473,7 +1675,14 @@ impl DoRuntime {
                     }
                     Cmd::CastDo { target, payload } => {
                         let rt = self.clone();
-                        let core_target = sdk_to_core_key(&target);
+                        let (phys_w, phys_c) =
+                            spec.bindings
+                                .resolve_do(worker, &target.worker, &target.class);
+                        let core_target = ObjectKey {
+                            worker: phys_w,
+                            class: phys_c,
+                            id: target.id,
+                        };
                         if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Cast) {
                             rt.record_logs(
                                 worker,
@@ -1497,7 +1706,14 @@ impl DoRuntime {
                     }
                     Cmd::SendDo { target, payload } => {
                         let rt = self.clone();
-                        let core_target = sdk_to_core_key(&target);
+                        let (phys_w, phys_c) =
+                            spec.bindings
+                                .resolve_do(worker, &target.worker, &target.class);
+                        let core_target = ObjectKey {
+                            worker: phys_w,
+                            class: phys_c,
+                            id: target.id,
+                        };
                         if let Err(reason) = rt.check_do_cap(worker, &core_target, DoOp::Cast) {
                             rt.record_logs(
                                 worker,
@@ -1608,7 +1824,7 @@ impl DoRuntime {
                     } => {
                         let rt = self.clone();
                         let wt = worker_trace.clone();
-                        let sname = StreamName(stream);
+                        let sname = StreamName(spec.bindings.resolve_stream(&stream).to_string());
                         if let Err(reason) = rt.check_stream_cap(worker, &sname, StreamOp::Produce)
                         {
                             inflight.spawn(async move { (id, EffectOutput::StreamErr(reason)) });
@@ -1625,6 +1841,7 @@ impl DoRuntime {
                     Cmd::RunJob { id, job, env } => {
                         let rt = self.clone();
                         let wt = worker_trace.clone();
+                        let job = spec.bindings.resolve_job(&job).to_string();
                         if let Err(reason) = rt.check_job_cap(worker, &job) {
                             inflight.spawn(async move { (id, EffectOutput::JobErr(reason)) });
                         } else {
@@ -1655,6 +1872,13 @@ impl DoRuntime {
         self.bridge
             .get_worker(worker)
             .and_then(|(_, spec)| spec.capabilities)
+    }
+
+    fn worker_bindings(&self, worker: &WorkerName) -> alakir_core::types::ResourceBindings {
+        self.bridge
+            .get_worker(worker)
+            .map(|(_, spec)| spec.bindings)
+            .unwrap_or_default()
     }
 
     fn check_http_cap(&self, worker: &WorkerName, url: &str) -> Result<(), String> {
@@ -2033,6 +2257,7 @@ impl DoRuntime {
                 now_ms,
                 env: self.bridge.resolve_worker_env(&key.worker),
                 self_key: Some(core_to_sdk_key(key)),
+                worker: key.worker.0.clone(),
             },
         };
         let out = if let Some(native) = native {
@@ -2323,6 +2548,7 @@ impl DoRuntime {
                     rng_seed: self.fresh_rng_seed(now_ms),
                     env: env.clone(),
                     self_key: Some(core_to_sdk_key(key)),
+                    worker: key.worker.0.clone(),
                 },
             };
             let step_out = if let Some(native) = &native {
@@ -2675,8 +2901,16 @@ impl DoRuntime {
         src_key: ObjectKey,
         eff: PendingEffect,
     ) -> bool {
+        let bindings = self.worker_bindings(&src_key.worker);
         match eff.kind {
             EffectKind::SendDo { target, payload } => {
+                let (phys_w, phys_c) =
+                    bindings.resolve_do(&src_key.worker, &target.worker.0, &target.class);
+                let target = ObjectKey {
+                    worker: phys_w,
+                    class: phys_c,
+                    id: target.id,
+                };
                 if let Err(reason) = self.check_do_cap(&src_key.worker, &target, DoOp::Cast) {
                     self.record_logs(
                         &src_key.worker,
@@ -2711,6 +2945,13 @@ impl DoRuntime {
                     .await
             }
             EffectKind::CastDo { target, payload } => {
+                let (phys_w, phys_c) =
+                    bindings.resolve_do(&src_key.worker, &target.worker.0, &target.class);
+                let target = ObjectKey {
+                    worker: phys_w,
+                    class: phys_c,
+                    id: target.id,
+                };
                 if let Err(reason) = self.check_do_cap(&src_key.worker, &target, DoOp::Cast) {
                     self.record_logs(
                         &src_key.worker,
@@ -2750,6 +2991,13 @@ impl DoRuntime {
                 user_cmd_id,
                 timeout_ms,
             } => {
+                let (phys_w, phys_c) =
+                    bindings.resolve_do(&src_key.worker, &target.worker.0, &target.class);
+                let target = ObjectKey {
+                    worker: phys_w,
+                    class: phys_c,
+                    id: target.id,
+                };
                 let effect_output = if let Err(reason) =
                     self.check_do_cap(&src_key.worker, &target, DoOp::Call)
                 {
@@ -2804,6 +3052,7 @@ impl DoRuntime {
                         timeout_ms,
                         detached,
                     } => {
+                        let url = rewrite_service_url(&bindings, &url);
                         let res = match self.check_http_cap(&src_key.worker, &url) {
                             Err(reason) => EffectOutput::HttpErr(reason),
                             Ok(()) => {
@@ -2828,6 +3077,7 @@ impl DoRuntime {
                         sql,
                         params,
                     } => {
+                        let db = bindings.resolve_db(&db).to_string();
                         let res = match self.check_db_cap(&src_key.worker, &db) {
                             Err(reason) => EffectOutput::DbErr(reason),
                             Ok(()) => self.bridge.exec_query_db(db, branch, sql, params).await,
@@ -2909,7 +3159,7 @@ impl DoRuntime {
                         tags,
                         payload,
                     } => {
-                        let sname = StreamName(stream);
+                        let sname = StreamName(bindings.resolve_stream(&stream).to_string());
                         let res =
                             match self.check_stream_cap(&src_key.worker, &sname, StreamOp::Produce)
                             {
@@ -2923,6 +3173,7 @@ impl DoRuntime {
                         (id, false, res)
                     }
                     Cmd::RunJob { id, job, env } => {
+                        let job = bindings.resolve_job(&job).to_string();
                         let res = match self.check_job_cap(&src_key.worker, &job) {
                             Err(reason) => EffectOutput::JobErr(reason),
                             Ok(()) => self.bridge.exec_run_job(job, env).await,
@@ -3215,5 +3466,36 @@ mod tests {
         let got = engine.run_step(&compiled, &step_in, 1_000_000, 8).unwrap();
         assert_eq!(got.state, b"legacy-v0-state");
         assert_eq!(got.cmds.len(), 1);
+    }
+
+    #[test]
+    fn rewrite_service_url_handles_userinfo_ports_and_empty_ports() {
+        let mut bindings = alakir_core::types::ResourceBindings::default();
+        bindings.services.insert(
+            "morph".into(),
+            alakir_core::types::ServiceName("morph-pr-42".into()),
+        );
+        assert_eq!(
+            rewrite_service_url(&bindings, "http://morph.alakir/api?x=1"),
+            "http://morph-pr-42.alakir/api?x=1"
+        );
+        assert_eq!(
+            rewrite_service_url(&bindings, "http://morph.alakir:8080/api"),
+            "http://morph-pr-42.alakir:8080/api"
+        );
+        assert_eq!(
+            rewrite_service_url(&bindings, "http://user:pass@morph.alakir:9000/api"),
+            "http://user:pass@morph-pr-42.alakir:9000/api"
+        );
+        // Empty port is not treated as a valid port suffix.
+        assert_eq!(
+            rewrite_service_url(&bindings, "http://morph.alakir:/api"),
+            "http://morph.alakir:/api"
+        );
+        // External hosts are untouched.
+        assert_eq!(
+            rewrite_service_url(&bindings, "https://slack.com/api/chat.postMessage"),
+            "https://slack.com/api/chat.postMessage"
+        );
     }
 }

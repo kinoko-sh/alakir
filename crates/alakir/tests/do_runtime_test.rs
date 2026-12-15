@@ -319,6 +319,7 @@ async fn test_elm_wasm_actors_updates_views_effects_alarms_cross_shard_and_fuel_
         max_memory_mb: None,
         reply_timeout_ms: None,
         capabilities: None,
+        bindings: Default::default(),
     };
 
     let slow_fetch_calls = Arc::new(AtomicUsize::new(0));
@@ -885,6 +886,7 @@ async fn do_cas_pin_unpin_gc_survival_and_cap_denial() {
         max_memory_mb: None,
         reply_timeout_ms: Some(5_000),
         capabilities: Some(caps),
+        bindings: Default::default(),
         app: None,
         environment: None,
     };
@@ -969,6 +971,335 @@ async fn do_cas_pin_unpin_gc_survival_and_cap_denial() {
     legacy.as_object_mut().unwrap().remove("cas_pins");
     let decoded: alakir_core::do_shard::ShardState = serde_json::from_value(legacy).unwrap();
     assert!(decoded.cas_pins.is_empty());
+
+    let _ = sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn wasm_manifest_probe_and_logical_resource_bindings_work_end_to_end() {
+    let wasm_bytes = load_actors_wasm();
+    let engine = WasmActorEngine::new().expect("wasm engine");
+    let manifest = engine
+        .probe_manifest(&wasm_bytes)
+        .expect("probe_manifest")
+        .expect("alakir_do_actors must export alakir_manifest");
+    assert!(manifest.default_worker);
+    let class_names: Vec<&str> = manifest
+        .do_classes
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(
+        class_names.contains(&"BankAccount")
+            && class_names.contains(&"LedgerAccount")
+            && class_names.contains(&"Workflow")
+            && class_names.contains(&"ElmCounter"),
+        "expected manifest DO classes, got {class_names:?}"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "alakir-do-bindings-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let node_id = NodeId(1);
+    let mut shards_spec = BTreeMap::new();
+    for (sid, start_hash, end_hash) in initial_shard_ranges(4) {
+        shards_spec.insert(
+            sid,
+            DoShardSpec {
+                id: sid,
+                start_hash,
+                end_hash,
+                members: vec![node_id],
+            },
+        );
+    }
+    let ca = ClusterCa::generate().unwrap();
+    let cert = ca.issue_node_cert(node_id).unwrap();
+    let (in_tx, _in_rx) = mpsc::channel(16);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let (transport, _) = PeerTransport::bind(
+        "127.0.0.1:0",
+        build_mtls_server_config(&ca.cert_pem, &cert).unwrap(),
+        build_mtls_client_config(&ca.cert_pem, &cert).unwrap(),
+        in_tx,
+        sd_rx.clone(),
+    )
+    .await
+    .unwrap();
+    let transport = Arc::new(transport);
+
+    let mut mgr = DoShardManager::new(node_id, tmp.join("n1"));
+    let s3_root = tmp.join("s3");
+    mgr.reconcile_shards(&shards_spec, |sid| {
+        ArchiveTarget::file(s3_root.join(format!("shard-{}", sid.0)))
+    });
+    for _ in 0..40 {
+        mgr.tick_all(&transport);
+    }
+    let mgr = Arc::new(Mutex::new(mgr));
+
+    let cas = Arc::new(CasStore::new(
+        ArchiveTarget::file(tmp.join("cas-s3")),
+        tmp.join("cas-cache"),
+        64 * 1024 * 1024,
+    ));
+    let wasm_digest = cas.put(&wasm_bytes).await.unwrap();
+    let asset_digest = cas.put(b"<h1>hello</h1>").await.unwrap();
+    let manifest_json = serde_json::json!({
+        "/index.html": { "digest": asset_digest.0, "content_type": "text/html" }
+    });
+    let assets_digest = cas
+        .put(&serde_json::to_vec(&manifest_json).unwrap())
+        .await
+        .unwrap();
+
+    let mut caps = alakir_core::capabilities::Capabilities::default();
+    caps.databases
+        .push(alakir_core::types::DbName("dict-pr-42".into()));
+    caps.dos
+        .push(alakir_core::capabilities::DoCapability::all("BankAccount"));
+    caps.dos
+        .push(alakir_core::capabilities::DoCapability::all("ElmCounter"));
+    caps.cas.push(alakir_core::capabilities::CasOp::Read);
+    caps.cas.push(alakir_core::capabilities::CasOp::Write);
+
+    let mut bindings = alakir_core::types::ResourceBindings::default();
+    bindings.databases.insert(
+        "logical_dict".into(),
+        alakir_core::types::DbName("dict-pr-42".into()),
+    );
+
+    let worker = WorkerSpec {
+        name: WorkerName("demo-pr-42".into()),
+        runtime: Default::default(),
+        wasm_digest,
+        wasm_len: wasm_bytes.len() as u64,
+        assets_digest: Some(assets_digest),
+        routes: Vec::new(),
+        do_classes: vec![
+            DoClassSpec::new("BankAccount"),
+            DoClassSpec::new("ElmCounter"),
+        ],
+        env: BTreeMap::new(),
+        secret_env: BTreeMap::new(),
+        required_secrets: Vec::new(),
+        databases: vec![alakir_core::types::DbName("dict-pr-42".into())],
+        max_fuel: None,
+        max_memory_mb: None,
+        reply_timeout_ms: None,
+        capabilities: Some(caps),
+        bindings,
+        app: Some("demo".into()),
+        environment: Some("pr-42".into()),
+    };
+
+    let bridge = Arc::new(LocalTestBridge {
+        node_id,
+        worker,
+        extra_workers: BTreeMap::new(),
+        shards_spec,
+        mgr,
+        cas,
+        transport,
+        slow_fetch_calls: Arc::new(AtomicUsize::new(0)),
+        detached_fetch_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let rt = Arc::new(DoRuntime::new(Arc::new(engine), bridge.clone()));
+
+    let mut req = HttpRequest::get(1, "/orchestrate");
+    req.query.insert("worker".into(), "demo-pr-42".into());
+    req.query.insert("db".into(), "logical_dict".into());
+    let resp = rt
+        .handle_stateless_worker(&WorkerName("demo-pr-42".into()), req)
+        .await
+        .expect("stateless orchestrate with logical DB binding");
+    assert_eq!(resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        body["db_rows"][0][0],
+        serde_json::json!("dict-pr-42"),
+        "logical DB name must be rewritten to physical bound DB before execution: {body}"
+    );
+
+    // Exercise the compiled True Elm `ElmCounter` DO inside Wasmtime (HTTP body decode,
+    // auto-400 on bad JSON, lock-free view, and typed CallDo).
+    let elm_key = ObjectKey::new("demo-pr-42", "ElmCounter", "c1");
+    let (_, bad_resp) = rt
+        .handle_http_update(
+            &elm_key,
+            HttpRequest::post(0, "/add", b"{bad"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status, 400);
+
+    let (lsn, add_resp) = rt
+        .handle_http_update(
+            &elm_key,
+            HttpRequest::post(0, "/add", br#"{"delta":7}"#),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status, 200);
+    let add_json: serde_json::Value = serde_json::from_slice(&add_resp.body).unwrap();
+    assert_eq!(add_json["value"], 7);
+
+    let (view_lsn, view_resp) = rt
+        .handle_view(&elm_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    assert_eq!(view_lsn, lsn);
+    let view_json: serde_json::Value = serde_json::from_slice(&view_resp.unwrap().body).unwrap();
+    assert_eq!(view_json["value"], 7);
+
+    let (_, call_reply) = rt
+        .handle_call(
+            &elm_key,
+            None,
+            br#"{"Add":5}"#.to_vec(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let total: i64 = serde_json::from_slice(&call_reply).unwrap();
+    assert_eq!(total, 12);
+
+    // 2. Real Wasmtime rolling-upgrade E2E (`Actor` raw CBOR state -> `ElmActor` `ElmEnvelope`):
+    //    Write a pre-Elm raw CBOR `ElmCounterState` directly into the DO shard (matching a live
+    //    `impl Actor` deployment), hibernate + evict to S3 so it must reload cold, then serve
+    //    `handle_view`, `handle_http_update`, and `handle_call` through the compiled `ElmActor` Wasm.
+    let upgrade_key = ObjectKey::new("demo-pr-42", "ElmCounter", "legacy-v1");
+    let legacy_raw_cbor = alakir_sdk::encode_cbor(&serde_json::json!({
+        "value": 41,
+        "resets": 9
+    }))
+    .unwrap();
+    let upgrade_sid = shard_for_key(&bridge.shards_spec, &upgrade_key).unwrap();
+    {
+        let now_ms = DoRuntime::now_ms();
+        let rx_claim = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::Claim {
+                    key: upgrade_key.clone(),
+                    node: node_id,
+                    ttl_ms: 30_000,
+                    now_ms,
+                    restored_lsn: None,
+                },
+                &bridge.transport,
+            )
+            .unwrap();
+        let fence_token = match rx_claim.await.unwrap() {
+            DoShardProposalResult::Applied(ShardOutcome::Claimed { fence_token, .. }) => {
+                fence_token
+            }
+            other => panic!("unexpected Claim outcome: {other:?}"),
+        };
+        let records = alakir::do_shard::diff_state_pages(b"", &legacy_raw_cbor);
+        let rx_commit = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::CommitStep(alakir_core::do_shard::StepCommit {
+                    key: upgrade_key.clone(),
+                    fence_token,
+                    expected_lsn: 0,
+                    pop_inbox_seq: None,
+                    fired_alarm: None,
+                    records,
+                    new_effects: Vec::new(),
+                    set_alarms: Vec::new(),
+                    cancel_alarms: Vec::new(),
+                    destroy_self: false,
+                    cas_pins_add: Vec::new(),
+                    cas_pins_remove: Vec::new(),
+                    now_ms,
+                }),
+                &bridge.transport,
+            )
+            .unwrap();
+        let _ = rx_commit.await.unwrap();
+        let rx_release = bridge
+            .mgr
+            .lock()
+            .await
+            .propose(
+                upgrade_sid,
+                ShardCmd::Release {
+                    key: upgrade_key.clone(),
+                    node: node_id,
+                    fence_token,
+                },
+                &bridge.transport,
+            )
+            .unwrap();
+        let _ = rx_release.await.unwrap();
+    }
+    // Force full S3 flush + hibernation/eviction so the next access reloads cold from S3.
+    assert!(rt.hibernate_and_evict(&upgrade_key).await.unwrap());
+
+    // 2a. Read-only view on legacy raw CBOR state works without trapping.
+    let (_, legacy_view) = rt
+        .handle_view(&upgrade_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&legacy_view.unwrap().body).unwrap();
+    assert_eq!(legacy_json["value"], 41);
+    assert_eq!(legacy_json["resets"], 9);
+
+    // 2b. Mutating step upgrades raw CBOR -> ElmEnvelope seamlessly, preserving prior state.
+    let (_, up_resp) = rt
+        .handle_http_update(
+            &upgrade_key,
+            HttpRequest::post(0, "/add", br#"{"delta":1}"#),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status, 200);
+    let up_json: serde_json::Value = serde_json::from_slice(&up_resp.body).unwrap();
+    assert_eq!(up_json["value"], 42);
+    assert_eq!(up_json["resets"], 9);
+
+    // 2c. Hibernate + evict again and verify the persisted ElmEnvelope survives cold S3 reload + CallDo.
+    assert!(rt.hibernate_and_evict(&upgrade_key).await.unwrap());
+    let (_, post_up_call) = rt
+        .handle_call(
+            &upgrade_key,
+            None,
+            br#"{"Add":8}"#.to_vec(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let post_total: i64 = serde_json::from_slice(&post_up_call).unwrap();
+    assert_eq!(post_total, 50);
+
+    let (_, post_view) = rt
+        .handle_view(&upgrade_key, HttpRequest::get(0, "/"), None)
+        .await
+        .unwrap();
+    let post_json: serde_json::Value = serde_json::from_slice(&post_view.unwrap().body).unwrap();
+    assert_eq!(post_json["value"], 50);
+    assert_eq!(post_json["resets"], 9);
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp);

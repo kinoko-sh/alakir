@@ -26,6 +26,7 @@ on:
           - chubby
           - postgres
           - durable-objects
+          - sdk-upgrade
           - temporal
           - ci
           - sandbox
@@ -52,7 +53,7 @@ jobs:
 
       - name: Install Kinoko CLI
         env:
-          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://dev.kinoko.sh' }}
         run: |
           set -euo pipefail
           curl -fsSL "${KINOKO_URL%/}/install.sh" | sh
@@ -61,7 +62,7 @@ jobs:
       - name: Validate all Kinoko workloads
         run: |
           set -euo pipefail
-          for w in chubby postgres durable-objects temporal ci sandbox; do
+          for w in chubby postgres durable-objects sdk-upgrade temporal ci sandbox; do
             kinoko check "kinoko/$w"
           done
 
@@ -84,14 +85,18 @@ jobs:
           echo "enabled=true" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "$DISPATCH_WORKLOAD" ] && [ "$DISPATCH_WORKLOAD" != "all" ]; then
             case "$DISPATCH_WORKLOAD" in
-              chubby|postgres|durable-objects|temporal|ci|sandbox) ;;
+              chubby|postgres|durable-objects|sdk-upgrade|temporal|ci|sandbox) ;;
               *) echo "invalid workload: $DISPATCH_WORKLOAD" >&2; exit 1 ;;
             esac
             printf 'workloads=["%s"]\n' "$DISPATCH_WORKLOAD" >> "$GITHUB_OUTPUT"
-            [ "$DISPATCH_WORKLOAD" = "durable-objects" ] && echo "build_wasm=true" >> "$GITHUB_OUTPUT" || echo "build_wasm=false" >> "$GITHUB_OUTPUT"
+            if [ "$DISPATCH_WORKLOAD" = "durable-objects" ] || [ "$DISPATCH_WORKLOAD" = "sdk-upgrade" ]; then
+              echo "build_wasm=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "build_wasm=false" >> "$GITHUB_OUTPUT"
+            fi
             [ "$DISPATCH_WORKLOAD" = "temporal" ] && echo "build_temporal=true" >> "$GITHUB_OUTPUT" || echo "build_temporal=false" >> "$GITHUB_OUTPUT"
           else
-            echo 'workloads=["chubby","postgres","durable-objects","temporal","ci","sandbox"]' >> "$GITHUB_OUTPUT"
+            echo 'workloads=["chubby","postgres","durable-objects","sdk-upgrade","temporal","ci","sandbox"]' >> "$GITHUB_OUTPUT"
             echo "build_wasm=true" >> "$GITHUB_OUTPUT"
             echo "build_temporal=true" >> "$GITHUB_OUTPUT"
           fi
@@ -121,12 +126,16 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/alakir /tmp/kinoko-bin/alakir
           strip /tmp/kinoko-bin/alakir
 
-      - name: Build Wasm DO actors bundle
+      - name: Build Wasm DO actors bundles
         if: steps.config.outputs.enabled == 'true' && steps.config.outputs.build_wasm == 'true'
         run: |
           set -euo pipefail
           cargo build -p alakir-do-actors --target wasm32-unknown-unknown --release
           cp target/wasm32-unknown-unknown/release/alakir_do_actors.wasm /tmp/kinoko-bin/alakir_do_actors.wasm
+          cargo build -p alakir-do-actors --features sdk-upgrade-v1 --target wasm32-unknown-unknown --release --target-dir target/sdk-v1
+          cp target/sdk-v1/wasm32-unknown-unknown/release/alakir_do_actors.wasm /tmp/kinoko-bin/alakir_sdk_v1.wasm
+          cargo build -p alakir-do-actors --features sdk-upgrade-v2 --target wasm32-unknown-unknown --release --target-dir target/sdk-v2
+          cp target/sdk-v2/wasm32-unknown-unknown/release/alakir_do_actors.wasm /tmp/kinoko-bin/alakir_sdk_v2.wasm
 
       - uses: actions/setup-go@v5
         if: steps.config.outputs.enabled == 'true' && steps.config.outputs.build_temporal == 'true'
@@ -180,6 +189,10 @@ jobs:
           if [ "$w" = "durable-objects" ]; then
             cp /tmp/kinoko-bin/alakir_do_actors.wasm "kinoko/${w}/alakir_do_actors.wasm"
           fi
+          if [ "$w" = "sdk-upgrade" ]; then
+            cp /tmp/kinoko-bin/alakir_sdk_v1.wasm "kinoko/${w}/alakir_sdk_v1.wasm"
+            cp /tmp/kinoko-bin/alakir_sdk_v2.wasm "kinoko/${w}/alakir_sdk_v2.wasm"
+          fi
           if [ "$w" = "temporal" ]; then
             cp /tmp/kinoko-bin/temporal_driver "kinoko/${w}/temporal_driver"
             chmod +x "kinoko/${w}/temporal_driver"
@@ -187,7 +200,7 @@ jobs:
 
       - name: Install Kinoko CLI
         env:
-          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://dev.kinoko.sh' }}
         run: |
           set -euo pipefail
           curl -fsSL "${KINOKO_URL%/}/install.sh" | sh
@@ -196,7 +209,7 @@ jobs:
       - name: Push & run Kinoko DST
         env:
           KINOKO_API_KEY: ${{ secrets.KINOKO_API_KEY }}
-          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://kinoko.sh' }}
+          KINOKO_URL: ${{ vars.KINOKO_URL || 'https://dev.kinoko.sh' }}
           KINOKO_MINUTES: ${{ inputs.kinoko_minutes || vars.KINOKO_MINUTES || '10' }}
           WORKLOAD: ${{ matrix.workload }}
         run: ./kinoko/ci-run.sh "$WORKLOAD"

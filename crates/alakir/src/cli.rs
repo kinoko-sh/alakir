@@ -244,15 +244,20 @@ pub enum Commands {
         #[arg(long)]
         allow_public_http_api: bool,
     },
-    /// Deploy a Service, Worker, or full App bundle from a JSON file or Nix flake ref (e.g. `.#alakir.<sys>.default`).
+    /// Deploy a Service, Worker, or full App bundle from a JSON file or Nix flake ref (defaults to `.`).
     Deploy {
+        /// JSON spec file or Nix flake ref (e.g. `.`, `.#alakir.<sys>.default`, `github:org/repo`).
+        #[arg(default_value = ".")]
         target: String,
         /// Optional logical app name override for grouping workloads.
         #[arg(long)]
         app: Option<String>,
-        /// Optional environment / stage override (requires `app` on the bundle or `--app`).
+        /// Optional environment / stage (evaluates `.#alakirEnv.<sys>` or `.#alakir.<sys>.<env>` on flakes).
         #[arg(long = "env")]
         environment: Option<String>,
+        /// Target Nix system for flake evaluation (defaults to host system, e.g. `x86_64-linux`).
+        #[arg(long)]
+        system: Option<String>,
         #[arg(long, default_value = "127.0.0.1:7400")]
         api: String,
         #[arg(long)]
@@ -1237,6 +1242,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             target,
             app,
             environment,
+            system,
             api,
             cache,
             wait,
@@ -1245,12 +1251,15 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             let client = client_for(api);
             deploy_unified_target(
                 &client,
-                &target,
-                app,
-                environment,
-                cache.as_deref(),
-                wait,
-                timeout,
+                DeployOpts {
+                    target: &target,
+                    app_override: app,
+                    env_override: environment,
+                    system: system.as_deref(),
+                    cache: cache.as_deref(),
+                    wait,
+                    timeout,
+                },
             )
             .await
         }
@@ -2516,7 +2525,47 @@ pub async fn run(cli: Cli) -> io::Result<()> {
             } => {
                 let wasm_bytes = std::fs::read(&wasm_file)?;
                 let parsed_routes = parse_worker_routes(&routes)?;
-                let classes = do_classes.into_iter().map(DoClassSpec::new).collect();
+                let mut classes: Vec<DoClassSpec> =
+                    do_classes.into_iter().map(DoClassSpec::new).collect();
+                let probed_manifest = probe_wasm_manifest_bytes(&wasm_bytes)?;
+                if let Some(manifest) = &probed_manifest {
+                    let contract = crate::do_runtime::sdk_manifest_to_contract(manifest);
+                    classes =
+                        alakir_core::capabilities::merge_manifest_do_classes(&contract, classes);
+                    let preview_spec = WorkerSpec {
+                        name: WorkerName(name.clone()),
+                        runtime: Default::default(),
+                        wasm_digest: CasDigest::default(),
+                        wasm_len: wasm_bytes.len() as u64,
+                        assets_digest: None,
+                        routes: parsed_routes.clone(),
+                        do_classes: classes.clone(),
+                        env: BTreeMap::new(),
+                        secret_env: BTreeMap::new(),
+                        required_secrets: Vec::new(),
+                        databases: Vec::new(),
+                        max_fuel: None,
+                        max_memory_mb: None,
+                        reply_timeout_ms: None,
+                        capabilities: None,
+                        bindings: Default::default(),
+                        app: app.clone(),
+                        environment: environment.clone(),
+                    };
+                    let errs = alakir_core::capabilities::validate_manifest_against_spec(
+                        &contract,
+                        &preview_spec,
+                    );
+                    if !errs.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "worker manifest contract check failed:\n  - {}",
+                                errs.join("\n  - ")
+                            ),
+                        ));
+                    }
+                }
                 let digest = crate::cas::CasStore::compute_digest(&wasm_bytes);
                 let client = ApiClient::new(api).with_token(api_token);
                 // Content-addressed upload deduplication: only upload Wasm if missing from S3 CAS.
@@ -2548,6 +2597,7 @@ pub async fn run(cli: Cli) -> io::Result<()> {
                     max_memory_mb: None,
                     reply_timeout_ms: None,
                     capabilities: None,
+                    bindings: Default::default(),
                     app,
                     environment,
                 };
@@ -2948,33 +2998,85 @@ async fn shutdown_signal() -> io::Result<()> {
     }
 }
 
-async fn load_or_eval_json(target: &str) -> io::Result<(serde_json::Value, bool)> {
+fn default_nix_system() -> String {
+    let arch = std::env::consts::ARCH;
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{arch}-{os}")
+}
+
+async fn run_nix_eval(attr: &str, apply: Option<&str>) -> io::Result<serde_json::Value> {
+    let mut cmd = TokioCommand::new("nix");
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "eval",
+        "--json",
+        attr,
+    ]);
+    if let Some(expr) = apply {
+        cmd.args(["--apply", expr]);
+    }
+    let eval = cmd.output().await?;
+    if !eval.status.success() {
+        return Err(io::Error::other(format!(
+            "nix eval --json {attr} failed: {}",
+            String::from_utf8_lossy(&eval.stderr)
+        )));
+    }
+    serde_json::from_slice(&eval.stdout).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+async fn load_or_eval_json(
+    target: &str,
+    env_override: Option<&str>,
+    system: Option<&str>,
+) -> io::Result<(serde_json::Value, bool)> {
     let as_path = Path::new(target);
-    if as_path.exists() {
+    if as_path.is_file() {
         let bytes = std::fs::read(as_path)?;
         let val = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         return Ok((val, false));
     }
 
-    let eval = TokioCommand::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "eval",
-            "--json",
-            target,
-        ])
-        .output()
-        .await?;
-    if !eval.status.success() {
-        return Err(io::Error::other(format!(
-            "nix eval --json {target} failed: {}",
-            String::from_utf8_lossy(&eval.stderr)
-        )));
+    if target.contains('#') {
+        let val = run_nix_eval(target, None).await?;
+        return Ok((val, true));
     }
-    let val = serde_json::from_slice(&eval.stdout)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let sys = system
+        .map(str::to_string)
+        .unwrap_or_else(default_nix_system);
+    if let Some(env_name) = env_override {
+        alakir_core::types::validate_app_environment(None, Some(env_name)).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --env: {e}"))
+        })?;
+        let env_nix_str = serde_json::to_string(env_name)
+            .expect("serialize env name")
+            .replace("${", "\\${");
+        let apply = format!("f: f {env_nix_str}");
+        let fn_attr = format!("{target}#alakirEnv.{sys}");
+        match run_nix_eval(&fn_attr, Some(&apply)).await {
+            Ok(val) => return Ok((val, true)),
+            Err(fn_err) => {
+                let err_msg = fn_err.to_string();
+                let missing_env_fn =
+                    err_msg.contains("does not provide attribute") && err_msg.contains("alakirEnv");
+                if !missing_env_fn {
+                    return Err(fn_err);
+                }
+                let static_attr = format!("{target}#alakir.{sys}.{env_nix_str}");
+                let val = run_nix_eval(&static_attr, None).await?;
+                return Ok((val, true));
+            }
+        }
+    }
+
+    let default_attr = format!("{target}#alakir.{sys}.default");
+    let val = run_nix_eval(&default_attr, None).await?;
     Ok((val, true))
 }
 
@@ -3128,49 +3230,138 @@ async fn upload_assets_dir(client: &ApiClient, dir: &Path) -> io::Result<CasDige
     Ok(manifest_digests.into_iter().next().unwrap())
 }
 
+fn probe_wasm_manifest_bytes(wasm_bytes: &[u8]) -> io::Result<Option<alakir_sdk::WorkerManifest>> {
+    crate::do_runtime::probe_wasm_manifest_if_wasm(wasm_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("alakir_manifest: {e}")))
+}
+
+fn resolve_wasm_file_path(raw: &str) -> io::Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    if p.is_file() {
+        return Ok(p);
+    }
+    // Support passing a derivation output dir (`wasm = build.my-worker` -> `<out>/lib/*.wasm`).
+    let candidates_dir = if p.join("lib").is_dir() {
+        p.join("lib")
+    } else if p.is_dir() {
+        p.clone()
+    } else {
+        return Ok(p);
+    };
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&candidates_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|path| path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("wasm"))
+        .collect();
+    found.sort();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no .wasm file found under '{}'", candidates_dir.display()),
+        )),
+        n => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "found {n} .wasm files under '{}'; specify explicit wasm_path",
+                candidates_dir.display()
+            ),
+        )),
+    }
+}
+
 /// Resolve a Worker JSON object that may contain `wasm_path` and/or `assets_dir` into a `WorkerSpec`
-/// by uploading missing blobs to S3 CAS.
+/// by uploading missing blobs to S3 CAS, auto-discovering `do_classes` from `alakir_manifest()`,
+/// and enforcing the manifest's declared resource needs fail-closed.
 async fn materialize_worker_spec(
     client: &ApiClient,
     mut obj: serde_json::Map<String, serde_json::Value>,
+    from_nix: bool,
+    cache: Option<&str>,
 ) -> io::Result<WorkerSpec> {
+    let mut probed_manifest: Option<alakir_sdk::WorkerManifest> = None;
+    let mut pending_wasm_bytes: Option<Vec<u8>> = None;
     if let Some(wasm_path) = obj
         .remove("wasm_path")
         .and_then(|v| v.as_str().map(str::to_string))
     {
-        let p = PathBuf::from(&wasm_path);
+        if from_nix && !Path::new(&wasm_path).exists() {
+            // If `wasm_path` points inside a Nix store path, realise the store root first.
+            if let Some(store_root) = nix_store_root(&wasm_path) {
+                ensure_nix_store_path(&store_root, None, cache).await?;
+            }
+        }
+        let p = resolve_wasm_file_path(&wasm_path)?;
         let bytes = std::fs::read(&p).map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("failed to read wasm_path '{wasm_path}': {e}"),
+                format!("failed to read wasm_path '{}': {e}", p.display()),
             )
         })?;
+        probed_manifest = probe_wasm_manifest_bytes(&bytes)?;
         let wasm_len = bytes.len() as u64;
+        let digest = crate::cas::CasStore::compute_digest(&bytes);
+        obj.insert("wasm_digest".into(), serde_json::Value::String(digest.0));
+        obj.insert("wasm_len".into(), serde_json::Value::from(wasm_len));
+        pending_wasm_bytes = Some(bytes);
+    }
+    let pending_assets_dir = obj
+        .remove("assets_dir")
+        .and_then(|v| v.as_str().map(str::to_string));
+
+    // Validate the parsed WorkerSpec and manifest contract BEFORE uploading blobs to CAS
+    // so rejected deploys never pollute CAS with orphan artifacts.
+    let mut spec: WorkerSpec =
+        serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid WorkerSpec: {e}"),
+            )
+        })?;
+    if let Some(manifest) = probed_manifest {
+        let contract = crate::do_runtime::sdk_manifest_to_contract(&manifest);
+        spec.do_classes =
+            alakir_core::capabilities::merge_manifest_do_classes(&contract, spec.do_classes);
+        let errs = alakir_core::capabilities::validate_manifest_against_spec(&contract, &spec);
+        if !errs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "worker manifest contract check failed:\n  - {}",
+                    errs.join("\n  - ")
+                ),
+            ));
+        }
+    }
+
+    if let Some(bytes) = pending_wasm_bytes {
         let digest = upload_cas_dedup(client, vec![bytes])
             .await?
             .into_iter()
             .next()
             .unwrap();
-        obj.insert("wasm_digest".into(), serde_json::Value::String(digest.0));
-        obj.insert("wasm_len".into(), serde_json::Value::from(wasm_len));
+        spec.wasm_digest = digest;
     }
-    if let Some(assets_dir) = obj
-        .remove("assets_dir")
-        .and_then(|v| v.as_str().map(str::to_string))
-    {
+    if let Some(assets_dir) = pending_assets_dir {
+        if from_nix
+            && !Path::new(&assets_dir).exists()
+            && let Some(store_root) = nix_store_root(&assets_dir)
+        {
+            ensure_nix_store_path(&store_root, None, cache).await?;
+        }
         let dir = PathBuf::from(&assets_dir);
         let assets_digest = upload_assets_dir(client, &dir).await?;
-        obj.insert(
-            "assets_digest".into(),
-            serde_json::Value::String(assets_digest.0),
-        );
+        spec.assets_digest = Some(assets_digest);
     }
-    serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid WorkerSpec: {e}"),
-        )
-    })
+    Ok(spec)
+}
+
+fn nix_store_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/nix/store/")?;
+    let entry = rest.split('/').next()?;
+    if entry.is_empty() {
+        return None;
+    }
+    Some(format!("/nix/store/{entry}"))
 }
 
 fn collect_named_list(
@@ -3206,16 +3397,27 @@ fn collect_named_list(
     }
 }
 
-async fn deploy_unified_target(
-    client: &ApiClient,
-    target: &str,
+struct DeployOpts<'a> {
+    target: &'a str,
     app_override: Option<String>,
     env_override: Option<String>,
-    cache: Option<&str>,
+    system: Option<&'a str>,
+    cache: Option<&'a str>,
     wait: bool,
     timeout: u64,
-) -> io::Result<()> {
-    let (val, from_nix) = load_or_eval_json(target).await?;
+}
+
+async fn deploy_unified_target(client: &ApiClient, opts: DeployOpts<'_>) -> io::Result<()> {
+    let DeployOpts {
+        target,
+        app_override,
+        env_override,
+        system,
+        cache,
+        wait,
+        timeout,
+    } = opts;
+    let (val, from_nix) = load_or_eval_json(target, env_override.as_deref(), system).await?;
     let Some(obj) = val.as_object() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3289,7 +3491,7 @@ async fn deploy_unified_target(
             bundle.crons.push(cron);
         }
         for w_obj in collect_named_list(obj.get("workers").cloned())? {
-            let w = materialize_worker_spec(client, w_obj).await?;
+            let w = materialize_worker_spec(client, w_obj, from_nix, cache).await?;
             bundle.workers.push(w);
         }
 
@@ -3330,7 +3532,7 @@ async fn deploy_unified_target(
     }
 
     if obj.contains_key("wasm_path") || obj.contains_key("wasm_digest") {
-        let w = materialize_worker_spec(client, obj.clone()).await?;
+        let w = materialize_worker_spec(client, obj.clone(), from_nix, cache).await?;
         let req = DeployWorkerRequest {
             name: w.name.clone(),
             runtime: w.runtime,
@@ -3348,6 +3550,7 @@ async fn deploy_unified_target(
             max_memory_mb: w.max_memory_mb,
             reply_timeout_ms: w.reply_timeout_ms,
             capabilities: w.capabilities,
+            bindings: w.bindings,
             app: app_override.or(w.app),
             environment: env_override.or(w.environment),
         };

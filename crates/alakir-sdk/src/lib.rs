@@ -9,12 +9,27 @@
 //! `state'` and outbound `Cmd`s to Multi-Raft storage and freely evict, hibernate, replay,
 //! or migrate an actor between any two messages.
 
+extern crate self as alakir_sdk;
+
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod elm;
 pub mod fuzz;
+
+pub use alakir_sdk_macros::{Msg, actor};
+pub use elm::{
+    CasDigestStr, CasError, CasGetBuilder, CasGetResult, CasObject, CasPutBuilder, CasPutResult,
+    DbError, DbHandle, DbQueryBuilder, DbResult, DbRows, DecodedMsg, DoBytesResult, DoCallBuilder,
+    DoCallRawBuilder, DoError, DoRawError, DoRef, DoResult, ElmActor, ElmCmd, ElmEnvelope, ElmMsg,
+    ElmTestHarness, Expect, FromEffectOutput, HttpError, HttpFetchBuilder, HttpFetchResponse,
+    HttpReply, HttpResult, JobError, JobResult, JobRunBuilder, JobStarted, LeaseError, LeaseHandle,
+    LeaseOpBuilder, LeaseOutcome, LeaseResult, ReadAssetBuilder, Reply, StreamAppendBuilder,
+    StreamError, StreamHandle, StreamOffset, StreamResult, decode_elm_envelope,
+    dispatch_elm_update, dispatch_elm_view, match_http_route, percent_decode,
+};
 
 /// Serde helper that encodes `Vec<u8>` as raw CBOR byte strings (major type 2) in binary
 /// formats like `ciborium`, while still accepting JSON byte arrays `[u8]` for ABI v0 compat.
@@ -110,6 +125,9 @@ pub struct StepContext {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub self_key: Option<ObjectKey>,
+    /// Deployed Worker namespace hosting this Request Worker or Durable Object.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
 }
 
 /// Host-supplied read-only execution context for `alakir_view`.
@@ -121,6 +139,8 @@ pub struct ViewContext {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub self_key: Option<ObjectKey>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker: String,
 }
 
 /// Ergonomic actor step context providing authoritative clock, deterministic PRNG/UUIDs,
@@ -131,6 +151,7 @@ pub struct Ctx {
     rng_state: u64,
     env: BTreeMap<String, String>,
     self_key: Option<ObjectKey>,
+    worker: String,
     logs: Vec<LogEntry>,
 }
 
@@ -147,11 +168,20 @@ impl Ctx {
         if ctx.rng_seed.is_empty() {
             s0 = splitmix64_mix(ctx.now_ms ^ 0xa076_1d64_78bd_642f);
         }
+        let worker = if !ctx.worker.is_empty() {
+            ctx.worker
+        } else {
+            ctx.self_key
+                .as_ref()
+                .map(|k| k.worker.clone())
+                .unwrap_or_default()
+        };
         Self {
             now_ms: ctx.now_ms,
             rng_state: s0,
             env: ctx.env,
             self_key: ctx.self_key,
+            worker,
             logs: Vec::new(),
         }
     }
@@ -166,6 +196,11 @@ impl Ctx {
         self.env.get(key).map(String::as_str)
     }
 
+    /// Read a declared cluster secret, returning `None` if unset or empty (fail-closed).
+    pub fn secret(&self, key: &str) -> Option<&str> {
+        self.env(key).filter(|s| !s.is_empty())
+    }
+
     /// Full map of resolved environment variables and bound secrets.
     pub fn env_map(&self) -> &BTreeMap<String, String> {
         &self.env
@@ -174,6 +209,11 @@ impl Ctx {
     /// This Durable Object's own `ObjectKey` (`None` for stateless Request Workers).
     pub fn self_key(&self) -> Option<&ObjectKey> {
         self.self_key.as_ref()
+    }
+
+    /// Deployed Worker namespace hosting this Request Worker or Durable Object.
+    pub fn worker(&self) -> &str {
+        &self.worker
     }
 
     /// Deterministic host-seeded 64-bit pseudo-random integer (SplitMix64).
@@ -247,15 +287,25 @@ pub struct ViewCtx {
     now_ms: u64,
     env: BTreeMap<String, String>,
     self_key: Option<ObjectKey>,
+    worker: String,
     logs: Vec<LogEntry>,
 }
 
 impl ViewCtx {
     pub fn from_context(ctx: ViewContext) -> Self {
+        let worker = if !ctx.worker.is_empty() {
+            ctx.worker
+        } else {
+            ctx.self_key
+                .as_ref()
+                .map(|k| k.worker.clone())
+                .unwrap_or_default()
+        };
         Self {
             now_ms: ctx.now_ms,
             env: ctx.env,
             self_key: ctx.self_key,
+            worker,
             logs: Vec::new(),
         }
     }
@@ -268,12 +318,21 @@ impl ViewCtx {
         self.env.get(key).map(String::as_str)
     }
 
+    /// Read a declared cluster secret, returning `None` if unset or empty (fail-closed).
+    pub fn secret(&self, key: &str) -> Option<&str> {
+        self.env(key).filter(|s| !s.is_empty())
+    }
+
     pub fn env_map(&self) -> &BTreeMap<String, String> {
         &self.env
     }
 
     pub fn self_key(&self) -> Option<&ObjectKey> {
         self.self_key.as_ref()
+    }
+
+    pub fn worker(&self) -> &str {
+        &self.worker
     }
 
     pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -942,6 +1001,10 @@ pub trait Actor {
     fn view(_state: &Self::State, _req: HttpRequest, _ctx: &mut ViewCtx) -> Option<HttpResponse> {
         None
     }
+
+    fn decode_state(raw: &[u8]) -> Self::State {
+        decode_actor_state(raw)
+    }
 }
 
 /// Encode a value to CBOR (ABI v1 wire format).
@@ -974,7 +1037,7 @@ pub fn dispatch_step<A: Actor>(raw: &[u8]) -> Vec<u8> {
 
 /// Execute one pure actor step from an already-decoded `StepInput` (avoids double CBOR decode).
 pub fn dispatch_step_parsed<A: Actor>(input: StepInput) -> Vec<u8> {
-    let state: A::State = decode_actor_state(&input.state);
+    let state: A::State = A::decode_state(&input.state);
     let mut ctx = Ctx::from_context(input.ctx);
     let (next_state, cmds) = A::update(state, input.msg, &mut ctx);
     let out = StepOutput {
@@ -993,7 +1056,7 @@ pub fn dispatch_view<A: Actor>(raw: &[u8]) -> Vec<u8> {
 
 /// Execute one pure read-only actor view from an already-decoded `ViewInput`.
 pub fn dispatch_view_parsed<A: Actor>(input: ViewInput) -> Vec<u8> {
-    let state: A::State = decode_actor_state(&input.state);
+    let state: A::State = A::decode_state(&input.state);
     let mut ctx = ViewCtx::from_context(input.ctx);
     let out = ViewOutput {
         response: A::view(&state, input.req, &mut ctx),
@@ -1010,17 +1073,294 @@ pub fn pack_ptr_len(bytes: Vec<u8>) -> u64 {
     (ptr << 32) | (len & 0xFFFF_FFFF)
 }
 
-/// Export multiple DO classes (and an optional default stateless Worker) from one Wasm bundle
-/// using Alakir's zero-host-import Wasm ABI v1 (CBOR).
+// ── Wasm Self-Description Manifest (`alakir_manifest`) ────────────────────────
+
+/// Required Durable Object / Workflow operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DoNeedOp {
+    Call,
+    Cast,
+}
+
+/// Required CAS operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CasNeedOp {
+    Read,
+    Write,
+}
+
+/// Required Stream operation declared in a Worker manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamNeedOp {
+    Produce,
+    Consume,
+}
+
+/// One DO / Workflow class exported by a Wasm bundle (`alakir_manifest()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDoClass {
+    pub name: String,
+    #[serde(default)]
+    pub workflow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_hibernate_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fuel: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
+}
+
+impl ManifestDoClass {
+    pub fn do_class(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            workflow: false,
+            idle_hibernate_ms: None,
+            max_fuel: None,
+            max_memory_mb: None,
+        }
+    }
+
+    pub fn workflow(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            workflow: true,
+            idle_hibernate_ms: None,
+            max_fuel: None,
+            max_memory_mb: None,
+        }
+    }
+}
+
+/// Logical DO / Workflow dependency declared by a Wasm bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoNeed {
+    /// Logical class name or `"worker/Class"` reference.
+    pub target: String,
+    #[serde(default)]
+    pub ops: Vec<DoNeedOp>,
+}
+
+impl DoNeed {
+    /// Parse `"Class"`, `"worker/Class"`, `"Class:call"`, or `"worker/Class:call,cast"`.
+    pub fn parse(spec: &str) -> Self {
+        let (target, ops) = match spec.rsplit_once(':') {
+            Some((t, raw_ops)) => {
+                let mut parsed = Vec::new();
+                for op in raw_ops.split(',') {
+                    let op = op.trim();
+                    if op.is_empty() {
+                        continue;
+                    }
+                    match op {
+                        "call" => parsed.push(DoNeedOp::Call),
+                        "cast" => parsed.push(DoNeedOp::Cast),
+                        other => panic!(
+                            "unknown DO op '{other}' in export_worker! needs.dos '{spec}' (expected 'call' or 'cast')"
+                        ),
+                    }
+                }
+                assert!(
+                    !parsed.is_empty(),
+                    "empty DO ops list in export_worker! needs.dos '{spec}'"
+                );
+                (t.trim().to_string(), parsed)
+            }
+            None => (
+                spec.trim().to_string(),
+                vec![DoNeedOp::Call, DoNeedOp::Cast],
+            ),
+        };
+        Self { target, ops }
+    }
+}
+
+/// Logical Stream dependency declared by a Wasm bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamNeed {
+    pub stream: String,
+    #[serde(default)]
+    pub ops: Vec<StreamNeedOp>,
+}
+
+impl StreamNeed {
+    /// Parse `"events"`, `"events:produce"`, or `"events:produce,consume"`.
+    pub fn parse(spec: &str) -> Self {
+        let (stream, ops) = match spec.rsplit_once(':') {
+            Some((s, raw_ops)) => {
+                let mut parsed = Vec::new();
+                for op in raw_ops.split(',') {
+                    let op = op.trim();
+                    if op.is_empty() {
+                        continue;
+                    }
+                    match op {
+                        "produce" => parsed.push(StreamNeedOp::Produce),
+                        "consume" => parsed.push(StreamNeedOp::Consume),
+                        other => panic!(
+                            "unknown stream op '{other}' in export_worker! needs.streams '{spec}' (expected 'produce' or 'consume')"
+                        ),
+                    }
+                }
+                assert!(
+                    !parsed.is_empty(),
+                    "empty stream ops list in export_worker! needs.streams '{spec}'"
+                );
+                (s.trim().to_string(), parsed)
+            }
+            None => (
+                spec.trim().to_string(),
+                vec![StreamNeedOp::Produce, StreamNeedOp::Consume],
+            ),
+        };
+        Self { stream, ops }
+    }
+}
+
+/// Logical resources that a Wasm bundle declares it requires ("what the code needs").
+///
+/// The deployment flake binds concrete environment resources ("what it gets"), and
+/// `alakir deploy` fails closed if any declared need is unsatisfied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceNeeds {
+    /// Required secret env var keys (must be bound in `secret_env`).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Required logical database names (resolved via `bindings.databases` or directly).
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Required logical job names (resolved via `bindings.jobs` or directly).
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    /// Required logical stream names/ops.
+    #[serde(default)]
+    pub streams: Vec<StreamNeed>,
+    /// Required logical service names (`<svc>.alakir`).
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Required logical DO / Workflow targets and ops.
+    #[serde(default)]
+    pub dos: Vec<DoNeed>,
+    /// Required CAS operations (`read`, `write`).
+    #[serde(default)]
+    pub cas: Vec<CasNeedOp>,
+    /// Required distributed lease prefixes.
+    #[serde(default)]
+    pub leases: Vec<String>,
+    /// Required outbound egress hosts.
+    #[serde(default)]
+    pub egress: Vec<String>,
+}
+
+/// Pure, environment-independent Wasm module manifest returned by `alakir_manifest()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerManifest {
+    #[serde(default)]
+    pub default_worker: bool,
+    #[serde(default)]
+    pub do_classes: Vec<ManifestDoClass>,
+    #[serde(default)]
+    pub needs: ResourceNeeds,
+}
+
+/// Encode a [`WorkerManifest`] to CBOR (Wasm ABI v1).
+pub fn encode_manifest(manifest: &WorkerManifest) -> Vec<u8> {
+    encode_cbor(manifest).expect("encode CBOR WorkerManifest")
+}
+
+/// Decode a [`WorkerManifest`] from CBOR (Wasm ABI v1).
+pub fn decode_manifest(raw: &[u8]) -> Result<WorkerManifest, String> {
+    decode_cbor(raw)
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __apply_worker_need {
+    ($needs:ident, secrets: [ $( $s:literal ),* $(,)? ]) => {
+        $( $needs.secrets.push($s.to_string()); )*
+    };
+    ($needs:ident, databases: [ $( $d:literal ),* $(,)? ]) => {
+        $( $needs.databases.push($d.to_string()); )*
+    };
+    ($needs:ident, jobs: [ $( $j:literal ),* $(,)? ]) => {
+        $( $needs.jobs.push($j.to_string()); )*
+    };
+    ($needs:ident, streams: [ $( $st:literal ),* $(,)? ]) => {
+        $( $needs.streams.push($crate::StreamNeed::parse($st)); )*
+    };
+    ($needs:ident, services: [ $( $svc:literal ),* $(,)? ]) => {
+        $( $needs.services.push($svc.to_string()); )*
+    };
+    ($needs:ident, dos: [ $( $d:literal ),* $(,)? ]) => {
+        $( $needs.dos.push($crate::DoNeed::parse($d)); )*
+    };
+    ($needs:ident, cas: [ $( $op:literal ),* $(,)? ]) => {
+        $(
+            match $op {
+                "read" => $needs.cas.push($crate::CasNeedOp::Read),
+                "write" => $needs.cas.push($crate::CasNeedOp::Write),
+                other => panic!("unknown cas need op: {other}"),
+            }
+        )*
+    };
+    ($needs:ident, leases: [ $( $l:literal ),* $(,)? ]) => {
+        $( $needs.leases.push($l.to_string()); )*
+    };
+    ($needs:ident, egress: [ $( $e:literal ),* $(,)? ]) => {
+        $( $needs.egress.push($e.to_string()); )*
+    };
+}
+
+/// Export multiple DO/Workflow classes (and a default stateless Worker) from one Wasm bundle
+/// using Alakir's zero-host-import Wasm ABI v1 (CBOR), including `alakir_manifest()`.
+///
+/// Supports optional `workflows: { ... }` and `needs: { ... }` blocks:
+/// ```ignore
+/// export_worker! {
+///     default: EdgeWorker,
+///     classes: { "Session" => SessionActor, "Index" => IndexActor },
+///     workflows: { "Onboarding" => OnboardingActor },
+///     needs: {
+///         databases: ["main"],
+///         secrets: ["SLACK_BOT_TOKEN"],
+///         jobs: ["runner"],
+///         cas: ["read", "write"],
+///         egress: ["slack.com"],
+///     }
+/// }
+/// ```
 #[macro_export]
 macro_rules! export_worker {
     (
         default: $default:ty,
         classes: { $( $name:literal => $actor:ty ),* $(,)? }
+        $(, workflows: { $( $wname:literal => $wactor:ty ),* $(,)? } )?
+        $(, needs: { $( $nkey:ident : [ $( $nval:literal ),* $(,)? ] ),* $(,)? } )?
+        $(,)?
     ) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn alakir_abi_version() -> u32 {
             $crate::ALAKIR_ABI_VERSION
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn alakir_manifest() -> u64 {
+            #[allow(unused_mut)]
+            let mut do_classes = Vec::new();
+            $( do_classes.push($crate::ManifestDoClass::do_class($name)); )*
+            $( $( do_classes.push($crate::ManifestDoClass::workflow($wname)); )* )?
+            #[allow(unused_mut)]
+            let mut needs = $crate::ResourceNeeds::default();
+            $( $( $crate::__apply_worker_need!(needs, $nkey: [ $( $nval ),* ]); )* )?
+            let manifest = $crate::WorkerManifest {
+                default_worker: true,
+                do_classes,
+                needs,
+            };
+            $crate::pack_ptr_len($crate::encode_manifest(&manifest))
         }
 
         #[unsafe(no_mangle)]
@@ -1047,6 +1387,7 @@ macro_rules! export_worker {
                 $crate::decode_cbor(raw).expect("valid CBOR StepInput");
             let out = match input.class.as_str() {
                 $( $name => $crate::dispatch_step_parsed::<$actor>(input), )*
+                $( $( $wname => $crate::dispatch_step_parsed::<$wactor>(input), )* )?
                 _ => $crate::dispatch_step_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
@@ -1059,6 +1400,7 @@ macro_rules! export_worker {
                 $crate::decode_cbor(raw).expect("valid CBOR ViewInput");
             let out = match input.class.as_str() {
                 $( $name => $crate::dispatch_view_parsed::<$actor>(input), )*
+                $( $( $wname => $crate::dispatch_view_parsed::<$wactor>(input), )* )?
                 _ => $crate::dispatch_view_parsed::<$default>(input),
             };
             $crate::pack_ptr_len(out)
@@ -1084,6 +1426,7 @@ pub struct TestHarness<A: Actor> {
     pub rng_seed: Vec<u8>,
     pub env: BTreeMap<String, String>,
     pub self_key: Option<ObjectKey>,
+    pub worker: String,
     pub last_logs: Vec<LogEntry>,
 }
 
@@ -1095,6 +1438,7 @@ impl<A: Actor> Default for TestHarness<A> {
             rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             env: BTreeMap::new(),
             self_key: None,
+            worker: String::new(),
             last_logs: Vec::new(),
         }
     }
@@ -1112,6 +1456,7 @@ impl<A: Actor> TestHarness<A> {
             rng_seed: self.rng_seed.clone(),
             env: self.env.clone(),
             self_key: self.self_key.clone(),
+            worker: self.worker.clone(),
         });
         let (next, cmds) = A::update(prev, msg, &mut ctx);
         self.state = next;
@@ -1124,6 +1469,7 @@ impl<A: Actor> TestHarness<A> {
             now_ms: self.now_ms,
             env: self.env.clone(),
             self_key: self.self_key.clone(),
+            worker: self.worker.clone(),
         });
         let resp = A::view(&self.state, req, &mut ctx);
         self.last_logs = ctx.into_logs();
@@ -1196,6 +1542,7 @@ mod tests {
                 rng_seed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: "demo".into(),
             },
         })
         .unwrap();
@@ -1214,6 +1561,7 @@ mod tests {
                 now_ms: 123_456,
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: "demo".into(),
             },
         })
         .unwrap();
@@ -1239,6 +1587,7 @@ mod tests {
                 rng_seed: seed,
                 env: BTreeMap::new(),
                 self_key: None,
+                worker: String::new(),
             };
             let mut c1 = Ctx::from_context(sc.clone());
             let mut c2 = Ctx::from_context(sc);
@@ -1258,5 +1607,498 @@ mod tests {
                 assert!(matches!(u.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
             }
         }
+    }
+
+    #[test]
+    fn worker_context_and_manifest_cbor_roundtrip() {
+        let ctx_explicit = Ctx::from_context(StepContext {
+            worker: "djinn-pr-42".into(),
+            ..Default::default()
+        });
+        assert_eq!(ctx_explicit.worker(), "djinn-pr-42");
+
+        // Older host without `worker` field falls back to `self_key.worker`.
+        let ctx_legacy = Ctx::from_context(StepContext {
+            self_key: Some(ObjectKey::new("legacy-w", "Session", "s1")),
+            ..Default::default()
+        });
+        assert_eq!(ctx_legacy.worker(), "legacy-w");
+
+        let manifest = WorkerManifest {
+            default_worker: true,
+            do_classes: vec![
+                ManifestDoClass::do_class("Session"),
+                ManifestDoClass::workflow("Onboarding"),
+            ],
+            needs: ResourceNeeds {
+                secrets: vec!["SLACK_BOT_TOKEN".into()],
+                databases: vec!["main".into()],
+                jobs: vec!["runner".into()],
+                streams: vec![StreamNeed::parse("events:produce")],
+                services: vec!["morphology".into()],
+                dos: vec![
+                    DoNeed::parse("Session"),
+                    DoNeed::parse("other/Billing:call"),
+                ],
+                cas: vec![CasNeedOp::Read, CasNeedOp::Write],
+                leases: vec!["locks/*".into()],
+                egress: vec!["slack.com".into()],
+            },
+        };
+        let raw = encode_manifest(&manifest);
+        let decoded = decode_manifest(&raw).unwrap();
+        assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn true_elm_cmd_msg_macros_effects_and_fuzz_envelope_unwrap() {
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        enum ItemCall {
+            Get,
+        }
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+        enum ItemCast {
+            Set(String),
+        }
+        do_ref!(ItemDo, call = ItemCall => String, cast = ItemCast);
+
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        struct ItemState {
+            label: String,
+            alarm_hits: u64,
+        }
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct RenameBody {
+            label: String,
+        }
+
+        #[derive(Msg)]
+        enum ItemMsg {
+            #[http("GET /items/{slug}")]
+            Get { slug: String, reply: HttpReply },
+            #[http("POST /rename")]
+            Rename {
+                #[body]
+                body: RenameBody,
+                reply: HttpReply,
+            },
+            #[http_fallback]
+            Other(HttpReply),
+            #[call]
+            Call(ItemCall, Reply<String>),
+            #[cast]
+            Cast(ItemCast),
+            #[alarm("tick")]
+            Tick,
+            #[effect]
+            GotDb {
+                reply: HttpReply,
+                slug: String,
+                res: DbResult,
+            },
+        }
+
+        struct ItemActor;
+
+        #[actor]
+        impl ElmActor for ItemActor {
+            type State = ItemState;
+            type Msg = ItemMsg;
+
+            fn update(
+                mut state: Self::State,
+                msg: Self::Msg,
+                ctx: &mut Ctx,
+            ) -> (Self::State, ElmCmd<Self::Msg>) {
+                match msg {
+                    ItemMsg::Get { slug, reply } => (
+                        state,
+                        ctx.db("main")
+                            .query("SELECT $1")
+                            .param(SqlParam::Text(slug.clone()))
+                            .then(ItemMsg::on_got_db(reply, slug)),
+                    ),
+                    ItemMsg::GotDb { reply, slug, res } => {
+                        let resp = match res {
+                            Ok(rows) => HttpResponse::json(
+                                200,
+                                &serde_json::json!({
+                                    "slug": slug,
+                                    "label": state.label,
+                                    "rows": rows.rows.len(),
+                                }),
+                            ),
+                            Err(e) => HttpResponse::text(500, e.0),
+                        };
+                        (state, reply.response(resp))
+                    }
+                    ItemMsg::Rename { body, reply } => {
+                        state.label = body.label;
+                        let cmd = reply.json(200, &state);
+                        (state, cmd)
+                    }
+                    ItemMsg::Other(reply) => (state, reply.text(404, "nope")),
+                    ItemMsg::Call(ItemCall::Get, reply) => {
+                        let lbl = state.label.clone();
+                        (state, reply.send(&lbl))
+                    }
+                    ItemMsg::Cast(ItemCast::Set(s)) => {
+                        state.label = s;
+                        (state, ElmCmd::none())
+                    }
+                    ItemMsg::Tick => {
+                        state.alarm_hits += 1;
+                        (state, ElmCmd::none())
+                    }
+                }
+            }
+
+            fn view(
+                state: &Self::State,
+                _req: HttpRequest,
+                _ctx: &mut ViewCtx,
+            ) -> Option<HttpResponse> {
+                Some(HttpResponse::json(200, state))
+            }
+        }
+
+        // 1. Typed cast + call + alarm + HTTP body auto-decode + auto-400 on bad JSON.
+        let mut h = ElmTestHarness::<ItemActor>::new();
+        assert!(
+            h.send_raw(Msg::Cast {
+                from: None,
+                payload: serde_json::to_vec(&ItemCast::Set("hello".into())).unwrap(),
+            })
+            .is_empty()
+        );
+        assert_eq!(h.state().label, "hello");
+
+        let bad_cmds = h.send_raw(Msg::Http(HttpRequest::post(7, "/rename", b"{not-json")));
+        assert_eq!(bad_cmds.len(), 1);
+        match &bad_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 7,
+                response,
+            } => assert_eq!(response.status, 400),
+            other => panic!("expected 400 ReplyHttp, got {other:?}"),
+        }
+
+        let rename_cmds = h.send_raw(Msg::Http(HttpRequest::post(
+            8,
+            "/rename",
+            br#"{"label":"world"}"#,
+        )));
+        assert_eq!(rename_cmds.len(), 1);
+        assert_eq!(h.state().label, "world");
+
+        // 2. Async effect continuation with path param capture (percent-decoded) + zero user `pending` map!
+        let db_cmds = h.send_raw(Msg::Http(HttpRequest::get(9, "/items/foo%20bar")));
+        assert_eq!(db_cmds.len(), 1);
+        let eff_id = match &db_cmds[0] {
+            Cmd::QueryDb { id, db, .. } => {
+                assert_eq!(db, "main");
+                *id
+            }
+            other => panic!("expected QueryDb, got {other:?}"),
+        };
+        let reply_cmds = h.deliver_effect(
+            eff_id,
+            EffectOutput::DbRows {
+                columns: vec!["x".into()],
+                rows: vec![vec![Some("1".into())]],
+            },
+        );
+        assert_eq!(reply_cmds.len(), 1);
+        match &reply_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 9,
+                response,
+            } => {
+                assert_eq!(response.status, 200);
+                let v: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(v["slug"], "foo bar");
+                assert_eq!(v["label"], "world");
+                assert_eq!(v["rows"], 1);
+            }
+            other => panic!("expected 200 ReplyHttp, got {other:?}"),
+        }
+
+        // 3. Alarm + Call + fallback + view.
+        h.send_raw(Msg::Alarm {
+            tag: "tick".into(),
+            fired_at_ms: 100,
+        });
+        assert_eq!(h.state().alarm_hits, 1);
+
+        let call_cmds = h.send_raw(Msg::Call {
+            from: None,
+            call_id: 42,
+            payload: serde_json::to_vec(&ItemCall::Get).unwrap(),
+        });
+        assert_eq!(call_cmds.len(), 1);
+        match &call_cmds[0] {
+            Cmd::ReplyCall {
+                call_id: 42,
+                payload,
+            } => {
+                let s: String = serde_json::from_slice(payload).unwrap();
+                assert_eq!(s, "world");
+            }
+            other => panic!("expected ReplyCall, got {other:?}"),
+        }
+
+        let fb_cmds = h.send_raw(Msg::Http(HttpRequest::get(10, "/unknown")));
+        match &fb_cmds[0] {
+            Cmd::ReplyHttp {
+                req_id: 10,
+                response,
+            } => assert_eq!(response.status, 404),
+            other => panic!("expected 404 fallback, got {other:?}"),
+        }
+
+        // 4. Verify `dispatch_step::<ItemActor>` (via `#[actor]` bridge) is bit-identical AND
+        //    `fuzz::WorldView::do_state` transparently unwraps `ElmEnvelope`!
+        let step_in = encode_cbor(&StepInput {
+            class: "Item".into(),
+            state: Vec::new(),
+            msg: Msg::Cast {
+                from: None,
+                payload: serde_json::to_vec(&ItemCast::Set("fuzzed".into())).unwrap(),
+            },
+            ctx: StepContext {
+                worker: "w".into(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let out_a = dispatch_step::<ItemActor>(&step_in);
+        let out_b = dispatch_step::<ItemActor>(&step_in);
+        assert_eq!(out_a, out_b, "ElmActor CBOR step must be bit-identical");
+        let step_out: StepOutput = decode_cbor(&out_a).unwrap();
+
+        let mut obs_in = crate::fuzz::ObserveInput::default();
+        obs_in.do_states.insert("Item/1".into(), step_out.state);
+        let wv = crate::fuzz::WorldView::new(&obs_in);
+        let unwrapped: ItemState = wv.do_state("Item", "1");
+        assert_eq!(unwrapped.label, "fuzzed");
+
+        // 5. Typed WorldInject helper builds matching cast payload.
+        let inj = crate::fuzz::WorldInject::cast::<ItemDo>("1", &ItemCast::Set("ok".into()));
+        assert!(
+            matches!(inj, crate::fuzz::WorldInject::DoMsg { ref class, .. } if class == "ItemDo")
+        );
+    }
+
+    #[test]
+    fn elm_envelope_decodes_legacy_raw_state_and_rejects_corrupt_envelope() {
+        #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyState {
+            #[serde(default)]
+            count: u64,
+            #[serde(default)]
+            name: String,
+        }
+
+        let legacy = LegacyState {
+            count: 42,
+            name: "pre-elm".into(),
+        };
+
+        // 1. Legacy raw CBOR blob upgrades cleanly into ElmEnvelope.
+        let raw_cbor = encode_cbor(&legacy).unwrap();
+        let env_cbor: ElmEnvelope<LegacyState, String> = decode_cbor(&raw_cbor).unwrap();
+        assert!(env_cbor.marker);
+        assert_eq!(env_cbor.state, legacy);
+        assert_eq!(env_cbor.next_id, 0);
+        assert!(env_cbor.pending.is_empty());
+
+        // 2. Legacy raw JSON blob upgrades cleanly into ElmEnvelope.
+        let raw_json = serde_json::to_vec(&legacy).unwrap();
+        let env_json: ElmEnvelope<LegacyState, String> = serde_json::from_slice(&raw_json).unwrap();
+        assert!(env_json.marker);
+        assert_eq!(env_json.state, legacy);
+
+        // 3. Round-tripped ElmEnvelope preserves state, next_id, and pending map (CBOR & JSON).
+        let mut live = ElmEnvelope::<LegacyState, String> {
+            marker: true,
+            state: legacy.clone(),
+            next_id: 7,
+            pending: BTreeMap::from([(7, "cont-7".into())]),
+        };
+        let live_cbor = encode_cbor(&live).unwrap();
+        let dec_live: ElmEnvelope<LegacyState, String> = decode_cbor(&live_cbor).unwrap();
+        assert_eq!(dec_live.state, legacy);
+        assert_eq!(dec_live.next_id, 7);
+        assert_eq!(dec_live.pending.get(&7).map(String::as_str), Some("cont-7"));
+
+        let live_json = serde_json::to_vec(&live).unwrap();
+        let dec_live_json: ElmEnvelope<LegacyState, String> =
+            serde_json::from_slice(&live_json).unwrap();
+        assert_eq!(dec_live_json.state, legacy);
+        assert_eq!(dec_live_json.next_id, 7);
+
+        // 4. Corrupt marked envelope MUST fail strictly instead of silently returning LegacyState::default().
+        let corrupt = serde_json::json!({
+            "__alakir_elm_v1": true,
+            "state": "not-a-struct",
+        });
+        let corrupt_cbor = encode_cbor(&corrupt).unwrap();
+        assert!(decode_cbor::<ElmEnvelope<LegacyState, String>>(&corrupt_cbor).is_err());
+        let corrupt_json = serde_json::to_vec(&corrupt).unwrap();
+        assert!(serde_json::from_slice::<ElmEnvelope<LegacyState, String>>(&corrupt_json).is_err());
+
+        live.state.count = 99;
+        assert_eq!(live.count, 99);
+    }
+
+    #[test]
+    fn secret_filters_empty_strings_and_macro_hygiene_escapes_call_errors() {
+        let ctx = Ctx::from_context(StepContext {
+            env: BTreeMap::from([
+                ("EMPTY".into(), String::new()),
+                ("TOKEN".into(), "s3cr3t".into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(ctx.secret("EMPTY"), None);
+        assert_eq!(ctx.secret("MISSING"), None);
+        assert_eq!(ctx.secret("TOKEN"), Some("s3cr3t"));
+        let _ = ctx.now_ms();
+
+        #[derive(Deserialize)]
+        struct BodyPayload {
+            delta: i64,
+        }
+
+        #[derive(crate::Msg)]
+        #[allow(dead_code)]
+        enum HygieneMsg {
+            #[http("POST /x")]
+            Post {
+                #[body]
+                req: BodyPayload,
+                reply: HttpReply,
+            },
+            #[call]
+            CallWithFieldName {
+                call_id: String,
+                reply: Reply<String>,
+            },
+            #[call]
+            OtherCall(Reply<String>),
+            #[effect]
+            Done { output: String, res: DbResult },
+        }
+
+        // Bad JSON call payload with quoted field error produces valid JSON error reply.
+        let decoded = HygieneMsg::from_msg(Msg::Call {
+            from: None,
+            call_id: 9,
+            payload: br#"{"CallWithFieldName":{}}"#.to_vec(),
+        });
+        match decoded {
+            DecodedMsg::Immediate(cmds) => match &cmds[0] {
+                Cmd::ReplyCall {
+                    call_id: 9,
+                    payload,
+                } => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(payload).expect("escaped valid JSON error");
+                    assert!(parsed["error"].as_str().unwrap().contains("invalid call"));
+                }
+                other => panic!("expected ReplyCall, got {other:?}"),
+            },
+            _ => panic!("expected Immediate error reply"),
+        }
+
+        // Effect field named `output` does not shadow `EffectOutput`.
+        let expect = HygieneMsg::on_done("meta".into());
+        let rebuilt = HygieneMsg::from_effect(
+            expect.cont,
+            EffectOutput::DbRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            },
+        );
+        assert!(matches!(rebuilt, HygieneMsg::Done { output, res: Ok(_) } if output == "meta"));
+
+        // HTTP named field `req` does not shadow `HttpRequest`.
+        let http_dec = HygieneMsg::from_msg(Msg::Http(HttpRequest::post(
+            12,
+            "/x",
+            br#"{"delta":5}"#.to_vec(),
+        )));
+        assert!(matches!(
+            http_dec,
+            DecodedMsg::Msg(HygieneMsg::Post {
+                req: BodyPayload { delta: 5 },
+                reply: HttpReply { req_id: 12 },
+            })
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown DO op")]
+    fn do_need_parse_panics_on_unknown_op() {
+        let _ = DoNeed::parse("Session:cal");
+    }
+
+    #[test]
+    fn elm_envelope_unit_state_multi_turn_cbor_and_json_roundtrip() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        enum EdgeCont {
+            GotReply { reply: HttpReply },
+        }
+
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            1,
+            EdgeCont::GotReply {
+                reply: HttpReply::new(42),
+            },
+        );
+        let env = ElmEnvelope {
+            marker: true,
+            state: (),
+            next_id: 2,
+            pending,
+        };
+
+        // CBOR round-trip via both `decode_elm_envelope` and direct `ciborium::from_reader`.
+        let cbor = encode_cbor(&env).unwrap();
+        let via_direct: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&cbor);
+        assert_eq!(via_direct.next_id, 2);
+        assert_eq!(
+            via_direct.pending.get(&1),
+            Some(&EdgeCont::GotReply {
+                reply: HttpReply::new(42)
+            })
+        );
+        let via_serde: ElmEnvelope<(), EdgeCont> = decode_cbor(&cbor).unwrap();
+        assert_eq!(via_serde.next_id, 2);
+        assert_eq!(via_serde.pending, via_direct.pending);
+
+        // JSON round-trip via both `decode_elm_envelope` and direct `serde_json::from_slice`.
+        let json = serde_json::to_vec(&env).unwrap();
+        let via_json_direct: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&json);
+        assert_eq!(via_json_direct.next_id, 2);
+        assert_eq!(via_json_direct.pending, via_direct.pending);
+        let via_json_serde: ElmEnvelope<(), EdgeCont> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(via_json_serde.next_id, 2);
+        assert_eq!(via_json_serde.pending, via_direct.pending);
+
+        // Legacy raw unit `()` CBOR & JSON upgrade cleanly too.
+        let raw_unit_cbor = encode_cbor(&()).unwrap();
+        let upgraded: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(&raw_unit_cbor);
+        assert!(upgraded.pending.is_empty());
+        let upgraded_json: ElmEnvelope<(), EdgeCont> = decode_elm_envelope(b"null");
+        assert!(upgraded_json.pending.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown stream op")]
+    fn stream_need_parse_panics_on_unknown_op() {
+        let _ = StreamNeed::parse("events:prodce");
     }
 }

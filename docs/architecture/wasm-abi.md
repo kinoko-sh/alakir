@@ -32,11 +32,12 @@ Every compliant `wasm32-unknown-unknown` module **MUST** export:
 | `alakir_step` | `(ptr: u32, len: u32) -> packed: u64` | Executes one state transition on `memory[ptr .. ptr + len]`. Returns `(out_ptr << 32) \| out_len` pointing to the encoded `StepOutput`. |
 | `alakir_view` | `(ptr: u32, len: u32) -> packed: u64` | Executes a pure, lock-free read on `memory[ptr .. ptr + len]`. Returns `(out_ptr << 32) \| out_len` pointing to the encoded `ViewOutput`. *(Request-only workers may return `ViewOutput { response: None, logs: [] }`.)* |
 
-### Optional Export: ABI Version Negotiation
+### Optional Exports: ABI Version Negotiation & Self-Description Manifest
 
 | Export | Signature | Description |
 |---|---|---|
 | `alakir_abi_version` | `() -> version: u32` | Returns the wire-encoding ABI version supported by the guest. If absent, the host assumes **`0`** (legacy JSON). New SDKs **SHOULD** export `alakir_abi_version() -> 1`. |
+| `alakir_manifest` | `() -> packed: u64` | Returns CBOR-encoded `WorkerManifest` (`default_worker`, exported `do_classes` / workflows, and logical `needs`). Probed at deploy time so `alakir deploy` auto-populates `do_classes` and validates declared needs fail-closed. |
 
 Because each step runs in a fresh `wasmtime::Store`, guests do **not** need to export a `dealloc` function — linear memory is reclaimed automatically when the call completes.
 
@@ -100,12 +101,14 @@ StepContext {
   rng_seed: bytes,                // 16-byte host-supplied seed (deterministic under DST)
   env:      map<string, string>,  // resolved env + declared capability secrets
   self_key: ObjectKey?,           // present for DOs/Workflows, null for Request Workers
+  worker:   string,               // deployed Worker namespace (present for both Request Workers & DOs)
 }
 
 ViewContext {
   now_ms:   u64,
   env:      map<string, string>,
   self_key: ObjectKey?,
+  worker:   string,
 }
 ```
 
