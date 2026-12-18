@@ -67,7 +67,7 @@ const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
 
 const MAX_USER_APPS: usize = 4;
 const USER_STEP_FUEL: u64 = 2_000_000;
-const USER_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages
+const USER_MAX_MEM_BYTES: usize = 512 * 1024; // 8 Wasm pages per user app
 
 fn build_engine() -> Result<Engine, SysError> {
     let mut cfg = Config::new();
@@ -431,11 +431,19 @@ fn handle_deploy(
 
     // Safety: `parsed.cwasm` was cryptographically signed by the cluster's trusted Ed25519 deploy key
     // (`deploy.pub`) using matching `wasmtime =42.0.2` (`wasm-aot`) Pulley64 configuration.
-    let Ok(module) = (unsafe { Module::deserialize(engine, parsed.cwasm) }) else {
-        return false;
+    let module = match unsafe { Module::deserialize(engine, parsed.cwasm) } {
+        Ok(m) => m,
+        Err(_) => {
+            uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' deserialize failed");
+            return false;
+        }
     };
-    let Ok(mut inst) = WorkerInstance::instantiate(engine, &module) else {
-        return false;
+    let mut inst = match WorkerInstance::instantiate(engine, &module) {
+        Ok(i) => i,
+        Err(e) => {
+            uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' instantiate failed ({e})");
+            return false;
+        }
     };
     if inst.healthcheck().is_err() {
         uprintln!(

@@ -107,6 +107,23 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_TLSD_ELF="$BIN_DIR/alakir-tlsd" \
     ALAKIR_WASM_WORKER_ELF="$BIN_DIR/alakir-wasm-worker" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
+
+    echo "==> Building & Ed25519-signing external user-worker Wasm bundles (NOT embedded in OS)..."
+    cargo build --offline --manifest-path actors/user-worker/Cargo.toml \
+        --target wasm32-unknown-unknown --release
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" --sign "$PKI_DIR/deploy.key" demo 1 \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/user_worker.wasm" \
+        "$BASE_TARGET_DIR/user_worker_v1.bundle"
+    cargo build --offline --manifest-path actors/user-worker/Cargo.toml \
+        --target wasm32-unknown-unknown --features v2 --release
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" --sign "$PKI_DIR/deploy.key" demo 2 \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/user_worker.wasm" \
+        "$BASE_TARGET_DIR/user_worker_v2.bundle"
+    cargo build --offline --manifest-path actors/user-worker/Cargo.toml \
+        --target wasm32-unknown-unknown --features v3-broken --release
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" --sign "$PKI_DIR/deploy.key" demo 3 \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/user_worker.wasm" \
+        "$BASE_TARGET_DIR/user_worker_v3_broken.bundle"
 fi
 
 KERNEL_ELF="$BIN_DIR/alakir-kernel"
@@ -117,7 +134,7 @@ trap 'rm -f "$DISK_IMG"' EXIT
 # Create fresh 1 MiB raw block disk (zero filesystem).
 dd if=/dev/zero of="$DISK_IMG" bs=4096 count=256 status=none
 
-python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" <<'PY'
+python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" "$BASE_TARGET_DIR" <<'PY'
 import concurrent.futures
 import http.client
 import re
@@ -127,7 +144,7 @@ import subprocess
 import sys
 import threading
 
-kernel_elf, disk_img, pki_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+kernel_elf, disk_img, pki_dir, bundle_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -658,6 +675,88 @@ def run_boot(
             finally:
                 s3_srv.close()
                 rogue_s3.close()
+
+            # 14. Slice 13: Multi-core EL0 wasm-worker pool + Ed25519-signed dynamic user Wasm deploy!
+            st, body = http_req(port, "GET", "/w/demo/hello")
+            print(f"    HTTP GET /w/demo/hello (pre-deploy) -> {st} {body.strip()!r}", flush=True)
+            assert st == 404 and body == "app not deployed\n", f"expected 404 pre-deploy, got {st} {body!r}"
+
+            with open(f"{bundle_dir}/user_worker_v1.bundle", "rb") as f:
+                v1_bundle = f.read()
+            with open(f"{bundle_dir}/user_worker_v2.bundle", "rb") as f:
+                v2_bundle = f.read()
+            with open(f"{bundle_dir}/user_worker_v3_broken.bundle", "rb") as f:
+                v3_bundle = f.read()
+
+            # Negative check: 1-byte tampered bundle MUST be rejected with 403 BEFORE deserialization!
+            tampered = bytearray(v1_bundle)
+            tampered[-1] ^= 0x01
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=bytes(tampered)
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/demo (tampered sig) -> {st} {body.strip()!r}", flush=True)
+            assert st == 403 and "invalid deploy signature" in body, f"tampered deploy must 403: {st} {body!r}"
+
+            # Live signed deploy of external user-worker v1 across BOTH isolated EL0 workers!
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v1_bundle
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/demo (v1, {len(v1_bundle)}B) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "deployed demo v1 seq=1 workers=2\n", f"v1 deploy failed: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/w/demo/hello")
+            assert st == 200 and body == "user-worker v1\n", f"v1 hello failed: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/w/demo/echo", body=b"hello-smp")
+            print(f"    HTTP POST /w/demo/echo -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "echo:hello-smp\n", f"v1 echo failed: {st} {body!r}"
+
+            # 8x parallel CPU-bound requests across BOTH isolated EL0 workers (`wasm-worker-0` & `wasm-worker-1`)!
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(http_req, port, "GET", "/w/demo/cpu/20000") for _ in range(8)]
+                cpu_res = [f.result() for f in futs]
+            assert all(st == 200 and b.startswith("cpu n=20000 digest=") for st, b in cpu_res), f"parallel cpu failed: {cpu_res}"
+            assert len({b for _, b in cpu_res}) == 1, f"nondeterministic cpu digests: {cpu_res}"
+
+            st, wstat = https_mtls_req(admin_port, "GET", "/admin/workers", admin_cert, admin_key)
+            print(f"    mTLS :8443 GET /admin/workers (after 8x parallel cpu) -> {st} {wstat.strip()!r}", flush=True)
+            assert st == 200
+            wm = dict(tok.split("=", 1) for tok in wstat.strip().split())
+            assert int(wm["w0_reqs"]) > 0 and int(wm["w1_reqs"]) > 0, f"expected BOTH workers active: {wm}"
+            assert int(wm["w0_apps"]) == 1 and int(wm["w1_apps"]) == 1, f"expected 1 app per worker: {wm}"
+
+            # Isolation checks: trap, OutOfFuel loop, and forbidden BlockRead command -> 500 without affecting OS!
+            for bad_path in ("/w/demo/trap", "/w/demo/loop", "/w/demo/bad-cmd"):
+                st, body = http_req(port, "GET", bad_path)
+                print(f"    HTTP GET {bad_path} -> {st} {body.strip()!r}", flush=True)
+                assert st == 500, f"expected 500 on {bad_path}, got {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/w/demo/hello")
+            assert st == 200 and body == "user-worker v1\n", f"post-trap worker recovery failed: {st} {body!r}"
+            st, body = http_req(port, "GET", "/raft/status")
+            assert st == 200 and "role=Leader" in body, f"raft impacted by user worker trap: {st} {body!r}"
+            st, wstat = https_mtls_req(admin_port, "GET", "/admin/workers", admin_cert, admin_key)
+            wm = dict(tok.split("=", 1) for tok in wstat.strip().split())
+            assert int(wm["w0_traps"]) + int(wm["w1_traps"]) >= 3, f"expected >=3 worker traps logged: {wm}"
+
+            # Live upgrade v1 -> v2 across both workers, then broken v3 healthcheck rollback leaving v2 live!
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v2_bundle
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/demo (v2) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "deployed demo v2 seq=2 workers=2\n", f"v2 deploy failed: {st} {body!r}"
+            for _ in range(4):
+                st, body = http_req(port, "GET", "/w/demo/hello")
+                assert st == 200 and body == "user-worker v2\n", f"expected v2 on all workers, got {st} {body!r}"
+
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v3_bundle
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/demo (v3-broken) -> {st} {body.strip()!r}", flush=True)
+            assert st == 500 and "deploy failed demo v3" in body, f"v3 rollback failed: {st} {body!r}"
+            for _ in range(4):
+                st, body = http_req(port, "GET", "/w/demo/hello")
+                assert st == 200 and body == "user-worker v2\n", f"v2 must remain live after v3 rollback: {st} {body!r}"
         else:
             # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")
@@ -723,7 +822,16 @@ def run_boot(
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
     if run_dos_checks:
+        assert re.search(r"^U\| EL0\[tlsd\]: rejected unsigned/tampered deploy bundle$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v1 ", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v1 ", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v2 ", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v2 ", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) -- resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) -- resetting Store", out, re.M)

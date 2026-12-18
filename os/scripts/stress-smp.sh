@@ -35,7 +35,7 @@ echo "==> Layer 3 SMP Stress & Chaos Suite (accel=$ACCEL, kernel=$KERNEL_ELF)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-python3 - "$KERNEL_ELF" "$PKI_DIR" "$TMP_DIR" "$ACCEL" <<'PY'
+python3 - "$KERNEL_ELF" "$PKI_DIR" "$TMP_DIR" "$ACCEL" "$CARGO_TARGET_DIR" <<'PY'
 import concurrent.futures
 import http.client
 import os
@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 
-kernel_elf, pki_dir, tmp_dir, accel = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+kernel_elf, pki_dir, tmp_dir, accel, bundle_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -99,12 +99,22 @@ def mtls_ctx(cert_name: str, key_name: str) -> ssl.SSLContext:
     ctx.check_hostname = True
     return ctx
 
-def mtls_req(port: int, method: str, path: str, ctx: ssl.SSLContext, timeout: float = 5.0) -> tuple[int, str]:
+def mtls_req(
+    port: int,
+    method: str,
+    path: str,
+    ctx: ssl.SSLContext,
+    body: bytes = b"",
+    timeout: float = 8.0,
+) -> tuple[int, str]:
     raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     tls = ctx.wrap_socket(raw, server_hostname="node-1.alakir.internal")
     try:
-        req = f"{method} {path} HTTP/1.1\r\nHost: node-1.alakir.internal\r\nConnection: close\r\n\r\n"
-        tls.sendall(req.encode("ascii"))
+        hdr = f"{method} {path} HTTP/1.1\r\nHost: node-1.alakir.internal\r\n"
+        if body:
+            hdr += f"Content-Length: {len(body)}\r\n"
+        hdr += "Connection: close\r\n\r\n"
+        tls.sendall(hdr.encode("ascii") + body)
         chunks = []
         while True:
             try:
@@ -291,9 +301,19 @@ try:
     else:
         raise RuntimeError("single-node core-raft did not elect Leader")
 
-    # 1d. 8-thread concurrent SMP storm: 76 Raft KV writes (forcing WAL compaction past 62-entry cap!)
-    #     + concurrent Counter increments + Wasm OutOfFuel/trap aborts + mTLS admin status!
+    # 1d. Deploy external Ed25519-signed user-worker v1 onto the 2-worker EL0 pool, then run an
+    #     11-thread concurrent SMP storm: 76 Raft KV writes (forcing WAL compaction) + Counter +
+    #     Wasm OutOfFuel/trap aborts + mTLS admin + parallel multi-core `/w/demo/cpu/20000` workers!
     admin_ctx = mtls_ctx("admin.pem", "admin.key.pem")
+    v1_bundle_path = os.path.join(bundle_dir, "user_worker_v1.bundle")
+    has_user_bundle = os.path.isfile(v1_bundle_path)
+    if has_user_bundle:
+        with open(v1_bundle_path, "rb") as f:
+            v1_bundle = f.read()
+        st, b = mtls_req(mtls_p, "POST", "/admin/deploy/demo", admin_ctx, body=v1_bundle, timeout=10.0)
+        assert st == 200 and "deployed demo v1" in b, f"HVF user-worker deploy failed: {st} {b!r}"
+        print(f"    mTLS :8443 live deploy demo v1 ({len(v1_bundle)}B) -> {b.strip()}")
+
     committed_kv: dict[str, str] = {}
     kv_lock = threading.Lock()
     errors: list[str] = []
@@ -345,15 +365,38 @@ try:
                 errors.append(f"mtls poller exc: {e}")
             time.sleep(0.05)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    def user_wasm_storm(wid: int):
+        for i in range(8):
+            try:
+                if i == 3:
+                    st, _ = http_req(http_p, "GET", "/w/demo/trap" if wid % 2 == 0 else "/w/demo/loop", timeout=6.0)
+                    if st not in (500, 503):
+                        errors.append(f"user worker trap expected 500/503, got {st}")
+                else:
+                    st, b = http_req(http_p, "GET", "/w/demo/cpu/20000", timeout=6.0)
+                    if st not in (200, 503) or (st == 200 and not b.startswith("cpu n=20000 digest=")):
+                        errors.append(f"user worker cpu got {st} {b!r}")
+            except Exception as e:
+                errors.append(f"user worker exc: {e}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=11) as ex:
         futs = [ex.submit(kv_writer, w) for w in range(4)]
         futs += [ex.submit(counter_and_abort_worker, w) for w in range(3)]
         futs.append(ex.submit(mtls_poller))
+        if has_user_bundle:
+            futs += [ex.submit(user_wasm_storm, w) for w in range(3)]
         for f in futs:
             f.result()
 
     assert not errors, f"SMP storm errors: {errors[:10]}"
     assert len(committed_kv) == 4, f"expected 4 committed keys, got {committed_kv}"
+
+    if has_user_bundle:
+        st, wstat = mtls_req(mtls_p, "GET", "/admin/workers", admin_ctx, timeout=6.0)
+        assert st == 200, f"/admin/workers failed: {st} {wstat!r}"
+        wm = parse_status(wstat)
+        assert int(wm["w0_reqs"]) > 0 and int(wm["w1_reqs"]) > 0, f"expected BOTH workers active on HVF: {wm}"
+        print(f"    Multi-core user-worker SMP stats: {wstat.strip()}")
 
     st, status_body = http_req(http_p, "GET", "/raft/status")
     assert st == 200, status_body
