@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/alakir-syscall",
     "crates/alakir-os-abi",
+    "crates/alakir-app-manifest",
     "crates/alakir-pulley-cfg",
     "crates/alakir-heap",
     "crates/alakir-ring",

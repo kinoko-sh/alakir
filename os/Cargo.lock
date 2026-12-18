@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "alakir-app-manifest"
+version = "0.1.0"
+dependencies = [
+ "alakir-os-abi",
+]
+
+[[package]]
 name = "alakir-blkd"
 version = "0.1.0"
 dependencies = [
@@ -79,6 +86,7 @@ version = "0.1.0"
 name = "alakir-tls-crypto"
 version = "0.1.0"
 dependencies = [
+ "alakir-app-manifest",
  "alakir-os-abi",
  "ed25519-dalek",
  "hkdf",
@@ -97,6 +105,7 @@ dependencies = [
 name = "alakir-tlsd"
 version = "0.1.0"
 dependencies = [
+ "alakir-app-manifest",
  "alakir-heap",
  "alakir-os-abi",
  "alakir-ring",
@@ -130,6 +139,7 @@ dependencies = [
 name = "alakir-wasm-worker"
 version = "0.1.0"
 dependencies = [
+ "alakir-app-manifest",
  "alakir-heap",
  "alakir-os-abi",
  "alakir-pulley-cfg",

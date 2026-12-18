@@ -5,14 +5,17 @@
 //! - LBA `2`, `3`: ping-pong A/B `Snapshot<Vec<u8>>` superblock (`ALKRSN01`)
 //! - LBA `4..64`: 60-slot ring-buffer Raft `LogEntry<Command>` blocks (`ALKRLE01`, 1 entry per 4 KiB block)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alakir_core::raft::{
     ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, Snapshot,
 };
 use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{KvEntry, Lease, NodeId};
-use alakir_os_abi::{BLOCK_SIZE, crc32c, crc32c_update};
+use alakir_os_abi::{
+    APP_FORMAT_AP01, APP_FORMAT_WM01, BLOCK_SIZE, MAX_DEPLOY_APP_NAME_LEN, crc32c, crc32c_update,
+    is_valid_app_name,
+};
 
 pub const HARD_STATE_LBA_A: u64 = 0;
 pub const HARD_STATE_LBA_B: u64 = 1;
@@ -24,7 +27,8 @@ pub const MAX_SNAPSHOT_DATA_LEN: usize = 800; // Fits inside 960B InstallSnapsho
 
 const HARD_STATE_MAGIC: &[u8; 8] = b"ALKRRF01";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"ALKRSN01";
-const CLUSTER_STATE_MAGIC: &[u8; 8] = b"ALKRCS01";
+const CLUSTER_STATE_MAGIC_V1: &[u8; 8] = b"ALKRCS01";
+const CLUSTER_STATE_MAGIC_V2: &[u8; 8] = b"ALKRCS02";
 const LOG_ENTRY_MAGIC: &[u8; 8] = b"ALKRLE01";
 
 const PAYLOAD_NOOP: u8 = 0;
@@ -34,6 +38,88 @@ const PAYLOAD_KV_DELETE: u8 = 3;
 const PAYLOAD_ACQUIRE_LEASE: u8 = 4;
 const PAYLOAD_RENEW_LEASE: u8 = 5;
 const PAYLOAD_RELEASE_LEASE: u8 = 6;
+const PAYLOAD_SET_APP_FLOOR: u8 = 7;
+
+pub const APP_FLOOR_WIRE_LEN: usize = 8 + 1 + 32; // version: u64 + format: u8 + body_sha256: [u8; 32]
+
+/// Persisted monotonic per-app deployment version floor replicated in `core-raft`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppFloorEntry {
+    pub version: u64,
+    pub format: u8,
+    pub body_sha256: [u8; 32],
+}
+
+impl AppFloorEntry {
+    pub fn encode_wire(&self) -> [u8; APP_FLOOR_WIRE_LEN] {
+        let mut out = [0u8; APP_FLOOR_WIRE_LEN];
+        out[0..8].copy_from_slice(&self.version.to_le_bytes());
+        out[8] = self.format;
+        out[9..41].copy_from_slice(&self.body_sha256);
+        out
+    }
+
+    pub fn decode_wire(buf: &[u8]) -> Option<Self> {
+        if buf.len() != APP_FLOOR_WIRE_LEN {
+            return None;
+        }
+        let version = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+        let format = buf[8];
+        if version == 0 || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01) {
+            return None;
+        }
+        let body_sha256: [u8; 32] = buf[9..41].try_into().ok()?;
+        Some(Self {
+            version,
+            format,
+            body_sha256,
+        })
+    }
+}
+
+/// Replicated command envelope for `core-raft` (wrapping `alakir_core::state::Command` plus
+/// internal authenticated `AppFloor` CAS mutations).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum RaftCmd {
+    Core(Command),
+    SetAppFloor {
+        app: String,
+        entry: AppFloorEntry,
+    },
+}
+
+/// Atomic CAS at Raft `apply` time:
+/// - Rejects `ALKRAP01 -> ALKRWM01` downgrade.
+/// - Accepts iff `new.version > existing.version` OR `(same version && same format && same body_sha256)`.
+pub fn apply_app_floor(
+    floors: &mut BTreeMap<String, AppFloorEntry>,
+    app: &str,
+    new: AppFloorEntry,
+) -> bool {
+    if new.version == 0
+        || !matches!(new.format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+        || !is_valid_app_name(app.as_bytes())
+    {
+        return false;
+    }
+    if let Some(existing) = floors.get(app) {
+        if existing.format == APP_FORMAT_AP01 && new.format == APP_FORMAT_WM01 {
+            return false;
+        }
+        if new.version > existing.version {
+            floors.insert(String::from(app), new);
+            true
+        } else {
+            new.version == existing.version
+                && new.format == existing.format
+                && new.body_sha256 == existing.body_sha256
+        }
+    } else {
+        floors.insert(String::from(app), new);
+        true
+    }
+}
 
 pub const MAX_STR_LEN: usize = 128;
 pub const MAX_VAL_LEN: usize = 512;
@@ -277,8 +363,19 @@ impl<'a> Dec<'a> {
     }
 }
 
-/// Encode a `LogPayload<Command>` into `buf`, returning bytes written.
-pub fn encode_payload(payload: &LogPayload<Command>, buf: &mut [u8]) -> Option<usize> {
+pub fn validate_raft_cmd(cmd: &RaftCmd) -> bool {
+    match cmd {
+        RaftCmd::Core(c) => validate_command(c),
+        RaftCmd::SetAppFloor { app, entry } => {
+            is_valid_app_name(app.as_bytes())
+                && entry.version > 0
+                && matches!(entry.format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+        }
+    }
+}
+
+/// Encode a `LogPayload<RaftCmd>` into `buf`, returning bytes written.
+pub fn encode_payload(payload: &LogPayload<RaftCmd>, buf: &mut [u8]) -> Option<usize> {
     let mut enc = Enc::new(buf);
     match payload {
         LogPayload::Noop => {
@@ -301,7 +398,7 @@ pub fn encode_payload(payload: &LogPayload<Command>, buf: &mut [u8]) -> Option<u
                 }
             }
         }
-        LogPayload::Command(cmd) => match cmd {
+        LogPayload::Command(RaftCmd::Core(cmd)) => match cmd {
             Command::KvCas {
                 key,
                 expected_version,
@@ -362,12 +459,21 @@ pub fn encode_payload(payload: &LogPayload<Command>, buf: &mut [u8]) -> Option<u
             }
             _ => return None,
         },
+        LogPayload::Command(RaftCmd::SetAppFloor { app, entry }) => {
+            enc.put_u8(PAYLOAD_SET_APP_FLOOR)?;
+            enc.put_bytes(app.as_bytes(), MAX_DEPLOY_APP_NAME_LEN)?;
+            enc.put_u64(entry.version)?;
+            enc.put_u8(entry.format)?;
+            for &b in &entry.body_sha256 {
+                enc.put_u8(b)?;
+            }
+        }
     }
     Some(enc.pos)
 }
 
-/// Decode a `LogPayload<Command>` from an exact byte slice.
-pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
+/// Decode a `LogPayload<RaftCmd>` from an exact byte slice.
+pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<RaftCmd>> {
     let mut dec = Dec::new(buf);
     let tag = dec.get_u8()?;
     let payload = match tag {
@@ -388,20 +494,20 @@ pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
             let expected_version = dec.get_opt_u64()?;
             let value = dec.get_bytes(MAX_VAL_LEN)?;
             let now_ms = dec.get_u64()?;
-            LogPayload::Command(Command::KvCas {
+            LogPayload::Command(RaftCmd::Core(Command::KvCas {
                 key,
                 expected_version,
                 value,
                 now_ms,
-            })
+            }))
         }
         PAYLOAD_KV_DELETE => {
             let key = dec.get_string(MAX_STR_LEN)?;
             let expected_version = dec.get_opt_u64()?;
-            LogPayload::Command(Command::KvDelete {
+            LogPayload::Command(RaftCmd::Core(Command::KvDelete {
                 key,
                 expected_version,
-            })
+            }))
         }
         PAYLOAD_ACQUIRE_LEASE => {
             let name = dec.get_string(MAX_STR_LEN)?;
@@ -409,13 +515,13 @@ pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
             let ttl_ms = dec.get_u64()?;
             let now_ms = dec.get_u64()?;
             let generation = dec.get_opt_u64()?;
-            LogPayload::Command(Command::AcquireLease {
+            LogPayload::Command(RaftCmd::Core(Command::AcquireLease {
                 name,
                 holder,
                 ttl_ms,
                 now_ms,
                 generation,
-            })
+            }))
         }
         PAYLOAD_RENEW_LEASE => {
             let name = dec.get_string(MAX_STR_LEN)?;
@@ -423,22 +529,45 @@ pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
             let fence_token = dec.get_u64()?;
             let ttl_ms = dec.get_u64()?;
             let now_ms = dec.get_u64()?;
-            LogPayload::Command(Command::RenewLease {
+            LogPayload::Command(RaftCmd::Core(Command::RenewLease {
                 name,
                 holder,
                 fence_token,
                 ttl_ms,
                 now_ms,
-            })
+            }))
         }
         PAYLOAD_RELEASE_LEASE => {
             let name = dec.get_string(MAX_STR_LEN)?;
             let holder = dec.get_string(MAX_STR_LEN)?;
             let fence_token = dec.get_u64()?;
-            LogPayload::Command(Command::ReleaseLease {
+            LogPayload::Command(RaftCmd::Core(Command::ReleaseLease {
                 name,
                 holder,
                 fence_token,
+            }))
+        }
+        PAYLOAD_SET_APP_FLOOR => {
+            let app = dec.get_string(MAX_DEPLOY_APP_NAME_LEN)?;
+            let version = dec.get_u64()?;
+            let format = dec.get_u8()?;
+            let mut body_sha256 = [0u8; 32];
+            for b in &mut body_sha256 {
+                *b = dec.get_u8()?;
+            }
+            if !is_valid_app_name(app.as_bytes())
+                || version == 0
+                || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+            {
+                return None;
+            }
+            LogPayload::Command(RaftCmd::SetAppFloor {
+                app,
+                entry: AppFloorEntry {
+                    version,
+                    format,
+                    body_sha256,
+                },
             })
         }
         _ => return None,
@@ -447,8 +576,8 @@ pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
     Some(payload)
 }
 
-/// Encode one Raft `LogEntry<Command>` into a zeroed 4 KiB block with CRC32C integrity.
-pub fn encode_entry(entry: &LogEntry<Command>, block: &mut [u8; BLOCK_SIZE]) -> Option<()> {
+/// Encode one Raft `LogEntry<RaftCmd>` into a zeroed 4 KiB block with CRC32C integrity.
+pub fn encode_entry(entry: &LogEntry<RaftCmd>, block: &mut [u8; BLOCK_SIZE]) -> Option<()> {
     block.fill(0);
     block[0..8].copy_from_slice(LOG_ENTRY_MAGIC);
     block[8..16].copy_from_slice(&entry.index.to_le_bytes());
@@ -464,8 +593,8 @@ pub fn encode_entry(entry: &LogEntry<Command>, block: &mut [u8; BLOCK_SIZE]) -> 
     Some(())
 }
 
-/// Decode and CRC32C-verify one Raft `LogEntry<Command>` block.
-pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
+/// Decode and CRC32C-verify one Raft `LogEntry<RaftCmd>` block.
+pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<RaftCmd>> {
     if &block[0..8] != LOG_ENTRY_MAGIC {
         return None;
     }
@@ -503,8 +632,8 @@ pub fn prune_expired_leases(state: &mut ClusterState, committed_clock_ms: u64) {
         .retain(|_, lease| lease.expires_at_ms > committed_clock_ms);
 }
 
-/// Deterministic CRC32C digest of the full replicated `ClusterState` (for convergence verification).
-pub fn state_digest(state: &ClusterState) -> u32 {
+/// Deterministic CRC32C digest of the full replicated state (`ClusterState` + `app_floors`).
+pub fn state_digest(state: &ClusterState, app_floors: &BTreeMap<String, AppFloorEntry>) -> u32 {
     let mut crc = !0u32;
     crc = crc32c_update(crc, &state.next_fence_token.to_le_bytes());
     crc = crc32c_update(crc, &(state.kv.len() as u32).to_le_bytes());
@@ -531,15 +660,33 @@ pub fn state_digest(state: &ClusterState) -> u32 {
         crc = crc32c_update(crc, name.as_bytes());
         crc = crc32c_update(crc, &lease_gen.to_le_bytes());
     }
+    if !app_floors.is_empty() {
+        crc = crc32c_update(crc, &(app_floors.len() as u32).to_le_bytes());
+        for (app, floor) in app_floors {
+            crc = crc32c_update(crc, &(app.len() as u16).to_le_bytes());
+            crc = crc32c_update(crc, app.as_bytes());
+            crc = crc32c_update(crc, &floor.encode_wire());
+        }
+    }
     !crc
 }
 
-/// Encode `ClusterState` (KV + Leases + monotonic lease high-water marks + `next_fence_token`
-/// + `committed_clock_ms`) into a compact deterministic binary payload (`<= MAX_SNAPSHOT_DATA_LEN`).
-pub fn encode_cluster_state(state: &ClusterState, committed_clock_ms: u64) -> Option<Vec<u8>> {
+/// Encode `ClusterState` + `app_floors` + `committed_clock_ms` into a compact deterministic binary
+/// payload (`<= MAX_SNAPSHOT_DATA_LEN`). Uses `ALKRCS01` when `app_floors` is empty and `ALKRCS02`
+/// when `app_floors` is non-empty (backward-compatible rolling upgrade).
+pub fn encode_cluster_state(
+    state: &ClusterState,
+    app_floors: &BTreeMap<String, AppFloorEntry>,
+    committed_clock_ms: u64,
+) -> Option<Vec<u8>> {
     let mut buf = [0u8; MAX_SNAPSHOT_DATA_LEN];
     let mut enc = Enc::new(&mut buf);
-    for &b in CLUSTER_STATE_MAGIC {
+    let magic = if app_floors.is_empty() {
+        CLUSTER_STATE_MAGIC_V1
+    } else {
+        CLUSTER_STATE_MAGIC_V2
+    };
+    for &b in magic {
         enc.put_u8(b)?;
     }
     enc.put_u64(committed_clock_ms)?;
@@ -564,15 +711,33 @@ pub fn encode_cluster_state(state: &ClusterState, committed_clock_ms: u64) -> Op
         enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
         enc.put_u64(lease_gen)?;
     }
+    if !app_floors.is_empty() {
+        enc.put_u16(u16::try_from(app_floors.len()).ok()?)?;
+        for (app, floor) in app_floors {
+            enc.put_bytes(app.as_bytes(), MAX_DEPLOY_APP_NAME_LEN)?;
+            for &b in &floor.encode_wire() {
+                enc.put_u8(b)?;
+            }
+        }
+    }
     let len = enc.pos;
     Some(buf[..len].to_vec())
 }
 
-/// Decode a `ClusterState` + `committed_clock_ms` snapshot payload (strict exact length).
-pub fn decode_cluster_state(bytes: &[u8]) -> Option<(ClusterState, u64)> {
-    if bytes.len() < 8 || &bytes[..8] != CLUSTER_STATE_MAGIC {
+/// Decode a `ClusterState` + `app_floors` + `committed_clock_ms` snapshot payload (`ALKRCS01` or `ALKRCS02`).
+pub fn decode_cluster_state(
+    bytes: &[u8],
+) -> Option<(ClusterState, BTreeMap<String, AppFloorEntry>, u64)> {
+    if bytes.len() < 8 {
         return None;
     }
+    let is_v2 = if &bytes[..8] == CLUSTER_STATE_MAGIC_V1 {
+        false
+    } else if &bytes[..8] == CLUSTER_STATE_MAGIC_V2 {
+        true
+    } else {
+        return None;
+    };
     let mut dec = Dec::new(&bytes[8..]);
     let committed_clock_ms = dec.get_u64()?;
     let mut st = ClusterState::new();
@@ -616,8 +781,24 @@ pub fn decode_cluster_state(bytes: &[u8]) -> Option<(ClusterState, u64)> {
         let lease_gen = dec.get_u64()?;
         st.lease_generations.insert(name, lease_gen);
     }
+    let mut app_floors = BTreeMap::new();
+    if is_v2 {
+        let af_count = dec.get_u16()? as usize;
+        for _ in 0..af_count {
+            let app = dec.get_string(MAX_DEPLOY_APP_NAME_LEN)?;
+            let mut raw = [0u8; APP_FLOOR_WIRE_LEN];
+            for b in &mut raw {
+                *b = dec.get_u8()?;
+            }
+            let entry = AppFloorEntry::decode_wire(&raw)?;
+            if !is_valid_app_name(app.as_bytes()) {
+                return None;
+            }
+            app_floors.insert(app, entry);
+        }
+    }
     dec.finish()?;
-    Some((st, committed_clock_ms))
+    Some((st, app_floors, committed_clock_ms))
 }
 
 /// Encode `Snapshot<Vec<u8>>` into a zeroed 4 KiB A/B superblock (`ALKRSN01` + CRC32C).
@@ -758,56 +939,68 @@ mod tests {
             LogEntry {
                 index: 2,
                 term: 1,
-                payload: LogPayload::Command(Command::KvCas {
+                payload: LogPayload::Command(RaftCmd::Core(Command::KvCas {
                     key: "hello".into(),
                     expected_version: Some(0),
                     value: b"world".to_vec(),
                     now_ms: 42,
-                }),
+                })),
             },
             LogEntry {
                 index: 3,
                 term: 2,
-                payload: LogPayload::Command(Command::AcquireLease {
+                payload: LogPayload::Command(RaftCmd::Core(Command::AcquireLease {
                     name: "pg/main".into(),
                     holder: "node-1".into(),
                     ttl_ms: 5000,
                     now_ms: 100,
                     generation: Some(7),
-                }),
+                })),
             },
             LogEntry {
                 index: 4,
                 term: 2,
-                payload: LogPayload::Command(Command::ReleaseLease {
+                payload: LogPayload::Command(RaftCmd::Core(Command::ReleaseLease {
                     name: "pg/main".into(),
                     holder: "node-1".into(),
                     fence_token: 1,
-                }),
+                })),
             },
             LogEntry {
                 index: 5,
                 term: 2,
-                payload: LogPayload::Command(Command::RenewLease {
+                payload: LogPayload::Command(RaftCmd::Core(Command::RenewLease {
                     name: "pg/main".into(),
                     holder: "node-1".into(),
                     fence_token: 1,
                     ttl_ms: 8000,
                     now_ms: 200,
-                }),
+                })),
             },
             LogEntry {
                 index: 6,
                 term: 2,
-                payload: LogPayload::Command(Command::KvDelete {
+                payload: LogPayload::Command(RaftCmd::Core(Command::KvDelete {
                     key: "hello".into(),
                     expected_version: Some(1),
-                }),
+                })),
             },
             LogEntry {
                 index: 7,
                 term: 3,
                 payload: LogPayload::Config(ConfigChange::AddVoter(NodeId(2))),
+            },
+            LogEntry {
+                index: 8,
+                term: 3,
+                payload: LogPayload::Command(RaftCmd::SetAppFloor {
+                    app: "multi".into(),
+                    entry: AppFloorEntry {
+                        version: 2,
+                        format: APP_FORMAT_AP01,
+                        body_sha256: [0xAB; 32],
+                    },
+                }),
             },
         ];
 
@@ -849,14 +1042,61 @@ mod tests {
             now_ms: 1234,
             generation: Some(3),
         });
-        let data = encode_cluster_state(&st, 9876).unwrap();
-        let (dec_st, dec_clk) = decode_cluster_state(&data).unwrap();
+        let empty_floors = BTreeMap::new();
+        let data = encode_cluster_state(&st, &empty_floors, 9876).unwrap();
+        assert_eq!(&data[..8], CLUSTER_STATE_MAGIC_V1);
+        let (dec_st, dec_floors, dec_clk) = decode_cluster_state(&data).unwrap();
         assert_eq!(dec_clk, 9876);
+        assert!(dec_floors.is_empty());
         assert_eq!(dec_st.kv.len(), 1);
         assert_eq!(dec_st.leases.len(), 1);
         assert_eq!(dec_st.next_fence_token, st.next_fence_token);
         assert_eq!(dec_st.lease_generations.get("pg"), Some(&3));
-        assert_eq!(state_digest(&dec_st), state_digest(&st));
+        assert_eq!(state_digest(&dec_st, &dec_floors), state_digest(&st, &empty_floors));
+
+        let mut floors = BTreeMap::new();
+        assert!(apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 1,
+                format: APP_FORMAT_AP01,
+                body_sha256: [0x11; 32],
+            }
+        ));
+        assert!(!apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 2,
+                format: APP_FORMAT_WM01,
+                body_sha256: [0x22; 32],
+            }
+        ));
+        assert!(apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 1,
+                format: APP_FORMAT_AP01,
+                body_sha256: [0x11; 32],
+            }
+        ));
+        assert!(!apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 1,
+                format: APP_FORMAT_AP01,
+                body_sha256: [0x99; 32],
+            }
+        ));
+        let data_v2 = encode_cluster_state(&st, &floors, 9876).unwrap();
+        assert_eq!(&data_v2[..8], CLUSTER_STATE_MAGIC_V2);
+        let (dec_st2, dec_floors2, dec_clk2) = decode_cluster_state(&data_v2).unwrap();
+        assert_eq!(dec_clk2, 9876);
+        assert_eq!(dec_floors2, floors);
+        assert_eq!(state_digest(&dec_st2, &dec_floors2), state_digest(&st, &floors));
 
         let snap1 = Snapshot {
             last_included_index: 24,

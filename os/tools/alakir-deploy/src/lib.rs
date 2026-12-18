@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alakir_os_abi::manifest::{
+use alakir_app_manifest::{
     APP_MANIFEST_FORMAT_V1, DbSpec, ManifestBody, ModuleMeta, ObjectCaps, ObjectKind,
     ObjectLimits, ObjectSpec, RouteSpec, StreamSpec, TargetOps, assemble_app_bundle,
     encode_manifest_body, parse_app_bundle, validate_manifest,

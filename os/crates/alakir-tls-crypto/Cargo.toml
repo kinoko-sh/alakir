@@ -17,5 +17,6 @@ x25519-dalek = { version = "2.0.1", default-features = false, features = ["stati
 zeroize = { version = "1.9.2", default-features = false }
 
 [dev-dependencies]
-alakir-os-abi = { path = "../alakir-os-abi", features = ["alloc"] }
+alakir-app-manifest = { path = "../alakir-app-manifest" }
+alakir-os-abi = { path = "../alakir-os-abi" }
 rcgen = "0.13.2"

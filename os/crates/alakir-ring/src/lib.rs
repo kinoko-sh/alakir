@@ -275,6 +275,20 @@ pub const DEPLOY_OP_PREPARE: u32 = 1;
 pub const DEPLOY_OP_COMMIT: u32 = 2;
 pub const DEPLOY_OP_ABORT: u32 = 3;
 
+/// Per-worker 2PC deploy acknowledgment error codes stored in `WorkerAckShm::ack_code`.
+pub const ACK_OK: u32 = 0;
+pub const ACK_ERR_PARSE: u32 = 1;
+pub const ACK_ERR_ABI: u32 = 2;
+pub const ACK_ERR_SIG: u32 = 3;
+pub const ACK_ERR_STALE_VER: u32 = 4;
+pub const ACK_ERR_DOWNGRADE: u32 = 5;
+pub const ACK_ERR_HEALTHCHECK: u32 = 6;
+pub const ACK_ERR_BUDGET: u32 = 7;
+pub const ACK_ERR_LIMITS: u32 = 8;
+pub const ACK_ERR_STALE_SEQ: u32 = 9;
+
+pub const MAX_WORKER_ACK_APPS: usize = 4;
+
 #[repr(C, align(4096))]
 pub struct DeployShm {
     pub seq: AtomicU64,
@@ -282,8 +296,27 @@ pub struct DeployShm {
     pub app_len: u32,
     pub bundle_len: u32,
     pub _pad0: u32,
+    /// For `DEPLOY_OP_COMMIT` / `DEPLOY_OP_ABORT`, binds the phase to the exact `prepare_seq`
+    /// and `version` being finalized (`0` on `DEPLOY_OP_PREPARE`).
+    pub target_seq: u64,
+    pub target_version: u64,
     pub app_name: [u8; DEPLOY_SHM_APP_NAME_CAP],
     pub bundle: [u8; DEPLOY_SHM_MAX_BUNDLE],
+}
+
+/// Atomic per-app live telemetry slot published inside `WorkerAckShm` (`ReadWrite` in worker,
+/// strictly `ReadOnly` in `tlsd` for `GET /admin/apps` without new SHM channels).
+#[repr(C)]
+pub struct AppSlotSummary {
+    pub app_name: [core::sync::atomic::AtomicU8; DEPLOY_SHM_APP_NAME_CAP],
+    pub app_len: core::sync::atomic::AtomicU8,
+    pub format: core::sync::atomic::AtomicU8,
+    pub object_count: core::sync::atomic::AtomicU8,
+    pub active: core::sync::atomic::AtomicU8,
+    pub _pad: u32,
+    pub version: AtomicU64,
+    pub reqs: AtomicU64,
+    pub traps: AtomicU64,
 }
 
 /// Per-worker isolated deploy acknowledgment + telemetry page (`ReadWrite` ONLY in that single
@@ -292,12 +325,17 @@ pub struct DeployShm {
 pub struct WorkerAckShm {
     pub ack_seq: AtomicU64,
     pub ack_ok: AtomicU32,
+    pub ack_code: AtomicU32,
     pub worker_id: AtomicU32,
     pub deployed_apps: AtomicU32,
-    pub _pad0: u32,
     pub reqs_served: AtomicU64,
     pub traps_total: AtomicU64,
+    pub staged_version: AtomicU64,
+    pub caps_denied_total: AtomicU64,
+    pub apps: [AppSlotSummary; MAX_WORKER_ACK_APPS],
 }
+
+const _: () = assert!(core::mem::size_of::<AppSlotSummary>() == 64);
 
 pub const DEPLOY_SHM_PAGES: u64 = (core::mem::size_of::<DeployShm>().div_ceil(PAGE_SIZE)) as u64;
 pub const WORKER_ACK_PAGES: u64 =

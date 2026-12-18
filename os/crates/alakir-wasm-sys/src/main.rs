@@ -1495,6 +1495,34 @@ impl Dispatcher {
             return;
         };
 
+        // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>`, strictly
+        // over `SHM_TLS_WASM`, routed to `CoreRaft` with `reply_to_tls = true`).
+        if path.starts_with(b"/_internal/app-floor/") {
+            if self.core_raft.resetting {
+                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
+                return;
+            }
+            if now_ms > self.last_raft_tick_ms {
+                self.deliver_raft_tick(now_ms);
+                if self.core_raft.resetting {
+                    self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
+                    return;
+                }
+            }
+            if !self.track_req(ActorId::CoreRaft, sqe.req_id, now_ms, true) {
+                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+                return;
+            }
+            let Some(in_len) =
+                encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
+            else {
+                let _ = self.untrack_req(ActorId::CoreRaft, sqe.req_id);
+                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+                return;
+            };
+            self.step_and_dispatch(ActorId::CoreRaft, in_len);
+            return;
+        }
         // Authenticated mTLS Admin control plane (`admin.alakir.internal` verified by `tlsd`).
         if path.starts_with(b"/admin/pg/") {
             if self.mini_neon.resetting {
@@ -1587,8 +1615,11 @@ impl Dispatcher {
             return;
         };
 
-        // Public untrusted HTTP (`:8080`) MUST NEVER reach privileged `/pg/*` or `/admin/*` control routes.
-        if path.starts_with(b"/pg/") || path.starts_with(b"/admin/") {
+        // Public untrusted HTTP (`:8080`) MUST NEVER reach privileged `/pg/*`, `/admin/*`, or `/_internal/*`.
+        if path.starts_with(b"/pg/")
+            || path.starts_with(b"/admin/")
+            || path.starts_with(b"/_internal/")
+        {
             self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
             return;
         }

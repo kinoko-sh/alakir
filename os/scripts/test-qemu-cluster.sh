@@ -8,9 +8,10 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 PROFILE="${PROFILE:-release}"
 TEST_TARGET_DIR="$CARGO_TARGET_DIR/test-hooks"
 KERNEL_ELF="$TEST_TARGET_DIR/aarch64-unknown-none/$PROFILE/alakir-kernel"
+PKI_DIR="$CARGO_TARGET_DIR/pki"
 
-if [ ! -f "$KERNEL_ELF" ]; then
-    echo "missing kernel binary at $KERNEL_ELF (run ./os/scripts/test-qemu.sh first)" >&2
+if [ ! -f "$KERNEL_ELF" ] || [ ! -f "$CARGO_TARGET_DIR/multi_v1.alkrap" ]; then
+    echo "missing kernel or multi_v1.alkrap (run ./os/scripts/test-qemu.sh first)" >&2
     exit 1
 fi
 
@@ -21,16 +22,17 @@ for i in 1 2 3; do
     dd if=/dev/zero of="$TMP_DIR/node${i}.img" bs=4096 count=256 status=none
 done
 
-python3 - "$KERNEL_ELF" "$TMP_DIR" <<'PY'
+python3 - "$KERNEL_ELF" "$TMP_DIR" "$PKI_DIR" "$CARGO_TARGET_DIR" <<'PY'
 import http.client
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 
-kernel_elf, tmp_dir = sys.argv[1], sys.argv[2]
+kernel_elf, tmp_dir, pki_dir, bundle_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -66,6 +68,43 @@ def http_req(port: int, method: str, path: str, timeout: float = 4.0) -> tuple[i
     finally:
         conn.close()
 
+def https_mtls_req(
+    port: int,
+    node_id: int,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    timeout: float = 15.0,
+) -> tuple[int, str]:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+    ctx.load_cert_chain(certfile=f"{pki_dir}/admin.pem", keyfile=f"{pki_dir}/admin.key.pem")
+    ctx.check_hostname = True
+    raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    tls = ctx.wrap_socket(raw, server_hostname=f"node-{node_id}.alakir.internal")
+    try:
+        hdr = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: node-{node_id}.alakir.internal\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        tls.sendall(hdr + body)
+        chunks = []
+        while True:
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw_resp = b"".join(chunks)
+        head, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        status = int(status_line.split()[1])
+        return status, resp_body.decode("utf-8", errors="replace")
+    finally:
+        tls.close()
+
 def parse_status(body: str) -> dict[str, str]:
     out = {}
     for tok in body.strip().split():
@@ -75,9 +114,10 @@ def parse_status(body: str) -> dict[str, str]:
     return out
 
 class QemuNode:
-    def __init__(self, node_id: int, http_port: int, peer_base: int, disk_path: str):
+    def __init__(self, node_id: int, http_port: int, admin_port: int, peer_base: int, disk_path: str):
         self.node_id = node_id
         self.http_port = http_port
+        self.admin_port = admin_port
         self.peer_base = peer_base
         self.peer_port = peer_base + node_id
         self.disk_path = disk_path
@@ -107,6 +147,7 @@ class QemuNode:
             "-netdev", (
                 f"user,id=n0,"
                 f"hostfwd=tcp:127.0.0.1:{self.http_port}-:8080,"
+                f"hostfwd=tcp:127.0.0.1:{self.admin_port}-:8443,"
                 f"hostfwd=tcp:127.0.0.1:{self.peer_port}-:9000"
             ),
             "-device", f"virtio-net-pci,netdev=n0,mac={mac},disable-legacy=on,disable-modern=off",
@@ -166,7 +207,7 @@ class QemuNode:
 
 peer_base = find_contiguous_peer_base()
 nodes = {
-    i: QemuNode(i, free_port(), peer_base, f"{tmp_dir}/node{i}.img")
+    i: QemuNode(i, free_port(), free_port(), peer_base, f"{tmp_dir}/node{i}.img")
     for i in (1, 2, 3)
 }
 
@@ -286,6 +327,46 @@ try:
             break
         time.sleep(0.15)
     assert caught_up, f"old leader failed to rejoin & catch up: {nodes[leader_id].status()}"
+
+    # 7. Slice 15 Proof (9): 3-node cluster ALKRAP01 deploy + `:9000` mTLS follower-to-leader
+    #    `MSG_FLOOR_REQ` forwarding + cross-node monotonic AppFloor anti-replay!
+    with open(f"{bundle_dir}/multi_v1.alkrap", "rb") as f:
+        multi_v1 = f.read()
+    with open(f"{bundle_dir}/multi_v2.alkrap", "rb") as f:
+        multi_v2 = f.read()
+
+    cluster_leader = nodes[new_leader_id]
+    cluster_follower = nodes[leader_id]  # Rejoined old leader is now an active Follower!
+
+    st, body = https_mtls_req(
+        cluster_leader.admin_port, cluster_leader.node_id, "POST", "/admin/deploy/multi", multi_v1
+    )
+    print(f"    Leader (node {cluster_leader.node_id}) deploy multi v1 -> {st} {body.strip()!r}", flush=True)
+    assert st == 200 and "deployed multi v1" in body, f"leader v1 deploy failed: {st} {body!r}"
+
+    # Deploy the EXACT SAME v1 bundle through the Follower (proves `:9000` MSG_FLOOR_REQ forwarding + idempotent floor)!
+    st, body = https_mtls_req(
+        cluster_follower.admin_port, cluster_follower.node_id, "POST", "/admin/deploy/multi", multi_v1
+    )
+    print(f"    Follower (node {cluster_follower.node_id}) deploy multi v1 via :9000 forward -> {st} {body.strip()!r}", flush=True)
+    assert st == 200 and "deployed multi v1" in body, f"follower v1 deploy failed: {st} {body!r}"
+
+    st, body = http_req(cluster_follower.http_port, "GET", "/w/multi/edge/hello")
+    print(f"    Follower (node {cluster_follower.node_id}) GET /w/multi/edge/hello -> {st} {body.strip()!r}", flush=True)
+    assert st == 200 and body == "edge v1\n", f"follower /w/multi/edge/hello failed: {st} {body!r}"
+
+    # Upgrade to v2 on Leader, then verify replaying v1 against Follower returns 409!
+    st, body = https_mtls_req(
+        cluster_leader.admin_port, cluster_leader.node_id, "POST", "/admin/deploy/multi", multi_v2
+    )
+    print(f"    Leader (node {cluster_leader.node_id}) deploy multi v2 -> {st} {body.strip()!r}", flush=True)
+    assert st == 200 and "deployed multi v2" in body, f"leader v2 deploy failed: {st} {body!r}"
+
+    st, body = https_mtls_req(
+        cluster_follower.admin_port, cluster_follower.node_id, "POST", "/admin/deploy/multi", multi_v1
+    )
+    print(f"    Follower (node {cluster_follower.node_id}) replay multi v1 after leader v2 -> {st} {body.strip()!r}", flush=True)
+    assert st == 409, f"follower must reject stale v1 replay after leader v2 with 409, got {st} {body!r}"
 
     for i, n in nodes.items():
         out = "".join(n.lines)

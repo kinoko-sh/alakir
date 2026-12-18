@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 alakir-heap = { path = "../alakir-heap" }
+alakir-app-manifest = { path = "../alakir-app-manifest" }
 alakir-os-abi = { path = "../alakir-os-abi" }
 alakir-pulley-cfg = { path = "../alakir-pulley-cfg" }
 alakir-ring = { path = "../alakir-ring" }

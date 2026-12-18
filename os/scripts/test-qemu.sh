@@ -19,10 +19,11 @@ CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 PKI_DIR="$BASE_TARGET_DIR/pki"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, alakir-tls-crypto, core-raft, mini-neon)..."
-    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring -p alakir-tls-crypto
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-app-manifest, alakir-ring, alakir-tls-crypto, core-raft, mini-neon, alakir-deploy)..."
+    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
+    cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."
     cargo build --offline --manifest-path tools/gen-pki/Cargo.toml \
@@ -132,6 +133,52 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" --sign "$PKI_DIR/deploy.key" demo 3 \
         "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/user_worker.wasm" \
         "$BASE_TARGET_DIR/user_worker_v3_broken.bundle"
+    # Signed ALKRWM01 bundle targeting app `multi` at v9 (used to prove ALKRAP01 -> ALKRWM01 downgrade rejection).
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" --sign "$PKI_DIR/deploy.key" multi 9 \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/user_worker.wasm" \
+        "$BASE_TARGET_DIR/multi_wm01_v9.bundle"
+
+    echo "==> Building alakir-deploy CLI & ALKRAP01 multi-app bundles (v1, v2, v3-broken)..."
+    cargo build --offline --manifest-path tools/alakir-deploy/Cargo.toml \
+        --target "$HOST_TRIPLE" --release
+    ALAKIR_DEPLOY_BIN="$BASE_TARGET_DIR/$HOST_TRIPLE/release/alakir-deploy"
+    "$ALAKIR_DEPLOY_BIN" check --manifest "$ROOT_DIR/actors/multi-app/alakir.toml"
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$ROOT_DIR/actors/multi-app/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 1 --out "$BASE_TARGET_DIR/multi_v1.alkrap"
+
+    # Build multi-app v2 and v3-broken feature variants into self-contained manifest dirs (`wasm = "..."` mode).
+    mkdir -p "$BASE_TARGET_DIR/multi-v2" "$BASE_TARGET_DIR/multi-v3-broken"
+    cargo build --offline --manifest-path actors/multi-app/Cargo.toml \
+        --target wasm32-unknown-unknown --features v2 --release
+    cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/multi-v2/multi_app.wasm"
+    cat > "$BASE_TARGET_DIR/multi-v2/alakir.toml" <<'TOML'
+schema = 1
+app = "multi"
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[worker.edge]
+wasm = "multi_app.wasm"
+export = "edge"
+limits = { max_fuel = 2_000_000, max_memory_kib = 256, max_turns = 4, reply_timeout_ms = 2_000 }
+caps.db = ["main:ro"]
+caps.egress = ["api.stripe.com"]
+
+[worker.restricted]
+wasm = "multi_app.wasm"
+export = "restricted"
+limits = { max_fuel = 2_000_000, max_memory_kib = 256, max_turns = 4, reply_timeout_ms = 2_000 }
+TOML
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v2/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 2 --out "$BASE_TARGET_DIR/multi_v2.alkrap"
+
+    cargo build --offline --manifest-path actors/multi-app/Cargo.toml \
+        --target wasm32-unknown-unknown --features v3-broken --release
+    cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-broken/multi_app.wasm"
+    cp "$BASE_TARGET_DIR/multi-v2/alakir.toml" "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml"
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 3 --out "$BASE_TARGET_DIR/multi_v3_broken.alkrap"
 fi
 
 KERNEL_ELF="$BIN_DIR/alakir-kernel"
@@ -142,7 +189,7 @@ trap 'rm -f "$DISK_IMG"' EXIT
 # Create fresh 1 MiB raw block disk (zero filesystem).
 dd if=/dev/zero of="$DISK_IMG" bs=4096 count=256 status=none
 
-python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" "$BASE_TARGET_DIR" <<'PY'
+python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" "$BASE_TARGET_DIR" "$HOST_TRIPLE" "$ROOT_DIR" <<'PY'
 import concurrent.futures
 import http.client
 import re
@@ -150,9 +197,12 @@ import socket
 import ssl
 import subprocess
 import sys
+import struct
 import threading
+import time
 
-kernel_elf, disk_img, pki_dir, bundle_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+kernel_elf, disk_img, pki_dir, bundle_dir, host_triple, root_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+alakir_deploy_bin = f"{bundle_dir}/{host_triple}/release/alakir-deploy"
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -871,12 +921,12 @@ def run_boot(
                 st, body = http_req(port, "GET", "/w/demo/hello")
                 assert st == 200 and body == "user-worker v2\n", f"expected v2 on all workers, got {st} {body!r}"
 
-            # Anti-downgrade check: replaying valid signed v1 bundle after v2 is live MUST be rejected!
+            # Anti-downgrade check: replaying valid signed v1 bundle after v2 is live MUST be rejected with 409!
             st, body = https_mtls_req(
                 admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v1_bundle
             )
             print(f"    mTLS :8443 POST /admin/deploy/demo (v1 downgrade replay) -> {st} {body.strip()!r}", flush=True)
-            assert st == 500 and "deploy failed demo v1" in body, f"v1 downgrade must fail: {st} {body!r}"
+            assert st == 409 and "stale app version" in body, f"v1 downgrade must 409: {st} {body!r}"
 
             st, body = https_mtls_req(
                 admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v3_bundle
@@ -975,6 +1025,194 @@ def run_boot(
                 assert st == 200 and "main\t4\t4\t5\t1\t1\t1\t1" in pg_st, f"bad /admin/pg/status: {pg_st!r}"
             finally:
                 pg.close()
+
+            # 16. Slice 15: Declarative App Manifest (`alakir.toml`), ALKRAP01, Per-Object Caps & `alakir-deploy` CLI!
+            with open(f"{bundle_dir}/multi_v1.alkrap", "rb") as f:
+                multi_v1 = f.read()
+            with open(f"{bundle_dir}/multi_v2.alkrap", "rb") as f:
+                multi_v2 = f.read()
+            with open(f"{bundle_dir}/multi_v3_broken.alkrap", "rb") as f:
+                multi_v3_broken = f.read()
+            with open(f"{bundle_dir}/multi_wm01_v9.bundle", "rb") as f:
+                multi_wm01_v9 = f.read()
+
+            # Proof (1): Tampered capability inside ALKRAP01 ManifestBody -> 403 BEFORE deserialization!
+            tampered_cap = bytearray(multi_v1)
+            cap_idx = tampered_cap.find(b"api.stripe.com")
+            assert cap_idx > 76, "expected api.stripe.com inside ALKRAP01 manifest"
+            tampered_cap[cap_idx] = ord("b")
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=bytes(tampered_cap)
+            )
+            print(f"    mTLS :8443 ALKRAP01 tampered-cap -> {st} {body.strip()!r}", flush=True)
+            assert st == 403 and "invalid deploy signature" in body, f"tampered cap must 403: {st} {body!r}"
+
+            # Proof (2): Wrong `pulley_abi_hash` inside ALKRAP01 ManifestBody -> 422!
+            bad_abi = bytearray(multi_v1)
+            # Header (76) + format_version(2) + flags(2) + app_len(1) + "multi"(5) + version(8) = 94
+            bad_abi[76 + 2 + 2 + 1 + 5 + 8] ^= 0x01
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=bytes(bad_abi)
+            )
+            print(f"    mTLS :8443 ALKRAP01 wrong pulley_abi_hash -> {st} {body.strip()!r}", flush=True)
+            assert st == 422 and "pulley abi hash mismatch" in body, f"wrong pulley_abi_hash must 422: {st} {body!r}"
+
+            # Proof (3): Concurrent deploy upload -> 429 BEFORE allocating 2nd 248 KiB buffer, clean release on close!
+            ctx_up = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx_up.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx_up.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+            ctx_up.load_cert_chain(certfile=admin_cert, keyfile=admin_key)
+            ctx_up.check_hostname = True
+            raw_up = socket.create_connection(("127.0.0.1", admin_port), timeout=5.0)
+            raw_up.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            tls_up = ctx_up.wrap_socket(raw_up, server_hostname="node-1.alakir.internal")
+            try:
+                partial_req = (
+                    b"POST /admin/deploy/multi HTTP/1.1\r\n"
+                    b"Host: node-1.alakir.internal\r\n"
+                    b"Content-Length: 200000\r\n"
+                    b"Connection: close\r\n\r\n"
+                    + b"X" * 1024
+                )
+                tls_up.sendall(partial_req)
+                time.sleep(0.15)
+                st_429, body_429 = https_mtls_req(
+                    admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v1
+                )
+                print(f"    mTLS :8443 concurrent deploy upload -> {st_429} {body_429.strip()!r}", flush=True)
+                assert st_429 == 429, f"concurrent deploy upload must return 429, got {st_429} {body_429!r}"
+            finally:
+                tls_up.close()
+            time.sleep(0.15)
+
+            # Proof (4): Real `alakir-deploy deploy` CLI auto-versioning (404 -> v1) & per-object routing!
+            cli_v1 = subprocess.run(
+                [
+                    alakir_deploy_bin, "deploy",
+                    "--manifest", f"{root_dir}/actors/multi-app/alakir.toml",
+                    "--key", f"{pki_dir}/deploy.key",
+                    "--endpoint", f"https://127.0.0.1:{admin_port}",
+                    "--ca", f"{pki_dir}/ca.pem",
+                    "--cert", admin_cert,
+                    "--cert-key", admin_key,
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            print(f"    alakir-deploy deploy (multi v1) rc={cli_v1.returncode}: {cli_v1.stdout.strip()}", flush=True)
+            assert cli_v1.returncode == 0 and "deployed multi v1" in cli_v1.stdout, (
+                f"alakir-deploy v1 failed: rc={cli_v1.returncode} out={cli_v1.stdout!r} err={cli_v1.stderr!r}"
+            )
+
+            # Verify BOTH objects route across BOTH SMP workers and unknown object returns 404!
+            for _ in range(4):
+                st, b = http_req(port, "GET", "/w/multi/edge/hello")
+                assert st == 200 and b == "edge v1\n", f"edge v1 bad: {st} {b!r}"
+                st, b = http_req(port, "GET", "/w/multi/restricted/hello")
+                assert st == 200 and b == "restricted v1\n", f"restricted v1 bad: {st} {b!r}"
+            st, _ = http_req(port, "GET", "/w/multi/unknown/hello")
+            assert st == 404, f"unknown object must 404, got {st}"
+            st, _ = http_req(port, "GET", "/w/multi")
+            assert st == 404, f"bare /w/multi on ALKRAP01 must 404, got {st}"
+
+            # Proof (5): Sibling memory & trap isolation across separate Wasmtime Stores!
+            # Bump `edge` 6 times (guarantees BOTH worker-0 and worker-1 have edge bump_counter >= 1).
+            edge_counts = []
+            for _ in range(6):
+                st, b = http_req(port, "GET", "/w/multi/edge/bump")
+                assert st == 200 and b.startswith("edge count="), f"edge bump failed: {st} {b!r}"
+                edge_counts.append(int(b.strip().split("=")[1]))
+            assert max(edge_counts) >= 2, f"expected edge counter persistence: {edge_counts}"
+            # Bump `restricted`, then trap `restricted` twice (resets `restricted` on worker(s))!
+            st, b = http_req(port, "GET", "/w/multi/restricted/bump")
+            assert st == 200 and b.startswith("restricted count="), f"restricted bump failed: {st} {b!r}"
+            for _ in range(2):
+                st, b = http_req(port, "GET", "/w/multi/restricted/trap")
+                assert st == 500 and b == "worker trap\n", f"restricted trap failed: {st} {b!r}"
+            # `edge` MUST NOT have been reset by `restricted`'s trap: subsequent bumps stay >= 2!
+            after_edge = []
+            for _ in range(4):
+                st, b = http_req(port, "GET", "/w/multi/edge/bump")
+                assert st == 200 and b.startswith("edge count="), f"post-trap edge bump failed: {st} {b!r}"
+                after_edge.append(int(b.strip().split("=")[1]))
+            print(f"    Sibling isolation: edge before={edge_counts} after restricted trap={after_edge}", flush=True)
+            assert min(after_edge) >= 2, f"edge Store was reset by sibling trap! {after_edge}"
+
+            # Proof (6): Per-object capability enforcement (NotImplemented vs CapDenied vs BlockRead 500)!
+            cap_checks = [
+                ("/w/multi/edge/db-ok", 200, "db main ro: NotImplemented\n"),
+                ("/w/multi/edge/db-denied", 200, "db other ro: CapDenied\n"),
+                ("/w/multi/edge/db-rw-denied", 200, "db main rw: CapDenied\n"),
+                ("/w/multi/edge/egress-ok", 200, "egress stripe: NotImplemented\n"),
+                ("/w/multi/edge/egress-denied", 200, "egress evil: CapDenied\n"),
+                ("/w/multi/restricted/db-ok", 200, "db main ro: CapDenied\n"),
+                ("/w/multi/restricted/egress-ok", 200, "egress stripe: CapDenied\n"),
+                ("/w/multi/restricted/bad-sys", 500, "worker bad cmd\n"),
+            ]
+            for cpath, exp_st, exp_b in cap_checks:
+                st, b = http_req(port, "GET", cpath)
+                print(f"    HTTP GET {cpath} -> {st} {b.strip()!r}", flush=True)
+                assert st == exp_st and b == exp_b, f"{cpath}: expected ({exp_st}, {exp_b!r}), got ({st}, {b!r})"
+
+            # Proof (7): Auto-versioned v2 via `alakir-deploy deploy`, replay 409, WM01 downgrade 409,
+            #            public :8080 /_internal/* 403, AND idempotent v2 same-hash redeploy 200!
+            cli_v2 = subprocess.run(
+                [
+                    alakir_deploy_bin, "deploy",
+                    "--manifest", f"{bundle_dir}/multi-v2/alakir.toml",
+                    "--key", f"{pki_dir}/deploy.key",
+                    "--endpoint", f"https://127.0.0.1:{admin_port}",
+                    "--ca", f"{pki_dir}/ca.pem",
+                    "--cert", admin_cert,
+                    "--cert-key", admin_key,
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            print(f"    alakir-deploy deploy (multi v2 auto-ver) rc={cli_v2.returncode}: {cli_v2.stdout.strip()}", flush=True)
+            assert cli_v2.returncode == 0 and "deployed multi v2" in cli_v2.stdout, (
+                f"alakir-deploy v2 failed: rc={cli_v2.returncode} out={cli_v2.stdout!r} err={cli_v2.stderr!r}"
+            )
+            for _ in range(4):
+                st, b = http_req(port, "GET", "/w/multi/edge/hello")
+                assert st == 200 and b == "edge v2\n", f"expected edge v2: {st} {b!r}"
+
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v1)
+            print(f"    mTLS :8443 multi v1 replay after v2 -> {st} {b.strip()!r}", flush=True)
+            assert st == 409, f"multi v1 replay must 409, got {st} {b!r}"
+
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_wm01_v9)
+            print(f"    mTLS :8443 ALKRAP01 -> ALKRWM01 v9 downgrade -> {st} {b.strip()!r}", flush=True)
+            assert st == 409 and "downgrade" in b, f"ALKRWM01 downgrade must 409, got {st} {b!r}"
+
+            st, b = http_req(port, "GET", "/_internal/app-floor/multi")
+            assert st == 403, f"public :8080 GET /_internal/app-floor/multi must 403, got {st} {b!r}"
+            st, b = http_req(port, "POST", "/_internal/app-floor/multi", body=b"X" * 41)
+            assert st == 403, f"public :8080 POST /_internal/app-floor/multi must 403, got {st} {b!r}"
+
+            # Idempotent same-hash v2 redeploy -> 200!
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v2)
+            print(f"    mTLS :8443 idempotent multi v2 redeploy -> {st} {b.strip()!r}", flush=True)
+            assert st == 200 and "deployed multi v2" in b, f"idempotent v2 failed: {st} {b!r}"
+
+            # Proof (8): Partial v3-broken healthcheck failure rolls back ALL objects atomically without burning v3!
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v3_broken)
+            print(f"    mTLS :8443 multi v3-broken partial healthcheck -> {st} {b.strip()!r}", flush=True)
+            assert st == 500 and "healthcheck" in b, f"v3-broken must 500 healthcheck, got {st} {b!r}"
+            for _ in range(4):
+                st, b = http_req(port, "GET", "/w/multi/edge/hello")
+                assert st == 200 and b == "edge v2\n", f"edge must remain v2 after v3 rollback: {st} {b!r}"
+                st, b = http_req(port, "GET", "/w/multi/restricted/hello")
+                assert st == 200 and b == "restricted v2\n", f"restricted must remain v2 after v3 rollback: {st} {b!r}"
+
+            st, app_info = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
+            print(f"    mTLS :8443 GET /admin/apps/multi -> {st} {app_info.strip()!r}", flush=True)
+            assert st == 200
+            am = dict(tok.split("=", 1) for tok in app_info.strip().split())
+            assert int(am["floor_version"]) == 2, f"v3 must NOT be burned on failed PREPARE: {am}"
+            assert int(am["w0_ver"]) == 2 and int(am["w1_ver"]) == 2, f"both workers must stay on v2: {am}"
+            assert int(am["w0_objs"]) == 2 and int(am["w1_objs"]) == 2, f"both workers must report 2 objects: {am}"
+            assert int(am["caps_denied"]) >= 6, f"expected >=6 caps_denied telemetry: {am}"
+            st, apps_list = https_mtls_req(admin_port, "GET", "/admin/apps", admin_cert, admin_key)
+            assert st == 200 and "app=demo " in apps_list and "app=multi " in apps_list, f"bad /admin/apps: {apps_list!r}"
         else:
             # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")
@@ -1028,6 +1266,16 @@ def run_boot(
             finally:
                 pg_dev.close()
 
+            # Boot 2: Verify `core-raft` AppFloor survived cold reboot (ALKRCS02) and STILL blocks v1 replay!
+            st, app_info = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
+            print(f"    mTLS :8443 GET /admin/apps/multi (after reboot) -> {st} {app_info.strip()!r}", flush=True)
+            assert st == 200 and "floor_version=2 " in app_info, f"AppFloor lost after reboot: {st} {app_info!r}"
+            with open(f"{bundle_dir}/multi_v1.alkrap", "rb") as f:
+                multi_v1 = f.read()
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v1)
+            print(f"    mTLS :8443 multi v1 replay (after reboot) -> {st} {b.strip()!r}", flush=True)
+            assert st == 409, f"rebooted node must STILL reject v1 replay with 409: {st} {b!r}"
+
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
         assert status == 200 and body == "bye\n", f"unexpected shutdown response: {status} {body!r}"
@@ -1065,21 +1313,29 @@ def run_boot(
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft\+mini-neon, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
-    assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
-    assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[tlsd\]: rejected unsigned/tampered deploy bundle$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v1$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v1$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v2$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v2$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(Unreachable\) -- resetting Store$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(OutOfFuel\) -- resetting Store$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(ForbiddenCmd\) -- resetting Store$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-0\]: rejected downgrade/replay for 'demo' \(v1 <= v2\)$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-1\]: rejected downgrade/replay for 'demo' \(v1 <= v2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[tlsd\]: rejected unsigned/tampered ALKRAP01 bundle$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v1 \(ALKRWM01, objects=1\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v1 \(ALKRWM01, objects=1\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v2 \(ALKRWM01, objects=1\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v2 \(ALKRWM01, objects=1\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'multi' v1 \(ALKRAP01, objects=2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'multi' v1 \(ALKRAP01, objects=2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'multi' v2 \(ALKRAP01, objects=2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'multi' v2 \(ALKRAP01, objects=2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: idempotent commit 'multi' v2 \(unchanged\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: idempotent commit 'multi' v2 \(unchanged\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo\.default' v1 aborted \(Unreachable\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo\.default' v1 aborted \(OutOfFuel\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo\.default' v1 aborted \(ForbiddenSysCmd\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'multi\.restricted' v1 aborted \(ForbiddenSysCmd\) -- resetting Store$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-worker-0\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-worker-1\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: ALKRAP01 'multi\.restricted' v3 failed healthcheck -- rolled back$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: ALKRAP01 'multi\.restricted' v3 failed healthcheck -- rolled back$", out, re.M)
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) -- resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) -- resetting Store", out, re.M)

@@ -7,11 +7,10 @@ use alakir_core::raft::{
     AppendReq, AppendResp, LogEntry, MembershipConfig, RaftMsg, Snapshot, SnapshotReq,
     SnapshotResp, VoteReq, VoteResp,
 };
-use alakir_core::state::Command;
 use alakir_core::types::NodeId;
-use alakir_os_abi::MAX_PEER_MSG_LEN;
+use alakir_os_abi::{MAX_DEPLOY_APP_NAME_LEN, MAX_PEER_MSG_LEN, is_valid_app_name};
 
-use crate::wal;
+use crate::wal::{self, APP_FLOOR_WIRE_LEN, AppFloorEntry, RaftCmd};
 
 const MSG_VOTE_REQ: u8 = 1;
 const MSG_VOTE_RESP: u8 = 2;
@@ -19,6 +18,23 @@ const MSG_APPEND_REQ: u8 = 3;
 const MSG_APPEND_RESP: u8 = 4;
 const MSG_SNAPSHOT_REQ: u8 = 5;
 const MSG_SNAPSHOT_RESP: u8 = 6;
+const MSG_FLOOR_REQ: u8 = 7;
+const MSG_FLOOR_RESP: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerWireMsg {
+    Raft(RaftMsg<RaftCmd, Vec<u8>>),
+    FloorReq {
+        corr_id: u64,
+        app: String,
+        set: Option<AppFloorEntry>,
+    },
+    FloorResp {
+        corr_id: u64,
+        status: u16,
+        body: Vec<u8>,
+    },
+}
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -60,7 +76,7 @@ fn get_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
     Some(v)
 }
 
-pub fn encode_raft_msg(msg: &RaftMsg<Command, Vec<u8>>) -> Option<Vec<u8>> {
+pub fn encode_raft_msg(msg: &RaftMsg<RaftCmd, Vec<u8>>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     match msg {
         RaftMsg::VoteReq(r) => {
@@ -138,7 +154,86 @@ pub fn encode_raft_msg(msg: &RaftMsg<Command, Vec<u8>>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<Command, Vec<u8>>> {
+pub fn encode_floor_req(corr_id: u64, app: &str, set: Option<AppFloorEntry>) -> Option<Vec<u8>> {
+    if !is_valid_app_name(app.as_bytes()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64);
+    put_u8(&mut out, MSG_FLOOR_REQ);
+    put_u64(&mut out, corr_id);
+    put_u8(&mut out, u8::from(set.is_some()));
+    put_u8(&mut out, app.len() as u8);
+    out.extend_from_slice(app.as_bytes());
+    if let Some(entry) = set {
+        out.extend_from_slice(&entry.encode_wire());
+    }
+    (out.len() <= MAX_PEER_MSG_LEN).then_some(out)
+}
+
+pub fn encode_floor_resp(corr_id: u64, status: u16, body: &[u8]) -> Option<Vec<u8>> {
+    if body.len() > 256 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(13 + body.len());
+    put_u8(&mut out, MSG_FLOOR_RESP);
+    put_u64(&mut out, corr_id);
+    put_u16(&mut out, status);
+    put_u16(&mut out, body.len() as u16);
+    out.extend_from_slice(body);
+    (out.len() <= MAX_PEER_MSG_LEN).then_some(out)
+}
+
+pub fn decode_peer_wire_msg(buf: &[u8]) -> Option<PeerWireMsg> {
+    if buf.len() > MAX_PEER_MSG_LEN {
+        return None;
+    }
+    let first = *buf.first()?;
+    if first == MSG_FLOOR_REQ {
+        let mut pos = 1usize;
+        let corr_id = get_u64(buf, &mut pos)?;
+        let is_set = get_bool(buf, &mut pos)?;
+        let alen = get_u8(buf, &mut pos)? as usize;
+        if alen == 0 || alen > MAX_DEPLOY_APP_NAME_LEN {
+            return None;
+        }
+        let aend = pos.checked_add(alen)?;
+        let app_bytes = buf.get(pos..aend)?;
+        if !is_valid_app_name(app_bytes) {
+            return None;
+        }
+        let app = core::str::from_utf8(app_bytes).ok()?.to_string();
+        pos = aend;
+        let set = if is_set {
+            let fend = pos.checked_add(APP_FLOOR_WIRE_LEN)?;
+            let slice = buf.get(pos..fend)?;
+            pos = fend;
+            Some(AppFloorEntry::decode_wire(slice)?)
+        } else {
+            None
+        };
+        return (pos == buf.len()).then_some(PeerWireMsg::FloorReq { corr_id, app, set });
+    }
+    if first == MSG_FLOOR_RESP {
+        let mut pos = 1usize;
+        let corr_id = get_u64(buf, &mut pos)?;
+        let status = get_u16(buf, &mut pos)?;
+        let blen = get_u16(buf, &mut pos)? as usize;
+        if blen > 256 {
+            return None;
+        }
+        let bend = pos.checked_add(blen)?;
+        let body = buf.get(pos..bend)?.to_vec();
+        pos = bend;
+        return (pos == buf.len()).then_some(PeerWireMsg::FloorResp {
+            corr_id,
+            status,
+            body,
+        });
+    }
+    decode_raft_msg(buf).map(PeerWireMsg::Raft)
+}
+
+pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<RaftCmd, Vec<u8>>> {
     if buf.len() > MAX_PEER_MSG_LEN {
         return None;
     }
@@ -301,12 +396,12 @@ mod tests {
                 entries: vec![LogEntry {
                     index: 2,
                     term: 4,
-                    payload: LogPayload::Command(Command::KvCas {
+                    payload: LogPayload::Command(RaftCmd::Core(alakir_core::state::Command::KvCas {
                         key: "quorum".into(),
                         expected_version: Some(0),
                         value: b"live".to_vec(),
                         now_ms: 999,
-                    }),
+                    })),
                 }],
                 leader_commit: 1,
                 read_round: 7,

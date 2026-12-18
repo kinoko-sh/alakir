@@ -12,9 +12,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-app-manifest"
+version = "0.1.0"
+dependencies = [
+ "alakir-os-abi",
+]
+
+[[package]]
 name = "alakir-deploy"
 version = "0.1.0"
 dependencies = [
+ "alakir-app-manifest",
  "alakir-os-abi",
  "alakir-pulley-cfg",
  "alakir-tls-crypto",

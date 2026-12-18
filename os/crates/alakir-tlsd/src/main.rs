@@ -24,21 +24,25 @@ use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
+use alakir_app_manifest::{parse_app_bundle, validate_manifest};
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    EGRESS_TARGET_S3, FmtBuf, HttpRespParse, MAX_DEPLOY_APP_NAME_LEN, MAX_DEPLOY_BUNDLE_BYTES,
-    MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN,
-    decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
+    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_WM01, EGRESS_TARGET_S3, FmtBuf, HttpRespParse,
+    MAX_APP_BUNDLE_BYTES, MAX_DEPLOY_APP_NAME_LEN, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN,
+    MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN, PULLEY_ABI_HASH, decode_egress_wire,
+    encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
     find_http_header_end, is_valid_app_name, parse_deploy_bundle,
     parse_http_request_head_with_max_body, parse_http_response,
 };
 use alakir_ring::{
-    Consumer, DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
-    DEPLOY_SHM_MAX_BUNDLE, DeployShm, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel,
-    NetWasmChannel, Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED,
-    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
-    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS,
-    TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
+    ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, Consumer,
+    DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe,
+    NetTlsChannel, NetWasmChannel, Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE,
+    TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
+    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA,
+    TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP,
@@ -49,7 +53,8 @@ use alakir_syscall::{
 use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
 use alakir_tls_crypto::{
     build_mtls_client_config, build_mtls_server_config, build_tls_client_config,
-    cert_matches_dns_name, current_unix_secs, seed_rng, set_uptime_secs, verify_deploy_signature,
+    cert_matches_dns_name, current_unix_secs, seed_rng, set_uptime_secs, sha256_bytes,
+    verify_app_manifest, verify_deploy_signature,
 };
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -81,15 +86,26 @@ const INITIAL_ADMIN_PLAIN_CAP: usize = 18 * 1024;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
+const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 25_000;
 const EGRESS_TIMEOUT_MS: u64 = 3_500;
-const DEPLOY_TIMEOUT_MS: u64 = 4_000;
+const DEPLOY_PHASE_TIMEOUT_MS: u64 = 5_000;
+const DEPLOY_QUARANTINE_TIMEOUT_MS: u64 = 30_000;
 const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
+/// Bit 62 tags internal `tlsd` -> `wasm-sys` (`/_internal/app-floor/*`) requests so their `req_id`
+/// can NEVER collide with `netd` `conn_id`s (`< 1<<62`) or `ClientEgress` IDs (`1<<63`).
+const INTERNAL_WASM_REQ_BIT: u64 = 1u64 << 62;
+const APP_FLOOR_WIRE_LEN: usize = 8 + 1 + 32;
 
 const _: () = assert!(WORKER_COUNT == 2);
 const _: () = assert!(
-    MAX_DEPLOY_BUNDLE_BYTES <= DEPLOY_SHM_MAX_BUNDLE
+    MAX_APP_BUNDLE_BYTES <= DEPLOY_SHM_MAX_BUNDLE
         && MAX_DEPLOY_APP_NAME_LEN <= DEPLOY_SHM_APP_NAME_CAP
 );
+
+const fn deploy_prepare_timeout_ms(object_count: usize) -> u64 {
+    let ms = 10_000u64.saturating_add((object_count as u64).saturating_mul(1_000));
+    if ms > 20_000 { 20_000 } else { ms }
+}
 
 // S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
 const S3_HOST_SNI: &str = "s3.alakir.internal";
@@ -106,11 +122,24 @@ static NODE3_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_DER"));
 static NODE3_KEY_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_KEY_DER"));
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum DeployPhase {
-    Preparing,
+    CheckingFloor {
+        req_id: u64,
+        bundle: Vec<u8>,
+    },
+    Preparing {
+        prepare_seq: u64,
+        timeout_ms: u64,
+    },
+    SettingFloor {
+        req_id: u64,
+        prepare_seq: u64,
+    },
     Committing,
-    Aborting { ok0: bool, ok1: bool },
+    Aborting {
+        status: u16,
+        msg: String,
+    },
 }
 
 struct ActiveDeploy {
@@ -119,8 +148,299 @@ struct ActiveDeploy {
     phase_seq: u64,
     phase: DeployPhase,
     app: String,
-    version: u32,
+    version: u64,
+    format: u8,
+    body_sha256: [u8; 32],
+    object_count: usize,
+    phase_started_ms: u64,
+}
+
+/// Held after a `DEPLOY_OP_PREPARE` timeout so `DeployShm` is NEVER overwritten while a slow
+/// worker might still be reading it. Once the late ack arrives (or after 30 s quarantine),
+/// `tlsd` publishes a bound `DEPLOY_OP_ABORT(prepare_seq, app, version)` and releases the fence.
+struct FenceWaitAbort {
+    prepare_seq: u64,
+    app: String,
+    version: u64,
     started_ms: u64,
+    abort_sent: bool,
+}
+
+struct PendingAppInspect {
+    req_id: u64,
+    conn_id: u64,
+    app: String,
+    started_ms: u64,
+}
+
+struct ValidatedBundle {
+    version: u64,
+    format: u8,
+    body_sha256: [u8; 32],
+    object_count: usize,
+    cwasm_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct AppFloorWire {
+    version: u64,
+    format: u8,
+    body_sha256: [u8; 32],
+}
+
+impl AppFloorWire {
+    fn encode(&self) -> [u8; APP_FLOOR_WIRE_LEN] {
+        let mut out = [0u8; APP_FLOOR_WIRE_LEN];
+        out[0..8].copy_from_slice(&self.version.to_le_bytes());
+        out[8] = self.format;
+        out[9..41].copy_from_slice(&self.body_sha256);
+        out
+    }
+
+    fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != APP_FLOOR_WIRE_LEN {
+            return None;
+        }
+        let version = u64::from_le_bytes(buf[0..8].try_into().ok()?);
+        let format = buf[8];
+        if version == 0 || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01) {
+            return None;
+        }
+        let body_sha256: [u8; 32] = buf[9..41].try_into().ok()?;
+        Some(Self {
+            version,
+            format,
+            body_sha256,
+        })
+    }
+}
+
+fn validate_incoming_bundle(
+    pubkey: &[u8; 32],
+    app_bytes: &[u8],
+    body: &[u8],
+) -> Result<ValidatedBundle, (u16, &'static [u8])> {
+    if body.starts_with(APP_BUNDLE_MAGIC) {
+        let parsed = parse_app_bundle(body).map_err(|_| (400u16, &b"bad app bundle\n"[..]))?;
+        if parsed.manifest.app_name.as_bytes() != app_bytes {
+            return Err((400, b"app name mismatch\n"));
+        }
+        if parsed.manifest.pulley_abi_hash != PULLEY_ABI_HASH {
+            return Err((422, b"pulley abi hash mismatch\n"));
+        }
+        if !verify_app_manifest(pubkey, parsed.sig, parsed.manifest_bytes) {
+            uprintln!("{TAG}: rejected unsigned/tampered ALKRAP01 bundle");
+            return Err((403, b"invalid deploy signature\n"));
+        }
+        if parsed.manifest.modules.len() != parsed.modules.len() {
+            return Err((400, b"bad app bundle\n"));
+        }
+        let mut total_cwasm = 0usize;
+        for (meta, blob) in parsed.manifest.modules.iter().zip(parsed.modules.iter()) {
+            if sha256_bytes(blob) != meta.cwasm_sha256 {
+                uprintln!("{TAG}: rejected ALKRAP01 module SHA-256 mismatch");
+                return Err((403, b"invalid module digest\n"));
+            }
+            total_cwasm = total_cwasm.saturating_add(blob.len());
+        }
+        if validate_manifest(&parsed.manifest).is_err() {
+            return Err((400, b"invalid app manifest\n"));
+        }
+        Ok(ValidatedBundle {
+            version: parsed.manifest.version,
+            format: APP_FORMAT_AP01,
+            body_sha256: sha256_bytes(parsed.manifest_bytes),
+            object_count: parsed.manifest.objects.len(),
+            cwasm_len: total_cwasm,
+        })
+    } else if body.starts_with(b"ALKRWM01") {
+        let parsed = parse_deploy_bundle(body).ok_or((400u16, &b"bad deploy bundle\n"[..]))?;
+        if parsed.version == 0 {
+            return Err((400, b"bad deploy version\n"));
+        }
+        if !verify_deploy_signature(pubkey, app_bytes, parsed.version, parsed.sig, parsed.cwasm) {
+            uprintln!("{TAG}: rejected unsigned/tampered deploy bundle");
+            return Err((403, b"invalid deploy signature\n"));
+        }
+        Ok(ValidatedBundle {
+            version: u64::from(parsed.version),
+            format: APP_FORMAT_WM01,
+            body_sha256: sha256_bytes(parsed.cwasm),
+            object_count: 1,
+            cwasm_len: parsed.cwasm.len(),
+        })
+    } else {
+        Err((400, b"bad deploy bundle\n"))
+    }
+}
+
+const fn map_ack_code_to_http(code: u32) -> u16 {
+    match code {
+        ACK_ERR_ABI => 422,
+        ACK_ERR_SIG => 403,
+        ACK_ERR_STALE_VER | ACK_ERR_DOWNGRADE | ACK_ERR_STALE_SEQ => 409,
+        ACK_ERR_BUDGET => 507,
+        ACK_ERR_PARSE | ACK_ERR_LIMITS => 400,
+        ACK_ERR_HEALTHCHECK => 500,
+        _ => 500,
+    }
+}
+
+const fn ack_code_label(code: u32) -> &'static str {
+    match code {
+        ACK_OK => "ok",
+        ACK_ERR_PARSE => "parse",
+        ACK_ERR_ABI => "abi",
+        ACK_ERR_SIG => "sig",
+        ACK_ERR_STALE_VER => "stale_ver",
+        ACK_ERR_DOWNGRADE => "downgrade",
+        ACK_ERR_HEALTHCHECK => "healthcheck",
+        ACK_ERR_BUDGET => "budget",
+        ACK_ERR_LIMITS => "limits",
+        ACK_ERR_STALE_SEQ => "stale_seq",
+        _ => "err",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorkerAppSnapshot {
+    format: u8,
+    object_count: u8,
+    version: u64,
+    reqs: u64,
+    traps: u64,
+}
+
+fn read_worker_app_slot(ack: *const WorkerAckShm, target: &str) -> Option<WorkerAppSnapshot> {
+    for i in 0..MAX_WORKER_ACK_APPS {
+        let entry = unsafe { &(*ack).apps[i] };
+        if entry.active.load(Ordering::Acquire) != 1 {
+            continue;
+        }
+        let len = (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
+        if len != target.len() {
+            continue;
+        }
+        let mut name_match = true;
+        for (j, &tb) in target.as_bytes().iter().enumerate() {
+            if entry.app_name[j].load(Ordering::Relaxed) != tb {
+                name_match = false;
+                break;
+            }
+        }
+        if !name_match {
+            continue;
+        }
+        let snap = WorkerAppSnapshot {
+            format: entry.format.load(Ordering::Relaxed),
+            object_count: entry.object_count.load(Ordering::Relaxed),
+            version: entry.version.load(Ordering::Relaxed),
+            reqs: entry.reqs.load(Ordering::Relaxed),
+            traps: entry.traps.load(Ordering::Relaxed),
+        };
+        if entry.active.load(Ordering::Acquire) == 1 {
+            return Some(snap);
+        }
+    }
+    None
+}
+
+fn list_worker_apps(wacks: [*const WorkerAckShm; WORKER_COUNT]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for ack in wacks {
+        for i in 0..MAX_WORKER_ACK_APPS {
+            let entry = unsafe { &(*ack).apps[i] };
+            if entry.active.load(Ordering::Acquire) != 1 {
+                continue;
+            }
+            let len = (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
+            for (j, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = entry.app_name[j].load(Ordering::Relaxed);
+            }
+            if entry.active.load(Ordering::Acquire) == 1
+                && let Ok(s) = core::str::from_utf8(&buf[..len])
+                && !names.iter().any(|n| n == s)
+            {
+                names.push(String::from(s));
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn format_app_status_line(
+    app: &str,
+    floor: Option<AppFloorWire>,
+    wacks: [*const WorkerAckShm; WORKER_COUNT],
+) -> String {
+    let s0 = read_worker_app_slot(wacks[0], app);
+    let s1 = read_worker_app_slot(wacks[1], app);
+    let caps_denied = unsafe { (*wacks[0]).caps_denied_total.load(Ordering::Relaxed) }
+        .saturating_add(unsafe { (*wacks[1]).caps_denied_total.load(Ordering::Relaxed) });
+    let (fv, ff) = floor.map_or((0, 0), |f| (f.version, f.format));
+    format!(
+        "app={app} floor_version={fv} floor_format={ff} w0_ver={} w0_objs={} w0_reqs={} w0_traps={} w1_ver={} w1_objs={} w1_reqs={} w1_traps={} caps_denied={caps_denied}\n",
+        s0.map_or(0, |s| s.version),
+        s0.map_or(0, |s| s.object_count),
+        s0.map_or(0, |s| s.reqs),
+        s0.map_or(0, |s| s.traps),
+        s1.map_or(0, |s| s.version),
+        s1.map_or(0, |s| s.object_count),
+        s1.map_or(0, |s| s.reqs),
+        s1.map_or(0, |s| s.traps),
+    )
+}
+
+fn send_internal_wasm_http(
+    wasm_sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    notify_wasm: &mut bool,
+    req_id: u64,
+    method: &[u8],
+    path: &[u8],
+    body: &[u8],
+) -> Result<bool, SysError> {
+    let mut sqe = NetSqe {
+        req_id,
+        len: 0,
+        _pad: 0,
+        data: [0; NET_PAYLOAD_BYTES],
+    };
+    let Some(n) = encode_http_wire(&mut sqe.data, method, path, body) else {
+        return Ok(false);
+    };
+    sqe.len = n as u32;
+    match wasm_sq.try_push(sqe) {
+        Ok(()) => {
+            *notify_wasm = true;
+            Ok(true)
+        }
+        Err(RingErr::Full) => Ok(false),
+        Err(RingErr::CorruptPeer) => Err(SysError::Fault),
+    }
+}
+
+fn reply_admin_session(
+    sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
+    conn_id: u64,
+    self_node_id: u64,
+    scratch: &mut [u8; 4096],
+    status: u16,
+    body: &[u8],
+) {
+    if let Some(sess) = sessions
+        .iter_mut()
+        .flatten()
+        .find(|s| s.conn_id == conn_id && s.role == TlsRole::ServerAdmin)
+    {
+        sess.tx_plain.push_back(format_http_response(status, body));
+        sess.close_after_tx = true;
+        sess.drive(self_node_id, scratch);
+    }
 }
 
 fn node_identity(node_id: u64) -> Option<(&'static [u8], &'static [u8])> {
@@ -656,10 +976,13 @@ const fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
         _ => "Status",
     }
 }
@@ -742,10 +1065,13 @@ unsafe fn volatile_copy_to_shm(src: &[u8], dst: *mut u8) {
 
 /// Publish a 2-phase deploy command (`PREPARE` / `COMMIT` / `ABORT`) under an even/odd seqlock.
 /// Returns the committed even sequence number (`last_seq` advances by +2).
+#[allow(clippy::too_many_arguments)]
 fn publish_deploy_seqlock(
     shm: *mut DeployShm,
     last_seq: &mut u64,
     op: u32,
+    target_seq: u64,
+    target_version: u64,
     app: &[u8],
     bundle: &[u8],
 ) -> Option<u64> {
@@ -763,6 +1089,8 @@ fn publish_deploy_seqlock(
         ptr::write_volatile(&raw mut (*shm).op, op);
         ptr::write_volatile(&raw mut (*shm).app_len, app.len() as u32);
         ptr::write_volatile(&raw mut (*shm).bundle_len, bundle.len() as u32);
+        ptr::write_volatile(&raw mut (*shm).target_seq, target_seq);
+        ptr::write_volatile(&raw mut (*shm).target_version, target_version);
         if !app.is_empty() {
             volatile_copy_to_shm(app, (&raw mut (*shm).app_name).cast::<u8>());
         }
@@ -930,8 +1258,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut deploy_seqlock = 0u64;
     let mut fenced_seq = 0u64;
     let mut next_deploy_num = 1u64;
+    let mut next_internal_req_seq = 1u64;
     let mut worker_dead = [false; WORKER_COUNT];
     let mut active_deploy: Option<ActiveDeploy> = None;
+    let mut fence_wait: Option<FenceWaitAbort> = None;
+    let mut deploy_upload_conn: Option<u64> = None;
+    let mut pending_app_inspects: Vec<PendingAppInspect> = Vec::new();
 
     let mut s3_endpoint: Option<([u8; 4], u16)> = None;
     let mut next_egress_seq = 1u64;
@@ -952,120 +1284,407 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         let now_ms = user::clock_ms();
         set_uptime_secs(now_ms / 1000);
 
-        // 0. Drive 2-phase seqlock deploy (`PREPARE` -> `COMMIT` | `ABORT`) so both workers
-        //    converge atomically on the exact same `(app, version)` with zero split-brain.
-        if let Some(dep) = active_deploy.as_mut() {
-            if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
-                match dep.phase {
-                    DeployPhase::Preparing => {
-                        let ok0 = !worker_dead[0]
-                            && unsafe { (*wack0).ack_ok.load(Ordering::Relaxed) } == 1;
-                        let ok1 = !worker_dead[1]
-                            && unsafe { (*wack1).ack_ok.load(Ordering::Relaxed) } == 1;
-                        let (next_op, next_phase) = if ok0 && ok1 {
-                            (DEPLOY_OP_COMMIT, DeployPhase::Committing)
-                        } else {
-                            (DEPLOY_OP_ABORT, DeployPhase::Aborting { ok0, ok1 })
-                        };
-                        if let Some(seq2) =
-                            publish_deploy_seqlock(deploy_shm, &mut deploy_seqlock, next_op, &[], &[])
-                        {
-                            dep.phase = next_phase;
-                            dep.phase_seq = seq2;
-                            let _ = notify_workers(&mut worker_dead);
-                        } else {
-                            let dep = active_deploy.take().unwrap();
-                            if let Some(sess) = sessions
-                                .iter_mut()
-                                .flatten()
-                                .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
-                            {
-                                sess.tx_plain.push_back(format_http_response(
-                                    500,
-                                    b"deploy sequence exhausted\n",
-                                ));
-                                sess.close_after_tx = true;
-                                sess.drive(self_node_id, &mut scratch);
+        // 0-fence. Drive deferred `FenceWaitAbort` after a `PREPARE` timeout: NEVER touch
+        //          `DeployShm` until late worker acks arrive or 30 s quarantine releases the fence,
+        //          then immediately publish a bound `DEPLOY_OP_ABORT(prepare_seq, app, version)`.
+        if let Some(fw) = fence_wait.as_mut() {
+            if !fw.abort_sent {
+                if workers_caught_up(wacks, worker_dead, fw.prepare_seq) {
+                    if let Some(aseq) = publish_deploy_seqlock(
+                        deploy_shm,
+                        &mut deploy_seqlock,
+                        DEPLOY_OP_ABORT,
+                        fw.prepare_seq,
+                        fw.version,
+                        fw.app.as_bytes(),
+                        &[],
+                    ) {
+                        fenced_seq = aseq;
+                        fw.abort_sent = true;
+                        fw.started_ms = now_ms;
+                        let _ = notify_workers(&mut worker_dead);
+                        did_work = true;
+                    }
+                } else if now_ms.saturating_sub(fw.started_ms) >= DEPLOY_QUARANTINE_TIMEOUT_MS {
+                    for w in 0..WORKER_COUNT {
+                        if !worker_dead[w] {
+                            let s = unsafe { (*wacks[w]).ack_seq.load(Ordering::Acquire) };
+                            if s < fw.prepare_seq {
+                                uprintln!("{TAG}: quarantining wedged wasm-worker-{w} after 30s deploy timeout");
+                                worker_dead[w] = true;
                             }
                         }
                     }
-                    DeployPhase::Committing => {
-                        let ok0 = !worker_dead[0]
-                            && unsafe { (*wack0).ack_ok.load(Ordering::Relaxed) } == 1;
-                        let ok1 = !worker_dead[1]
-                            && unsafe { (*wack1).ack_ok.load(Ordering::Relaxed) } == 1;
-                        let dep = active_deploy.take().unwrap();
-                        let (status, msg) = if ok0 && ok1 {
-                            (
-                                200u16,
-                                format!(
-                                    "deployed {} v{} seq={} workers=2\n",
-                                    dep.app, dep.version, dep.deploy_num
-                                ),
-                            )
-                        } else {
-                            (
-                                500u16,
-                                format!(
-                                    "deploy commit failed {} v{} (w0={} w1={})\n",
-                                    dep.app,
-                                    dep.version,
-                                    if ok0 { "ok" } else { "err" },
-                                    if ok1 { "ok" } else { "err" },
-                                ),
-                            )
-                        };
-                        if let Some(sess) = sessions
-                            .iter_mut()
-                            .flatten()
-                            .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
-                        {
-                            sess.tx_plain
-                                .push_back(format_http_response(status, msg.as_bytes()));
-                            sess.close_after_tx = true;
-                            sess.drive(self_node_id, &mut scratch);
-                        }
+                    if worker_dead.iter().all(|&d| d) {
+                        fence_wait = None;
+                    } else if let Some(aseq) = publish_deploy_seqlock(
+                        deploy_shm,
+                        &mut deploy_seqlock,
+                        DEPLOY_OP_ABORT,
+                        fw.prepare_seq,
+                        fw.version,
+                        fw.app.as_bytes(),
+                        &[],
+                    ) {
+                        fenced_seq = aseq;
+                        fw.abort_sent = true;
+                        fw.started_ms = now_ms;
+                        let _ = notify_workers(&mut worker_dead);
                     }
-                    DeployPhase::Aborting { ok0, ok1 } => {
-                        let dep = active_deploy.take().unwrap();
-                        let msg = format!(
-                            "deploy failed {} v{} (w0={} w1={})\n",
-                            dep.app,
-                            dep.version,
-                            if ok0 { "ok" } else { "err" },
-                            if ok1 { "ok" } else { "err" },
-                        );
-                        if let Some(sess) = sessions
-                            .iter_mut()
-                            .flatten()
-                            .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
-                        {
-                            sess.tx_plain
-                                .push_back(format_http_response(500, msg.as_bytes()));
-                            sess.close_after_tx = true;
-                            sess.drive(self_node_id, &mut scratch);
+                    did_work = true;
+                }
+            } else if workers_caught_up(wacks, worker_dead, fenced_seq) {
+                fence_wait = None;
+                did_work = true;
+            } else if now_ms.saturating_sub(fw.started_ms) >= DEPLOY_QUARANTINE_TIMEOUT_MS {
+                for w in 0..WORKER_COUNT {
+                    if !worker_dead[w] {
+                        let s = unsafe { (*wacks[w]).ack_seq.load(Ordering::Acquire) };
+                        if s < fenced_seq {
+                            uprintln!("{TAG}: quarantining wedged wasm-worker-{w} after 30s abort timeout");
+                            worker_dead[w] = true;
                         }
                     }
                 }
+                fence_wait = None;
                 did_work = true;
-            } else if now_ms.saturating_sub(dep.started_ms) >= DEPLOY_TIMEOUT_MS {
-                // Fence `DeployShm` until every live worker acknowledges `>= fenced_seq` so a
-                // subsequent deploy can NEVER overwrite `DeployShm` while a slow worker reads it!
-                fenced_seq = deploy_seqlock;
-                let dep = active_deploy.take().unwrap();
-                if let Some(sess) = sessions
-                    .iter_mut()
-                    .flatten()
-                    .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
-                {
-                    sess.tx_plain.push_back(format_http_response(
+            }
+        }
+
+        // Expire any timed-out `GET /admin/apps/<app>` internal floor reads cleanly.
+        let mut insp_idx = 0usize;
+        while insp_idx < pending_app_inspects.len() {
+            if now_ms.saturating_sub(pending_app_inspects[insp_idx].started_ms)
+                >= DEPLOY_PHASE_TIMEOUT_MS
+            {
+                let expired = pending_app_inspects.swap_remove(insp_idx);
+                reply_admin_session(
+                    &mut sessions,
+                    expired.conn_id,
+                    self_node_id,
+                    &mut scratch,
+                    503,
+                    b"raft floor timeout\n",
+                );
+                did_work = true;
+            } else {
+                insp_idx += 1;
+            }
+        }
+
+        // 0. Drive 2-phase seqlock deploy (`CheckingFloor` -> `Preparing` -> `SettingFloor` -> `Committing` | `Aborting`)
+        //    so both workers and `core-raft` AppFloor converge atomically with zero split-brain.
+        if active_deploy.is_some() {
+            enum DeployAction {
+                None,
+                FailImmediate {
+                    status: u16,
+                    msg: String,
+                },
+                PrepareTimeout,
+                PostFloor {
+                    prepare_seq: u64,
+                },
+                SendAbort {
+                    prepare_seq: u64,
+                    status: u16,
+                    msg: String,
+                },
+                FinishCommit,
+                FinishAbort,
+                PhaseTimeoutFence,
+            }
+
+            let action = {
+                let dep = active_deploy.as_ref().unwrap();
+                match &dep.phase {
+                    DeployPhase::CheckingFloor { .. } => {
+                        if now_ms.saturating_sub(dep.phase_started_ms) >= DEPLOY_PHASE_TIMEOUT_MS {
+                            DeployAction::FailImmediate {
+                                status: 503,
+                                msg: String::from("raft floor timeout\n"),
+                            }
+                        } else {
+                            DeployAction::None
+                        }
+                    }
+                    DeployPhase::Preparing {
+                        prepare_seq,
+                        timeout_ms,
+                    } => {
+                        if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
+                            let mut err_code: Option<u32> = None;
+                            let mut live_count = 0usize;
+                            let mut c0 = ACK_OK;
+                            let mut c1 = ACK_OK;
+                            for w in 0..WORKER_COUNT {
+                                if worker_dead[w] {
+                                    continue;
+                                }
+                                live_count += 1;
+                                let c = unsafe { (*wacks[w]).ack_code.load(Ordering::Relaxed) };
+                                if w == 0 {
+                                    c0 = c;
+                                } else {
+                                    c1 = c;
+                                }
+                                if c != ACK_OK && err_code.is_none() {
+                                    err_code = Some(c);
+                                }
+                            }
+                            if live_count == 0 {
+                                DeployAction::FailImmediate {
+                                    status: 503,
+                                    msg: String::from("worker unavailable\n"),
+                                }
+                            } else if let Some(code) = err_code {
+                                DeployAction::SendAbort {
+                                    prepare_seq: *prepare_seq,
+                                    status: map_ack_code_to_http(code),
+                                    msg: format!(
+                                        "deploy failed {} v{} (w0={} w1={})\n",
+                                        dep.app,
+                                        dep.version,
+                                        if worker_dead[0] { "dead" } else { ack_code_label(c0) },
+                                        if worker_dead[1] { "dead" } else { ack_code_label(c1) },
+                                    ),
+                                }
+                            } else {
+                                DeployAction::PostFloor {
+                                    prepare_seq: *prepare_seq,
+                                }
+                            }
+                        } else if now_ms.saturating_sub(dep.phase_started_ms) >= *timeout_ms {
+                            DeployAction::PrepareTimeout
+                        } else {
+                            DeployAction::None
+                        }
+                    }
+                    DeployPhase::SettingFloor { prepare_seq, .. } => {
+                        if now_ms.saturating_sub(dep.phase_started_ms) >= DEPLOY_PHASE_TIMEOUT_MS {
+                            DeployAction::SendAbort {
+                                prepare_seq: *prepare_seq,
+                                status: 503,
+                                msg: String::from("raft floor commit timeout\n"),
+                            }
+                        } else {
+                            DeployAction::None
+                        }
+                    }
+                    DeployPhase::Committing => {
+                        if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
+                            DeployAction::FinishCommit
+                        } else if now_ms.saturating_sub(dep.phase_started_ms)
+                            >= DEPLOY_PHASE_TIMEOUT_MS
+                        {
+                            DeployAction::PhaseTimeoutFence
+                        } else {
+                            DeployAction::None
+                        }
+                    }
+                    DeployPhase::Aborting { .. } => {
+                        if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
+                            DeployAction::FinishAbort
+                        } else if now_ms.saturating_sub(dep.phase_started_ms)
+                            >= DEPLOY_PHASE_TIMEOUT_MS
+                        {
+                            DeployAction::PhaseTimeoutFence
+                        } else {
+                            DeployAction::None
+                        }
+                    }
+                }
+            };
+
+            match action {
+                DeployAction::None => {}
+                DeployAction::FailImmediate { status, msg } => {
+                    let dep = active_deploy.take().unwrap();
+                    reply_admin_session(
+                        &mut sessions,
+                        dep.conn_id,
+                        self_node_id,
+                        &mut scratch,
+                        status,
+                        msg.as_bytes(),
+                    );
+                    did_work = true;
+                }
+                DeployAction::PrepareTimeout => {
+                    let dep = active_deploy.take().unwrap();
+                    let pseq = match dep.phase {
+                        DeployPhase::Preparing { prepare_seq, .. } => prepare_seq,
+                        _ => dep.phase_seq,
+                    };
+                    fenced_seq = pseq;
+                    fence_wait = Some(FenceWaitAbort {
+                        prepare_seq: pseq,
+                        app: dep.app,
+                        version: dep.version,
+                        started_ms: now_ms,
+                        abort_sent: false,
+                    });
+                    reply_admin_session(
+                        &mut sessions,
+                        dep.conn_id,
+                        self_node_id,
+                        &mut scratch,
                         504,
                         b"deploy timeout (outcome unknown)\n",
-                    ));
-                    sess.close_after_tx = true;
-                    sess.drive(self_node_id, &mut scratch);
+                    );
+                    did_work = true;
                 }
-                did_work = true;
+                DeployAction::PostFloor { prepare_seq } => {
+                    let dep = active_deploy.as_mut().unwrap();
+                    let req_id = INTERNAL_WASM_REQ_BIT | next_internal_req_seq;
+                    next_internal_req_seq = next_internal_req_seq.wrapping_add(1).max(1);
+                    let floor_path = format!("/_internal/app-floor/{}", dep.app);
+                    let wire = AppFloorWire {
+                        version: dep.version,
+                        format: dep.format,
+                        body_sha256: dep.body_sha256,
+                    }
+                    .encode();
+                    if send_internal_wasm_http(
+                        &mut wasm_sq,
+                        &mut notify_wasm,
+                        req_id,
+                        b"POST",
+                        floor_path.as_bytes(),
+                        &wire,
+                    )? {
+                        dep.phase = DeployPhase::SettingFloor {
+                            req_id,
+                            prepare_seq,
+                        };
+                        dep.phase_started_ms = now_ms;
+                    } else if let Some(aseq) = publish_deploy_seqlock(
+                        deploy_shm,
+                        &mut deploy_seqlock,
+                        DEPLOY_OP_ABORT,
+                        prepare_seq,
+                        dep.version,
+                        dep.app.as_bytes(),
+                        &[],
+                    ) {
+                        dep.phase = DeployPhase::Aborting {
+                            status: 503,
+                            msg: String::from("raft floor ring busy\n"),
+                        };
+                        dep.phase_seq = aseq;
+                        dep.phase_started_ms = now_ms;
+                        let _ = notify_workers(&mut worker_dead);
+                    }
+                    did_work = true;
+                }
+                DeployAction::SendAbort {
+                    prepare_seq,
+                    status,
+                    msg,
+                } => {
+                    let dep = active_deploy.as_mut().unwrap();
+                    if let Some(aseq) = publish_deploy_seqlock(
+                        deploy_shm,
+                        &mut deploy_seqlock,
+                        DEPLOY_OP_ABORT,
+                        prepare_seq,
+                        dep.version,
+                        dep.app.as_bytes(),
+                        &[],
+                    ) {
+                        dep.phase = DeployPhase::Aborting { status, msg };
+                        dep.phase_seq = aseq;
+                        dep.phase_started_ms = now_ms;
+                        let _ = notify_workers(&mut worker_dead);
+                    } else {
+                        let dep = active_deploy.take().unwrap();
+                        reply_admin_session(
+                            &mut sessions,
+                            dep.conn_id,
+                            self_node_id,
+                            &mut scratch,
+                            500,
+                            b"deploy sequence exhausted\n",
+                        );
+                    }
+                    did_work = true;
+                }
+                DeployAction::FinishCommit => {
+                    let dep = active_deploy.take().unwrap();
+                    let mut live_ok = 0usize;
+                    let mut all_ok = true;
+                    let c0 = unsafe { (*wack0).ack_code.load(Ordering::Relaxed) };
+                    let c1 = unsafe { (*wack1).ack_code.load(Ordering::Relaxed) };
+                    for (w, &dead) in worker_dead.iter().enumerate() {
+                        if dead {
+                            continue;
+                        }
+                        let c = if w == 0 { c0 } else { c1 };
+                        if c == ACK_OK {
+                            live_ok += 1;
+                        } else {
+                            all_ok = false;
+                        }
+                    }
+                    let (status, msg) = if all_ok && live_ok > 0 {
+                        (
+                            200u16,
+                            format!(
+                                "deployed {} v{} seq={} workers={live_ok}\n",
+                                dep.app, dep.version, dep.deploy_num
+                            ),
+                        )
+                    } else {
+                        (
+                            500u16,
+                            format!(
+                                "deploy commit failed {} v{} (w0={} w1={})\n",
+                                dep.app,
+                                dep.version,
+                                if worker_dead[0] { "dead" } else { ack_code_label(c0) },
+                                if worker_dead[1] { "dead" } else { ack_code_label(c1) },
+                            ),
+                        )
+                    };
+                    reply_admin_session(
+                        &mut sessions,
+                        dep.conn_id,
+                        self_node_id,
+                        &mut scratch,
+                        status,
+                        msg.as_bytes(),
+                    );
+                    did_work = true;
+                }
+                DeployAction::FinishAbort => {
+                    let dep = active_deploy.take().unwrap();
+                    let (status, msg) = match dep.phase {
+                        DeployPhase::Aborting { status, msg } => (status, msg),
+                        _ => (500, String::from("deploy aborted\n")),
+                    };
+                    reply_admin_session(
+                        &mut sessions,
+                        dep.conn_id,
+                        self_node_id,
+                        &mut scratch,
+                        status,
+                        msg.as_bytes(),
+                    );
+                    did_work = true;
+                }
+                DeployAction::PhaseTimeoutFence => {
+                    let dep = active_deploy.take().unwrap();
+                    fenced_seq = dep.phase_seq;
+                    reply_admin_session(
+                        &mut sessions,
+                        dep.conn_id,
+                        self_node_id,
+                        &mut scratch,
+                        504,
+                        b"deploy timeout (outcome unknown)\n",
+                    );
+                    did_work = true;
+                }
             }
         }
 
@@ -1148,6 +1767,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     } else {
                         TlsRole::ServerAdmin
                     };
+                    if deploy_upload_conn == Some(rec.conn_id) {
+                        deploy_upload_conn = None;
+                    }
                     for s in &mut sessions {
                         if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id) {
                             *s = None;
@@ -1263,6 +1885,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                 }
                 TLS_NET_CLOSED => {
+                    if deploy_upload_conn == Some(rec.conn_id) {
+                        deploy_upload_conn = None;
+                    }
                     for s in &mut sessions {
                         if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id)
                             && let Some(mut sess) = s.take()
@@ -1371,6 +1996,241 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         Vec::new(),
                     )?;
                 }
+            } else if (cqe.req_id & INTERNAL_WASM_REQ_BIT) != 0 {
+                // Internal `core-raft` AppFloor reply (`GET` or `POST /_internal/app-floor/<app>`).
+                let resp_body = &cqe.data[..plen];
+                let mut handled_deploy = false;
+                if let Some(dep) = active_deploy.as_ref() {
+                    match &dep.phase {
+                        DeployPhase::CheckingFloor { req_id, .. } if *req_id == cqe.req_id => {
+                            handled_deploy = true;
+                            let mut dep = active_deploy.take().unwrap();
+                            let bundle = match dep.phase {
+                                DeployPhase::CheckingFloor { bundle, .. } => bundle,
+                                _ => Vec::new(),
+                            };
+                            let floor_check: Result<(), (u16, &'static [u8])> = if cqe.status == 404
+                            {
+                                Ok(())
+                            } else if cqe.status == 200
+                                && let Some(floor) = AppFloorWire::decode(resp_body)
+                            {
+                                if floor.format == APP_FORMAT_AP01
+                                    && dep.format == APP_FORMAT_WM01
+                                {
+                                    Err((409, b"downgrade from ALKRAP01 rejected\n"))
+                                } else if dep.version < floor.version {
+                                    Err((409, b"stale app version\n"))
+                                } else if dep.version == floor.version
+                                    && (dep.format != floor.format
+                                        || dep.body_sha256 != floor.body_sha256)
+                                {
+                                    Err((409, b"version hash mismatch\n"))
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Err((503, b"raft floor unavailable\n"))
+                            };
+                            match floor_check {
+                                Err((st, msg)) => {
+                                    reply_admin_session(
+                                        &mut sessions,
+                                        dep.conn_id,
+                                        self_node_id,
+                                        &mut scratch,
+                                        st,
+                                        msg,
+                                    );
+                                }
+                                Ok(()) => {
+                                    if worker_dead.iter().all(|&d| d) {
+                                        reply_admin_session(
+                                            &mut sessions,
+                                            dep.conn_id,
+                                            self_node_id,
+                                            &mut scratch,
+                                            503,
+                                            b"worker unavailable\n",
+                                        );
+                                    } else if fence_wait.is_some()
+                                        || !workers_caught_up(wacks, worker_dead, fenced_seq)
+                                    {
+                                        reply_admin_session(
+                                            &mut sessions,
+                                            dep.conn_id,
+                                            self_node_id,
+                                            &mut scratch,
+                                            409,
+                                            b"deploy in progress\n",
+                                        );
+                                    } else if let Some(prep_seq) = publish_deploy_seqlock(
+                                        deploy_shm,
+                                        &mut deploy_seqlock,
+                                        DEPLOY_OP_PREPARE,
+                                        0,
+                                        dep.version,
+                                        dep.app.as_bytes(),
+                                        &bundle,
+                                    ) {
+                                        drop(bundle);
+                                        let _ = notify_workers(&mut worker_dead);
+                                        if worker_dead.iter().all(|&d| d) {
+                                            fenced_seq = prep_seq;
+                                            reply_admin_session(
+                                                &mut sessions,
+                                                dep.conn_id,
+                                                self_node_id,
+                                                &mut scratch,
+                                                503,
+                                                b"worker unavailable\n",
+                                            );
+                                        } else {
+                                            dep.phase_seq = prep_seq;
+                                            dep.phase = DeployPhase::Preparing {
+                                                prepare_seq: prep_seq,
+                                                timeout_ms: deploy_prepare_timeout_ms(
+                                                    dep.object_count,
+                                                ),
+                                            };
+                                            dep.phase_started_ms = now_ms;
+                                            active_deploy = Some(dep);
+                                        }
+                                    } else {
+                                        reply_admin_session(
+                                            &mut sessions,
+                                            dep.conn_id,
+                                            self_node_id,
+                                            &mut scratch,
+                                            500,
+                                            b"deploy staging error\n",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        DeployPhase::SettingFloor {
+                            req_id,
+                            prepare_seq,
+                        } if *req_id == cqe.req_id => {
+                            handled_deploy = true;
+                            let pseq = *prepare_seq;
+                            let dep = active_deploy.as_mut().unwrap();
+                            if cqe.status == 200 {
+                                if let Some(cseq) = publish_deploy_seqlock(
+                                    deploy_shm,
+                                    &mut deploy_seqlock,
+                                    DEPLOY_OP_COMMIT,
+                                    pseq,
+                                    dep.version,
+                                    dep.app.as_bytes(),
+                                    &[],
+                                ) {
+                                    dep.phase = DeployPhase::Committing;
+                                    dep.phase_seq = cseq;
+                                    dep.phase_started_ms = now_ms;
+                                    let _ = notify_workers(&mut worker_dead);
+                                } else {
+                                    let dep = active_deploy.take().unwrap();
+                                    reply_admin_session(
+                                        &mut sessions,
+                                        dep.conn_id,
+                                        self_node_id,
+                                        &mut scratch,
+                                        500,
+                                        b"deploy sequence exhausted\n",
+                                    );
+                                }
+                            } else {
+                                let abort_status = if cqe.status == 409 { 409 } else { 503 };
+                                let abort_msg = if cqe.status == 409 {
+                                    String::from("app floor conflict\n")
+                                } else {
+                                    String::from("raft floor commit unavailable\n")
+                                };
+                                if let Some(aseq) = publish_deploy_seqlock(
+                                    deploy_shm,
+                                    &mut deploy_seqlock,
+                                    DEPLOY_OP_ABORT,
+                                    pseq,
+                                    dep.version,
+                                    dep.app.as_bytes(),
+                                    &[],
+                                ) {
+                                    dep.phase = DeployPhase::Aborting {
+                                        status: abort_status,
+                                        msg: abort_msg,
+                                    };
+                                    dep.phase_seq = aseq;
+                                    dep.phase_started_ms = now_ms;
+                                    let _ = notify_workers(&mut worker_dead);
+                                } else {
+                                    let dep = active_deploy.take().unwrap();
+                                    reply_admin_session(
+                                        &mut sessions,
+                                        dep.conn_id,
+                                        self_node_id,
+                                        &mut scratch,
+                                        abort_status,
+                                        abort_msg.as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !handled_deploy
+                    && let Some(pos) = pending_app_inspects
+                        .iter()
+                        .position(|p| p.req_id == cqe.req_id)
+                {
+                    let insp = pending_app_inspects.swap_remove(pos);
+                    if cqe.status == 200 {
+                        let floor = AppFloorWire::decode(resp_body);
+                        let line = format_app_status_line(&insp.app, floor, wacks);
+                        reply_admin_session(
+                            &mut sessions,
+                            insp.conn_id,
+                            self_node_id,
+                            &mut scratch,
+                            200,
+                            line.as_bytes(),
+                        );
+                    } else if cqe.status == 404 {
+                        let s0 = read_worker_app_slot(wacks[0], &insp.app);
+                        let s1 = read_worker_app_slot(wacks[1], &insp.app);
+                        if s0.is_some() || s1.is_some() {
+                            let line = format_app_status_line(&insp.app, None, wacks);
+                            reply_admin_session(
+                                &mut sessions,
+                                insp.conn_id,
+                                self_node_id,
+                                &mut scratch,
+                                200,
+                                line.as_bytes(),
+                            );
+                        } else {
+                            reply_admin_session(
+                                &mut sessions,
+                                insp.conn_id,
+                                self_node_id,
+                                &mut scratch,
+                                404,
+                                b"app not found\n",
+                            );
+                        }
+                    } else {
+                        reply_admin_session(
+                            &mut sessions,
+                            insp.conn_id,
+                            self_node_id,
+                            &mut scratch,
+                            503,
+                            b"raft floor unavailable\n",
+                        );
+                    }
+                }
             } else {
                 // Authenticated admin HTTP response: format HTTP/1.1, encrypt, close_notify, then close.
                 let body_len = plen.min(MAX_HTTP_BODY_LEN);
@@ -1396,8 +2256,16 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             // and stalled/idle post-handshake `:8443` admin sessions.
             if !sess.closing {
                 let elapsed = now_ms.saturating_sub(sess.created_ms);
+                let admin_timeout = if active_deploy
+                    .as_ref()
+                    .is_some_and(|d| d.conn_id == sess.conn_id)
+                {
+                    ADMIN_DEPLOY_SESSION_TIMEOUT_MS
+                } else {
+                    ADMIN_REQ_TIMEOUT_MS
+                };
                 if (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
-                    || (sess.role == TlsRole::ServerAdmin && elapsed >= ADMIN_REQ_TIMEOUT_MS)
+                    || (sess.role == TlsRole::ServerAdmin && elapsed >= admin_timeout)
                     || (matches!(sess.role, TlsRole::ClientEgress { .. })
                         && elapsed >= EGRESS_TIMEOUT_MS)
                 {
@@ -1487,7 +2355,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 } else {
                                     match parse_http_request_head_with_max_body(
                                         &sess.rx_plain[..hdr_end],
-                                        MAX_DEPLOY_BUNDLE_BYTES,
+                                        MAX_APP_BUNDLE_BYTES,
                                     ) {
                                         Err(status) => {
                                             sess.admin_req_sent = true;
@@ -1510,8 +2378,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             let total_needed = hdr_end + cl;
 
                                             // Pre-body admission: reject oversize non-deploy bodies,
-                                            // invalid app names, busy/fenced deploys, dead workers,
-                                            // or OOM BEFORE allocating or buffering up to 240 KiB!
+                                            // invalid app names, concurrent deploy uploads (429),
+                                            // active/fenced deploys (409), dead workers (503), or OOM
+                                            // BEFORE allocating or buffering up to 248 KiB!
                                             let mut early_err: Option<(u16, &'static [u8])> = None;
                                             let mut need_reserve = false;
                                             if !is_deploy && cl > MAX_HTTP_REQ_BODY_LEN {
@@ -1523,10 +2392,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                     let app_bytes = &path[b"/admin/deploy/".len()..];
                                                     if !is_valid_app_name(app_bytes) {
                                                         early_err = Some((400, b"bad app name\n"));
-                                                    } else if worker_dead[0] || worker_dead[1] {
+                                                    } else if worker_dead.iter().all(|&d| d) {
                                                         early_err =
                                                             Some((503, b"worker unavailable\n"));
+                                                    } else if deploy_upload_conn
+                                                        .is_some_and(|cid| cid != sess.conn_id)
+                                                    {
+                                                        early_err = Some((
+                                                            429,
+                                                            b"concurrent deploy upload rejected\n",
+                                                        ));
                                                     } else if active_deploy.is_some()
+                                                        || fence_wait.is_some()
                                                         || !workers_caught_up(
                                                             wacks,
                                                             worker_dead,
@@ -1552,6 +2429,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                 if sess.rx_plain.try_reserve_exact(extra).is_err() {
                                                     early_err = Some((503, b"out of memory\n"));
                                                 } else {
+                                                    if is_deploy {
+                                                        deploy_upload_conn = Some(sess.conn_id);
+                                                    }
                                                     sess.rx_plain_cap = total_needed;
                                                     sess.admin_headers_checked = true;
                                                     sess.drive(self_node_id, &mut scratch);
@@ -1580,6 +2460,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             } else if sess.rx_plain.len() == total_needed {
                                                 sess.admin_req_sent = true;
                                                 sess.rx_plain_cap = 0;
+                                                if deploy_upload_conn == Some(sess.conn_id) {
+                                                    deploy_upload_conn = None;
+                                                }
                                                 let body = &sess.rx_plain[hdr_end..total_needed];
                                                 if method == b"POST" && path == b"/admin/egress/s3" {
                                                     if let Some((ip, port)) = parse_ipv4_port(body) {
@@ -1606,19 +2489,130 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                 } else if method == b"GET" && path == b"/admin/workers" {
                                                     // Note: worker counters are untrusted self-reported telemetry.
                                                     let msg = format!(
-                                                        "w0_reqs={} w0_apps={} w0_traps={} w1_reqs={} w1_apps={} w1_traps={}\n",
+                                                        "w0_reqs={} w0_apps={} w0_traps={} w0_caps_denied={} w1_reqs={} w1_apps={} w1_traps={} w1_caps_denied={}\n",
                                                         unsafe { (*wack0).reqs_served.load(Ordering::Relaxed) },
                                                         unsafe { (*wack0).deployed_apps.load(Ordering::Relaxed) },
                                                         unsafe { (*wack0).traps_total.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack0).caps_denied_total.load(Ordering::Relaxed) },
                                                         unsafe { (*wack1).reqs_served.load(Ordering::Relaxed) },
                                                         unsafe { (*wack1).deployed_apps.load(Ordering::Relaxed) },
                                                         unsafe { (*wack1).traps_total.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack1).caps_denied_total.load(Ordering::Relaxed) },
                                                     );
                                                     sess.tx_plain.push_back(format_http_response(
                                                         200,
                                                         msg.as_bytes(),
                                                     ));
                                                     sess.close_after_tx = true;
+                                                } else if method == b"GET" && path == b"/admin/apps" {
+                                                    let names = list_worker_apps(wacks);
+                                                    let caps_denied = unsafe {
+                                                        (*wack0)
+                                                            .caps_denied_total
+                                                            .load(Ordering::Relaxed)
+                                                    }
+                                                    .saturating_add(unsafe {
+                                                        (*wack1)
+                                                            .caps_denied_total
+                                                            .load(Ordering::Relaxed)
+                                                    });
+                                                    let mut msg = String::new();
+                                                    if names.is_empty() {
+                                                        let _ = writeln!(
+                                                            msg,
+                                                            "apps=0 caps_denied={caps_denied}"
+                                                        );
+                                                    } else {
+                                                        for name in &names {
+                                                            let s0 = read_worker_app_slot(
+                                                                wacks[0], name,
+                                                            );
+                                                            let s1 = read_worker_app_slot(
+                                                                wacks[1], name,
+                                                            );
+                                                            let fmt = s0
+                                                                .or(s1)
+                                                                .map_or(0, |s| s.format);
+                                                            let _ = writeln!(
+                                                                msg,
+                                                                "app={name} format={fmt} w0_ver={} w0_objs={} w0_reqs={} w0_traps={} w1_ver={} w1_objs={} w1_reqs={} w1_traps={}",
+                                                                s0.map_or(0, |s| s.version),
+                                                                s0.map_or(0, |s| s.object_count),
+                                                                s0.map_or(0, |s| s.reqs),
+                                                                s0.map_or(0, |s| s.traps),
+                                                                s1.map_or(0, |s| s.version),
+                                                                s1.map_or(0, |s| s.object_count),
+                                                                s1.map_or(0, |s| s.reqs),
+                                                                s1.map_or(0, |s| s.traps),
+                                                            );
+                                                        }
+                                                        let _ = writeln!(
+                                                            msg,
+                                                            "caps_denied={caps_denied}"
+                                                        );
+                                                    }
+                                                    sess.tx_plain.push_back(format_http_response(
+                                                        200,
+                                                        msg.as_bytes(),
+                                                    ));
+                                                    sess.close_after_tx = true;
+                                                } else if method == b"GET"
+                                                    && let Some(app_bytes) =
+                                                        path.strip_prefix(b"/admin/apps/")
+                                                {
+                                                    if !is_valid_app_name(app_bytes)
+                                                        || pending_app_inspects.len()
+                                                            >= MAX_ADMIN_SESSIONS
+                                                    {
+                                                        let (st, m): (u16, &[u8]) =
+                                                            if !is_valid_app_name(app_bytes) {
+                                                                (400, b"bad app name\n")
+                                                            } else {
+                                                                (503, b"busy\n")
+                                                            };
+                                                        sess.tx_plain.push_back(
+                                                            format_http_response(st, m),
+                                                        );
+                                                        sess.close_after_tx = true;
+                                                    } else {
+                                                        let app_str = String::from(
+                                                            core::str::from_utf8(app_bytes)
+                                                                .unwrap_or("app"),
+                                                        );
+                                                        let req_id = INTERNAL_WASM_REQ_BIT
+                                                            | next_internal_req_seq;
+                                                        next_internal_req_seq =
+                                                            next_internal_req_seq
+                                                                .wrapping_add(1)
+                                                                .max(1);
+                                                        let floor_path = format!(
+                                                            "/_internal/app-floor/{app_str}"
+                                                        );
+                                                        if send_internal_wasm_http(
+                                                            &mut wasm_sq,
+                                                            &mut notify_wasm,
+                                                            req_id,
+                                                            b"GET",
+                                                            floor_path.as_bytes(),
+                                                            b"",
+                                                        )? {
+                                                            pending_app_inspects.push(
+                                                                PendingAppInspect {
+                                                                    req_id,
+                                                                    conn_id: sess.conn_id,
+                                                                    app: app_str,
+                                                                    started_ms: now_ms,
+                                                                },
+                                                            );
+                                                        } else {
+                                                            sess.tx_plain.push_back(
+                                                                format_http_response(
+                                                                    503, b"busy\n",
+                                                                ),
+                                                            );
+                                                            sess.close_after_tx = true;
+                                                        }
+                                                    }
                                                 } else if is_deploy {
                                                     let app_bytes = &path[b"/admin/deploy/".len()..];
                                                     if !is_valid_app_name(app_bytes) {
@@ -1627,13 +2621,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"bad app name\n",
                                                         ));
                                                         sess.close_after_tx = true;
-                                                    } else if worker_dead[0] || worker_dead[1] {
+                                                    } else if worker_dead.iter().all(|&d| d) {
                                                         sess.tx_plain.push_back(format_http_response(
                                                             503,
                                                             b"worker unavailable\n",
                                                         ));
                                                         sess.close_after_tx = true;
                                                     } else if active_deploy.is_some()
+                                                        || fence_wait.is_some()
                                                         || !workers_caught_up(
                                                             wacks,
                                                             worker_dead,
@@ -1645,82 +2640,91 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"deploy in progress\n",
                                                         ));
                                                         sess.close_after_tx = true;
-                                                    } else if let Some(parsed) =
-                                                        parse_deploy_bundle(body)
-                                                    {
-                                                        if !verify_deploy_signature(
+                                                    } else {
+                                                        match validate_incoming_bundle(
                                                             &deploy_pubkey,
                                                             app_bytes,
-                                                            parsed.version,
-                                                            parsed.sig,
-                                                            parsed.cwasm,
+                                                            body,
                                                         ) {
-                                                            uprintln!(
-                                                                "{TAG}: rejected unsigned/tampered deploy bundle"
-                                                            );
-                                                            sess.tx_plain.push_back(
-                                                                format_http_response(
-                                                                    403,
-                                                                    b"invalid deploy signature\n",
-                                                                ),
-                                                            );
-                                                            sess.close_after_tx = true;
-                                                        } else if let Some(prep_seq) =
-                                                            publish_deploy_seqlock(
-                                                                deploy_shm,
-                                                                &mut deploy_seqlock,
-                                                                DEPLOY_OP_PREPARE,
-                                                                app_bytes,
-                                                                body,
-                                                            )
-                                                        {
-                                                            let deploy_num = next_deploy_num;
-                                                            next_deploy_num =
-                                                                next_deploy_num.wrapping_add(1).max(1);
-                                                            let app_str = String::from(
-                                                                core::str::from_utf8(app_bytes)
-                                                                    .unwrap_or("app"),
-                                                            );
-                                                            uprintln!(
-                                                                "{TAG}: verified Ed25519 deploy '{app_str}' v{} ({}B cwasm) seq={deploy_num}",
-                                                                parsed.version,
-                                                                parsed.cwasm.len()
-                                                            );
-                                                            if !notify_workers(&mut worker_dead) {
-                                                                fenced_seq = prep_seq;
+                                                            Err((st, msg)) => {
                                                                 sess.tx_plain.push_back(
-                                                                    format_http_response(
-                                                                        503,
-                                                                        b"worker unavailable\n",
-                                                                    ),
+                                                                    format_http_response(st, msg),
                                                                 );
                                                                 sess.close_after_tx = true;
-                                                            } else {
-                                                                active_deploy = Some(ActiveDeploy {
-                                                                    conn_id: sess.conn_id,
-                                                                    deploy_num,
-                                                                    phase_seq: prep_seq,
-                                                                    phase: DeployPhase::Preparing,
-                                                                    app: app_str,
-                                                                    version: parsed.version,
-                                                                    started_ms: now_ms,
-                                                                });
                                                             }
-                                                        } else {
-                                                            sess.tx_plain.push_back(
-                                                                format_http_response(
-                                                                    500,
-                                                                    b"deploy staging error\n",
-                                                                ),
-                                                            );
-                                                            sess.close_after_tx = true;
+                                                            Ok(valid) => {
+                                                                let app_str = String::from(
+                                                                    core::str::from_utf8(app_bytes)
+                                                                        .unwrap_or("app"),
+                                                                );
+                                                                let req_id = INTERNAL_WASM_REQ_BIT
+                                                                    | next_internal_req_seq;
+                                                                next_internal_req_seq =
+                                                                    next_internal_req_seq
+                                                                        .wrapping_add(1)
+                                                                        .max(1);
+                                                                let floor_path = format!(
+                                                                    "/_internal/app-floor/{app_str}"
+                                                                );
+                                                                if send_internal_wasm_http(
+                                                                    &mut wasm_sq,
+                                                                    &mut notify_wasm,
+                                                                    req_id,
+                                                                    b"GET",
+                                                                    floor_path.as_bytes(),
+                                                                    b"",
+                                                                )? {
+                                                                    let deploy_num = next_deploy_num;
+                                                                    next_deploy_num = next_deploy_num
+                                                                        .wrapping_add(1)
+                                                                        .max(1);
+                                                                    // Reuse `sess.rx_plain` allocation in-place (zero 248 KiB double-copy!).
+                                                                    let mut bundle = core::mem::take(
+                                                                        &mut sess.rx_plain,
+                                                                    );
+                                                                    bundle.drain(..hdr_end);
+                                                                    let fmt_lbl = if valid.format
+                                                                        == APP_FORMAT_AP01
+                                                                    {
+                                                                        "ALKRAP01"
+                                                                    } else {
+                                                                        "ALKRWM01"
+                                                                    };
+                                                                    uprintln!(
+                                                                        "{TAG}: verified Ed25519 {fmt_lbl} deploy '{app_str}' v{} ({}B cwasm, objs={}) seq={deploy_num}",
+                                                                        valid.version,
+                                                                        valid.cwasm_len,
+                                                                        valid.object_count
+                                                                    );
+                                                                    active_deploy =
+                                                                        Some(ActiveDeploy {
+                                                                            conn_id: sess.conn_id,
+                                                                            deploy_num,
+                                                                            phase_seq: 0,
+                                                                            phase: DeployPhase::CheckingFloor {
+                                                                                req_id,
+                                                                                bundle,
+                                                                            },
+                                                                            app: app_str,
+                                                                            version: valid.version,
+                                                                            format: valid.format,
+                                                                            body_sha256: valid
+                                                                                .body_sha256,
+                                                                            object_count: valid
+                                                                                .object_count,
+                                                                            phase_started_ms: now_ms,
+                                                                        });
+                                                                } else {
+                                                                    sess.tx_plain.push_back(
+                                                                        format_http_response(
+                                                                            503,
+                                                                            b"raft floor ring busy\n",
+                                                                        ),
+                                                                    );
+                                                                    sess.close_after_tx = true;
+                                                                }
+                                                            }
                                                         }
-                                                    } else {
-                                                        sess.tx_plain.push_back(format_http_response(
-                                                            400,
-                                                            b"bad deploy bundle\n",
-                                                        ));
-                                                        sess.close_after_tx = true;
                                                     }
                                                 } else {
                                                     let mut sqe = NetSqe {
@@ -1875,6 +2879,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 };
                 match net_cq.try_push(close_rec) {
                     Ok(()) => {
+                        if deploy_upload_conn == Some(sess.conn_id) {
+                            deploy_upload_conn = None;
+                        }
                         *slot = None;
                         did_work = true;
                     }
@@ -1894,6 +2901,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
 
         // Sleep in `ipc_recv` only when completely idle (zero pending TX, zero active handshakes/egress/deploys).
         let has_pending_work = active_deploy.is_some()
+            || fence_wait.is_some()
+            || !pending_app_inspects.is_empty()
             || !pending_net_cq.is_empty()
             || pending_cluster_cfg.is_some()
             || !pending_egress_replies.is_empty()

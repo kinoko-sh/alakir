@@ -7,7 +7,8 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-alakir-os-abi = { path = "../../crates/alakir-os-abi", features = ["alloc"] }
+alakir-app-manifest = { path = "../../crates/alakir-app-manifest" }
+alakir-os-abi = { path = "../../crates/alakir-os-abi" }
 alakir-pulley-cfg = { path = "../../crates/alakir-pulley-cfg" }
 alakir-tls-crypto = { path = "../../crates/alakir-tls-crypto" }
 rustls = { version = "0.23.48", default-features = false, features = ["std"] }
