@@ -1023,6 +1023,18 @@ def run_boot(
                     dev_rows, _, err = pg_dev.query("SELECT * FROM users")
                     print(f"    PG :5432 SELECT * FROM users (branch=dev) -> {dev_rows}", flush=True)
                     assert err is None and dev_rows == [("1", "alice"), ("2", "bobby"), ("3", "carol")], f"dev rows bad: {dev_rows}"
+                    # Slice 16c: multi-page table (4 x 1500B rows -> 2 slotted pages) + multi-block NEONWL02
+                    # WAL record (UPDATE across both pages > 4 KiB) recovered from raw VirtIO-Blk WAL on Boot 2!
+                    _, tag, err = pg_dev.query("WITH FENCE 5 CREATE TABLE blobs (id INT, body TEXT)")
+                    assert err is None and tag == "CREATE TABLE", f"dev blobs create failed: {tag} {err}"
+                    b_init = "M" * 1500
+                    for bi in range(1, 5):
+                        _, tag, err = pg_dev.query(f"WITH FENCE 5 INSERT INTO blobs VALUES ({bi}, '{b_init}')")
+                        assert err is None and tag == "INSERT 0 1", f"dev blobs insert {bi} failed: {tag} {err}"
+                    b_upd = "W" * 1500
+                    _, tag, err = pg_dev.query(f"WITH FENCE 5 UPDATE blobs SET body = '{b_upd}'")
+                    print(f"    PG :5432 multi-page+multi-block WAL UPDATE blobs (dev) -> {tag}", flush=True)
+                    assert err is None and tag == "UPDATE 4", f"dev blobs multi-block update failed: {tag} {err}"
                 finally:
                     pg_dev.close()
 
@@ -1034,6 +1046,24 @@ def run_boot(
                 tt_rows, _, err = pg.query("SELECT * FROM users AT LSN 2")
                 print(f"    PG :5432 time-travel AT LSN 2 -> {tt_rows}", flush=True)
                 assert err is None and tt_rows == [("1", "alice")], f"time-travel bad: {tt_rows}"
+
+                # Slice 16c: 4 KiB slotted pages + variable-length TEXT (>14B and 1.2 KiB) + multi-block WAL!
+                _, tag, err = pg.query("WITH FENCE 5 CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)")
+                assert err is None and tag == "CREATE TABLE", f"notes create failed: {tag} {err}"
+                _, tag, err = pg.query("WITH FENCE 5 INSERT INTO notes VALUES (1, 'hello from psql')")
+                assert err is None and tag == "INSERT 0 1", f"notes insert1 failed: {tag} {err}"
+                _, tag, err = pg.query("WITH FENCE 5 INSERT INTO notes VALUES (2, 'stored in virtio-blk wal')")
+                assert err is None and tag == "INSERT 0 1", f"notes insert2 failed: {tag} {err}"
+                long_note = "N" * 1200
+                _, tag, err = pg.query(f"WITH FENCE 5 INSERT INTO notes VALUES (3, '{long_note}')")
+                assert err is None and tag == "INSERT 0 1", f"notes insert3 (1200B) failed: {tag} {err}"
+                note_rows, _, err = pg.query("SELECT * FROM notes")
+                print(f"    PG :5432 SELECT * FROM notes (slotted 4KiB + 1200B row) -> {len(note_rows)} rows", flush=True)
+                assert err is None and note_rows == [
+                    ("1", "hello from psql"),
+                    ("2", "stored in virtio-blk wal"),
+                    ("3", long_note),
+                ], f"notes select failed: {note_rows} {err}"
 
                 # Real TLS 1.3 + AWS SigV4 S3 DeltaLayer upload (`FLUSH S3` via mTLS) + cache eviction + cold GET hydration!
                 st, ftag = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"FLUSH S3")
@@ -1050,7 +1080,7 @@ def run_boot(
 
                 st, pg_st = https_mtls_req(admin_port, "GET", "/admin/pg/status", admin_cert, admin_key)
                 print(f"    mTLS :8443 GET /admin/pg/status -> {st} {pg_st.strip()!r}", flush=True)
-                assert st == 200 and "main\t4\t4\t5\t1\t1\t1\t1" in pg_st, f"bad /admin/pg/status: {pg_st!r}"
+                assert st == 200 and "main\t8\t8\t5\t1\t1\t" in pg_st and pg_st.strip().endswith("\t1\t1"), f"bad /admin/pg/status: {pg_st!r}"
             finally:
                 pg.close()
 
@@ -1300,6 +1330,13 @@ def run_boot(
                 rows, _, err = pg_main.query("SELECT * FROM users")
                 print(f"    PG :5432 reboot SELECT (main, S3 cold hydration) -> {rows}", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"reboot main lost data: {rows} {err}"
+                note_rows, _, err = pg_main.query("SELECT * FROM notes")
+                print(f"    PG :5432 reboot SELECT notes (slotted 4KiB S3 hydration) -> {len(note_rows)} rows", flush=True)
+                assert err is None and note_rows == [
+                    ("1", "hello from psql"),
+                    ("2", "stored in virtio-blk wal"),
+                    ("3", "N" * 1200),
+                ], f"reboot notes lost data: {note_rows} {err}"
             finally:
                 pg_main.close()
 
@@ -1308,6 +1345,11 @@ def run_boot(
                 rows, _, err = pg_dev.query("SELECT * FROM users")
                 print(f"    PG :5432 reboot SELECT (dev, raw VirtIO-Blk WAL) -> {rows}", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bobby"), ("3", "carol")], f"reboot dev lost data: {rows} {err}"
+                blob_rows, _, err = pg_dev.query("SELECT * FROM blobs")
+                print(f"    PG :5432 reboot SELECT blobs (dev, multi-page + multi-block NEONWL02 WAL) -> {len(blob_rows)} rows", flush=True)
+                assert err is None and blob_rows == [(str(i), "W" * 1500) for i in range(1, 5)], (
+                    f"reboot dev multi-block WAL blobs lost: len={len(blob_rows)} err={err}"
+                )
             finally:
                 pg_dev.close()
 

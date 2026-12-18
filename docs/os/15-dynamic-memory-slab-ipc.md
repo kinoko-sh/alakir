@@ -152,13 +152,15 @@ ARMv8 Stage-1 L3 descriptor bit 55 (`PTE_SW_OWNED = 1 << 55`, within software-de
 
 ---
 
-## 7. Planned Subsequent Sub-Slices (`16c` – `16d`)
+## 7. Slice `16c` — Mini-Neon Variable-Length 4 KiB Slotted Pages, Multi-Block WAL & Flushability Invariants (Landed)
 
-### `16c` — Mini-Neon Variable-Length 4 KiB Slotted Pages & Multi-Block WAL
-- Replace 64-byte fixed rows / 14 B `TEXT` caps with 4 KiB slotted pages (header + line-pointer array growing forward, variable-length tuples growing backward, up to ~3.5 KiB per row).
-- Logical redo / multi-block WAL records with CRC32C checksums and atomic commit markers.
-- **S3 Flushability Invariant:** every admitted transaction's delta set is pre-checked to fit inside the S3 delta-layer chunking envelope, keeping cold hydration and WAL compaction lossless.
-- Byte-bounded page cache (evicting by total bytes, not arbitrary layer count).
+- **4 KiB Slotted Pages (`SLTP`):** Replaces the fixed 48-byte row / 14 B `TEXT` cap in `os/actors/mini-neon/src/page_store.rs` with variable-length 4 KiB slotted pages (16 B header + forward line pointers + backward packed tuples up to `MAX_TUPLE_BYTES = 3584` B, full `SlottedPage::open` line-pointer/`live_count`/`free_end` validation, fail-closed `compact() -> bool`, transactional `insert_tuple`, compact `PageDelta`s for uncompacted `UPDATE`s and `DELETE`s, tombstone reuse, up to 16 columns with 63 B names and exact `ColType` tags, and multi-page tables up to `MAX_PAGES_PER_TABLE = 8` with cross-page relocation on growing `UPDATE`).
+- **Atomic Multi-Block WAL (`NEONWL02`) & Disk-Truth Re-Recovery:** Serializes transactions across `1..=5` contiguous 4 KiB ring blocks with per-block CRC32C, physical-LBA verification, checked `base_block_seq` arithmetic, and whole-entry `entry_crc` keyed by `(base_block_seq, chunk_count, total_len, entry_crc)`; any mid-WAL torn crash is cleanly discarded on recovery, and ambiguous `WriteWal`/`FlushWal`/`WriteMeta`/`FlushMeta` failures trigger unified disk-truth re-recovery (`phase = Uninitialized; start_boot_recovery`) so in-memory state always converges with disk without rewinding `wal_seq` or overwriting S3 keys.
+- **S3/Superblock Flushability Invariants & Pinned LRU Cache:** `propose_and_write_wal` pre-checks both `check_s3_flushable` (standalone single-LSN `DeltaLayer <= 24 KiB`) AND `meta_has_headroom_for_flush` (`NEONMT02` compactly encodes canonical `delta/{tl}/...-{seq}.json` IDs as `(tag=1, seq:u64)`, holding ~95 layers in 4 KiB until future `ImageLayer` compaction lands) BEFORE mutating `SafekeeperGroup`. `layer_cache` is strictly byte-bounded (`MAX_LAYER_CACHE_BYTES = 256 KiB`) with true LRU promotion and per-request pinned/materialized cold-hydration (`req_pages` + `pinned_layers`) so tables spanning `> 256 KiB` of S3 layers never thrash-livelock.
+
+---
+
+## 8. Planned Subsequent Sub-Slice (`16d`)
 
 ### `16d` — `psql` Catalog Compatibility
 - Serve `pg_catalog.pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, and `pg_roles` virtual views inside `mini-neon` so `psql` `\d`, `\dt`, and `\d <table>` work natively over `:5432`.

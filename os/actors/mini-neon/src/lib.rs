@@ -19,10 +19,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use alakir_core::pageserver::{
-    EphemeralLayer, LayerObject, PageServerConfig, PageServerCore, PageServerError, Timeline,
+    EphemeralLayer, LayerObject, PageOp, PageServerConfig, PageServerCore, PageServerError,
+    Timeline,
 };
 use alakir_core::raft::{RaftConfig, RaftEvent};
-use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, SafekeeperGroup, WalEntry, WalRecord};
+use alakir_core::safekeeper::{
+    CommittedWalEntry, Lsn, PAGE_SIZE, PageId, SafekeeperGroup, WalEntry, WalRecord,
+};
 use alakir_core::types::NodeId;
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
@@ -31,23 +34,53 @@ use alakir_os_abi::{
 
 use codec::{
     META_LBA_A, META_LBA_B, MetaSnapshot, TOTAL_LBAS, WAL_LBA_START, WAL_SLOTS, WalBlockRecord,
-    decode_meta_block, decode_s3_delta_layer, decode_wal_block, encode_meta_block,
-    encode_s3_delta_layer, encode_wal_block, pick_latest_meta,
+    WalChunk, check_s3_flushable, decode_meta_block, decode_s3_delta_layer, decode_wal_chunk,
+    encode_meta_block, encode_s3_delta_layer, encode_wal_blocks, pick_latest_meta,
+    reassemble_wal_chunks, wal_blocks_needed,
 };
 use page_store::{
-    CATALOG_PAGE, MAX_TABLES, SLOT_BYTES, decode_catalog, decode_rows, encode_catalog_slot,
-    encode_deleted_row_slot, encode_row_slot, find_free_row_slot,
+    CATALOG_PAGE, FLAG_CATALOG_PAGE, FLAG_DATA_PAGE, MAX_PAGES_PER_TABLE, MAX_TABLES, SlottedPage,
+    decode_catalog, decode_rows_on_page, encode_catalog_tuple, encode_row_tuple,
 };
 use pgwire::PgWireBuf;
 use sql::{Stmt, parse_sql};
 
 const MAX_QUEUED_REQS: usize = 8;
-const MAX_WAL_RECORDS_PER_ENTRY: usize = 6;
-const MAX_LAYER_CACHE_ENTRIES: usize = 16;
+/// Byte-bounded S3 layer cache cap (evicts oldest layers when total weight exceeds 256 KiB).
+const MAX_LAYER_CACHE_BYTES: usize = 256 * 1024;
 const MIN_PUMP_BATCH_BYTES: usize = codec::MAX_DELTA_LAYER_BYTES + 320;
 const ERROR_REPLY_HEADROOM: usize = 1024;
 const _: () = assert!(MIN_PUMP_BATCH_BYTES <= MAX_ACTOR_IO_LEN);
 const TASK_WATCHDOG_MS: u64 = 4_750;
+
+fn layer_byte_size(obj: &LayerObject) -> usize {
+    match obj {
+        LayerObject::Delta(d) => {
+            let mut total = 64usize
+                .saturating_add(d.id.len())
+                .saturating_add(d.timeline_id.len());
+            for ops in d.ops.values() {
+                for (_, op) in ops {
+                    total = total.saturating_add(16);
+                    match op {
+                        PageOp::Image(bytes) => total = total.saturating_add(bytes.len()),
+                        PageOp::Delta { patch, .. } => total = total.saturating_add(patch.len()),
+                        PageOp::Truncate => {}
+                    }
+                }
+            }
+            for truncs in d.rel_truncations.values() {
+                total = total.saturating_add(truncs.len().saturating_mul(16));
+            }
+            total
+        }
+        LayerObject::Image(img) => {
+            64usize
+                .saturating_add(img.id.len())
+                .saturating_add(img.pages.len().saturating_mul(PAGE_SIZE + 16))
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyKind {
@@ -70,7 +103,7 @@ enum BootPhase {
         meta_a: Option<MetaSnapshot>,
         meta_b: Option<MetaSnapshot>,
         next_wal_lba: u64,
-        wal_records: Vec<WalBlockRecord>,
+        wal_chunks: Vec<(u64, WalChunk)>,
     },
     Running,
     Failed(&'static str),
@@ -103,16 +136,15 @@ enum MetaRollback {
 }
 
 enum ActiveTask {
-    /// Writing a committed WAL entry (BlockWrite + BlockFlush) before ingesting & replying.
+    /// Writing a committed 1..=5-block WAL entry (BlockWrites + BlockFlush) before ingesting & replying.
     CommitWal {
         req: IncomingReq,
         timeline: String,
         committed: CommittedWalEntry,
         tag: String,
-        slot_idx: usize,
-        prev_wal_seq: u64,
-        prev_fence: u64,
-        prev_sk: Box<SafekeeperGroup>,
+        base_wal_seq: u64,
+        block_count: u16,
+        remaining_blocks: VecDeque<(u64, [u8; BLOCK_SIZE])>,
     },
     /// Writing updated A/B Meta Superblock (after `BRANCH` or `FLUSH S3`).
     CommitMeta {
@@ -131,12 +163,15 @@ enum ActiveTask {
         chunks_flushed: usize,
         continue_flush: bool,
     },
-    /// Hydrating a cold S3 `DeltaLayer` via `GET`, then resuming `req` seamlessly.
+    /// Hydrating a cold S3 `DeltaLayer` via `GET`, carrying already-materialized pages and pinned
+    /// layers so multi-layer cold reads never evict their own working set or thrash!
     FetchS3ForReq {
         req: IncomingReq,
         io_id: u64,
         layer_id: String,
         fetches_done: usize,
+        req_pages: BTreeMap<PageId, Vec<u8>>,
+        pinned_layers: BTreeSet<String>,
     },
 }
 
@@ -150,8 +185,9 @@ struct MiniNeonActor {
     phase: BootPhase,
     pageserver: PageServerCore,
     safekeepers: BTreeMap<String, SafekeeperGroup>,
-    layer_cache: BTreeMap<String, LayerObject>,
+    layer_cache: BTreeMap<String, (LayerObject, usize)>,
     layer_cache_order: VecDeque<String>,
+    layer_cache_bytes: usize,
     wal_slots: Vec<Option<WalSlotOccupancy>>,
     meta_seq: u64,
     wal_seq: u64,
@@ -213,6 +249,7 @@ impl MiniNeonActor {
             safekeepers: BTreeMap::new(),
             layer_cache: BTreeMap::new(),
             layer_cache_order: VecDeque::new(),
+            layer_cache_bytes: 0,
             wal_slots: vec![None; WAL_SLOTS as usize],
             meta_seq: 0,
             wal_seq: 0,
@@ -229,23 +266,61 @@ impl MiniNeonActor {
         }
     }
 
-    fn cache_insert(&mut self, layer_id: String, obj: LayerObject) {
-        if !self.layer_cache.contains_key(&layer_id) {
-            while self.layer_cache.len() >= MAX_LAYER_CACHE_ENTRIES {
-                let Some(evict) = self.layer_cache_order.pop_front() else {
-                    break;
-                };
-                self.layer_cache.remove(&evict);
-            }
-            self.layer_cache_order.push_back(layer_id.clone());
+    fn cache_insert_with_pins(
+        &mut self,
+        layer_id: String,
+        obj: LayerObject,
+        pinned: Option<&BTreeSet<String>>,
+    ) {
+        let new_bytes = layer_byte_size(&obj);
+        if let Some((_, old_bytes)) = self.layer_cache.remove(&layer_id) {
+            self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(old_bytes);
+            self.layer_cache_order.retain(|k| k != &layer_id);
         }
-        self.layer_cache.insert(layer_id, obj);
+        self.evict_for_budget(new_bytes, pinned);
+        self.layer_cache_order.push_back(layer_id.clone());
+        self.layer_cache.insert(layer_id, (obj, new_bytes));
+        self.layer_cache_bytes = self.layer_cache_bytes.saturating_add(new_bytes);
+    }
+
+    fn cache_insert(&mut self, layer_id: String, obj: LayerObject) {
+        self.cache_insert_with_pins(layer_id, obj, None);
+    }
+
+    fn evict_for_budget(&mut self, incoming_bytes: usize, pinned: Option<&BTreeSet<String>>) {
+        while self.layer_cache_bytes.saturating_add(incoming_bytes) > MAX_LAYER_CACHE_BYTES {
+            let Some(pos) = self
+                .layer_cache_order
+                .iter()
+                .position(|k| pinned.is_none_or(|p| !p.contains(k)))
+            else {
+                // All currently cached layers are pinned by the active page reconstruction;
+                // `trim_cache()` will restore `<= MAX_LAYER_CACHE_BYTES` as soon as it finishes.
+                break;
+            };
+            let evict = self.layer_cache_order.remove(pos).unwrap();
+            if let Some((_, evicted_bytes)) = self.layer_cache.remove(&evict) {
+                self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+    }
+
+    fn trim_cache(&mut self) {
+        self.evict_for_budget(0, None);
+    }
+
+    fn cache_remove(&mut self, layer_id: &str) {
+        if let Some((_, old_bytes)) = self.layer_cache.remove(layer_id) {
+            self.layer_cache_bytes = self.layer_cache_bytes.saturating_sub(old_bytes);
+            self.layer_cache_order.retain(|k| k != layer_id);
+        }
     }
 
     fn clear_cache(&mut self) -> usize {
         let n = self.layer_cache.len();
         self.layer_cache.clear();
         self.layer_cache_order.clear();
+        self.layer_cache_bytes = 0;
         n
     }
 
@@ -320,7 +395,7 @@ impl MiniNeonActor {
             meta_a: None,
             meta_b: None,
             next_wal_lba: WAL_LBA_START,
-            wal_records: Vec::new(),
+            wal_chunks: Vec::new(),
         };
         self.io_inflight = Some((io_id, IoOp::FlushBeforeRecover));
         self.task_started_ms = self.now_ms;
@@ -372,16 +447,28 @@ impl MiniNeonActor {
         }
         self.ensure_root_timeline();
 
-        // Replay valid raw WAL blocks in strictly ascending `wal_seq` order for each timeline.
+        // Replay valid reassembled multi-block WAL records in strictly ascending `wal_seq` order.
         wal_records.sort_by_key(|r| r.wal_seq);
         for rec in wal_records {
-            self.wal_seq = self.wal_seq.max(rec.wal_seq);
+            let Some(end_block_seq) = rec
+                .wal_seq
+                .checked_add(u64::from(rec.block_count).saturating_sub(1))
+            else {
+                continue;
+            };
+            self.wal_seq = self.wal_seq.max(end_block_seq);
             self.active_fence = self.active_fence.max(rec.entry.fence_token);
-            let slot_idx = ((rec.wal_seq - 1) % WAL_SLOTS) as usize;
-            self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
-                timeline_id: rec.timeline_id.clone(),
-                lsn: rec.entry.lsn,
-            });
+            for i in 0..u64::from(rec.block_count) {
+                if let Some(seq) = rec.wal_seq.checked_add(i)
+                    && let Some(zb) = seq.checked_sub(1)
+                {
+                    let slot_idx = (zb % WAL_SLOTS) as usize;
+                    self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
+                        timeline_id: rec.timeline_id.clone(),
+                        lsn: rec.entry.lsn,
+                    });
+                }
+            }
             let Some(tl) = self.pageserver.timelines.get(&rec.timeline_id) else {
                 continue;
             };
@@ -442,7 +529,7 @@ impl MiniNeonActor {
                 if let Some(sk) = self.safekeepers.get_mut(&timeline) {
                     sk.horizon.flushed_to_s3_lsn = prev_sk_flushed_lsn;
                 }
-                self.layer_cache.remove(&layer_id);
+                self.cache_remove(&layer_id);
             }
         }
     }
@@ -599,15 +686,42 @@ impl MiniNeonActor {
         }
     }
 
-    fn read_page(
-        &self,
+    /// Read `page_id` at `target_lsn` using the per-request materialized page map (avoiding
+    /// redundant cross-page S3 walks) and true LRU promotion on `layer_cache` hits.
+    fn read_page_cached(
+        &mut self,
         timeline: &str,
         page_id: PageId,
         target_lsn: Lsn,
+        req_pages: &mut BTreeMap<PageId, Vec<u8>>,
     ) -> Result<Vec<u8>, PageServerError> {
-        let cache = &self.layer_cache;
-        self.pageserver
-            .get_page_at_lsn(timeline, page_id, target_lsn, |id| cache.get(id))
+        if let Some(p) = req_pages.get(&page_id) {
+            return Ok(p.clone());
+        }
+        let mut touched: Vec<String> = Vec::new();
+        let res = {
+            let cache = &self.layer_cache;
+            self.pageserver
+                .get_page_at_lsn(timeline, page_id, target_lsn, |id| {
+                    if let Some((obj, _)) = cache.get(id) {
+                        touched.push(id.to_string());
+                        Some(obj)
+                    } else {
+                        None
+                    }
+                })
+        };
+        // True LRU: promote hit layers to the MRU tail of `layer_cache_order`.
+        for id in touched {
+            if let Some(pos) = self.layer_cache_order.iter().position(|k| k == &id) {
+                let key = self.layer_cache_order.remove(pos).unwrap();
+                self.layer_cache_order.push_back(key);
+            }
+        }
+        if let Ok(ref page) = res {
+            req_pages.insert(page_id, page.clone());
+        }
+        res
     }
 
     fn begin_s3_fetch_for_req(
@@ -615,30 +729,59 @@ impl MiniNeonActor {
         req: IncomingReq,
         layer_id: String,
         fetches_done: usize,
+        req_pages: BTreeMap<PageId, Vec<u8>>,
+        mut pinned_layers: BTreeSet<String>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
         let max_fetches = self.max_s3_fetches_for_branch(&req.branch);
         if fetches_done >= max_fetches {
+            self.trim_cache();
             self.reply_error(&req, "58030", "s3 fetch limit exceeded", batch);
             return;
         }
         let mut path = FmtBuf::<256>::new();
         if write!(path, "/alakir-os/neon/{layer_id}").is_err() {
+            self.trim_cache();
             self.reply_error(&req, "58030", "s3 layer path too long", batch);
             return;
         }
         let io_id = self.alloc_io_id();
         if !batch.push_egress_http(io_id, EGRESS_TARGET_S3, b"GET", path.as_bytes(), b"") {
+            self.trim_cache();
             self.queued_reqs.push_front(req);
             return;
         }
+        pinned_layers.insert(layer_id.clone());
         self.task_started_ms = self.now_ms;
         self.active_task = Some(ActiveTask::FetchS3ForReq {
             req,
             io_id,
             layer_id,
             fetches_done: fetches_done + 1,
+            req_pages,
+            pinned_layers,
         });
+    }
+
+    /// Pre-check that the 4 KiB A/B `MetaSnapshot` superblock can fit at least one additional
+    /// flushed `DeltaLayerMeta` on `timeline`, so admitting this write can never brick `FLUSH S3`.
+    fn meta_has_headroom_for_flush(&self, timeline: &str) -> bool {
+        let mut snap = self.build_meta_snapshot(self.meta_seq.saturating_add(1));
+        if let Some(tl) = snap.timelines.iter_mut().find(|t| t.id == timeline) {
+            let seq = tl.next_layer_seq.saturating_add(1);
+            let end = tl.last_record_lsn.saturating_add(1);
+            tl.delta_layers.push(alakir_core::pageserver::DeltaLayerMeta {
+                id: format!("delta/{timeline}/{end:016x}-{end:016x}-{seq:06}.json"),
+                start_lsn: end,
+                end_lsn: end,
+                min_page: Some(PageId::new(1, 0)),
+                max_page: Some(PageId::new(1, 7)),
+                has_truncations: false,
+                entry_count: 1,
+            });
+        }
+        let mut block = [0u8; BLOCK_SIZE];
+        encode_meta_block(&snap, &mut block)
     }
 
     /// Flush the largest LSN prefix of `timeline`'s ephemeral layer that encodes inside
@@ -808,54 +951,57 @@ impl MiniNeonActor {
             self.reply_error(&req, "3D000", "unknown branch", batch);
             return;
         }
-        if records.len() > MAX_WAL_RECORDS_PER_ENTRY {
+
+        // S3 Flushability Invariant: pre-check BEFORE mutating Safekeeper or disk that BOTH:
+        // 1. This transaction's standalone single-LSN DeltaLayer fits inside `MAX_DELTA_LAYER_BYTES`, AND
+        // 2. The A/B MetaSnapshot superblock still has room to record a flushed `DeltaLayerMeta`.
+        if !check_s3_flushable(&timeline, &records) {
             self.reply_error(
                 &req,
                 "54000",
-                "statement modifies too many rows for single WAL entry",
+                "transaction exceeds S3 flushability cap",
                 batch,
             );
             return;
         }
-
-        // Guard against WAL ring wraparound: never overwrite a slot whose entry has not yet been
-        // durably flushed to S3 (`disk_consistent_lsn >= slot.lsn`)!
-        let next_wal_seq = self.wal_seq.saturating_add(1);
-        let slot_idx = ((next_wal_seq - 1) % WAL_SLOTS) as usize;
-        if let Some(occ) = &self.wal_slots[slot_idx]
-            && let Some(occ_tl) = self.pageserver.timelines.get(&occ.timeline_id)
-            && occ.lsn > occ_tl.disk_consistent_lsn
-        {
+        if !self.meta_has_headroom_for_flush(&timeline) {
             self.reply_error(
                 &req,
-                "53100",
-                "WAL ring full: run FLUSH S3 to checkpoint",
+                "54000",
+                "meta superblock layer cap reached",
                 batch,
             );
             return;
         }
 
-        // Pre-validate WAL block size BEFORE mutating `SafekeeperGroup` so an oversized entry
-        // can NEVER advance `sk.committed_lsn` ahead of `pageserver.last_record_lsn`.
-        let precheck_rec = WalBlockRecord {
-            wal_seq: next_wal_seq,
-            timeline_id: timeline.clone(),
-            entry: CommittedWalEntry {
-                lsn: 0,
-                fence_token,
-                tx_id: 0,
-                records: records.clone(),
-            },
-        };
-        let mut block = [0u8; BLOCK_SIZE];
-        if !encode_wal_block(&precheck_rec, &mut block) {
+        // Pre-validate multi-block WAL sizing (`1..=MAX_WAL_BLOCKS_PER_ENTRY`) BEFORE mutating
+        // `SafekeeperGroup` so an oversized entry can NEVER advance `sk.committed_lsn`.
+        let base_wal_seq = self.wal_seq.saturating_add(1);
+        let Some(block_count) = wal_blocks_needed(&timeline, &records) else {
             self.reply_error(&req, "54000", "wal record too large", batch);
             return;
+        };
+
+        // Guard against WAL ring wraparound across ALL `block_count` contiguous ring slots:
+        // never overwrite ANY slot whose entry has not yet been durably flushed to S3!
+        for i in 0..u64::from(block_count) {
+            let slot_idx = ((base_wal_seq + i - 1) % WAL_SLOTS) as usize;
+            if let Some(occ) = &self.wal_slots[slot_idx]
+                && let Some(occ_tl) = self.pageserver.timelines.get(&occ.timeline_id)
+                && occ.lsn > occ_tl.disk_consistent_lsn
+            {
+                let mut msg = FmtBuf::<96>::new();
+                let _ = write!(
+                    msg,
+                    "WAL ring full: run FLUSH S3 on branch {}",
+                    occ.timeline_id
+                );
+                self.reply_error(&req, "53100", msg.as_str(), batch);
+                return;
+            }
         }
 
         let prev_sk = self.safekeepers.get(&timeline).unwrap().clone();
-        let prev_fence = self.active_fence;
-        let prev_wal_seq = self.wal_seq;
 
         let tx_id = self.alloc_tx_id();
         let sk = self.safekeepers.get_mut(&timeline).unwrap();
@@ -889,24 +1035,38 @@ impl MiniNeonActor {
         };
 
         let wal_rec = WalBlockRecord {
-            wal_seq: next_wal_seq,
+            wal_seq: base_wal_seq,
+            block_count,
             timeline_id: timeline.clone(),
             entry: committed.clone(),
         };
-        if !encode_wal_block(&wal_rec, &mut block) {
+        let Some(blocks) = encode_wal_blocks(&wal_rec) else {
             self.safekeepers.insert(timeline, prev_sk);
             self.reply_error(&req, "54000", "wal record too large", batch);
             return;
-        }
+        };
+        let actual_count = blocks.len() as u16;
+        let mut remaining_blocks: VecDeque<(u64, [u8; BLOCK_SIZE])> = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, blk)| {
+                let slot = (base_wal_seq + i as u64 - 1) % WAL_SLOTS;
+                (WAL_LBA_START + slot, blk)
+            })
+            .collect();
+        let Some((first_lba, first_blk)) = remaining_blocks.pop_front() else {
+            self.safekeepers.insert(timeline, prev_sk);
+            self.reply_error(&req, "58000", "empty wal block batch", batch);
+            return;
+        };
 
-        let lba = WAL_LBA_START + (slot_idx as u64);
         let io_id = self.alloc_io_id();
-        if !batch.push_blk_write(io_id, lba, &block) {
+        if !batch.push_blk_write(io_id, first_lba, &first_blk) {
             self.safekeepers.insert(timeline, prev_sk);
             self.queued_reqs.push_front(req);
             return;
         }
-        self.wal_seq = next_wal_seq;
+        self.wal_seq = base_wal_seq.saturating_add(u64::from(actual_count) - 1);
         self.io_inflight = Some((io_id, IoOp::WriteWal));
         self.task_started_ms = self.now_ms;
         self.active_task = Some(ActiveTask::CommitWal {
@@ -914,10 +1074,9 @@ impl MiniNeonActor {
             timeline,
             committed,
             tag,
-            slot_idx,
-            prev_wal_seq,
-            prev_fence,
-            prev_sk: Box::new(prev_sk),
+            base_wal_seq,
+            block_count: actual_count,
+            remaining_blocks,
         });
     }
 
@@ -961,11 +1120,14 @@ impl MiniNeonActor {
         &mut self,
         req: IncomingReq,
         fetches_done: usize,
+        mut req_pages: BTreeMap<PageId, Vec<u8>>,
+        pinned_layers: BTreeSet<String>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
         let parsed = match parse_sql(&req.sql) {
             Ok(p) => p,
             Err(e) => {
+                self.trim_cache();
                 self.reply_error(&req, "42601", e, batch);
                 return;
             }
@@ -1023,6 +1185,7 @@ impl MiniNeonActor {
                     self.active_fence.to_string(),
                     tl.delta_layers.len().to_string(),
                     self.layer_cache.len().to_string(),
+                    self.layer_cache_bytes.to_string(),
                     self.s3_puts.to_string(),
                     self.s3_gets.to_string(),
                 ];
@@ -1035,6 +1198,7 @@ impl MiniNeonActor {
                         "fence",
                         "layers",
                         "cached",
+                        "cache_bytes",
                         "s3_puts",
                         "s3_gets",
                     ],
@@ -1111,7 +1275,11 @@ impl MiniNeonActor {
                 let timeline = req.branch.clone();
                 self.start_s3_flush_chunk(req, timeline, 0, batch);
             }
-            Stmt::CreateTable { table, cols } => {
+            Stmt::CreateTable {
+                table,
+                cols,
+                col_types,
+            } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
                 else {
                     return;
@@ -1121,42 +1289,47 @@ impl MiniNeonActor {
                     return;
                 };
                 let lsn = tl.last_record_lsn;
-                let cat_page = match self.read_page(&req.branch, CATALOG_PAGE, lsn) {
+                let cat_page = match self.read_page_cached(&req.branch, CATALOG_PAGE, lsn, &mut req_pages) {
                     Ok(p) => p,
                     Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
                         return;
                     }
                     Err(e) => {
+                        self.trim_cache();
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
+                self.trim_cache();
                 let tables = decode_catalog(&cat_page);
                 if tables.iter().any(|t| t.name == table) {
                     self.reply_error(&req, "42P07", "table already exists", batch);
                     return;
                 }
-                let used_slots: BTreeSet<usize> = tables.iter().map(|t| t.slot_idx).collect();
-                let Some(slot_idx) = (0..MAX_TABLES).find(|i| !used_slots.contains(i)) else {
+                if tables.len() >= MAX_TABLES {
                     self.reply_error(&req, "54000", "catalog full", batch);
                     return;
+                }
+                let rel = tables.iter().map(|t| t.rel).max().unwrap_or(0).saturating_add(1);
+                let Some(tup) = encode_catalog_tuple(rel, 1, &table, &cols, &col_types) else {
+                    self.reply_error(&req, "42602", "table/column definition exceeds limit", batch);
+                    return;
                 };
-                let rel = (slot_idx as u32) + 1;
-                let Some(patch) = encode_catalog_slot(rel, &table, &cols) else {
-                    self.reply_error(&req, "42602", "table/column name exceeds limit", batch);
+                let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                    self.reply_error(&req, "58000", "corrupt catalog page", batch);
+                    return;
+                };
+                let Some((_, records)) = cat_sp.insert_tuple(CATALOG_PAGE, &tup) else {
+                    self.reply_error(&req, "54000", "catalog page full", batch);
                     return;
                 };
                 self.propose_and_write_wal(
                     req,
                     fence_token,
-                    vec![WalRecord::PageDelta {
-                        page_id: CATALOG_PAGE,
-                        offset: (slot_idx * SLOT_BYTES) as u16,
-                        patch: patch.to_vec(),
-                    }],
+                    records,
                     "CREATE TABLE".to_string(),
                     batch,
                 );
@@ -1171,13 +1344,14 @@ impl MiniNeonActor {
                     return;
                 };
                 let lsn = tl.last_record_lsn;
-                let cat_page = match self.read_page(&req.branch, CATALOG_PAGE, lsn) {
+                let cat_page = match self.read_page_cached(&req.branch, CATALOG_PAGE, lsn, &mut req_pages) {
                     Ok(p) => p,
                     Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
                         return;
                     }
                     Err(e) => {
+                        self.trim_cache();
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
@@ -1186,43 +1360,89 @@ impl MiniNeonActor {
                 };
                 let tables = decode_catalog(&cat_page);
                 let Some(tmeta) = tables.iter().find(|t| t.name == table) else {
+                    self.trim_cache();
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
                 if vals.len() != tmeta.cols.len() {
+                    self.trim_cache();
                     self.reply_error(&req, "42601", "column count mismatch", batch);
                     return;
                 }
-                let data_pid = PageId::new(tmeta.rel, 0);
-                let data_page = match self.read_page(&req.branch, data_pid, lsn) {
-                    Ok(p) => p,
-                    Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
-                        return;
-                    }
-                    Err(e) => {
-                        let mut msg = FmtBuf::<96>::new();
-                        let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", msg.as_str(), batch);
-                        return;
-                    }
-                };
-                let Some(slot_idx) = find_free_row_slot(&data_page) else {
-                    self.reply_error(&req, "54000", "table page full", batch);
+                let Some(tup) = encode_row_tuple(&vals) else {
+                    self.trim_cache();
+                    self.reply_error(&req, "22001", "row exceeds 3584-byte tuple limit", batch);
                     return;
                 };
-                let Some(patch) = encode_row_slot(&vals) else {
-                    self.reply_error(&req, "22001", "value exceeds 14 bytes", batch);
-                    return;
+                // Find the first existing data page with space (compacting if needed).
+                let mut records: Option<Vec<WalRecord>> = None;
+                for blkno in 0..tmeta.page_count {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    let raw = match self.read_page_cached(&req.branch, pid, lsn, &mut req_pages) {
+                        Ok(p) => p,
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            let mut msg = FmtBuf::<96>::new();
+                            let _ = write!(msg, "{e}");
+                            self.reply_error(&req, "58000", msg.as_str(), batch);
+                            return;
+                        }
+                    };
+                    let Some(mut sp) = SlottedPage::open(&raw, FLAG_DATA_PAGE) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "58000", "corrupt data page", batch);
+                        return;
+                    };
+                    if let Some((_, recs)) = sp.insert_tuple(pid, &tup) {
+                        records = Some(recs);
+                        break;
+                    }
+                }
+                self.trim_cache();
+                let final_records = if let Some(recs) = records {
+                    recs
+                } else {
+                    if tmeta.page_count >= MAX_PAGES_PER_TABLE {
+                        self.reply_error(&req, "54000", "table page limit reached", batch);
+                        return;
+                    }
+                    let new_blkno = tmeta.page_count;
+                    let new_pid = PageId::new(tmeta.rel, new_blkno);
+                    let mut new_sp =
+                        SlottedPage::open(&[0u8; PAGE_SIZE], FLAG_DATA_PAGE).expect("zero page");
+                    let Some((_, mut recs)) = new_sp.insert_tuple(new_pid, &tup) else {
+                        self.reply_error(&req, "22001", "row exceeds page capacity", batch);
+                        return;
+                    };
+                    let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                        self.reply_error(&req, "58000", "corrupt catalog page", batch);
+                        return;
+                    };
+                    let Some(new_cat_tup) = encode_catalog_tuple(
+                        tmeta.rel,
+                        new_blkno + 1,
+                        &tmeta.name,
+                        &tmeta.cols,
+                        &tmeta.col_types,
+                    ) else {
+                        self.reply_error(&req, "58000", "catalog encode failed", batch);
+                        return;
+                    };
+                    if !cat_sp.update_slot_in_page(tmeta.slot_idx, &new_cat_tup) {
+                        self.reply_error(&req, "54000", "catalog page full", batch);
+                        return;
+                    }
+                    recs.push(cat_sp.to_page_image(CATALOG_PAGE));
+                    recs
                 };
                 self.propose_and_write_wal(
                     req,
                     fence_token,
-                    vec![WalRecord::PageDelta {
-                        page_id: data_pid,
-                        offset: (slot_idx * SLOT_BYTES) as u16,
-                        patch: patch.to_vec(),
-                    }],
+                    final_records,
                     "INSERT 0 1".to_string(),
                     batch,
                 );
@@ -1237,13 +1457,14 @@ impl MiniNeonActor {
                     return;
                 };
                 let target_lsn = at_lsn.unwrap_or(tl.last_record_lsn);
-                let cat_page = match self.read_page(&req.branch, CATALOG_PAGE, target_lsn) {
+                let cat_page = match self.read_page_cached(&req.branch, CATALOG_PAGE, target_lsn, &mut req_pages) {
                     Ok(p) => p,
                     Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
                         return;
                     }
                     Err(e) => {
+                        self.trim_cache();
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
@@ -1252,11 +1473,13 @@ impl MiniNeonActor {
                 };
                 let tables = decode_catalog(&cat_page);
                 let Some(tmeta) = tables.iter().find(|t| t.name == table) else {
+                    self.trim_cache();
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
                 let filter_idx = if let Some((ref fcol, _)) = filter {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
+                        self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
@@ -1264,29 +1487,33 @@ impl MiniNeonActor {
                 } else {
                     None
                 };
-                let data_pid = PageId::new(tmeta.rel, 0);
-                let data_page = match self.read_page(&req.branch, data_pid, target_lsn) {
-                    Ok(p) => p,
-                    Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
-                        return;
-                    }
-                    Err(e) => {
-                        let mut msg = FmtBuf::<96>::new();
-                        let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", msg.as_str(), batch);
-                        return;
-                    }
-                };
                 let mut out_rows = Vec::new();
-                for r in decode_rows(&data_page) {
-                    if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
-                        && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
-                    {
-                        continue;
+                for blkno in 0..tmeta.page_count {
+                    let data_pid = PageId::new(tmeta.rel, blkno);
+                    let data_page = match self.read_page_cached(&req.branch, data_pid, target_lsn, &mut req_pages) {
+                        Ok(p) => p,
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            let mut msg = FmtBuf::<96>::new();
+                            let _ = write!(msg, "{e}");
+                            self.reply_error(&req, "58000", msg.as_str(), batch);
+                            return;
+                        }
+                    };
+                    for r in decode_rows_on_page(blkno, &data_page) {
+                        if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
+                            && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
+                        {
+                            continue;
+                        }
+                        out_rows.push(r.vals);
                     }
-                    out_rows.push(r.vals);
                 }
+                self.trim_cache();
                 let col_refs: Vec<&str> = tmeta.cols.iter().map(String::as_str).collect();
                 self.reply_rows(&req, &col_refs, &out_rows, batch);
             }
@@ -1305,13 +1532,14 @@ impl MiniNeonActor {
                     return;
                 };
                 let lsn = tl.last_record_lsn;
-                let cat_page = match self.read_page(&req.branch, CATALOG_PAGE, lsn) {
+                let cat_page = match self.read_page_cached(&req.branch, CATALOG_PAGE, lsn, &mut req_pages) {
                     Ok(p) => p,
                     Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
                         return;
                     }
                     Err(e) => {
+                        self.trim_cache();
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
@@ -1320,15 +1548,18 @@ impl MiniNeonActor {
                 };
                 let tables = decode_catalog(&cat_page);
                 let Some(tmeta) = tables.iter().find(|t| t.name == table) else {
+                    self.trim_cache();
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
                 let Some(set_idx) = tmeta.cols.iter().position(|c| c == &set_col) else {
+                    self.trim_cache();
                     self.reply_error(&req, "42703", "unknown column in SET", batch);
                     return;
                 };
                 let filter_idx = if let Some((ref fcol, _)) = filter {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
+                        self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
@@ -1336,46 +1567,163 @@ impl MiniNeonActor {
                 } else {
                     None
                 };
-                let data_pid = PageId::new(tmeta.rel, 0);
-                let data_page = match self.read_page(&req.branch, data_pid, lsn) {
-                    Ok(p) => p,
-                    Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
-                        return;
-                    }
-                    Err(e) => {
-                        let mut msg = FmtBuf::<96>::new();
-                        let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", msg.as_str(), batch);
-                        return;
-                    }
-                };
-                let mut records = Vec::new();
-                for mut r in decode_rows(&data_page) {
-                    if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
-                        && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
-                    {
-                        continue;
-                    }
-                    if set_idx < r.vals.len() {
-                        r.vals[set_idx] = set_val.clone();
-                    }
-                    let Some(patch) = encode_row_slot(&r.vals) else {
-                        self.reply_error(&req, "22001", "value exceeds 14 bytes", batch);
+
+                let mut pages: Vec<SlottedPage> = Vec::with_capacity(tmeta.page_count as usize);
+                for blkno in 0..tmeta.page_count {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    let raw = match self.read_page_cached(&req.branch, pid, lsn, &mut req_pages) {
+                        Ok(p) => p,
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            let mut msg = FmtBuf::<96>::new();
+                            let _ = write!(msg, "{e}");
+                            self.reply_error(&req, "58000", msg.as_str(), batch);
+                            return;
+                        }
+                    };
+                    let Some(sp) = SlottedPage::open(&raw, FLAG_DATA_PAGE) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "58000", "corrupt data page", batch);
                         return;
                     };
-                    records.push(WalRecord::PageDelta {
-                        page_id: data_pid,
-                        offset: (r.slot_idx * SLOT_BYTES) as u16,
-                        patch: patch.to_vec(),
-                    });
+                    pages.push(sp);
                 }
-                if records.is_empty() {
+                self.trim_cache();
+
+                let mut dirty_pages: BTreeSet<u32> = BTreeSet::new();
+                let mut page_compact_deltas: BTreeMap<u32, Option<Vec<WalRecord>>> = BTreeMap::new();
+                let mut relocated: Vec<Vec<u8>> = Vec::new();
+                let mut updated_count = 0usize;
+                for blkno in 0..tmeta.page_count {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    let rows = decode_rows_on_page(blkno, pages[blkno as usize].as_bytes());
+                    let mut page_updates = 0usize;
+                    let mut page_deltas: Vec<WalRecord> = Vec::new();
+                    let mut needs_image = false;
+                    for mut r in rows {
+                        if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
+                            && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
+                        {
+                            continue;
+                        }
+                        if set_idx < r.vals.len() {
+                            r.vals[set_idx] = set_val.clone();
+                        }
+                        let Some(new_tup) = encode_row_tuple(&r.vals) else {
+                            self.reply_error(
+                                &req,
+                                "22001",
+                                "row exceeds 3584-byte tuple limit",
+                                batch,
+                            );
+                            return;
+                        };
+                        updated_count += 1;
+                        page_updates += 1;
+                        dirty_pages.insert(blkno);
+                        if let Some(recs) =
+                            pages[blkno as usize].update_slot_in_page_with_wal(pid, r.slot_idx, &new_tup)
+                        {
+                            if recs.iter().any(|w| matches!(w, WalRecord::PageImage { .. })) {
+                                needs_image = true;
+                            } else if !needs_image {
+                                page_deltas.extend(recs);
+                            }
+                        } else {
+                            let _ = pages[blkno as usize].delete_slot(pid, r.slot_idx);
+                            needs_image = true;
+                            relocated.push(new_tup);
+                        }
+                    }
+                    if page_updates > 0 {
+                        let delta_bytes: usize = page_deltas
+                            .iter()
+                            .map(|w| match w {
+                                WalRecord::PageDelta { patch, .. } => patch.len() + 16,
+                                _ => PAGE_SIZE,
+                            })
+                            .sum();
+                        if !needs_image && delta_bytes < PAGE_SIZE / 2 {
+                            page_compact_deltas.insert(blkno, Some(page_deltas));
+                        } else {
+                            page_compact_deltas.insert(blkno, None);
+                        }
+                    }
+                }
+                if updated_count == 0 {
                     self.reply_cmd_ok(&req, "UPDATE 0", batch);
                     return;
                 }
+
+                let mut new_page_count = tmeta.page_count;
+                for tup in relocated {
+                    let mut placed = false;
+                    for blkno in 0..new_page_count {
+                        let pid = PageId::new(tmeta.rel, blkno);
+                        if pages[blkno as usize].insert_tuple(pid, &tup).is_some() {
+                            dirty_pages.insert(blkno);
+                            page_compact_deltas.insert(blkno, None);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        if new_page_count >= MAX_PAGES_PER_TABLE {
+                            self.reply_error(&req, "54000", "table page limit reached", batch);
+                            return;
+                        }
+                        let blkno = new_page_count;
+                        let pid = PageId::new(tmeta.rel, blkno);
+                        let mut sp =
+                            SlottedPage::open(&[0u8; PAGE_SIZE], FLAG_DATA_PAGE).expect("zero");
+                        if sp.insert_tuple(pid, &tup).is_none() {
+                            self.reply_error(&req, "22001", "row exceeds page capacity", batch);
+                            return;
+                        }
+                        pages.push(sp);
+                        dirty_pages.insert(blkno);
+                        page_compact_deltas.insert(blkno, None);
+                        new_page_count += 1;
+                    }
+                }
+
+                let mut records: Vec<WalRecord> = Vec::new();
+                for blkno in dirty_pages {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    if let Some(Some(deltas)) = page_compact_deltas.remove(&blkno) {
+                        records.extend(deltas);
+                    } else {
+                        records.push(pages[blkno as usize].to_page_image(pid));
+                    }
+                }
+                if new_page_count > tmeta.page_count {
+                    let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                        self.reply_error(&req, "58000", "corrupt catalog page", batch);
+                        return;
+                    };
+                    let Some(new_cat_tup) = encode_catalog_tuple(
+                        tmeta.rel,
+                        new_page_count,
+                        &tmeta.name,
+                        &tmeta.cols,
+                        &tmeta.col_types,
+                    ) else {
+                        self.reply_error(&req, "58000", "catalog encode failed", batch);
+                        return;
+                    };
+                    if !cat_sp.update_slot_in_page(tmeta.slot_idx, &new_cat_tup) {
+                        self.reply_error(&req, "54000", "catalog page full", batch);
+                        return;
+                    }
+                    records.push(cat_sp.to_page_image(CATALOG_PAGE));
+                }
+
                 let mut tag = FmtBuf::<32>::new();
-                let _ = write!(tag, "UPDATE {}", records.len());
+                let _ = write!(tag, "UPDATE {updated_count}");
                 self.propose_and_write_wal(req, fence_token, records, tag.as_str().to_string(), batch);
             }
             Stmt::Delete { table, filter } => {
@@ -1388,13 +1736,14 @@ impl MiniNeonActor {
                     return;
                 };
                 let lsn = tl.last_record_lsn;
-                let cat_page = match self.read_page(&req.branch, CATALOG_PAGE, lsn) {
+                let cat_page = match self.read_page_cached(&req.branch, CATALOG_PAGE, lsn, &mut req_pages) {
                     Ok(p) => p,
                     Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
                         return;
                     }
                     Err(e) => {
+                        self.trim_cache();
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
@@ -1403,11 +1752,13 @@ impl MiniNeonActor {
                 };
                 let tables = decode_catalog(&cat_page);
                 let Some(tmeta) = tables.iter().find(|t| t.name == table) else {
+                    self.trim_cache();
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
                 let filter_idx = if let Some((ref fcol, _)) = filter {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
+                        self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
@@ -1415,39 +1766,53 @@ impl MiniNeonActor {
                 } else {
                     None
                 };
-                let data_pid = PageId::new(tmeta.rel, 0);
-                let data_page = match self.read_page(&req.branch, data_pid, lsn) {
-                    Ok(p) => p,
-                    Err(PageServerError::MissingLayerObject(lid)) => {
-                        self.begin_s3_fetch_for_req(req, lid, fetches_done, batch);
+
+                let mut records: Vec<WalRecord> = Vec::new();
+                let mut deleted_count = 0usize;
+                for blkno in 0..tmeta.page_count {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    let raw = match self.read_page_cached(&req.branch, pid, lsn, &mut req_pages) {
+                        Ok(p) => p,
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            let mut msg = FmtBuf::<96>::new();
+                            let _ = write!(msg, "{e}");
+                            self.reply_error(&req, "58000", msg.as_str(), batch);
+                            return;
+                        }
+                    };
+                    let Some(mut sp) = SlottedPage::open(&raw, FLAG_DATA_PAGE) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "58000", "corrupt data page", batch);
                         return;
+                    };
+                    let matching: Vec<usize> = decode_rows_on_page(blkno, sp.as_bytes())
+                        .into_iter()
+                        .filter(|r| {
+                            filter_idx.is_none_or(|idx| {
+                                filter.as_ref().is_some_and(|(_, fval)| {
+                                    r.vals.get(idx).map(String::as_str) == Some(fval.as_str())
+                                })
+                            })
+                        })
+                        .map(|r| r.slot_idx)
+                        .collect();
+                    if !matching.is_empty() {
+                        deleted_count += matching.len();
+                        records.extend(sp.delete_slots_compact(pid, &matching));
                     }
-                    Err(e) => {
-                        let mut msg = FmtBuf::<96>::new();
-                        let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", msg.as_str(), batch);
-                        return;
-                    }
-                };
-                let mut records = Vec::new();
-                for r in decode_rows(&data_page) {
-                    if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
-                        && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
-                    {
-                        continue;
-                    }
-                    records.push(WalRecord::PageDelta {
-                        page_id: data_pid,
-                        offset: (r.slot_idx * SLOT_BYTES) as u16,
-                        patch: encode_deleted_row_slot().to_vec(),
-                    });
                 }
-                if records.is_empty() {
+                self.trim_cache();
+                if deleted_count == 0 {
                     self.reply_cmd_ok(&req, "DELETE 0", batch);
                     return;
                 }
                 let mut tag = FmtBuf::<32>::new();
-                let _ = write!(tag, "DELETE {}", records.len());
+                let _ = write!(tag, "DELETE {deleted_count}");
                 self.propose_and_write_wal(req, fence_token, records, tag.as_str().to_string(), batch);
             }
         }
@@ -1475,7 +1840,7 @@ impl MiniNeonActor {
                 break;
             };
             let rem_before = batch.remaining_bytes();
-            self.execute_req(next_req, 0, batch);
+            self.execute_req(next_req, 0, BTreeMap::new(), BTreeSet::new(), batch);
             if self.active_task.is_none()
                 && self.io_inflight.is_none()
                 && batch.remaining_bytes() == rem_before
@@ -1632,7 +1997,7 @@ impl MiniNeonActor {
                     meta_a,
                     meta_b,
                     next_wal_lba,
-                    wal_records,
+                    wal_chunks,
                 } = &mut self.phase
                 {
                     match op {
@@ -1658,8 +2023,8 @@ impl MiniNeonActor {
                             }
                         }
                         IoOp::ScanWal(cur_lba) => {
-                            if let Some(rec) = decode_wal_block(data) {
-                                wal_records.push(rec);
+                            if let Some(chunk) = decode_wal_chunk(data) {
+                                wal_chunks.push((cur_lba, chunk));
                             }
                             let next = cur_lba + 1;
                             if next < TOTAL_LBAS {
@@ -1675,11 +2040,8 @@ impl MiniNeonActor {
                                     );
                                 }
                             } else {
-                                finished = Some((
-                                    meta_a.take(),
-                                    meta_b.take(),
-                                    core::mem::take(wal_records),
-                                ));
+                                let wals = reassemble_wal_chunks(core::mem::take(wal_chunks));
+                                finished = Some((meta_a.take(), meta_b.take(), wals));
                             }
                         }
                         _ => {}
@@ -1701,24 +2063,21 @@ impl MiniNeonActor {
                 if !ok {
                     if let Some(task) = self.active_task.take() {
                         match task {
-                            ActiveTask::CommitWal {
-                                req,
-                                timeline,
-                                prev_wal_seq,
-                                prev_fence,
-                                prev_sk,
-                                ..
-                            } => {
-                                // Roll back uncommitted in-memory Safekeeper state on Write failure!
-                                self.wal_seq = prev_wal_seq;
-                                self.active_fence = prev_fence;
-                                self.safekeepers.insert(timeline, *prev_sk);
-                                self.sync_fence_to_safekeepers();
+                            ActiveTask::CommitWal { req, .. } => {
+                                // Disk outcome of an errored BlockWrite is ambiguous (a late chunk
+                                // may have landed on disk); reply 58030 and re-recover from disk so
+                                // memory can NEVER diverge from persisted blocks!
                                 self.reply_error(&req, "58030", "block write error", &mut batch);
+                                self.phase = BootPhase::Uninitialized;
+                                self.start_boot_recovery(&mut batch);
+                                return batch.finish().unwrap_or(0);
                             }
-                            ActiveTask::CommitMeta { req, rollback, .. } => {
-                                self.rollback_meta_mutation(rollback);
+                            ActiveTask::CommitMeta { req, .. } => {
+                                // Meta write error outcome is likewise ambiguous on disk; re-recover.
                                 self.reply_error(&req, "58030", "meta write error", &mut batch);
+                                self.phase = BootPhase::Uninitialized;
+                                self.start_boot_recovery(&mut batch);
+                                return batch.finish().unwrap_or(0);
                             }
                             ActiveTask::UploadS3 {
                                 req,
@@ -1736,6 +2095,30 @@ impl MiniNeonActor {
                     }
                     self.pump(&mut batch);
                     return batch.finish().unwrap_or(0);
+                }
+                if op == IoOp::WriteWal {
+                    let next_blk = if let Some(ActiveTask::CommitWal {
+                        remaining_blocks,
+                        ..
+                    }) = self.active_task.as_mut()
+                    {
+                        remaining_blocks.pop_front()
+                    } else {
+                        None
+                    };
+                    if let Some((next_lba, next_data)) = next_blk {
+                        let next_id = self.alloc_io_id();
+                        if batch.push_blk_write(next_id, next_lba, &next_data) {
+                            self.io_inflight = Some((next_id, IoOp::WriteWal));
+                            self.task_started_ms = self.now_ms;
+                        } else {
+                            if let Some(ActiveTask::CommitWal { req, .. }) = self.active_task.take() {
+                                self.reply_error(&req, "58030", "wal batch overflow", &mut batch);
+                            }
+                            self.fail_boot_recovery("wal multi-block batch overflow", &mut batch);
+                        }
+                        return batch.finish().unwrap_or(0);
+                    }
                 }
                 let next_op = match op {
                     IoOp::WriteWal => IoOp::FlushWal,
@@ -1781,7 +2164,8 @@ impl MiniNeonActor {
                             timeline,
                             committed,
                             tag,
-                            slot_idx,
+                            base_wal_seq,
+                            block_count,
                             ..
                         }),
                     ) => {
@@ -1796,10 +2180,13 @@ impl MiniNeonActor {
                         }
                         self.active_fence = self.active_fence.max(committed.fence_token);
                         self.sync_fence_to_safekeepers();
-                        self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
-                            timeline_id: timeline.clone(),
-                            lsn: committed.lsn,
-                        });
+                        for i in 0..u64::from(block_count) {
+                            let slot_idx = ((base_wal_seq + i - 1) % WAL_SLOTS) as usize;
+                            self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
+                                timeline_id: timeline.clone(),
+                                lsn: committed.lsn,
+                            });
+                        }
                         if let Err(e) = self
                             .pageserver
                             .ingest_wal_with_flush(&timeline, &committed, false)
@@ -1823,9 +2210,14 @@ impl MiniNeonActor {
                         }),
                     ) => {
                         if !ok {
-                            // Do NOT advance `meta_seq` and roll back in-memory mutation!
-                            self.rollback_meta_mutation(rollback);
+                            // Postgres fsync-failure discipline: `WriteMeta` already succeeded on
+                            // the alternate A/B slot, so disk outcome is ambiguous; reply 58030
+                            // and re-recover from disk (never roll back `next_layer_seq` in memory
+                            // when the new superblock may already be durable on disk!).
                             self.reply_error(&req, "58030", "meta flush error", &mut batch);
+                            self.phase = BootPhase::Uninitialized;
+                            self.start_boot_recovery(&mut batch);
+                            return batch.finish().unwrap_or(0);
                         } else {
                             // Advance A/B meta_seq ONLY AFTER BlockFlush succeeded durably!
                             self.meta_seq = next_seq;
@@ -1919,8 +2311,11 @@ impl MiniNeonActor {
                         io_id: exp_id,
                         layer_id,
                         fetches_done,
+                        req_pages,
+                        pinned_layers,
                     } if exp_id == io_id => {
                         if !(200..300).contains(&status) {
+                            self.trim_cache();
                             let mut msg = FmtBuf::<96>::new();
                             let _ = write!(msg, "s3 GET failed (status={status})");
                             self.reply_error(&req, "58030", msg.as_str(), &mut batch);
@@ -1928,6 +2323,7 @@ impl MiniNeonActor {
                             return batch.finish().unwrap_or(0);
                         }
                         let Some(delta) = decode_s3_delta_layer(&layer_id, body) else {
+                            self.trim_cache();
                             self.reply_error(&req, "58030", "corrupt s3 delta layer", &mut batch);
                             self.pump(&mut batch);
                             return batch.finish().unwrap_or(0);
@@ -1942,6 +2338,7 @@ impl MiniNeonActor {
                             },
                         );
                         if !meta_ok {
+                            self.trim_cache();
                             self.reply_error(
                                 &req,
                                 "58030",
@@ -1952,9 +2349,13 @@ impl MiniNeonActor {
                             return batch.finish().unwrap_or(0);
                         }
                         self.s3_gets = self.s3_gets.saturating_add(1);
-                        self.cache_insert(layer_id, LayerObject::Delta(delta));
-                        // Re-execute the paused SQL query now that the cold layer is hydrated!
-                        self.execute_req(req, fetches_done, &mut batch);
+                        self.cache_insert_with_pins(
+                            layer_id,
+                            LayerObject::Delta(delta),
+                            Some(&pinned_layers),
+                        );
+                        // Resume the paused SQL query with already-materialized pages + pinned layers!
+                        self.execute_req(req, fetches_done, req_pages, pinned_layers, &mut batch);
                         self.pump(&mut batch);
                     }
                     other => {
@@ -1981,6 +2382,7 @@ impl MiniNeonActor {
                             self.reply_error(&req, "58030", "s3 upload watchdog timeout", &mut batch);
                         }
                         ActiveTask::FetchS3ForReq { req, .. } => {
+                            self.trim_cache();
                             self.reply_error(&req, "58030", "s3 fetch watchdog timeout", &mut batch);
                         }
                         other => {
@@ -2037,6 +2439,7 @@ mod tests {
         next_req: u64,
         fail_next_read: bool,
         fail_next_write: bool,
+        fail_write_after_n: Option<usize>,
         fail_next_flush: bool,
     }
 
@@ -2049,6 +2452,7 @@ mod tests {
                 next_req: 1,
                 fail_next_read: false,
                 fail_next_write: false,
+                fail_write_after_n: None,
                 fail_next_flush: false,
             }
         }
@@ -2059,7 +2463,8 @@ mod tests {
 
         fn drive_until_reply(&mut self, req_id: u64, initial_n: usize, out: &mut [u8]) -> (u16, Vec<u8>) {
             let mut n = initial_n;
-            for _ in 0..400 {
+            let mut reply: Option<(u16, Vec<u8>)> = None;
+            for _ in 0..800 {
                 let mut cmds: Vec<(u8, u64, u64, Vec<u8>, String, String)> = Vec::new();
                 for cmd in CmdBatchIter::new(&out[..n]).unwrap() {
                     match cmd {
@@ -2069,7 +2474,7 @@ mod tests {
                             body,
                         } => {
                             assert_eq!(rid, req_id);
-                            return (status, body.to_vec());
+                            reply = Some((status, body.to_vec()));
                         }
                         ActorCmd::BlockRead { io_id, lba } => {
                             cmds.push((1, io_id, lba, Vec::new(), String::new(), String::new()));
@@ -2102,7 +2507,12 @@ mod tests {
                         }
                     }
                 }
-                assert!(!cmds.is_empty(), "actor stalled without replying");
+                if cmds.is_empty() {
+                    if let Some(r) = reply {
+                        return r;
+                    }
+                    panic!("actor stalled without replying");
+                }
                 for (kind, io_id, lba, data, method, path) in cmds {
                     n = match kind {
                         1 => {
@@ -2118,7 +2528,17 @@ mod tests {
                             )
                         }
                         2 => {
-                            let ok = !core::mem::take(&mut self.fail_next_write);
+                            let ok = if let Some(rem) = self.fail_write_after_n.as_mut() {
+                                if *rem == 0 {
+                                    self.fail_write_after_n = None;
+                                    false
+                                } else {
+                                    *rem -= 1;
+                                    true
+                                }
+                            } else {
+                                !core::mem::take(&mut self.fail_next_write)
+                            };
                             if ok {
                                 self.disk[lba as usize].copy_from_slice(&data);
                             }
@@ -2282,51 +2702,83 @@ mod tests {
     fn wal_wraparound_chunked_s3_flush_and_oversize_update_safety() {
         let mut h = Harness::new();
         assert_eq!(h.sql("main", "CREATE TABLE kv (k INT, v TEXT)").0, 200);
-        // Insert 12 rows (exceeding single 512 B S3 DeltaLayer AND >6 row batch cap).
+        // Insert 12 rows including >14B values (previously impossible before Slice 16c!).
         for i in 1..=12 {
-            let (st, body) = h.sql("main", &format!("INSERT INTO kv VALUES ({i}, 'val{i}')"));
+            let (st, body) = h.sql(
+                "main",
+                &format!("INSERT INTO kv VALUES ({i}, 'hello from psql value #{i}')"),
+            );
             assert_eq!(st, 200, "insert {i} failed: {body}");
         }
-        // Oversize UPDATE modifying 12 rows (> MAX_WAL_RECORDS_PER_ENTRY=6) MUST fail cleanly
-        // with 54000 WITHOUT advancing Safekeeper LSN or bricking subsequent writes!
-        let (st, body) = h.sql("main", "UPDATE kv SET v = 'boom'");
-        assert_eq!(st, 400, "oversize update should fail: {body}");
-        assert!(body.contains("54000"), "expected 54000: {body}");
-        // Branch MUST still accept subsequent writes cleanly (zero MissingWalGap)!
-        let (st, body) = h.sql("main", "INSERT INTO kv VALUES (13, 'ok13')");
+        // Multi-row UPDATE across 12 rows on 1 slotted page now SUCCEEDS atomically via 2-block PageImage!
+        let (st, body) = h.sql("main", "UPDATE kv SET v = 'updated across all 12 rows cleanly'");
+        assert_eq!(st, 200, "12-row slotted-page update should succeed: {body}");
+        assert!(body.contains("UPDATE 12"), "got: {body}");
+
+        // Oversize tuple (> 3584 B) MUST fail cleanly with 22001 WITHOUT bricking subsequent writes!
+        let giant = "Z".repeat(3700);
+        let (st, body) = h.sql("main", &format!("INSERT INTO kv VALUES (999, '{giant}')"));
+        assert_eq!(st, 400, "oversize tuple should fail: {body}");
+        assert!(body.contains("22001"), "expected 22001: {body}");
+        let (st, body) = h.sql("main", "INSERT INTO kv VALUES (13, 'ok13-after-oversize')");
         assert_eq!(st, 200, "post-oversize insert failed (bricked!): {body}");
 
-        // Seed 6 rows, checkpoint to free WAL slots and exercise WAL wraparound, then write
-        // 60 x 6-row updates (~27 KiB > MAX_DELTA_LAYER_BYTES = 24 KiB) to force multi-chunk S3!
-        for _ in 0..6 {
-            let (st, body) = h.sql("main", "INSERT INTO kv VALUES (99, 'seed')");
-            assert_eq!(st, 200, "seed insert failed: {body}");
-        }
+        // Fill 6 pages with large (~1.8 KiB) rows so an UPDATE touching all 6 pages exceeds the
+        // 5-block WAL / 24 KiB S3 Flushability cap -> MUST fail with 54000 without bricking!
         assert_eq!(h.sql("main", "FLUSH S3").0, 200);
-        let chunks_before = h.s3.len();
-        for u in 1..=60 {
-            let (st, body) = h.sql("main", &format!("UPDATE kv SET v = 'u{u}' WHERE k = 99"));
-            assert_eq!(st, 200, "multi-row update {u} failed: {body}");
+        assert_eq!(h.sql("main", "CREATE TABLE big (id INT, body TEXT)").0, 200);
+        let blob1800 = "M".repeat(1800);
+        for i in 1..=12 {
+            let (st, body) = h.sql("main", &format!("INSERT INTO big VALUES ({i}, '{blob1800}')"));
+            assert_eq!(st, 200, "big insert {i} failed: {body}");
         }
+        let (st, body) = h.sql("main", "UPDATE big SET body = 'touch-all-6-pages'");
+        assert_eq!(st, 200, "compact non-compacted 6-page update should succeed: {body}");
+        // Force a 6-page COMPACTING update (growing small values past page capacity across 6 pages)
+        // which exceeds 5-block WAL / 24 KiB S3 cap -> MUST fail with 54000 without bricking!
+        let giant1900 = "G".repeat(1900);
+        let (st, body) = h.sql("main", &format!("UPDATE big SET body = '{giant1900}'"));
+        assert_eq!(st, 400, "6-page compacting update must fail flushability/wal cap: {body}");
+        assert!(body.contains("54000"), "expected 54000: {body}");
+        // Subsequent write MUST still succeed (zero MissingWalGap)!
+        let (st, body) = h.sql("main", "INSERT INTO kv VALUES (14, 'still-healthy')");
+        assert_eq!(st, 200, "post-54000 insert failed: {body}");
 
-        // FLUSH S3 MUST succeed cleanly with a >20 KiB DeltaLayer (within 24 KiB S3 egress cap)!
+        // Write > 27 KiB of variable-length rows in unflushed WAL (3 rows/page x 8 pages = 24),
+        // then FLUSH S3 MUST split into >= 2 distinct <= 24 KiB S3 DeltaLayer chunks cleanly!
+        let chunks_before = h.s3.len();
+        let blob1250 = "D".repeat(1250);
+        assert_eq!(h.sql("main", "CREATE TABLE chunks (id INT, data TEXT)").0, 200);
+        for i in 1..=22 {
+            let (st, body) = h.sql(
+                "main",
+                &format!("INSERT INTO chunks VALUES ({i}, '{blob1250}')"),
+            );
+            assert_eq!(st, 200, "chunk insert {i} failed: {body}");
+        }
         let (st, body) = h.sql("main", "FLUSH S3");
-        assert_eq!(st, 200, "large FLUSH S3 failed: {body}");
-        assert!(h.s3.len() > chunks_before, "expected new S3 layer after flush");
-        let max_layer_bytes = h.s3.values().map(Vec::len).max().unwrap_or(0);
+        assert_eq!(st, 200, "multi-chunk FLUSH S3 failed: {body}");
+        let added_chunks = h.s3.len() - chunks_before;
         assert!(
-            max_layer_bytes > 20_000 && max_layer_bytes <= codec::MAX_DELTA_LAYER_BYTES,
-            "expected >20 KiB DeltaLayer, got {max_layer_bytes}"
+            added_chunks >= 2,
+            "expected >= 2 S3 chunks for >27 KiB WAL, got {added_chunks}"
         );
+        for v in h.s3.values() {
+            assert!(v.len() <= codec::MAX_DELTA_LAYER_BYTES);
+        }
 
         // Evict + cold reboot -> verify all rows hydrate cleanly from multi-chunk S3!
         h.reboot();
         let (st, body) = h.sql("main", "SELECT * FROM kv WHERE k = 13");
         assert_eq!(st, 200, "cold multi-chunk select failed: {body}");
-        assert!(body.contains("13\tok13\n"), "got: {body}");
+        assert!(body.contains("13\tok13-after-oversize\n"), "got: {body}");
+        let (st, body) = h.sql("main", "SELECT * FROM chunks WHERE id = 22");
+        assert_eq!(st, 200, "cold chunk select failed: {body}");
+        assert!(body.contains(&format!("22\t{blob1250}\n")));
 
         // Tampered S3 layer (1-byte flip) MUST fail CRC32C cleanly with 58030!
         assert_eq!(h.sql("main", "EVICT CACHE").0, 200);
+        assert_eq!(h.actor.layer_cache_bytes, 0);
         let first_key = h.s3.keys().next().unwrap().clone();
         h.s3.get_mut(&first_key).unwrap()[10] ^= 0xFF;
         let (st, body) = h.sql("main", "SELECT * FROM kv WHERE k = 1");
@@ -2375,5 +2827,440 @@ mod tests {
         let (st, body) = h.sql("main", "SELECT * FROM notes WHERE txt = 'a WHERE b'");
         assert_eq!(st, 200, "select quoted WHERE failed: {body}");
         assert!(body.contains("1\ta WHERE b\n"), "got: {body}");
+    }
+
+    /// Differential PBT + Multi-Block Torn-Write Crash Recovery + S3 Flushability Model Checker.
+    /// Drives randomized variable-length `INSERT` / `UPDATE` (growing, shrinking, cross-page
+    /// relocation) / `DELETE` / `BRANCH` / `FLUSH S3` / `EVICT CACHE` / mid-WAL torn crashes +
+    /// cold reboots, asserting 100% equivalence against a simple reference `BTreeMap` oracle!
+    #[test]
+    fn differential_pbt_slotted_pages_multiblock_wal_torn_crash_and_s3_hydration() {
+        fn parse_select_rows(body: &str) -> Vec<Vec<String>> {
+            let mut rows: Vec<Vec<String>> = body
+                .lines()
+                .skip(1) // header
+                .filter(|l| !l.is_empty())
+                .map(|l| l.split('\t').map(String::from).collect())
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        fn check_cache_invariants(actor: &MiniNeonActor) {
+            let sum: usize = actor.layer_cache.values().map(|(_, b)| *b).sum();
+            assert_eq!(actor.layer_cache_bytes, sum, "layer_cache_bytes drift");
+            assert!(
+                actor.layer_cache_bytes <= MAX_LAYER_CACHE_BYTES,
+                "layer_cache_bytes {} > {}",
+                actor.layer_cache_bytes,
+                MAX_LAYER_CACHE_BYTES
+            );
+        }
+
+        for seed in [0x16C0_0001u64, 0x16C0_0002u64, 0x16C0_0003u64] {
+            let mut rng = seed;
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut h = Harness::new();
+            // Reference oracle: branch -> table -> Vec<Vec<String>> (sorted rows).
+            let mut oracle: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>> = BTreeMap::new();
+            oracle.insert("main".to_string(), BTreeMap::new());
+
+            assert_eq!(
+                h.sql("main", "CREATE TABLE notes (id INT PRIMARY KEY, tag TEXT, body TEXT)")
+                    .0,
+                200
+            );
+            oracle
+                .get_mut("main")
+                .unwrap()
+                .insert("notes".to_string(), Vec::new());
+
+            // Seed the exact `psql` rows from the bug report first!
+            for (id, tag, body) in [
+                ("1", "psql", "hello from psql"),
+                ("2", "wal", "stored in virtio-blk wal"),
+            ] {
+                let (st, resp) = h.sql(
+                    "main",
+                    &format!("INSERT INTO notes VALUES ({id}, '{tag}', '{body}')"),
+                );
+                assert_eq!(st, 200, "seed insert failed: {resp}");
+                oracle
+                    .get_mut("main")
+                    .unwrap()
+                    .get_mut("notes")
+                    .unwrap()
+                    .push(vec![id.to_string(), tag.to_string(), body.to_string()]);
+            }
+
+            let mut next_id = 3u64;
+            let mut branches = vec!["main".to_string()];
+            let mut torn_crashes_injected = 0usize;
+            let mut flushes_done = 0usize;
+            let mut reboots_done = 0usize;
+
+            for step in 0..140u64 {
+                let br = branches[(next() as usize) % branches.len()].clone();
+                let op = next() % 20;
+
+                if op < 7 {
+                    // Variable-length INSERT (10 B .. 1400 B -> triggers multi-page growth & compaction).
+                    let id = next_id;
+                    next_id += 1;
+                    let tag = format!("t{}", next() % 6);
+                    let len = match next() % 5 {
+                        0 => 0,
+                        1 => 25,
+                        2 => 180,
+                        3 => 650,
+                        _ => 1350,
+                    };
+                    let ch = (b'a' + ((next() % 26) as u8)) as char;
+                    let body: String = core::iter::repeat_n(ch, len).collect();
+                    let (st, resp) = h.sql(
+                        &br,
+                        &format!("INSERT INTO notes VALUES ({id}, '{tag}', '{body}')"),
+                    );
+                    if st == 200 {
+                        oracle
+                            .get_mut(&br)
+                            .unwrap()
+                            .get_mut("notes")
+                            .unwrap()
+                            .push(vec![id.to_string(), tag, body]);
+                    } else if resp.contains("53100") {
+                        // WAL ring full -> S3 Flushability Invariant guarantees FLUSH S3 succeeds!
+                        let (fst, fresp) = h.sql(&br, "FLUSH S3");
+                        assert_eq!(fst, 200, "S3 Flushability Invariant violated: {fresp}");
+                        flushes_done += 1;
+                    } else {
+                        assert!(
+                            resp.contains("54000"),
+                            "unexpected INSERT failure at step {step}: {st} {resp}"
+                        );
+                    }
+                } else if op < 12 {
+                    // UPDATE (including growing a small value into 1.1 KiB -> compaction & cross-page relocation!).
+                    let rows_in_br = oracle.get(&br).unwrap().get("notes").unwrap();
+                    let inject_torn = torn_crashes_injected < 3 && !rows_in_br.is_empty();
+                    let target_tag = if inject_torn {
+                        rows_in_br[(next() as usize) % rows_in_br.len()][1].clone()
+                    } else {
+                        format!("t{}", next() % 6)
+                    };
+                    let len = if next() % 3 == 0 { 1100 } else { 32 };
+                    let ch = (b'A' + ((next() % 26) as u8)) as char;
+                    let new_body: String = core::iter::repeat_n(ch, len).collect();
+                    // Inject mid-WAL torn write (write block 0 to disk, fail block 1!) + immediate reboot!
+                    if inject_torn {
+                        h.fail_write_after_n = Some(1);
+                    }
+                    let (st, resp) = h.sql(
+                        &br,
+                        &format!("UPDATE notes SET body = '{new_body}' WHERE tag = '{target_tag}'"),
+                    );
+                    h.fail_write_after_n = None;
+                    if st == 200 {
+                        for row in oracle.get_mut(&br).unwrap().get_mut("notes").unwrap() {
+                            if row[1] == target_tag {
+                                row[2] = new_body.clone();
+                            }
+                        }
+                    } else if resp.contains("58030") {
+                        // Torn write failed -> reboot immediately and verify atomic pre-crash state!
+                        torn_crashes_injected += 1;
+                        h.reboot();
+                        reboots_done += 1;
+                    } else if resp.contains("53100") {
+                        let (fst, fresp) = h.sql(&br, "FLUSH S3");
+                        assert_eq!(fst, 200, "S3 Flushability Invariant violated: {fresp}");
+                        flushes_done += 1;
+                    } else {
+                        assert!(
+                            resp.contains("54000"),
+                            "unexpected UPDATE failure at step {step}: {st} {resp}"
+                        );
+                    }
+                } else if op < 15 {
+                    // DELETE matching a tag (creates tombstones & triggers subsequent slot reuse/compaction).
+                    let target_tag = format!("t{}", next() % 6);
+                    let (st, resp) = h.sql(
+                        &br,
+                        &format!("DELETE FROM notes WHERE tag = '{target_tag}'"),
+                    );
+                    if st == 200 {
+                        oracle
+                            .get_mut(&br)
+                            .unwrap()
+                            .get_mut("notes")
+                            .unwrap()
+                            .retain(|r| r[1] != target_tag);
+                    } else if resp.contains("53100") {
+                        let (fst, fresp) = h.sql(&br, "FLUSH S3");
+                        assert_eq!(fst, 200, "S3 Flushability Invariant violated: {fresp}");
+                        flushes_done += 1;
+                    } else {
+                        assert!(
+                            resp.contains("54000"),
+                            "unexpected DELETE failure at step {step}: {st} {resp}"
+                        );
+                    }
+                } else if op < 17 {
+                    // FLUSH S3 + EVICT CACHE (proves S3 Flushability Invariant + cold hydration!).
+                    let (fst, fresp) = h.sql(&br, "FLUSH S3");
+                    assert_eq!(fst, 200, "FLUSH S3 MUST ALWAYS SUCCEED: {fresp}");
+                    flushes_done += 1;
+                    assert_eq!(h.sql(&br, "EVICT CACHE").0, 200);
+                    assert_eq!(h.actor.layer_cache_bytes, 0);
+                } else if op == 17 && branches.len() < 3 {
+                    // O(1) CoW BRANCH + clone oracle state.
+                    let new_br = format!("br{}", branches.len());
+                    let (st, resp) = h.sql(&br, &format!("BRANCH {new_br}"));
+                    assert_eq!(st, 200, "BRANCH failed: {resp}");
+                    let cloned = oracle.get(&br).unwrap().clone();
+                    oracle.insert(new_br.clone(), cloned);
+                    branches.push(new_br);
+                } else {
+                    // Cold reboot mid-workload!
+                    h.reboot();
+                    reboots_done += 1;
+                }
+
+                check_cache_invariants(&h.actor);
+
+                // Every 10 steps (and after every reboot), verify EXACT equivalence vs `OracleDb`
+                // on ALL live branches (using a WHERE or full SELECT if <= 16 KiB reply cap)!
+                if step % 10 == 0 || op >= 17 {
+                    for bname in &branches {
+                        let expected_all = oracle.get(bname).unwrap().get("notes").unwrap();
+                        let approx_bytes: usize =
+                            expected_all.iter().map(|r| r[0].len() + r[1].len() + r[2].len() + 4).sum();
+                        if approx_bytes < 14_000 {
+                            let (st, body) = h.sql(bname, "SELECT * FROM notes");
+                            assert_eq!(st, 200, "SELECT on {bname} step {step} failed: {body}");
+                            let got = parse_select_rows(&body);
+                            let mut exp = expected_all.clone();
+                            exp.sort();
+                            assert_eq!(
+                                got, exp,
+                                "DIFFERENTIAL MISMATCH seed={seed:#x} step={step} branch={bname}"
+                            );
+                        } else {
+                            // Verify per-tag slice when full table exceeds 16 KiB single-reply wire cap.
+                            for t in 0..6 {
+                                let tag = format!("t{t}");
+                                let mut exp: Vec<Vec<String>> = expected_all
+                                    .iter()
+                                    .filter(|r| r[1] == tag)
+                                    .cloned()
+                                    .collect();
+                                exp.sort();
+                                let tag_bytes: usize =
+                                    exp.iter().map(|r| r[0].len() + r[1].len() + r[2].len() + 4).sum();
+                                if tag_bytes < 14_000 {
+                                    let (st, body) = h.sql(
+                                        bname,
+                                        &format!("SELECT * FROM notes WHERE tag = '{tag}'"),
+                                    );
+                                    assert_eq!(st, 200, "SELECT WHERE on {bname}: {body}");
+                                    assert_eq!(
+                                        parse_select_rows(&body),
+                                        exp,
+                                        "DIFFERENTIAL WHERE MISMATCH seed={seed:#x} step={step}"
+                                    );
+                                }
+                            }
+                        }
+                        check_cache_invariants(&h.actor);
+                    }
+                }
+            }
+
+            // Final flush + evict + cold reboot + full oracle check across all branches!
+            for bname in &branches {
+                let (fst, fresp) = h.sql(bname, "FLUSH S3");
+                assert_eq!(fst, 200, "final FLUSH S3 failed on {bname}: {fresp}");
+            }
+            h.reboot();
+            for bname in &branches {
+                let expected_all = oracle.get(bname).unwrap().get("notes").unwrap();
+                for tag in ["psql", "wal", "t0", "t1", "t2", "t3", "t4", "t5"] {
+                    let mut exp: Vec<Vec<String>> = expected_all
+                        .iter()
+                        .filter(|r| r[1] == tag)
+                        .cloned()
+                        .collect();
+                    exp.sort();
+                    let tag_bytes: usize =
+                        exp.iter().map(|r| r[0].len() + r[1].len() + r[2].len() + 4).sum();
+                    if tag_bytes < 14_000 {
+                        let (st, body) =
+                            h.sql(bname, &format!("SELECT * FROM notes WHERE tag = '{tag}'"));
+                        assert_eq!(st, 200, "final cold SELECT failed: {body}");
+                        assert_eq!(parse_select_rows(&body), exp);
+                    }
+                }
+            }
+            assert!(flushes_done >= 2 && reboots_done >= 2 && torn_crashes_injected >= 1);
+        }
+    }
+
+    #[test]
+    fn bulk_delete_across_6_pages_and_flush_failure_disk_truth_recovery() {
+        let mut h = Harness::new();
+        assert_eq!(h.sql("main", "CREATE TABLE big (id INT, body TEXT)").0, 200);
+        let blob = "X".repeat(1800);
+        // 12 x 1800B rows span 6 distinct 4 KiB slotted pages!
+        for i in 1..=12 {
+            assert_eq!(
+                h.sql("main", &format!("INSERT INTO big VALUES ({i}, '{blob}')")).0,
+                200
+            );
+        }
+        // Bulk DELETE across ALL 6 pages MUST succeed via compact line-pointer deltas (not 6 PageImages)!
+        let (st, body) = h.sql("main", "DELETE FROM big");
+        assert_eq!(st, 200, "6-page bulk DELETE failed: {body}");
+        assert!(body.contains("DELETE 12"), "got: {body}");
+        let (st, rows) = h.sql("main", "SELECT * FROM big");
+        assert_eq!(st, 200);
+        assert_eq!(rows.lines().count(), 1, "expected 0 rows after DELETE 12: {rows}");
+
+        // FlushWal failure MUST re-recover cleanly from disk (disk has the written WAL block -> converges!).
+        h.fail_next_flush = true;
+        let (st, body) = h.sql("main", "INSERT INTO big VALUES (99, 'after-flush-fail')");
+        assert_eq!(st, 500, "expected 58030 on flush fail: {body}");
+        assert!(body.contains("58030"));
+        // Subsequent query succeeds cleanly (no wedged actor) and reflects exact disk truth!
+        let (st, rows) = h.sql("main", "SELECT * FROM big WHERE id = 99");
+        assert_eq!(st, 200, "post-FlushWal-fail select failed: {rows}");
+        assert!(rows.contains("99\tafter-flush-fail\n"), "disk-truth recovery missed written block: {rows}");
+
+        // FlushMeta failure MUST ALSO re-recover cleanly from disk (zero S3 key overwrite on retry!).
+        // 12 x 1800B inserts + delete + insert span 2 S3 chunks: first chunk (seq 000001) had
+        // WriteMeta hit disk before FlushMeta failed, so disk-truth recovery adopts seq 000001
+        // and the next FLUSH S3 advances cleanly to seq 000002 without overwriting seq 000001.
+        let s3_keys_before: usize = h.s3.len();
+        h.fail_next_flush = true;
+        let (st, body) = h.sql("main", "FLUSH S3");
+        assert_eq!(st, 500, "expected 58030 on FlushMeta fail: {body}");
+        assert!(body.contains("58030"));
+        assert_eq!(h.s3.len(), s3_keys_before + 1);
+        let (st, body) = h.sql("main", "FLUSH S3");
+        assert_eq!(st, 200, "post-FlushMeta-fail FLUSH S3 chunk 2 failed: {body}");
+        assert!(
+            body.contains("-000002.json"),
+            "expected seq 000002 without overwriting 000001, got: {body}"
+        );
+        assert_eq!(h.s3.len(), s3_keys_before + 2);
+        let (st, body) = h.sql("main", "FLUSH S3");
+        assert_eq!(st, 200, "final FLUSH S3 failed: {body}");
+        assert!(body.contains("FLUSH 0"), "expected FLUSH 0, got: {body}");
+
+        // Single-chunk FlushMeta failure -> disk already has new meta -> next FLUSH S3 is immediately FLUSH 0!
+        assert_eq!(h.sql("main", "INSERT INTO big VALUES (100, 'tiny')").0, 200);
+        let s3_keys_single = h.s3.len();
+        h.fail_next_flush = true;
+        let (st, body) = h.sql("main", "FLUSH S3");
+        assert_eq!(st, 500, "expected 58030 on single-chunk FlushMeta fail: {body}");
+        assert!(body.contains("58030"));
+        assert_eq!(h.s3.len(), s3_keys_single + 1);
+        let (st, body) = h.sql("main", "FLUSH S3");
+        assert_eq!(st, 200, "post-single-chunk-FlushMeta-fail FLUSH S3 failed: {body}");
+        assert!(
+            body.contains("FLUSH 0"),
+            "expected FLUSH 0 after single-chunk disk-truth recovery, got: {body}"
+        );
+        assert_eq!(h.s3.len(), s3_keys_single + 1, "must not overwrite or duplicate S3 layer");
+    }
+
+    #[test]
+    fn cold_hydration_above_256k_cache_budget_never_thrashes() {
+        let mut h = Harness::new();
+        assert_eq!(h.sql("main", "CREATE TABLE items (id INT, body TEXT)").0, 200);
+        let payload = "P".repeat(1200);
+        // Create 18 distinct S3 DeltaLayers totaling > 300 KiB (> MAX_LAYER_CACHE_BYTES = 256 KiB)
+        // touching the same table across multiple pages!
+        for round in 1..=18u32 {
+            let (st, body) = h.sql(
+                "main",
+                &format!("INSERT INTO items VALUES ({round}, '{payload}')"),
+            );
+            assert_eq!(st, 200, "round {round} insert failed: {body}");
+            let (st, fbody) = h.sql("main", "FLUSH S3");
+            assert_eq!(st, 200, "round {round} FLUSH S3 failed: {fbody}");
+        }
+        assert!(h.s3.len() >= 18);
+
+        // Cold reboot + empty cache -> SELECT & UPDATE must hydrate across ALL >256 KiB layers
+        // WITHOUT thrashing or hitting `s3 fetch limit exceeded`, and trim back <= 256 KiB!
+        h.reboot();
+        let (st, body) = h.sql("main", "SELECT * FROM items WHERE id = 1");
+        assert_eq!(st, 200, "cold multi-layer SELECT failed (thrash!): {body}");
+        assert!(body.contains(&format!("1\t{payload}\n")));
+        assert!(
+            h.actor.layer_cache_bytes <= MAX_LAYER_CACHE_BYTES,
+            "cache not trimmed after SELECT: {}",
+            h.actor.layer_cache_bytes
+        );
+
+        assert_eq!(h.sql("main", "EVICT CACHE").0, 200);
+        let (st, ubody) = h.sql("main", "UPDATE items SET body = 'updated-cold' WHERE id = 18");
+        assert_eq!(st, 200, "cold multi-layer UPDATE failed (thrash!): {ubody}");
+        assert!(ubody.contains("UPDATE 1"));
+        assert!(h.actor.layer_cache_bytes <= MAX_LAYER_CACHE_BYTES);
+    }
+
+    #[test]
+    fn wraparound_torn_multiblock_wal_and_at_lsn_time_travel() {
+        let mut h = Harness::new();
+        assert_eq!(h.sql("main", "CREATE TABLE log (id INT, msg TEXT)").0, 200);
+        // Advance wal_seq right up to slot 61 (just before the 62-slot ring wraparound!).
+        for i in 1..=60 {
+            assert_eq!(h.sql("main", &format!("INSERT INTO log VALUES ({i}, 'm{i}')")).0, 200);
+        }
+        assert_eq!(h.sql("main", "FLUSH S3").0, 200);
+
+        // Create a multi-page table so a growing UPDATE produces a multi-block WAL entry wrapping
+        // across physical ring boundary `slot 61 -> slot 0`!
+        assert_eq!(h.sql("main", "CREATE TABLE docs (id INT, body TEXT)").0, 200);
+        let lsn_before_growth = h.actor.pageserver.timelines["main"].last_record_lsn;
+        let b1500 = "W".repeat(1500);
+        for i in 1..=3 {
+            assert_eq!(
+                h.sql("main", &format!("INSERT INTO docs VALUES ({i}, '{b1500}')")).0,
+                200
+            );
+        }
+        // Inject a torn write across the wraparound boundary (chunk 0 writes, chunk 1 fails),
+        // then continue writing LIVE without rebooting, AND then reboot and verify!
+        h.fail_write_after_n = Some(1);
+        let b2500 = "Q".repeat(2500);
+        let (st, body) = h.sql("main", &format!("UPDATE docs SET body = '{b2500}' WHERE id = 1"));
+        h.fail_write_after_n = None;
+        assert_eq!(st, 500, "expected torn write 58030: {body}");
+        assert!(body.contains("58030"));
+
+        // Continue writing live after torn-write disk-truth recovery, then cold reboot!
+        let (st, body) = h.sql("main", "INSERT INTO docs VALUES (4, 'live-after-wrap-tear')");
+        assert_eq!(st, 200, "post-tear live insert failed: {body}");
+        h.reboot();
+        let (st, rows) = h.sql("main", "SELECT * FROM docs WHERE id = 4");
+        assert_eq!(st, 200, "reboot after wrap-tear failed: {rows}");
+        assert!(rows.contains("4\tlive-after-wrap-tear\n"));
+        // Row 1 MUST still have its pre-tear value `b1500` (atomic rollback of torn multi-block WAL)!
+        let (st, rows1) = h.sql("main", "SELECT * FROM docs WHERE id = 1");
+        assert_eq!(st, 200);
+        assert!(rows1.contains(&format!("1\t{b1500}\n")));
+
+        // Verify `AT LSN` time-travel before `page_count` grew to 2 returns 0 rows cleanly!
+        let (st, tt) = h.sql("main", &format!("SELECT * FROM docs AT LSN {lsn_before_growth}"));
+        assert_eq!(st, 200, "AT LSN before page_count growth failed: {tt}");
+        assert_eq!(tt.lines().count(), 1, "expected 0 rows at creation LSN, got: {tt}");
     }
 }

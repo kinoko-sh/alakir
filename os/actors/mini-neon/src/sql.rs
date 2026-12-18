@@ -2,7 +2,7 @@
 
 use alakir_core::safekeeper::Lsn;
 
-use crate::page_store::{MAX_COL_NAME, MAX_TABLE_NAME};
+use crate::page_store::{ColType, MAX_COL_NAME, MAX_COLS, MAX_TABLE_NAME};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
@@ -13,6 +13,7 @@ pub enum Stmt {
     CreateTable {
         table: String,
         cols: Vec<String>,
+        col_types: Vec<ColType>,
     },
     Insert {
         table: String,
@@ -247,27 +248,31 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             return Err("invalid table name");
         }
         let raw_cols = split_csv(&rest[open + 1..close])?;
-        if raw_cols.is_empty() || raw_cols.len() > 3 {
-            return Err("tables support 1..=3 columns");
+        if raw_cols.is_empty() || raw_cols.len() > MAX_COLS {
+            return Err("tables support 1..=16 columns");
         }
         let mut cols = Vec::with_capacity(raw_cols.len());
+        let mut col_types = Vec::with_capacity(raw_cols.len());
         for c in raw_cols {
-            let cname = c
-                .split_whitespace()
-                .next()
-                .ok_or("empty column")?
-                .to_ascii_lowercase();
+            let mut toks = c.split_whitespace();
+            let cname = toks.next().ok_or("empty column")?.to_ascii_lowercase();
             if !is_valid_ident(&cname) || cname.len() > MAX_COL_NAME {
                 return Err("invalid column name");
             }
             if cols.iter().any(|existing: &String| existing == &cname) {
                 return Err("duplicate column name");
             }
+            let ctype = toks.next().map_or(ColType::Text, ColType::from_sql_type);
             cols.push(cname);
+            col_types.push(ctype);
         }
         return Ok(ParsedSql {
             fence_override,
-            stmt: Stmt::CreateTable { table, cols },
+            stmt: Stmt::CreateTable {
+                table,
+                cols,
+                col_types,
+            },
         });
     }
     if upper.starts_with("INSERT INTO ") {
@@ -291,7 +296,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         for v in split_csv(&val_part[open + 1..close])? {
             vals.push(unquote(&v)?);
         }
-        if vals.is_empty() || vals.len() > 3 {
+        if vals.is_empty() || vals.len() > MAX_COLS {
             return Err("invalid VALUES count");
         }
         return Ok(ParsedSql {

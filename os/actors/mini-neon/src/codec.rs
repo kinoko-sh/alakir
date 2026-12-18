@@ -24,10 +24,15 @@ pub const META_LBA_B: u64 = 1;
 pub const WAL_LBA_START: u64 = 2;
 pub const WAL_SLOTS: u64 = 62;
 pub const TOTAL_LBAS: u64 = WAL_LBA_START + WAL_SLOTS;
+/// Maximum number of 4 KiB WAL ring blocks spanned by one atomic multi-block transaction.
+pub const MAX_WAL_BLOCKS_PER_ENTRY: usize = 5;
 
-const META_MAGIC: &[u8; 8] = b"NEONMT01";
-const WAL_MAGIC: &[u8; 8] = b"NEONWL01";
+const META_MAGIC: &[u8; 8] = b"NEONMT02";
+const WAL_MAGIC_V2: &[u8; 8] = b"NEONWL02";
 const DELTA_MAGIC: &[u8; 8] = b"NEONDL01";
+
+const WAL_CHUNK_HEADER_BYTES: usize = 32;
+const WAL_CHUNK_CAPACITY: usize = BLOCK_SIZE - WAL_CHUNK_HEADER_BYTES - 4;
 
 const REC_PAGE_IMAGE: u8 = 1;
 const REC_PAGE_DELTA: u8 = 2;
@@ -86,9 +91,22 @@ fn open_crc_block<'a>(magic: &[u8; 8], block: &'a [u8; BLOCK_SIZE]) -> Option<&'
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalBlockRecord {
+    /// Starting physical block sequence number (`>= 1`) of chunk 0 in the circular WAL ring.
     pub wal_seq: u64,
+    /// Number of contiguous 4 KiB ring blocks occupied by this entry (`1..=MAX_WAL_BLOCKS_PER_ENTRY`).
+    pub block_count: u16,
     pub timeline_id: String,
     pub entry: CommittedWalEntry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalChunk {
+    pub base_block_seq: u64,
+    pub chunk_idx: u16,
+    pub chunk_count: u16,
+    pub total_len: u32,
+    pub entry_crc: u32,
+    pub data: Vec<u8>,
 }
 
 struct Cursor<'a> {
@@ -195,8 +213,25 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
         };
         payload.extend_from_slice(&d_count.to_le_bytes());
         for d in &tl.delta_layers {
-            if !push_str_u16(&mut payload, &d.id) {
-                return false;
+            // Compactly encode canonical `delta/{tl}/{start:016x}-{end:016x}-{seq:06}.json`
+            // layer IDs as `(tag=1, seq:u64)` (~47 B saved per layer -> ~95 layers per 4 KiB block).
+            let canonical_prefix = format!(
+                "delta/{}/{:016x}-{:016x}-",
+                tl.id, d.start_lsn, d.end_lsn
+            );
+            if let Some(rest) = d.id.strip_prefix(&canonical_prefix)
+                && let Some(seq_str) = rest.strip_suffix(".json")
+                && seq_str.len() == 6
+                && let Ok(seq) = seq_str.parse::<u64>()
+                && format!("{canonical_prefix}{seq:06}.json") == d.id
+            {
+                payload.push(1);
+                payload.extend_from_slice(&seq.to_le_bytes());
+            } else {
+                payload.push(0);
+                if !push_str_u16(&mut payload, &d.id) {
+                    return false;
+                }
             }
             payload.extend_from_slice(&d.start_lsn.to_le_bytes());
             payload.extend_from_slice(&d.end_lsn.to_le_bytes());
@@ -248,9 +283,21 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
         let d_count = cur.u16()? as usize;
         let mut delta_layers = Vec::with_capacity(d_count.min(cur.remaining() / 24).min(64));
         for _ in 0..d_count {
-            let did = cur.str_u16()?;
+            let id_kind = cur.u8()?;
+            let (raw_id, seq_opt) = match id_kind {
+                0 => (Some(cur.str_u16()?), None),
+                1 => (None, Some(cur.u64()?)),
+                _ => return None,
+            };
             let start_lsn = cur.u64()?;
             let end_lsn = cur.u64()?;
+            let did = match (raw_id, seq_opt) {
+                (Some(s), None) => s,
+                (None, Some(seq)) => {
+                    format!("delta/{id}/{start_lsn:016x}-{end_lsn:016x}-{seq:06}.json")
+                }
+                _ => return None,
+            };
             let min_page = match cur.u8()? {
                 0 => None,
                 1 => Some(PageId::new(cur.u32()?, cur.u32()?)),
@@ -303,18 +350,48 @@ pub fn pick_latest_meta(a: Option<MetaSnapshot>, b: Option<MetaSnapshot>) -> Opt
     pick_latest_ab(a, b, |m| m.seq)
 }
 
-pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> bool {
+/// Compute the exact number of 4 KiB `NEONWL02` ring blocks needed for `(timeline_id, records)`
+/// without allocating or computing CRCs. Returns `None` if any field or total chunk count overflows.
+pub fn wal_blocks_needed(timeline_id: &str, records: &[WalRecord]) -> Option<u16> {
+    let tl_len = u16::try_from(timeline_id.len()).ok()? as usize;
+    let _rcount = u16::try_from(records.len()).ok()?;
+    let mut payload_len: usize = 8 + 2 + tl_len + 8 + 8 + 8 + 2;
+    for r in records {
+        let rec_len = match r {
+            WalRecord::PageImage { data, .. } => {
+                1usize.checked_add(4 + 4 + 2)?.checked_add(u16::try_from(data.len()).ok()? as usize)?
+            }
+            WalRecord::PageDelta { patch, .. } => {
+                1usize.checked_add(4 + 4 + 2 + 2)?.checked_add(u16::try_from(patch.len()).ok()? as usize)?
+            }
+            WalRecord::TruncateRel { .. } => 1 + 4 + 4,
+            WalRecord::EpochMarker { .. } => 1 + 8,
+        };
+        payload_len = payload_len.checked_add(rec_len)?;
+    }
+    let _ = u32::try_from(payload_len).ok()?;
+    let chunk_count = payload_len.div_ceil(WAL_CHUNK_CAPACITY).max(1);
+    if chunk_count > MAX_WAL_BLOCKS_PER_ENTRY {
+        return None;
+    }
+    Some(chunk_count as u16)
+}
+
+/// Serialize a `WalBlockRecord` into `1..=MAX_WAL_BLOCKS_PER_ENTRY` CRC32C-sealed 4 KiB blocks
+/// (`NEONWL02`) with an overall `entry_crc` so any torn multi-block crash is cleanly discarded.
+pub fn encode_wal_blocks(rec: &WalBlockRecord) -> Option<Vec<[u8; BLOCK_SIZE]>> {
+    if rec.wal_seq == 0 {
+        return None;
+    }
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(&rec.wal_seq.to_le_bytes());
     if !push_str_u16(&mut payload, &rec.timeline_id) {
-        return false;
+        return None;
     }
     payload.extend_from_slice(&rec.entry.lsn.to_le_bytes());
     payload.extend_from_slice(&rec.entry.fence_token.to_le_bytes());
     payload.extend_from_slice(&rec.entry.tx_id.to_le_bytes());
-    let Ok(rcount) = u16::try_from(rec.entry.records.len()) else {
-        return false;
-    };
+    let rcount = u16::try_from(rec.entry.records.len()).ok()?;
     payload.extend_from_slice(&rcount.to_le_bytes());
     for r in &rec.entry.records {
         match r {
@@ -323,7 +400,7 @@ pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> b
                 payload.extend_from_slice(&page_id.rel.to_le_bytes());
                 payload.extend_from_slice(&page_id.blkno.to_le_bytes());
                 if !push_bytes_u16(&mut payload, data) {
-                    return false;
+                    return None;
                 }
             }
             WalRecord::PageDelta {
@@ -336,7 +413,7 @@ pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> b
                 payload.extend_from_slice(&page_id.blkno.to_le_bytes());
                 payload.extend_from_slice(&offset.to_le_bytes());
                 if !push_bytes_u16(&mut payload, patch) {
-                    return false;
+                    return None;
                 }
             }
             WalRecord::TruncateRel { rel, new_nblocks } => {
@@ -351,13 +428,76 @@ pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> b
         }
     }
 
-    seal_crc_block(WAL_MAGIC, &payload, block)
+    let total_len = u32::try_from(payload.len()).ok()?;
+    let chunk_count = payload.len().div_ceil(WAL_CHUNK_CAPACITY).max(1);
+    if chunk_count > MAX_WAL_BLOCKS_PER_ENTRY {
+        return None;
+    }
+    let entry_crc = crc32c(&payload);
+    let mut blocks = Vec::with_capacity(chunk_count);
+    for chunk_idx in 0..chunk_count {
+        let start = chunk_idx * WAL_CHUNK_CAPACITY;
+        let end = (start + WAL_CHUNK_CAPACITY).min(payload.len());
+        let slice = &payload[start..end];
+        let mut block = [0u8; BLOCK_SIZE];
+        block[0..8].copy_from_slice(WAL_MAGIC_V2);
+        block[8..12].copy_from_slice(&(slice.len() as u32).to_le_bytes());
+        block[12..20].copy_from_slice(&rec.wal_seq.to_le_bytes());
+        block[20..22].copy_from_slice(&(chunk_idx as u16).to_le_bytes());
+        block[22..24].copy_from_slice(&(chunk_count as u16).to_le_bytes());
+        block[24..28].copy_from_slice(&total_len.to_le_bytes());
+        block[28..32].copy_from_slice(&entry_crc.to_le_bytes());
+        block[32..32 + slice.len()].copy_from_slice(slice);
+        let crc_off = 32 + slice.len();
+        let block_crc = crc32c(&block[0..crc_off]);
+        block[crc_off..crc_off + 4].copy_from_slice(&block_crc.to_le_bytes());
+        blocks.push(block);
+    }
+    Some(blocks)
 }
 
-pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
-    let mut cur = Cursor::new(open_crc_block(WAL_MAGIC, block)?);
+/// Verify per-block CRC32C and decode one `NEONWL02` WAL chunk from a raw 4 KiB block.
+pub fn decode_wal_chunk(block: &[u8; BLOCK_SIZE]) -> Option<WalChunk> {
+    if &block[0..8] != WAL_MAGIC_V2 {
+        return None;
+    }
+    let chunk_len = u32::from_le_bytes(block[8..12].try_into().ok()?) as usize;
+    if chunk_len > WAL_CHUNK_CAPACITY {
+        return None;
+    }
+    let crc_off = WAL_CHUNK_HEADER_BYTES.checked_add(chunk_len)?;
+    let expected_crc = u32::from_le_bytes(block[crc_off..crc_off + 4].try_into().ok()?);
+    if crc32c(&block[0..crc_off]) != expected_crc {
+        return None;
+    }
+    let base_block_seq = u64::from_le_bytes(block[12..20].try_into().ok()?);
+    let chunk_idx = u16::from_le_bytes(block[20..22].try_into().ok()?);
+    let chunk_count = u16::from_le_bytes(block[22..24].try_into().ok()?);
+    let total_len = u32::from_le_bytes(block[24..28].try_into().ok()?);
+    let entry_crc = u32::from_le_bytes(block[28..32].try_into().ok()?);
+    if base_block_seq == 0
+        || chunk_count == 0
+        || (chunk_count as usize) > MAX_WAL_BLOCKS_PER_ENTRY
+        || chunk_idx >= chunk_count
+        || base_block_seq.checked_add(u64::from(chunk_count - 1)).is_none()
+        || (total_len as usize) > MAX_WAL_BLOCKS_PER_ENTRY * WAL_CHUNK_CAPACITY
+    {
+        return None;
+    }
+    Some(WalChunk {
+        base_block_seq,
+        chunk_idx,
+        chunk_count,
+        total_len,
+        entry_crc,
+        data: block[WAL_CHUNK_HEADER_BYTES..crc_off].to_vec(),
+    })
+}
+
+fn decode_wal_payload(payload: &[u8], expected_wal_seq: u64, block_count: u16) -> Option<WalBlockRecord> {
+    let mut cur = Cursor::new(payload);
     let wal_seq = cur.u64()?;
-    if wal_seq == 0 {
+    if wal_seq == 0 || wal_seq != expected_wal_seq {
         return None;
     }
     let timeline_id = cur.str_u16()?;
@@ -365,7 +505,7 @@ pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
     let fence_token = cur.u64()?;
     let tx_id = cur.u64()?;
     let rcount = cur.u16()? as usize;
-    let mut records = Vec::with_capacity(rcount.min(cur.remaining() / 9).min(64));
+    let mut records = Vec::with_capacity(rcount.min(cur.remaining() / 9).min(128));
     for _ in 0..rcount {
         match cur.u8()? {
             REC_PAGE_IMAGE => {
@@ -400,6 +540,7 @@ pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
     }
     Some(WalBlockRecord {
         wal_seq,
+        block_count,
         timeline_id,
         entry: CommittedWalEntry {
             lsn,
@@ -408,6 +549,108 @@ pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
             records,
         },
     })
+}
+
+/// Reassemble complete, physical-LBA-verified, full-entry CRC32C-verified multi-block WAL records
+/// from raw scanned `(lba, WalChunk)` pairs. Incomplete or torn entries are cleanly discarded,
+/// and keying by `(base_block_seq, chunk_count, total_len, entry_crc)` ensures a stale torn chunk
+/// from an aborted write can never poison a distinct complete entry.
+pub fn reassemble_wal_chunks(chunks: Vec<(u64, WalChunk)>) -> Vec<WalBlockRecord> {
+    let mut groups: BTreeMap<(u64, u16, u32, u32), Vec<WalChunk>> = BTreeMap::new();
+    for (lba, ch) in chunks {
+        // Verify each chunk sits at the exact physical ring LBA for `(base_block_seq + chunk_idx)`.
+        let Some(expected_seq) = ch.base_block_seq.checked_add(u64::from(ch.chunk_idx)) else {
+            continue;
+        };
+        let Some(zero_based) = expected_seq.checked_sub(1) else {
+            continue;
+        };
+        let expected_lba = WAL_LBA_START + (zero_based % WAL_SLOTS);
+        if lba != expected_lba {
+            continue;
+        }
+        groups
+            .entry((ch.base_block_seq, ch.chunk_count, ch.total_len, ch.entry_crc))
+            .or_default()
+            .push(ch);
+    }
+
+    let mut complete = Vec::new();
+    for ((base_seq, cnt, total_len, entry_crc), mut group) in groups {
+        if group.len() != cnt as usize {
+            continue;
+        }
+        group.sort_by_key(|c| c.chunk_idx);
+        if !group
+            .iter()
+            .enumerate()
+            .all(|(i, c)| c.chunk_idx as usize == i)
+        {
+            continue;
+        }
+        let mut payload = Vec::with_capacity(total_len as usize);
+        for c in &group {
+            payload.extend_from_slice(&c.data);
+        }
+        if payload.len() != total_len as usize || crc32c(&payload) != entry_crc {
+            continue;
+        }
+        if let Some(rec) = decode_wal_payload(&payload, base_seq, cnt) {
+            complete.push(rec);
+        }
+    }
+    complete.sort_by_key(|r| r.wal_seq);
+    complete
+}
+
+/// S3 Flushability Invariant pre-check: returns `true` iff a standalone single-LSN `DeltaLayer`
+/// containing `records` fits inside `MAX_DELTA_LAYER_BYTES` (`24 KiB`).
+pub fn check_s3_flushable(timeline_id: &str, records: &[WalRecord]) -> bool {
+    let mut ops: BTreeMap<PageId, Vec<(Lsn, PageOp)>> = BTreeMap::new();
+    let mut rel_truncations: BTreeMap<u32, Vec<(Lsn, u32)>> = BTreeMap::new();
+    let probe_lsn: Lsn = u64::MAX;
+    for r in records {
+        match r {
+            WalRecord::PageImage { page_id, data } => {
+                // Match `EphemeralLayer::push_wal` which zero-pads/truncates images to `PAGE_SIZE`.
+                let mut page = vec![0u8; alakir_core::safekeeper::PAGE_SIZE];
+                let n = data.len().min(page.len());
+                page[..n].copy_from_slice(&data[..n]);
+                ops.entry(*page_id)
+                    .or_default()
+                    .push((probe_lsn, PageOp::Image(page)));
+            }
+            WalRecord::PageDelta {
+                page_id,
+                offset,
+                patch,
+            } => {
+                ops.entry(*page_id).or_default().push((
+                    probe_lsn,
+                    PageOp::Delta {
+                        offset: *offset,
+                        patch: patch.clone(),
+                    },
+                ));
+            }
+            WalRecord::TruncateRel { rel, new_nblocks } => {
+                rel_truncations
+                    .entry(*rel)
+                    .or_default()
+                    .push((probe_lsn, *new_nblocks));
+            }
+            WalRecord::EpochMarker { .. } => {}
+        }
+    }
+    let probe = DeltaLayer {
+        id: String::new(),
+        timeline_id: timeline_id.to_string(),
+        start_lsn: probe_lsn,
+        end_lsn: probe_lsn,
+        ops,
+        rel_truncations,
+    };
+    encode_s3_delta_layer(&probe).is_some()
 }
 
 /// Encode an immutable `DeltaLayer` for S3 upload (`<= MAX_DELTA_LAYER_BYTES`).

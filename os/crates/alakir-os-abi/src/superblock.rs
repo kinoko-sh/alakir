@@ -7,15 +7,31 @@ pub const SUPERBLOCK_MAGIC: &[u8; 8] = b"ALKRAB01";
 pub const SUPERBLOCK_LBA_A: u64 = 4;
 pub const SUPERBLOCK_LBA_B: u64 = 5;
 
-/// Pure `no_std` Castagnoli CRC32C step over `bytes` starting from an inverted running state
-/// (`init = !0u32`; finalize with `!crc`). Allows streaming over non-contiguous slices with zero copies.
-pub fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
+/// Compile-time Castagnoli CRC32C lookup table (polynomial `0x82F63B78`, 1 KiB `.rodata`).
+/// ~8x faster (and ~8x lower Wasmtime fuel) than bit-by-bit loops on 4 KiB blocks & 24 KiB deltas.
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Pure `no_std` Castagnoli CRC32C step over `bytes` starting from an inverted running state
+/// (`init = !0u32`; finalize with `!crc`). Allows streaming over non-contiguous slices with zero copies.
+#[inline]
+pub fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     crc
 }
