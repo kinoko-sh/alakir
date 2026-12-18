@@ -14,9 +14,9 @@ use alakir_os_abi::{
     MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
     MAX_PEER_MSG_LEN, ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B,
     TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG, TAG_IN_EGRESS_DONE,
-    TAG_IN_PEER_MSG, decode_http_wire, decode_input, encode_blk_read_done, encode_blk_status_done,
-    encode_cluster_cfg, encode_egress_done, encode_egress_wire, encode_http_input,
-    encode_tick_input,
+    TAG_IN_PEER_MSG, TAG_IN_PG_QUERY, decode_http_wire, decode_input, decode_pg_wire,
+    encode_blk_read_done, encode_blk_status_done, encode_cluster_cfg, encode_egress_done,
+    encode_egress_wire, encode_http_input, encode_pg_input, encode_tick_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
@@ -27,7 +27,8 @@ use alakir_syscall::{
     BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError,
     TLSD_WASM_BADGE, VirtAddr, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET,
     WASM_CAP_SHM_TLS, WASM_CAP_TLS_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE,
-    WASM_COUNTER_BLOCKS, WASM_TOTAL_BLOCKS, uprintln, user,
+    WASM_COUNTER_BLOCKS, WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS,
+    uprintln, user,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
@@ -37,7 +38,7 @@ use wasmtime::{
 const TAG: &str = "EL0[wasm-sys]";
 
 #[global_allocator]
-static HEAP: El0Heap<{ 8 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
 
 static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
@@ -58,6 +59,7 @@ static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"))
 #[cfg(feature = "test-hooks")]
 static COUNTER_V3_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V3_CWASM"));
 static CORE_RAFT_CWASM: &[u8] = include_bytes!(env!("ALAKIR_CORE_RAFT_CWASM"));
+static MINI_NEON_CWASM: &[u8] = include_bytes!(env!("ALAKIR_MINI_NEON_CWASM"));
 
 // Placed above `USER_STACK_BASE` (0x0200_0000..0x0202_0000) so the 8 MiB `.bss` heap and
 // embedded `.cwasm` artifacts have ample headroom below stack with zero VA overlap.
@@ -73,6 +75,10 @@ const CORE_RAFT_STEP_FUEL: u64 = 4_000_000;
 const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for alakir-core Raft + ClusterState
 const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + election flush on boot
 
+const MINI_NEON_STEP_FUEL: u64 = 4_000_000;
+const MINI_NEON_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for SafekeeperGroup + PageServerCore
+const MINI_NEON_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + flush on boot
+
 const REQ_TIMEOUT_MS: u64 = 4_000;
 const RAFT_TICK_INTERVAL_MS: u64 = 50;
 const STATE_SNAPSHOT_LEN: usize = 48;
@@ -83,6 +89,7 @@ const EXPIRED_RAFT_RING_CAP: usize = 16;
 enum ActorId {
     Counter,
     CoreRaft,
+    MiniNeon,
 }
 
 impl ActorId {
@@ -90,6 +97,7 @@ impl ActorId {
         match self {
             Self::Counter => "counter",
             Self::CoreRaft => "core-raft",
+            Self::MiniNeon => "mini-neon",
         }
     }
 
@@ -97,6 +105,7 @@ impl ActorId {
         match self {
             Self::Counter => 0,
             Self::CoreRaft => WASM_CORE_RAFT_LBA_BASE,
+            Self::MiniNeon => WASM_MINI_NEON_LBA_BASE,
         }
     }
 
@@ -104,6 +113,7 @@ impl ActorId {
         match self {
             Self::Counter => WASM_COUNTER_BLOCKS,
             Self::CoreRaft => WASM_CORE_RAFT_BLOCKS,
+            Self::MiniNeon => WASM_MINI_NEON_BLOCKS,
         }
     }
 
@@ -111,6 +121,7 @@ impl ActorId {
         match self {
             Self::Counter => COUNTER_MAX_MEM_BYTES,
             Self::CoreRaft => CORE_RAFT_MAX_MEM_BYTES,
+            Self::MiniNeon => MINI_NEON_MAX_MEM_BYTES,
         }
     }
 
@@ -118,6 +129,7 @@ impl ActorId {
         match self {
             Self::Counter => COUNTER_STEP_FUEL,
             Self::CoreRaft => CORE_RAFT_STEP_FUEL,
+            Self::MiniNeon => MINI_NEON_STEP_FUEL,
         }
     }
 
@@ -125,6 +137,7 @@ impl ActorId {
         match self {
             Self::Counter => COUNTER_MAX_BLK_STEPS,
             Self::CoreRaft => CORE_RAFT_MAX_BLK_STEPS,
+            Self::MiniNeon => MINI_NEON_MAX_BLK_STEPS,
         }
     }
 }
@@ -555,12 +568,13 @@ fn sync_blk_op(
     }
 }
 
-/// Host state coordinating multiple isolated Wasm actors (`counter` + `core-raft`),
-/// concurrent HTTP requests, in-flight block I/O, per-actor reset quiesce, and live upgrades.
+/// Host state coordinating multiple isolated Wasm actors (`counter` + `core-raft` + `mini-neon`),
+/// concurrent HTTP/PG requests, in-flight block I/O, per-actor reset quiesce, and live upgrades.
 struct Dispatcher {
     engine: Engine,
     counter: ActorSlot,
     core_raft: ActorSlot,
+    mini_neon: ActorSlot,
     scratch: Box<Scratch>,
     net_cq: Producer<NetCqe, NET_RING_CAP>,
     tls_cq: Producer<NetCqe, NET_RING_CAP>,
@@ -583,6 +597,7 @@ impl Dispatcher {
         match id {
             ActorId::Counter => &self.counter,
             ActorId::CoreRaft => &self.core_raft,
+            ActorId::MiniNeon => &self.mini_neon,
         }
     }
 
@@ -590,11 +605,12 @@ impl Dispatcher {
         match id {
             ActorId::Counter => &mut self.counter,
             ActorId::CoreRaft => &mut self.core_raft,
+            ActorId::MiniNeon => &mut self.mini_neon,
         }
     }
 
     fn any_resetting(&self) -> bool {
-        self.counter.resetting || self.core_raft.resetting
+        self.counter.resetting || self.core_raft.resetting || self.mini_neon.resetting
     }
 
     fn push_net_cqe(&mut self, cqe: NetCqe) {
@@ -681,7 +697,7 @@ impl Dispatcher {
     }
 
     fn reap_expired_reqs(&mut self, now_ms: u64) {
-        for id in [ActorId::Counter, ActorId::CoreRaft] {
+        for id in [ActorId::Counter, ActorId::CoreRaft, ActorId::MiniNeon] {
             let slot = self.actor_slot(id);
             if slot.resetting && now_ms >= slot.reset_deadline_ms {
                 uprintln!(
@@ -691,22 +707,27 @@ impl Dispatcher {
                 user::exit(1);
             }
         }
-        for id in [ActorId::Counter, ActorId::CoreRaft] {
+        for id in [ActorId::Counter, ActorId::CoreRaft, ActorId::MiniNeon] {
             if self.actor_slot(id).resetting {
                 continue;
             }
-            if id == ActorId::CoreRaft {
-                // Never reset the resident Raft consensus actor just because an individual HTTP
-                // request timed out during a minority partition or slow S3 round trip!
+            if matches!(id, ActorId::CoreRaft | ActorId::MiniNeon) {
+                // Never reset resident stateful actors (`core-raft` / `mini-neon`) just because
+                // an individual request timed out during a minority partition or slow S3 round trip!
+                let msg: &[u8] = if id == ActorId::CoreRaft {
+                    b"raft timeout\n"
+                } else {
+                    b"pg timeout\n"
+                };
                 for i in 0..NET_RING_CAP {
                     if self.active_reqs[i]
-                        .is_some_and(|r| r.actor == ActorId::CoreRaft && now_ms >= r.deadline_ms)
+                        .is_some_and(|r| r.actor == id && now_ms >= r.deadline_ms)
                         && let Some(req) = self.active_reqs[i].take()
                     {
                         self.expired_raft_reqs[self.expired_raft_cursor] = req.req_id;
                         self.expired_raft_cursor =
                             (self.expired_raft_cursor + 1) % EXPIRED_RAFT_RING_CAP;
-                        self.push_net_cqe(make_cqe(req.req_id, 504, b"raft timeout\n"));
+                        self.push_net_cqe(make_cqe(req.req_id, 504, msg));
                     }
                 }
             } else if self
@@ -726,6 +747,7 @@ impl Dispatcher {
             && self.inflight_ios.iter().all(Option::is_none)
             && self.counter.orphaned_io_ids.iter().all(Option::is_none)
             && self.core_raft.orphaned_io_ids.iter().all(Option::is_none)
+            && self.mini_neon.orphaned_io_ids.iter().all(Option::is_none)
             && !self.any_resetting()
     }
 
@@ -785,6 +807,7 @@ impl Dispatcher {
             let res = match actor {
                 ActorId::Counter => self.counter.reinstantiate(&self.engine),
                 ActorId::CoreRaft => self.core_raft.reinstantiate(&self.engine),
+                ActorId::MiniNeon => self.mini_neon.reinstantiate(&self.engine),
             };
             if res.is_err() {
                 uprintln!("{TAG}: FAIL {} actor reset after abort -- exiting loudly", actor.name());
@@ -805,7 +828,9 @@ impl Dispatcher {
 
     fn free_blk_slots(&self) -> usize {
         let inflight = self.inflight_ios.iter().filter(|s| s.is_some()).count();
-        let orphaned = self.counter.orphaned_io_count() + self.core_raft.orphaned_io_count();
+        let orphaned = self.counter.orphaned_io_count()
+            + self.core_raft.orphaned_io_count()
+            + self.mini_neon.orphaned_io_count();
         BLK_RING_CAP.saturating_sub(inflight + orphaned)
     }
 
@@ -983,6 +1008,12 @@ impl Dispatcher {
                 .as_mut()
                 .ok_or(StepError::Host)
                 .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+            ActorId::MiniNeon => self
+                .mini_neon
+                .inst
+                .as_mut()
+                .ok_or(StepError::Host)
+                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
         };
 
         let out_len = match step_res {
@@ -1077,9 +1108,10 @@ impl Dispatcher {
                         .iter()
                         .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
                     let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
-                    // For `CoreRaft`, drop late untracked replies cleanly (even if >16 requests
-                    // expired while stalled) rather than resetting consensus on `BadReqId`.
-                    let untracked_ok = actor == ActorId::CoreRaft && req_id != 0;
+                    // For `CoreRaft`/`MiniNeon`, drop late untracked replies cleanly rather than
+                    // resetting stateful actors on `BadReqId`.
+                    let untracked_ok =
+                        matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon) && req_id != 0;
                     if (!is_tracked && !untracked_ok) || is_dup || seen_reply_len >= NET_RING_CAP {
                         self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
                         return;
@@ -1104,8 +1136,8 @@ impl Dispatcher {
                     body,
                     ..
                 } => {
-                    // Capability-gated egress: ONLY `core-raft` holds `EGRESS_TARGET_S3`.
-                    if actor != ActorId::CoreRaft
+                    // Capability-gated egress: ONLY `core-raft` and `mini-neon` hold `EGRESS_TARGET_S3`.
+                    if !matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon)
                         || target_id != EGRESS_TARGET_S3
                         || !matches!(method, b"GET" | b"PUT" | b"DELETE")
                         || path.is_empty()
@@ -1253,7 +1285,7 @@ impl Dispatcher {
 
     fn on_blk_cqe(&mut self, cqe: &BlkCqe) {
         // First check if this CQE finishes an orphaned I/O for a resetting actor.
-        for id in [ActorId::Counter, ActorId::CoreRaft] {
+        for id in [ActorId::Counter, ActorId::CoreRaft, ActorId::MiniNeon] {
             let matched = if let Some(slot) = self
                 .actor_slot_mut(id)
                 .orphaned_io_ids
@@ -1416,7 +1448,7 @@ impl Dispatcher {
     /// Structurally rejects `ClusterCfg`, `PeerMsg`, `EgressDone`, and all `/admin/*` control routes.
     fn on_net_sqe(&mut self, sqe: &NetSqe, now_ms: u64) {
         let req_len = sqe.len as usize;
-        if !(7..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
             if sqe.req_id != 0 {
                 self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             }
@@ -1431,6 +1463,28 @@ impl Dispatcher {
             }
             return;
         }
+        if sqe.data[0] == TAG_IN_PG_QUERY {
+            let Some((branch, sql)) = decode_pg_wire(&sqe.data[..req_len]) else {
+                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad pg ipc\n"));
+                return;
+            };
+            if self.mini_neon.resetting {
+                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"pg resetting\n"));
+                return;
+            }
+            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms) {
+                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+                return;
+            }
+            let Some(in_len) = encode_pg_input(&mut self.scratch.in_buf, sqe.req_id, branch, sql)
+            else {
+                let _ = self.untrack_req(ActorId::MiniNeon, sqe.req_id);
+                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad pg ipc\n"));
+                return;
+            };
+            self.step_and_dispatch(ActorId::MiniNeon, in_len);
+            return;
+        }
         let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
@@ -1438,6 +1492,8 @@ impl Dispatcher {
 
         let target = if path.starts_with(b"/raft/") {
             ActorId::CoreRaft
+        } else if path.starts_with(b"/pg/") {
+            ActorId::MiniNeon
         } else {
             ActorId::Counter
         };
@@ -1590,6 +1646,13 @@ fn run() -> Result<(), SysError> {
         CORE_RAFT_CWASM,
         0,
     )?;
+    let mini_neon = ActorSlot::new(
+        &engine,
+        ActorId::MiniNeon,
+        Release::V1,
+        MINI_NEON_CWASM,
+        0,
+    )?;
     let scratch = Box::new(Scratch {
         in_buf: [0; 16 + BLOCK_SIZE],
         out_buf: [0; MAX_ACTOR_IO_LEN],
@@ -1599,6 +1662,7 @@ fn run() -> Result<(), SysError> {
         engine,
         counter,
         core_raft,
+        mini_neon,
         scratch,
         net_cq,
         tls_cq,
@@ -1617,7 +1681,7 @@ fn run() -> Result<(), SysError> {
     };
 
     uprintln!(
-        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft, zero MMIO, cap_checks=ok, async-rings+mtls)",
+        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft+mini-neon, zero MMIO, cap_checks=ok, async-rings+mtls)",
         boot_release.name(),
         boot_seq,
         boot_swaps

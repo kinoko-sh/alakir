@@ -15,6 +15,7 @@ fn main() {
             "../../target/counter_actor_v2.cwasm",
         ),
         ("ALAKIR_CORE_RAFT_CWASM", "../../target/core_raft.cwasm"),
+        ("ALAKIR_MINI_NEON_CWASM", "../../target/mini_neon.cwasm"),
     ];
     if std::env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
         artifacts.push((

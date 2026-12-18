@@ -358,10 +358,13 @@ pub const TLSD_WORKER_BADGE: Badge = Badge(1 << 1);
 /// - `4..6`: `wasm-sys` host A/B release superblocks (`ALKRAB01`)
 /// - `6..8`: reserved
 /// - `8..72`: `core-raft` actor WAL (64 blocks = 256 KiB; 2 A/B HardState + 62 log entries)
+/// - `72..136`: `mini-neon` actor WAL (64 blocks = 256 KiB; 2 A/B Neon meta superblocks + 62 WAL entries)
 pub const WASM_COUNTER_BLOCKS: u64 = 4;
 pub const WASM_CORE_RAFT_LBA_BASE: u64 = 8;
 pub const WASM_CORE_RAFT_BLOCKS: u64 = 64;
-pub const WASM_TOTAL_BLOCKS: u64 = WASM_CORE_RAFT_LBA_BASE + WASM_CORE_RAFT_BLOCKS;
+pub const WASM_MINI_NEON_LBA_BASE: u64 = 72;
+pub const WASM_MINI_NEON_BLOCKS: u64 = 64;
+pub const WASM_TOTAL_BLOCKS: u64 = WASM_MINI_NEON_LBA_BASE + WASM_MINI_NEON_BLOCKS;
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

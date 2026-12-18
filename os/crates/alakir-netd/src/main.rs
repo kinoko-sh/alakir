@@ -9,8 +9,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, encode_http_wire, find_http_header_end,
-    parse_http_request_head,
+    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PG_BRANCH_LEN, encode_http_wire,
+    encode_pg_wire, find_http_header_end, is_valid_app_name, parse_http_request_head,
 };
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetTlsChannel, NetWasmChannel,
@@ -53,13 +53,21 @@ const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
 const ADMIN_TLS_PORT: u16 = 8443;
 const PEER_PORT: u16 = 9000;
+const PG_PORT: u16 = 5432;
 const MAX_CONNS: usize = 8;
+const MAX_PG_CONNS: usize = 4;
 const MAX_ADMIN_TLS_CONNS: usize = 2;
 const MAX_PEER_IN_CONNS: usize = 4;
 const MAX_PEER_OUT_CONNS: usize = 3;
 const MAX_EGRESS_TLS_CONNS: usize = 4;
 const MAX_TLS_SOCKS: usize =
     MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS + MAX_PEER_OUT_CONNS + MAX_EGRESS_TLS_CONNS;
+const PG_REQ_ID_BIT: u64 = 1u64 << 62;
+const PG_SSL_REQUEST_CODE: u32 = 8087_7103;
+const PG_PROTO_V3: u32 = 0x0003_0000;
+const PG_BUF_LEN: usize = 1024;
+const PG_IDLE_TIMEOUT_MS: u64 = 30_000;
+const PG_QUERY_TIMEOUT_MS: u64 = 6_000;
 const PEER_TICK_NOTIFY_MS: u64 = 50;
 const PEER_RECONNECT_MS: u64 = 200;
 const PEER_IDLE_TIMEOUT_MS: u64 = 10_000;
@@ -391,6 +399,8 @@ impl<T> TakeOnce<T> {
 struct NetBufs {
     http_rx: [[u8; 2048]; MAX_CONNS],
     http_tx: [[u8; 1024]; MAX_CONNS],
+    pg_rx: [[u8; 2048]; MAX_PG_CONNS],
+    pg_tx: [[u8; 2048]; MAX_PG_CONNS],
     tls_rx: [[u8; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[u8; 16384]; MAX_TLS_SOCKS],
 }
@@ -399,9 +409,78 @@ static POOL: TakeOnce<StaticPool<1536, 32, 16>> = TakeOnce::new(StaticPool::new(
 static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
     http_rx: [[0; 2048]; MAX_CONNS],
     http_tx: [[0; 1024]; MAX_CONNS],
+    pg_rx: [[0; 2048]; MAX_PG_CONNS],
+    pg_tx: [[0; 2048]; MAX_PG_CONNS],
     tls_rx: [[0; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[0; 16384]; MAX_TLS_SOCKS],
 });
+
+struct PgConnSlot {
+    handle: TcpHandle,
+    active: bool,
+    started: bool,
+    generation: u32,
+    branch: [u8; MAX_PG_BRANCH_LEN],
+    branch_len: usize,
+    rx_buf: [u8; PG_BUF_LEN],
+    rx_len: usize,
+    in_flight_req_id: Option<u64>,
+    deadline_ms: u64,
+}
+
+fn pg_startup_ok_bytes() -> FmtBuf<160> {
+    let mut out = FmtBuf::<160>::new();
+    // AuthenticationOk ('R', len=8, 0)
+    let _ = out.push_bytes(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+    // ParameterStatus ('S'): server_version = 16.0-alakir-mini-neon
+    const P_VER: &[u8] = b"server_version\x0016.0-alakir-mini-neon\0";
+    let _ = out.push_bytes(b"S");
+    let _ = out.push_bytes(&((P_VER.len() + 4) as u32).to_be_bytes());
+    let _ = out.push_bytes(P_VER);
+    // ParameterStatus ('S'): client_encoding = UTF8
+    const P_ENC: &[u8] = b"client_encoding\0UTF8\0";
+    let _ = out.push_bytes(b"S");
+    let _ = out.push_bytes(&((P_ENC.len() + 4) as u32).to_be_bytes());
+    let _ = out.push_bytes(P_ENC);
+    // ReadyForQuery ('Z', len=5, 'I')
+    let _ = out.push_bytes(&[b'Z', 0, 0, 0, 5, b'I']);
+    out
+}
+
+fn pg_error_ready_bytes(sqlstate: &[u8; 5], msg: &[u8]) -> FmtBuf<192> {
+    let mut out = FmtBuf::<192>::new();
+    // Payload: S ERROR\0 V ERROR\0 C <5B>\0 M <msg>\0 \0
+    let payload_len = 2 + 6 + 2 + 6 + 2 + 5 + 1 + 1 + msg.len() + 1 + 1;
+    let _ = out.push_bytes(b"E");
+    let _ = out.push_bytes(&((payload_len + 4) as u32).to_be_bytes());
+    let _ = out.push_bytes(b"SERROR\0VERROR\0C");
+    let _ = out.push_bytes(sqlstate);
+    let _ = out.push_bytes(b"\0M");
+    let _ = out.push_bytes(msg);
+    let _ = out.push_bytes(&[0, 0]);
+    let _ = out.push_bytes(&[b'Z', 0, 0, 0, 5, b'I']);
+    out
+}
+
+/// Extract `database` parameter from a PG v3 StartupMessage parameter list (`k\0v\0...\0`).
+fn parse_pg_startup_database(params: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos < params.len() {
+        let k_end = params[pos..].iter().position(|&b| b == 0)?;
+        let key = &params[pos..pos + k_end];
+        pos += k_end + 1;
+        if key.is_empty() {
+            break;
+        }
+        let v_end = params[pos..].iter().position(|&b| b == 0)?;
+        let val = &params[pos..pos + v_end];
+        pos += v_end + 1;
+        if key == b"database" && !val.is_empty() {
+            return Some(val);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReqTarget {
@@ -736,6 +815,12 @@ fn run() -> Result<(), SysError> {
         .listen(ADMIN_TLS_PORT)
         .map_err(|_| SysError::Io)?;
 
+    let pg_listener = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
+    stack
+        .tcp_listener(pg_listener)
+        .listen(PG_PORT)
+        .map_err(|_| SysError::Io)?;
+
     let peer_listener = if cluster_size > 1 {
         let pl = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
         stack
@@ -767,6 +852,30 @@ fn run() -> Result<(), SysError> {
         req_buf: [0; HTTP_REQ_BUF_LEN],
         req_len: 0,
         replied: false,
+        deadline_ms: 0,
+    });
+
+    let mut pg_handles = [None; MAX_PG_CONNS];
+    for (slot, (rx, tx)) in pg_handles
+        .iter_mut()
+        .zip(bufs.pg_rx.iter_mut().zip(bufs.pg_tx.iter_mut()))
+    {
+        *slot = Some(
+            stack
+                .add_tcp_socket_with_bufs(rx, tx)
+                .map_err(|_| SysError::NoMem)?,
+        );
+    }
+    let mut pg_conns = pg_handles.map(|h| PgConnSlot {
+        handle: h.unwrap(),
+        active: false,
+        started: false,
+        generation: 0,
+        branch: [0; MAX_PG_BRANCH_LEN],
+        branch_len: 0,
+        rx_buf: [0; PG_BUF_LEN],
+        rx_len: 0,
+        in_flight_req_id: None,
         deadline_ms: 0,
     });
 
@@ -855,6 +964,26 @@ fn run() -> Result<(), SysError> {
                     conn.req_len = 0;
                     conn.replied = false;
                     conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+                }
+            }
+
+            // Accept queued native PostgreSQL v3 (:5432) connections.
+            for pg in &mut pg_conns {
+                if pg.active {
+                    continue;
+                }
+                let Some(token) = stack.tcp_listener(pg_listener).accept() else {
+                    break;
+                };
+                let mut sock = stack.tcp_socket(pg.handle);
+                if sock.accept(token).is_ok() {
+                    sock.set_timeout(Some(Duration::from_secs(30)));
+                    pg.active = true;
+                    pg.started = false;
+                    pg.branch_len = 0;
+                    pg.rx_len = 0;
+                    pg.in_flight_req_id = None;
+                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
                 }
             }
         }
@@ -1401,7 +1530,7 @@ fn run() -> Result<(), SysError> {
             return Err(e);
         }
 
-        // Drain completed plain HTTP responses from `wasm-sys` and `wasm-worker-{0,1}` CQ rings.
+        // Drain completed plain HTTP (:8080) & native PostgreSQL v3 (:5432) responses from `wasm-sys` CQ ring.
         for _ in 0..NET_RING_CAP {
             let cqe = match net_cq.try_pop() {
                 Ok(Some(c)) => c,
@@ -1413,6 +1542,30 @@ fn run() -> Result<(), SysError> {
                     return Err(SysError::Fault);
                 }
             };
+            if (cqe.req_id & PG_REQ_ID_BIT) != 0 {
+                let pg_idx = ((cqe.req_id & !PG_REQ_ID_BIT) >> 32) as usize;
+                if let Some(pg) = pg_conns.get_mut(pg_idx)
+                    && pg.active
+                    && pg.in_flight_req_id == Some(cqe.req_id)
+                {
+                    pg.in_flight_req_id = None;
+                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                    let mut sock = stack.tcp_socket(pg.handle);
+                    if cqe.status == 200 {
+                        let plen = (cqe.len as usize).min(NET_PAYLOAD_BYTES);
+                        if sock.send_slice(&cqe.data[..plen]) != Ok(plen) {
+                            sock.abort();
+                        }
+                    } else {
+                        let err = pg_error_ready_bytes(b"58000", b"mini-neon host error");
+                        let b = err.as_bytes();
+                        if sock.send_slice(b) != Ok(b.len()) {
+                            sock.abort();
+                        }
+                    }
+                }
+                continue;
+            }
             let idx = (cqe.req_id >> 32) as usize;
             if let Some(conn) = conns.get_mut(idx)
                 && conn.active
@@ -1632,6 +1785,183 @@ fn run() -> Result<(), SysError> {
                 conn.active = false;
                 conn.in_flight_req_id = None;
                 conn.in_flight_target = None;
+            }
+        }
+
+        // Pump persistent native PostgreSQL v3 (:5432) sessions -> `wasm-sys` (`ActorId::MiniNeon`).
+        for (pg_idx, pg) in pg_conns.iter_mut().enumerate() {
+            if !pg.active {
+                continue;
+            }
+            let mut sock = stack.tcp_socket(pg.handle);
+            if sock.can_recv()
+                && pg.rx_len < pg.rx_buf.len()
+                && let Ok(n) = sock.recv_slice(&mut pg.rx_buf[pg.rx_len..])
+                && n > 0
+            {
+                pg.rx_len += n;
+                if pg.in_flight_req_id.is_none() {
+                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                }
+            }
+
+            if let Some(_req_id) = pg.in_flight_req_id {
+                if now_ms >= pg.deadline_ms {
+                    pg.in_flight_req_id = None;
+                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                    let err = pg_error_ready_bytes(b"57014", b"query timeout");
+                    let b = err.as_bytes();
+                    if sock.send_slice(b) != Ok(b.len()) {
+                        sock.abort();
+                    }
+                }
+            } else if !pg.started {
+                if pg.rx_len >= 8 {
+                    let msg_len = u32::from_be_bytes([
+                        pg.rx_buf[0],
+                        pg.rx_buf[1],
+                        pg.rx_buf[2],
+                        pg.rx_buf[3],
+                    ]) as usize;
+                    let code = u32::from_be_bytes([
+                        pg.rx_buf[4],
+                        pg.rx_buf[5],
+                        pg.rx_buf[6],
+                        pg.rx_buf[7],
+                    ]);
+                    if !(8..=PG_BUF_LEN).contains(&msg_len) {
+                        sock.abort();
+                    } else if pg.rx_len >= msg_len {
+                        if msg_len == 8 && code == PG_SSL_REQUEST_CODE {
+                            pg.rx_buf.copy_within(8..pg.rx_len, 0);
+                            pg.rx_len -= 8;
+                            if sock.send_slice(b"N") != Ok(1) {
+                                sock.abort();
+                            }
+                        } else if code == PG_PROTO_V3 {
+                            let db = parse_pg_startup_database(&pg.rx_buf[8..msg_len])
+                                .unwrap_or(b"main");
+                            if !is_valid_app_name(db) || db.len() > MAX_PG_BRANCH_LEN {
+                                let err = pg_error_ready_bytes(b"3D000", b"invalid branch name");
+                                let _ = sock.send_slice(err.as_bytes());
+                                sock.close();
+                            } else {
+                                pg.branch[..db.len()].copy_from_slice(db);
+                                pg.branch_len = db.len();
+                                pg.rx_buf.copy_within(msg_len..pg.rx_len, 0);
+                                pg.rx_len -= msg_len;
+                                pg.started = true;
+                                let ok = pg_startup_ok_bytes();
+                                let b = ok.as_bytes();
+                                if sock.send_slice(b) != Ok(b.len()) {
+                                    sock.abort();
+                                }
+                            }
+                        } else {
+                            sock.abort();
+                        }
+                    }
+                } else if sock.state() == TcpState::CloseWait || now_ms >= pg.deadline_ms {
+                    sock.abort();
+                }
+            } else if pg.rx_len >= 5 {
+                let tag = pg.rx_buf[0];
+                let body_len = u32::from_be_bytes([
+                    pg.rx_buf[1],
+                    pg.rx_buf[2],
+                    pg.rx_buf[3],
+                    pg.rx_buf[4],
+                ]) as usize;
+                let total = body_len.saturating_add(1);
+                if body_len < 4 || total > PG_BUF_LEN {
+                    sock.abort();
+                } else if pg.rx_len >= total {
+                    match tag {
+                        b'X' => {
+                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                            pg.rx_len -= total;
+                            sock.close();
+                        }
+                        b'Q' => {
+                            let mut sql_end = total;
+                            if sql_end > 5 && pg.rx_buf[sql_end - 1] == 0 {
+                                sql_end -= 1;
+                            }
+                            pg.generation = pg.generation.wrapping_add(1).max(1);
+                            let req_id = PG_REQ_ID_BIT
+                                | ((pg_idx as u64) << 32)
+                                | (pg.generation as u64);
+                            let mut sqe = NetSqe {
+                                req_id,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; NET_PAYLOAD_BYTES],
+                            };
+                            let encoded = encode_pg_wire(
+                                &mut sqe.data,
+                                &pg.branch[..pg.branch_len],
+                                &pg.rx_buf[5..sql_end],
+                            );
+                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                            pg.rx_len -= total;
+                            if let Some(n) = encoded {
+                                sqe.len = n as u32;
+                                match net_sq.try_push(sqe) {
+                                    Ok(()) => {
+                                        if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
+                                            uprintln!("{TAG}: wasm-sys pg notify fatal {e}");
+                                            drop(stack);
+                                            pci_handle.reset();
+                                            return Err(e);
+                                        }
+                                        pg.in_flight_req_id = Some(req_id);
+                                        pg.deadline_ms =
+                                            now_ms.saturating_add(PG_QUERY_TIMEOUT_MS);
+                                    }
+                                    Err(RingErr::Full) => {
+                                        let err = pg_error_ready_bytes(b"53300", b"server busy");
+                                        let b = err.as_bytes();
+                                        if sock.send_slice(b) != Ok(b.len()) {
+                                            sock.abort();
+                                        }
+                                    }
+                                    Err(RingErr::CorruptPeer) => {
+                                        uprintln!("{TAG}: wasm-sys SQ ring corrupt -- exiting loudly");
+                                        drop(stack);
+                                        pci_handle.reset();
+                                        return Err(SysError::Fault);
+                                    }
+                                }
+                            } else {
+                                let err = pg_error_ready_bytes(b"54000", b"query too large");
+                                let b = err.as_bytes();
+                                if sock.send_slice(b) != Ok(b.len()) {
+                                    sock.abort();
+                                }
+                            }
+                        }
+                        _ => {
+                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                            pg.rx_len -= total;
+                            let err = pg_error_ready_bytes(b"0A000", b"simple query protocol only");
+                            let b = err.as_bytes();
+                            if sock.send_slice(b) != Ok(b.len()) {
+                                sock.abort();
+                            }
+                        }
+                    }
+                }
+            } else if sock.state() == TcpState::CloseWait || now_ms >= pg.deadline_ms {
+                sock.abort();
+            }
+
+            if sock.state() == TcpState::TimeWait {
+                sock.abort();
+            }
+            if !sock.is_open() {
+                pg.active = false;
+                pg.started = false;
+                pg.in_flight_req_id = None;
             }
         }
 

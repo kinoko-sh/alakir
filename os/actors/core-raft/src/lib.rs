@@ -1786,6 +1786,7 @@ impl CoreRaftActor {
                     _ => {}
                 }
             }
+            ActorInput::PgQuery { .. } => {}
         }
 
         batch.finish().unwrap_or(0)

@@ -31,7 +31,7 @@ const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
 const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
-const MAX_ELF_IMAGE_PAGES: u64 = 4096; // Per-process static ELF image quota (16 MiB)
+const MAX_ELF_IMAGE_PAGES: u64 = 5120; // Per-process static ELF image quota (20 MiB)
 const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA mapping quota (2 MiB)
 
 const PREEMPT_QUANTUM_MS: u64 = 5;

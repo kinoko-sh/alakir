@@ -351,7 +351,8 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
         ActorInput::Tick { .. }
         | ActorInput::ClusterCfg { .. }
         | ActorInput::PeerMsg { .. }
-        | ActorInput::EgressDone { .. } => {}
+        | ActorInput::EgressDone { .. }
+        | ActorInput::PgQuery { .. } => {}
     }
 
     StepOut::BatchLen(batch.finish().unwrap_or(0))

@@ -19,9 +19,10 @@ CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 PKI_DIR="$BASE_TARGET_DIR/pki"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, alakir-tls-crypto, core-raft)..."
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, alakir-tls-crypto, core-raft, mini-neon)..."
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring -p alakir-tls-crypto
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
+    cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."
     cargo build --offline --manifest-path tools/gen-pki/Cargo.toml \
@@ -32,12 +33,17 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
         --target "$HOST_TRIPLE" --release
 
-    echo "==> Building core-raft Wasm actor (reusing alakir-core::raft + ClusterState)..."
+    echo "==> Building core-raft + mini-neon Wasm actors (reusing alakir-core::raft + SafekeeperGroup + PageServerCore)..."
     cargo build --offline --manifest-path actors/core-raft/Cargo.toml \
         --target wasm32-unknown-unknown --release
     "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/core_raft.wasm" \
         "$BASE_TARGET_DIR/core_raft.cwasm"
+    cargo build --offline --manifest-path actors/mini-neon/Cargo.toml \
+        --target wasm32-unknown-unknown --release
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/mini_neon.wasm" \
+        "$BASE_TARGET_DIR/mini_neon.cwasm"
 
     echo "==> Verifying production (no test-hooks) actors (v1/v2 + core-raft) + tlsd + netd + kernel compile..."
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
@@ -54,6 +60,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_CWASM="$BASE_TARGET_DIR/counter_actor.cwasm" \
     ALAKIR_COUNTER_V2_CWASM="$BASE_TARGET_DIR/counter_actor_v2.cwasm" \
     ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
+    ALAKIR_MINI_NEON_CWASM="$BASE_TARGET_DIR/mini_neon.cwasm" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd -p alakir-wasm-worker $CARGO_FLAG
     PROD_BIN_DIR="$BASE_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
@@ -94,6 +101,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
     ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
     ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
+    ALAKIR_MINI_NEON_CWASM="$BASE_TARGET_DIR/mini_neon.cwasm" \
         cargo build --offline -p alakir-wasm-sys --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
@@ -355,6 +363,103 @@ class MockSigV4S3Server:
             pass
         self.thread.join(timeout=2)
 
+class PgClient:
+    """Minimal native PostgreSQL v3 wire-protocol client (SSLRequest -> Startup -> Simple Query)."""
+    import struct
+
+    def __init__(self, port: int, database: str = "main", timeout: float = 8.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        # 1. Standard libpq/psql SSLRequest -> server replies 'N' (plain TCP).
+        self.sock.sendall(self.struct.pack("!II", 8, 80877103))
+        ssl_ans = self._recv_exact(1)
+        assert ssl_ans == b"N", f"expected PG SSLRequest 'N', got {ssl_ans!r}"
+        # 2. StartupMessage (protocol 3.0) with user + database (branch name).
+        params = f"user\0alakir\0database\0{database}\0\0".encode("utf-8")
+        startup = self.struct.pack("!II", 8 + len(params), 0x00030000) + params
+        self.sock.sendall(startup)
+        got_auth = False
+        while True:
+            tag, payload = self._read_msg()
+            if tag == b"R":
+                assert payload == b"\x00\x00\x00\x00", f"unexpected auth payload {payload!r}"
+                got_auth = True
+            elif tag == b"S":
+                pass
+            elif tag == b"Z":
+                assert got_auth and payload == b"I", f"bad PG ready state: auth={got_auth} payload={payload!r}"
+                break
+            elif tag == b"E":
+                raise RuntimeError(f"PG startup error: {self._parse_error(payload)}")
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("PG connection closed unexpectedly")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_msg(self) -> tuple[bytes, bytes]:
+        hdr = self._recv_exact(5)
+        tag = hdr[:1]
+        length = self.struct.unpack("!I", hdr[1:5])[0]
+        assert length >= 4, f"invalid PG message len {length}"
+        payload = self._recv_exact(length - 4)
+        return tag, payload
+
+    @staticmethod
+    def _parse_error(payload: bytes) -> dict[str, str]:
+        fields = {}
+        pos = 0
+        while pos < len(payload) and payload[pos] != 0:
+            code = chr(payload[pos])
+            end = payload.index(0, pos + 1)
+            fields[code] = payload[pos + 1 : end].decode("utf-8", errors="replace")
+            pos = end + 1
+        return fields
+
+    def query(self, sql: str) -> tuple[list[tuple[str, ...]], str | None, dict[str, str] | None]:
+        raw = sql.encode("utf-8") + b"\0"
+        self.sock.sendall(b"Q" + self.struct.pack("!I", 4 + len(raw)) + raw)
+        rows: list[tuple[str, ...]] = []
+        tag_str: str | None = None
+        err: dict[str, str] | None = None
+        while True:
+            tag, payload = self._read_msg()
+            if tag == b"T":
+                pass
+            elif tag == b"D":
+                ncols = self.struct.unpack("!H", payload[:2])[0]
+                pos = 2
+                vals = []
+                for _ in range(ncols):
+                    vlen = self.struct.unpack("!i", payload[pos : pos + 4])[0]
+                    pos += 4
+                    if vlen < 0:
+                        vals.append("")
+                    else:
+                        vals.append(payload[pos : pos + vlen].decode("utf-8", errors="replace"))
+                        pos += vlen
+                rows.append(tuple(vals))
+            elif tag == b"C":
+                tag_str = payload.rstrip(b"\0").decode("utf-8", errors="replace")
+            elif tag == b"E":
+                err = self._parse_error(payload)
+            elif tag == b"Z":
+                return rows, tag_str, err
+
+    def close(self):
+        try:
+            self.sock.sendall(b"X" + self.struct.pack("!I", 4))
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
 def run_boot(
     boot_num: int,
     client_prev: int,
@@ -362,10 +467,12 @@ def run_boot(
     expected_http_counts: list[int],
     run_dos_checks: bool = False,
     smp_cpus: int = 4,
+    neon_s3: MockSigV4S3Server | None = None,
 ):
     port = free_port()
     admin_port = free_port()
-    print(f"==> QEMU Boot #{boot_num} (gic-v3, smp={smp_cpus}, http :{port}->:8080, mTLS admin :{admin_port}->:8443)...", flush=True)
+    pg_port = free_port()
+    print(f"==> QEMU Boot #{boot_num} (gic-v3, smp={smp_cpus}, http :{port}->:8080, mTLS admin :{admin_port}->:8443, pg :{pg_port}->:5432)...", flush=True)
     cmd = [
         "qemu-system-aarch64",
         "-machine", "virt,gic-version=3",
@@ -378,7 +485,7 @@ def run_boot(
         "-drive", f"if=none,format=raw,file={disk_img},id=hd0",
         "-device", "virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off",
         "-device", "virtio-rng-pci,disable-legacy=on,disable-modern=off",
-        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{admin_port}-:8443",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{admin_port}-:8443,hostfwd=tcp:127.0.0.1:{pg_port}-:5432",
         "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
         "-kernel", kernel_elf,
     ]
@@ -779,6 +886,74 @@ def run_boot(
             for _ in range(4):
                 st, body = http_req(port, "GET", "/w/demo/hello")
                 assert st == 200 and body == "user-worker v2\n", f"v2 must remain live after v3 rollback: {st} {body!r}"
+
+            # 15. Slice 14: Mini-Neon Separated Storage & Native PostgreSQL v3 Wire Protocol (:5432)!
+            assert neon_s3 is not None
+            cfg_body = f"10.0.2.2:{neon_s3.port}".encode("ascii")
+            st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+            assert st == 200 and body == "s3 configured\n", f"neon s3 cfg failed: {st} {body!r}"
+
+            pg = PgClient(pg_port, database="main")
+            try:
+                _, tag, err = pg.query("CREATE TABLE users (id INT, name TEXT)")
+                assert err is None and tag == "CREATE TABLE", f"pg create failed: {tag} {err}"
+                _, tag, err = pg.query("INSERT INTO users VALUES (1, 'alice')")
+                assert err is None and tag == "INSERT 0 1", f"pg insert1 failed: {tag} {err}"
+                _, tag, err = pg.query("INSERT INTO users VALUES (2, 'bob')")
+                assert err is None and tag == "INSERT 0 1", f"pg insert2 failed: {tag} {err}"
+                rows, tag, err = pg.query("SELECT * FROM users")
+                print(f"    PG :5432 SELECT * FROM users (main) -> {rows} ({tag})", flush=True)
+                assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg select failed: {rows} {err}"
+
+                # Chubby compute fencing: advance fence=5, reject stale zombie fence=4 (SQLSTATE 40001)!
+                _, tag, err = pg.query("FENCE 5")
+                assert err is None, f"pg fence failed: {err}"
+                _, _, err = pg.query("WITH FENCE 4 INSERT INTO users VALUES (9, 'zombie')")
+                print(f"    PG :5432 zombie write (fence=4 < 5) -> SQLSTATE {err}", flush=True)
+                assert err is not None and err.get("C") == "40001", f"expected 40001 fencing rejection: {err}"
+
+                # O(1) Copy-on-Write Branching (`BRANCH dev`) + cross-branch isolation!
+                _, tag, err = pg.query("BRANCH dev")
+                assert err is None, f"pg branch failed: {err}"
+                pg_dev = PgClient(pg_port, database="dev")
+                try:
+                    _, tag, err = pg_dev.query("UPDATE users SET name = 'bobby' WHERE id = 2")
+                    assert err is None and tag == "UPDATE 1", f"pg dev update failed: {tag} {err}"
+                    _, tag, err = pg_dev.query("INSERT INTO users VALUES (3, 'carol')")
+                    assert err is None and tag == "INSERT 0 1", f"pg dev insert failed: {tag} {err}"
+                    dev_rows, _, err = pg_dev.query("SELECT * FROM users")
+                    print(f"    PG :5432 SELECT * FROM users (branch=dev) -> {dev_rows}", flush=True)
+                    assert err is None and dev_rows == [("1", "alice"), ("2", "bobby"), ("3", "carol")], f"dev rows bad: {dev_rows}"
+                finally:
+                    pg_dev.close()
+
+                # Main branch MUST remain completely untouched by `dev` mutations!
+                main_rows, _, err = pg.query("SELECT * FROM users")
+                assert err is None and main_rows == [("1", "alice"), ("2", "bob")], f"main mutated by dev: {main_rows}"
+
+                # Time-travel GetPage@LSN: at LSN 2, only alice existed!
+                tt_rows, _, err = pg.query("SELECT * FROM users AT LSN 2")
+                print(f"    PG :5432 time-travel AT LSN 2 -> {tt_rows}", flush=True)
+                assert err is None and tt_rows == [("1", "alice")], f"time-travel bad: {tt_rows}"
+
+                # Real TLS 1.3 + AWS SigV4 S3 DeltaLayer upload (`FLUSH S3`) + cache eviction + cold GET hydration!
+                _, ftag, err = pg.query("FLUSH S3")
+                print(f"    PG :5432 FLUSH S3 (TLS 1.3 + SigV4 PUT) -> {ftag}", flush=True)
+                assert err is None and ftag is not None and ftag.startswith("FLUSHED "), f"s3 flush failed: {ftag} {err}"
+                assert neon_s3.verified_requests >= 1 and len(neon_s3.store) == 1, f"expected 1 SigV4 S3 layer: {neon_s3.store.keys()}"
+
+                _, _, err = pg.query("EVICT CACHE")
+                assert err is None, f"evict failed: {err}"
+                cold_rows, _, err = pg.query("SELECT * FROM users")
+                print(f"    PG :5432 cold S3 hydrated SELECT -> {cold_rows}", flush=True)
+                assert err is None and cold_rows == [("1", "alice"), ("2", "bob")], f"cold s3 read failed: {cold_rows} {err}"
+                assert neon_s3.verified_requests >= 2, f"expected SigV4 S3 GET hydration, got {neon_s3.verified_requests}"
+
+                st, pg_st = http_req(port, "GET", "/pg/status")
+                print(f"    HTTP GET /pg/status -> {st} {pg_st.strip()!r}", flush=True)
+                assert st == 200 and "main\t4\t4\t5\t1\t1\t1\t1" in pg_st, f"bad /pg/status: {pg_st!r}"
+            finally:
+                pg.close()
         else:
             # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")
@@ -806,6 +981,31 @@ def run_boot(
             st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-3/60000/12")
             print(f"    HTTP POST /raft/lease/acquire (reboot gen=12) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and "lease name=pg-main holder=node-3 fence=3 " in body, f"reboot monotonic fence failed: {st} {body!r}"
+
+            # Boot 2: Verify Mini-Neon survived full OS reboot across BOTH flushed S3 DeltaLayers (`main`)
+            #         AND raw VirtIO-Blk WAL (`dev`) over native PostgreSQL v3 (:5432)!
+            assert neon_s3 is not None
+            admin_cert = f"{pki_dir}/admin.pem"
+            admin_key = f"{pki_dir}/admin.key.pem"
+            cfg_body = f"10.0.2.2:{neon_s3.port}".encode("ascii")
+            st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+            assert st == 200 and body == "s3 configured\n", f"reboot neon s3 cfg failed: {st} {body!r}"
+
+            pg_main = PgClient(pg_port, database="main")
+            try:
+                rows, _, err = pg_main.query("SELECT * FROM users")
+                print(f"    PG :5432 reboot SELECT (main, S3 cold hydration) -> {rows}", flush=True)
+                assert err is None and rows == [("1", "alice"), ("2", "bob")], f"reboot main lost data: {rows} {err}"
+            finally:
+                pg_main.close()
+
+            pg_dev = PgClient(pg_port, database="dev")
+            try:
+                rows, _, err = pg_dev.query("SELECT * FROM users")
+                print(f"    PG :5432 reboot SELECT (dev, raw VirtIO-Blk WAL) -> {rows}", flush=True)
+                assert err is None and rows == [("1", "alice"), ("2", "bobby"), ("3", "carol")], f"reboot dev lost data: {rows} {err}"
+            finally:
+                pg_dev.close()
 
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
@@ -843,7 +1043,7 @@ def run_boot(
     assert re.search(r"^EL1: trusted cluster identity derived from PCI NIC \(node=1, cluster=1\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft\+mini-neon, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
     if run_dos_checks:
@@ -887,8 +1087,12 @@ def run_boot(
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
-run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True, smp_cpus=4)
-run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False, smp_cpus=1)
+neon_s3 = MockSigV4S3Server(f"{pki_dir}/s3.pem", f"{pki_dir}/s3.key.pem")
+try:
+    run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True, smp_cpus=4, neon_s3=neon_s3)
+    run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False, smp_cpus=1, neon_s3=neon_s3)
+finally:
+    neon_s3.close()
 
 print("==> PASS: AlakirOS Slice 01..11 (GICv3 + AArch64 SMP + Async Rings + Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS + AWS SigV4 S3 Egress) verified in QEMU!")
 PY
