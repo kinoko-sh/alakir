@@ -52,11 +52,23 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
                 let greeting: &[u8] = b"user-worker v1\n";
                 let _ = batch.push_reply_http(req_id, 200, greeting);
             } else if method == b"POST" && path == b"/echo" {
-                let mut resp = FmtBuf::<520>::new();
-                let _ = resp.push_bytes(b"echo:");
-                let _ = resp.push_bytes(body);
-                let _ = resp.push_bytes(b"\n");
+                if body.len() > 514 {
+                    let _ = batch.push_reply_http(req_id, 413, b"echo body too large\n");
+                } else {
+                    let mut resp = FmtBuf::<520>::new();
+                    let _ = resp.push_bytes(b"echo:");
+                    let _ = resp.push_bytes(body);
+                    let _ = resp.push_bytes(b"\n");
+                    let _ = batch.push_reply_http(req_id, 200, resp.as_bytes());
+                }
+            } else if method == b"POST" && path == b"/len" {
+                let mut resp = FmtBuf::<64>::new();
+                let _ = writeln!(resp, "len={}", body.len());
                 let _ = batch.push_reply_http(req_id, 200, resp.as_bytes());
+            } else if method == b"GET" && path == b"/slab-reply" {
+                // Deterministic 3,000-byte reply exercising CQ-direction (>1 KiB) slab IPC.
+                static REPLY: [u8; 3000] = [b'S'; 3000];
+                let _ = batch.push_reply_http(req_id, 200, &REPLY);
             } else if method == b"GET"
                 && let Some(n_bytes) = path.strip_prefix(b"/cpu/")
                 && let Some(iters) = parse_usize(n_bytes)

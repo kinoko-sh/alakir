@@ -34,10 +34,10 @@ use alakir_os_abi::{
 };
 use alakir_ring::{
     ACK_OK, DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DeployShm, INTERNAL_WASM_REQ_BIT,
-    NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, RingErr,
-    TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
-    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
-    TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    NET_RING_CAP, NET_SLAB_BYTES, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES,
+    TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
+    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA,
+    TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_NET,
@@ -154,6 +154,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut pending_egress_replies: VecDeque<(u64, u16, Vec<u8>)> = VecDeque::new();
     let mut sessions: [Option<TlsSession>; MAX_TLS_SESSIONS] = [const { None }; MAX_TLS_SESSIONS];
     let mut scratch = [0u8; 4096];
+    let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
 
     uprintln!("{TAG}: rustls 0.23 TLS 1.3 mTLS ready in ring 3 (zero MMIO, zero DMA, zero #blk)");
     uprintln!(
@@ -427,6 +428,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     .encode();
                     if send_internal_wasm_http(
                         &mut wasm_sq,
+                        &mut ipc_buf,
                         &mut notify_wasm,
                         req_id,
                         b"POST",
@@ -584,7 +586,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     let _ = pending_net_cq.pop_front();
                     did_work = true;
                 }
-                Err(RingErr::Full) => break,
+                Err(RingErr::Full | RingErr::TooLarge) => break,
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
                     return Err(SysError::Fault);
@@ -593,27 +595,23 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         }
 
         // 0b. Flush any deferred `ClusterCfg` or `EgressDone` replies to `wasm_sq`.
-        if let Some((nid, csize)) = pending_cluster_cfg {
-            let mut sqe = NetSqe::zeroed(0);
-            if let Some(n) = encode_cluster_cfg(&mut sqe.data, nid, csize) {
-                sqe.len = n as u32;
-                match wasm_sq.try_push(sqe) {
-                    Ok(()) => {
-                        pending_cluster_cfg = None;
-                        notify_wasm = true;
-                        did_work = true;
-                    }
-                    Err(RingErr::Full) => {}
-                    Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+        if let Some((nid, csize)) = pending_cluster_cfg
+            && let Some(n) = encode_cluster_cfg(&mut ipc_buf, nid, csize)
+        {
+            match wasm_sq.try_send(0, &ipc_buf[..n]) {
+                Ok(()) => {
+                    pending_cluster_cfg = None;
+                    notify_wasm = true;
+                    did_work = true;
                 }
+                Err(RingErr::Full | RingErr::TooLarge) => {}
+                Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
             }
         }
         while let Some((io_id, status, body)) = pending_egress_replies.pop_front() {
-            let mut sqe = NetSqe::zeroed(0);
             let take = body.len().min(MAX_EGRESS_BODY_LEN);
-            if let Some(n) = encode_egress_done(&mut sqe.data, io_id, status, &body[..take]) {
-                sqe.len = n as u32;
-                match wasm_sq.try_push(sqe) {
+            if let Some(n) = encode_egress_done(&mut ipc_buf, io_id, status, &body[..take]) {
+                match wasm_sq.try_send(0, &ipc_buf[..n]) {
                     Ok(()) => {
                         notify_wasm = true;
                         did_work = true;
@@ -622,6 +620,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         pending_egress_replies.push_front((io_id, status, body));
                         break;
                     }
+                    Err(RingErr::TooLarge) => {}
                     Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
                 }
             }
@@ -766,6 +765,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 .unwrap_or((0, Vec::new()));
                             push_egress_done(
                                 &mut wasm_sq,
+                                &mut ipc_buf,
                                 &mut pending_egress_replies,
                                 &mut notify_wasm,
                                 host_io_id,
@@ -782,8 +782,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         // 2. Drain outbound Raft peer RPCs (`status=0`), S3 egress requests (`status=1`),
         //    and Admin HTTP responses (`status>=200`) from `wasm-sys`.
         for _ in 0..NET_RING_CAP {
-            let cqe = match wasm_cq.try_pop() {
-                Ok(Some(c)) => c,
+            let (cqe_req_id, cqe_status, plen) = match wasm_cq.try_recv(&mut ipc_buf) {
+                Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(_) => {
                     uprintln!("{TAG}: FAIL wasm-sys TLS CQ ring corrupt -- exiting loudly");
@@ -791,10 +791,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 }
             };
             did_work = true;
-            let plen = (cqe.len as usize).min(NET_PAYLOAD_BYTES);
 
-            if cqe.status == TLS_WASM_CQE_PEER {
-                let to_node = cqe.req_id;
+            if cqe_status == TLS_WASM_CQE_PEER {
+                let to_node = cqe_req_id;
                 if plen <= MAX_PEER_MSG_LEN
                     && let Some(sess) = sessions.iter_mut().flatten().find(|s| {
                         !s.closing
@@ -806,13 +805,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     frame.push(b'A');
                     frame.push(b'R');
                     frame.extend_from_slice(&(plen as u16).to_le_bytes());
-                    frame.extend_from_slice(&cqe.data[..plen]);
+                    frame.extend_from_slice(&ipc_buf[..plen]);
                     sess.tx_plain.push_back(frame);
                     sess.drive(self_node_id, &mut scratch);
                 }
-            } else if cqe.status == TLS_WASM_CQE_EGRESS {
-                let host_io_id = cqe.req_id;
-                let opened = if let Some(req) = decode_egress_wire(&cqe.data[..plen])
+            } else if cqe_status == TLS_WASM_CQE_EGRESS {
+                let host_io_id = cqe_req_id;
+                let opened = if let Some(req) = decode_egress_wire(&ipc_buf[..plen])
                     && req.target_id == EGRESS_TARGET_S3
                     && let Some((ip, port)) = s3_endpoint
                     && let Ok(method) = core::str::from_utf8(req.method)
@@ -851,6 +850,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 if !opened {
                     push_egress_done(
                         &mut wasm_sq,
+                        &mut ipc_buf,
                         &mut pending_egress_replies,
                         &mut notify_wasm,
                         host_io_id,
@@ -858,23 +858,23 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         Vec::new(),
                     )?;
                 }
-            } else if (cqe.req_id & INTERNAL_WASM_REQ_BIT) != 0 {
+            } else if (cqe_req_id & INTERNAL_WASM_REQ_BIT) != 0 {
                 // Internal `core-raft` AppFloor reply (`GET` or `POST /_internal/app-floor/<app>`).
-                let resp_body = &cqe.data[..plen];
+                let resp_body = &ipc_buf[..plen];
                 let mut handled_deploy = false;
                 if let Some(dep) = active_deploy.as_ref() {
                     match &dep.phase {
-                        DeployPhase::CheckingFloor { req_id, .. } if *req_id == cqe.req_id => {
+                        DeployPhase::CheckingFloor { req_id, .. } if *req_id == cqe_req_id => {
                             handled_deploy = true;
                             let mut dep = active_deploy.take().unwrap();
                             let bundle = match dep.phase {
                                 DeployPhase::CheckingFloor { bundle, .. } => bundle,
                                 _ => Vec::new(),
                             };
-                            let floor_check: Result<(), (u16, &'static [u8])> = if cqe.status == 404
+                            let floor_check: Result<(), (u16, &'static [u8])> = if cqe_status == 404
                             {
                                 Ok(())
-                            } else if cqe.status == 200
+                            } else if cqe_status == 200
                                 && let Some(floor) = AppFloorWire::decode(resp_body)
                             {
                                 if floor.format == APP_FORMAT_AP01
@@ -974,11 +974,11 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         DeployPhase::SettingFloor {
                             req_id,
                             prepare_seq,
-                        } if *req_id == cqe.req_id => {
+                        } if *req_id == cqe_req_id => {
                             handled_deploy = true;
                             let pseq = *prepare_seq;
                             let dep = active_deploy.as_mut().unwrap();
-                            let floor_matched = cqe.status == 200
+                            let floor_matched = cqe_status == 200
                                 && AppFloorWire::decode(resp_body).is_some_and(|f| {
                                     f.version == dep.version
                                         && f.format == dep.format
@@ -1010,7 +1010,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     );
                                 }
                             } else {
-                                let (abort_status, abort_msg) = match cqe.status {
+                                let (abort_status, abort_msg) = match cqe_status {
                                     409 => (409, String::from("app floor conflict\n")),
                                     413 => (413, String::from("app floor quota exceeded\n")),
                                     _ => (
@@ -1055,10 +1055,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 if !handled_deploy
                     && let Some(pos) = pending_app_inspects
                         .iter()
-                        .position(|p| p.req_id == cqe.req_id)
+                        .position(|p| p.req_id == cqe_req_id)
                 {
                     let insp = pending_app_inspects.swap_remove(pos);
-                    if cqe.status == 200 {
+                    if cqe_status == 200 {
                         let floor = AppFloorWire::decode(resp_body);
                         let line = format_app_status_line(&insp.app, floor, wacks);
                         reply_admin_session(
@@ -1069,7 +1069,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             200,
                             line.as_bytes(),
                         );
-                    } else if cqe.status == 404 {
+                    } else if cqe_status == 404 {
                         let s0 = read_worker_app_slot(wacks[0], &insp.app);
                         let s1 = read_worker_app_slot(wacks[1], &insp.app);
                         if s0.is_some() || s1.is_some() {
@@ -1108,11 +1108,11 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 let body_len = plen.min(MAX_HTTP_BODY_LEN);
                 reply_admin_session(
                     &mut sessions,
-                    cqe.req_id,
+                    cqe_req_id,
                     self_node_id,
                     &mut scratch,
-                    cqe.status,
-                    &cqe.data[..body_len],
+                    cqe_status,
+                    &ipc_buf[..body_len],
                 );
             }
         }
@@ -1175,16 +1175,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             if sess.rx_plain.len() < total {
                                 break;
                             }
-                            let mut sqe = NetSqe::zeroed(0);
                             if let Some(n) = encode_peer_msg(
-                                &mut sqe.data,
+                                &mut ipc_buf,
                                 from_node,
                                 &sess.rx_plain[PEER_FRAME_HDR..total],
                             ) {
-                                sqe.len = n as u32;
-                                match wasm_sq.try_push(sqe) {
+                                match wasm_sq.try_send(0, &ipc_buf[..n]) {
                                     Ok(()) => notify_wasm = true,
-                                    Err(RingErr::Full) => {} // Raft retries dropped RPCs.
+                                    Err(RingErr::Full | RingErr::TooLarge) => {} // Raft retries dropped RPCs.
                                     Err(RingErr::CorruptPeer) => {
                                         uprintln!("{TAG}: FAIL wasm-sys SQ ring corrupt");
                                         return Err(SysError::Fault);
@@ -1433,6 +1431,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         );
                                                         if send_internal_wasm_http(
                                                             &mut wasm_sq,
+                                                            &mut ipc_buf,
                                                             &mut notify_wasm,
                                                             req_id,
                                                             b"GET",
@@ -1500,6 +1499,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                 );
                                                                 if send_internal_wasm_http(
                                                                     &mut wasm_sq,
+                                                                    &mut ipc_buf,
                                                                     &mut notify_wasm,
                                                                     req_id,
                                                                     b"GET",
@@ -1560,19 +1560,23 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                     // internal `tlsd`-only endpoints (bypasses Ed25519 deploy key!).
                                                     sess.queue_admin_reply(403, b"forbidden\n");
                                                 } else {
-                                                    let mut sqe = NetSqe::zeroed(sess.conn_id);
                                                     if let Some(n) = encode_http_wire(
-                                                        &mut sqe.data,
+                                                        &mut ipc_buf,
                                                         method,
                                                         path,
                                                         body,
                                                     ) {
-                                                        sqe.len = n as u32;
-                                                        match wasm_sq.try_push(sqe) {
+                                                        match wasm_sq.try_send(sess.conn_id, &ipc_buf[..n]) {
                                                             Ok(()) => notify_wasm = true,
                                                             Err(RingErr::Full) => {
                                                                 sess.queue_admin_reply(
                                                                     503, b"busy\n",
+                                                                );
+                                                            }
+                                                            Err(RingErr::TooLarge) => {
+                                                                sess.queue_admin_reply(
+                                                                    413,
+                                                                    b"payload too large\n",
                                                                 );
                                                             }
                                                             Err(RingErr::CorruptPeer) => {
@@ -1615,6 +1619,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             sess.rx_plain.clear();
                             push_egress_done(
                                 &mut wasm_sq,
+                                &mut ipc_buf,
                                 &mut pending_egress_replies,
                                 &mut notify_wasm,
                                 host_io_id,
@@ -1642,6 +1647,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 sess.closing = true;
                 push_egress_done(
                     &mut wasm_sq,
+                    &mut ipc_buf,
                     &mut pending_egress_replies,
                     &mut notify_wasm,
                     host_io_id,
@@ -1667,7 +1673,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             }
                             did_work = true;
                         }
-                        Err(RingErr::Full) => break,
+                        Err(RingErr::Full | RingErr::TooLarge) => break,
                         Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
                             return Err(SysError::Fault);
@@ -1693,7 +1699,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         *slot = None;
                         did_work = true;
                     }
-                    Err(RingErr::Full) => {}
+                    Err(RingErr::Full | RingErr::TooLarge) => {}
                     Err(RingErr::CorruptPeer) => {
                         uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
                         return Err(SysError::Fault);

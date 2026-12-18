@@ -16,8 +16,8 @@ use alakir_os_abi::{
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, AppSlotSnapshot,
-    DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_RING_CAP,
-    NetSqe, Producer, RingErr, WorkerAckShm, volatile_copy_to_shm,
+    DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS,
+    NetSqProducer, RingErr, WorkerAckShm, volatile_copy_to_shm,
 };
 use alakir_syscall::{
     SysError, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, WORKER_COUNT, uprintln, user,
@@ -243,24 +243,23 @@ pub(crate) fn format_app_status_line(
 }
 
 pub(crate) fn send_internal_wasm_http(
-    wasm_sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    wasm_sq: &mut NetSqProducer,
+    ipc_buf: &mut [u8],
     notify_wasm: &mut bool,
     req_id: u64,
     method: &[u8],
     path: &[u8],
     body: &[u8],
 ) -> Result<bool, SysError> {
-    let mut sqe = NetSqe::zeroed(req_id);
-    let Some(n) = encode_http_wire(&mut sqe.data, method, path, body) else {
+    let Some(n) = encode_http_wire(ipc_buf, method, path, body) else {
         return Ok(false);
     };
-    sqe.len = n as u32;
-    match wasm_sq.try_push(sqe) {
+    match wasm_sq.try_send(req_id, &ipc_buf[..n]) {
         Ok(()) => {
             *notify_wasm = true;
             Ok(true)
         }
-        Err(RingErr::Full) => Ok(false),
+        Err(RingErr::Full | RingErr::TooLarge) => Ok(false),
         Err(RingErr::CorruptPeer) => Err(SysError::Fault),
     }
 }

@@ -14,7 +14,6 @@
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use alakir_os_abi::MAX_ACTOR_IO_LEN;
 use alakir_syscall::SysError;
 use wasmtime::{Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
 
@@ -178,11 +177,7 @@ impl GuestInstance {
     }
 
     /// Execute one turn without resetting fuel (fuel is set per-request on Turn 1).
-    pub fn step_turn(
-        &mut self,
-        in_buf: &[u8],
-        out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-    ) -> Result<usize, StepError> {
+    pub fn step_turn(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<usize, StepError> {
         let len_u32 = u32::try_from(in_buf.len()).map_err(|_| StepError::Host)?;
         let in_ptr = self
             .alloc_fn
@@ -200,7 +195,7 @@ impl GuestInstance {
             .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
         let out_ptr = (packed >> 32) as usize;
         let out_len = (packed & 0xFFFF_FFFF) as usize;
-        if out_len > MAX_ACTOR_IO_LEN {
+        if out_len > out_buf.len() {
             return Err(StepError::Bounds);
         }
         self.memory
@@ -215,7 +210,7 @@ impl GuestInstance {
         &mut self,
         step_fuel: u64,
         in_buf: &[u8],
-        out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
+        out_buf: &mut [u8],
     ) -> Result<usize, StepError> {
         self.set_fuel(step_fuel)?;
         self.step_turn(in_buf, out_buf)

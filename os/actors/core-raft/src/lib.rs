@@ -30,6 +30,8 @@ const MAX_QUEUED_REQS: usize = 16;
 const MAX_UNCOMMITTED_ENTRIES: u64 = 16;
 const MAX_PENDING_SENDS: usize = 32;
 const MAX_PENDING_REPLIES: usize = 64;
+const RAFT_HTTP_REPLY_CAP: usize = 768;
+const MAX_REPLY_BATCH_BODY: usize = MAX_ACTOR_IO_LEN - 64;
 const MAX_CONCURRENT_EGRESS: usize = 4;
 const RAFT_TICK_MIN_INTERVAL_MS: u64 = 50;
 const RECOVER_RETRY_DELAY_MS: u64 = 50;
@@ -253,7 +255,7 @@ impl CoreRaftActor {
         if self.pending_replies.len() >= MAX_PENDING_REPLIES {
             return;
         }
-        let take = body.len().min(MAX_HTTP_BODY_LEN);
+        let take = body.len().min(MAX_HTTP_BODY_LEN).min(MAX_REPLY_BATCH_BODY);
         self.pending_replies.push_back(PendingReply {
             req_id,
             status,
@@ -917,7 +919,7 @@ impl CoreRaftActor {
             }
 
             // Dequeue next HTTP request ONLY while `OUT_BUF` has room for a 4 KiB BlockWrite + reply.
-            if batch.remaining_bytes() < BLOCK_SIZE + 64 + MAX_HTTP_BODY_LEN {
+            if batch.remaining_bytes() < BLOCK_SIZE + 64 + RAFT_HTTP_REPLY_CAP {
                 return;
             }
             let Some(q) = self.queued_reqs.pop_front() else {
@@ -957,7 +959,7 @@ impl CoreRaftActor {
     }
 
     fn queue_read_reply(&mut self, pr: PendingRead) {
-        let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+        let mut buf = FmtBuf::<RAFT_HTTP_REPLY_CAP>::new();
         match pr.kind {
             ReadKind::KvGet { key } => {
                 if let Some(entry) = self.state.kv.get(&key) {
@@ -998,7 +1000,7 @@ impl CoreRaftActor {
         log_idx: u64,
         outcome: CommandOutcome,
     ) {
-        let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+        let mut buf = FmtBuf::<RAFT_HTTP_REPLY_CAP>::new();
         match (prop.kind, outcome) {
             (ProposalKind::KvCas { key }, CommandOutcome::Kv(entry)) => {
                 let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");

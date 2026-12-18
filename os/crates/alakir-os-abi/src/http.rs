@@ -226,6 +226,10 @@ impl<const N: usize> FmtBuf<N> {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }

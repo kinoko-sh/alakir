@@ -30,9 +30,9 @@ pub const MAX_PROCS: usize = 16;
 
 pub(super) const MAX_WRITE_LEN: usize = 4096;
 pub(super) const MAX_ALLOC_PAGES: u64 = 32;
-pub(super) const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
+pub(super) const MAX_SHARED_PAGES: u64 = 256; // 1 MiB max per SYS_NEW_SHARED (NetWasmChannel w/ 32 KiB slab pools)
 const MAX_ELF_IMAGE_PAGES: u64 = 5120; // Per-process static ELF image quota (20 MiB)
-pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA quota (2 MiB)
+pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 1024; // Per-process dynamic MMIO/SHM/DMA quota (4 MiB)
 
 /// Committed no-overcommit anonymous memory quota per EL0 binary:
 /// production sum = `wasm-sys` (24 MiB) + 2x `wasm-worker` (48 MiB) + `tlsd` (16 MiB) = 88 MiB,

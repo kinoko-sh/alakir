@@ -11,7 +11,7 @@ use alakir_os_abi::{
     parse_http_response, write_http_response_head,
 };
 use alakir_ring::{
-    NET_RING_CAP, NetSqe, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
+    NetSqProducer, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{SysError, uprintln};
 use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
@@ -28,6 +28,8 @@ pub(crate) const MAX_TLS_SESSIONS: usize = 16;
 pub(crate) const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
 pub(crate) const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
 pub(crate) const MAX_PLAIN_BUF: usize = 16 * 1024;
+pub(crate) const MAX_EGRESS_PLAIN_BUF: usize = 28 * 1024; // Fits 24 KiB S3 response body + headers
+pub(crate) const MAX_TLS_TX_PLAIN_CHUNK: usize = 3800; // Always fits inside 4 KiB rustls scratch + AEAD tag
 pub(crate) const MAX_ADMIN_HEADER_BYTES: usize = 2048;
 /// Initial pre-header `rx_plain` cap for `ServerAdmin`: fits 1 full 16 KiB TLS 1.3 record + headers
 /// before headers are parsed, preventing pre-header memory amplification on the 4 MiB `tlsd` heap.
@@ -198,21 +200,26 @@ impl TlsSession {
         let server_name = ServerName::try_from(sni).ok()?.to_owned();
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
         let mut tx_plain = VecDeque::new();
-        tx_plain.push_back(http_req);
+        for chunk in http_req.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
+            tx_plain.push_back(chunk.to_vec());
+        }
         Some(Self::new_base(
             conn_id,
             TlsRole::ClientEgress { host_io_id },
             TlsConn::Client(conn),
             true,
-            MAX_PLAIN_BUF,
+            MAX_EGRESS_PLAIN_BUF,
             tx_plain,
             now_ms,
         ))
     }
 
-    /// Queue an HTTP/1.1 admin response and mark the session to close once ciphertext flushes.
+    /// Queue an HTTP/1.1 admin response (chunked into <=3800 B TLS records) and mark for close.
     pub(crate) fn queue_admin_reply(&mut self, status: u16, body: &[u8]) {
-        self.tx_plain.push_back(format_http_response(status, body));
+        let resp = format_http_response(status, body);
+        for chunk in resp.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
+            self.tx_plain.push_back(chunk.to_vec());
+        }
         self.close_after_tx = true;
     }
 
@@ -603,22 +610,45 @@ pub(crate) fn format_http_response(status: u16, body: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn push_egress_done(
-    wasm_sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    wasm_sq: &mut NetSqProducer,
+    ipc_buf: &mut [u8],
     pending: &mut VecDeque<(u64, u16, Vec<u8>)>,
     notify_wasm: &mut bool,
     io_id: u64,
     status: u16,
     body: Vec<u8>,
 ) -> Result<(), SysError> {
-    let mut sqe = NetSqe::zeroed(0);
+    if !pending.is_empty() {
+        if pending.len() < 16 {
+            pending.push_back((io_id, status, body));
+        }
+        return Ok(());
+    }
     let take = body.len().min(MAX_EGRESS_BODY_LEN);
-    if let Some(n) = encode_egress_done(&mut sqe.data, io_id, status, &body[..take]) {
-        sqe.len = n as u32;
-        match wasm_sq.try_push(sqe) {
+    let encoded = encode_egress_done(ipc_buf, io_id, status, &body[..take]);
+    let n = match encoded {
+        Some(n) => n,
+        None => encode_egress_done(ipc_buf, io_id, 0, b"").unwrap_or(0),
+    };
+    if n > 0 {
+        match wasm_sq.try_send(0, &ipc_buf[..n]) {
             Ok(()) => *notify_wasm = true,
             Err(RingErr::Full) => {
                 if pending.len() < 16 {
                     pending.push_back((io_id, status, body));
+                }
+            }
+            Err(RingErr::TooLarge) => {
+                // Fail-closed synthetic status=0 completion always fits inline.
+                if let Some(en) = encode_egress_done(ipc_buf, io_id, 0, b"") {
+                    match wasm_sq.try_send(0, &ipc_buf[..en]) {
+                        Ok(()) => *notify_wasm = true,
+                        Err(RingErr::Full) if pending.len() < 16 => {
+                            pending.push_back((io_id, 0, Vec::new()));
+                        }
+                        Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+                        Err(_) => {}
+                    }
                 }
             }
             Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
@@ -635,7 +665,7 @@ pub(crate) fn push_net_cq_or_queue(
     if pending.is_empty() {
         match net_cq.try_push(rec) {
             Ok(()) => Ok(()),
-            Err(RingErr::Full) => {
+            Err(RingErr::Full | RingErr::TooLarge) => {
                 if pending.len() < 32 {
                     pending.push_back(rec);
                 }

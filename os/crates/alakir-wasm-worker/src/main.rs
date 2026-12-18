@@ -46,8 +46,8 @@ use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
     DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm,
-    MAX_WORKER_ACK_APPS, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetWasmChannel, RingErr,
-    WorkerAckShm, volatile_copy_from_shm,
+    MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES, NetWasmChannel, RingErr, WorkerAckShm,
+    volatile_copy_from_shm,
 };
 use alakir_syscall::{
     NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
@@ -140,9 +140,19 @@ struct StagedDeploy {
     action: StagedAction,
 }
 
+struct WorkerReply {
+    req_id: u64,
+    status: u16,
+    body: Vec<u8>,
+}
+
 #[inline]
-fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
-    NetCqe::from_slice(req_id, status, body)
+fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> WorkerReply {
+    WorkerReply {
+        req_id,
+        status,
+        body: body.to_vec(),
+    }
 }
 
 /// Split `/w/<app>[/<rest>]` -> `(app, rest_with_leading_slash_or_query)`.
@@ -353,10 +363,11 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
     let mut in_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
     let mut out_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
+    let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
     let mut deploy_bundle_buf = alloc::vec![0u8; DEPLOY_SHM_MAX_BUNDLE].into_boxed_slice();
-    let mut pending_cqes: VecDeque<NetCqe> = VecDeque::new();
+    let mut pending_cqes: VecDeque<WorkerReply> = VecDeque::new();
 
     uprintln!(
         "EL0[wasm-worker-{worker_id}]: ready in ring 3 (pulley64, ALKRAP01+ALKRWM01 Ed25519 verified, per-object Store isolation)"
@@ -510,11 +521,25 @@ fn run(worker_id: u64) -> Result<(), SysError> {
 
         // 2. Drain any queued CQEs back to `netd`.
         while let Some(cqe) = pending_cqes.pop_front() {
-            match net_cq.try_push(cqe) {
+            match net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
                 Ok(()) => did_work = true,
                 Err(RingErr::Full) => {
                     pending_cqes.push_front(cqe);
                     break;
+                }
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match net_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => did_work = true,
+                        Err(RingErr::Full) => {
+                            pending_cqes.push_front(fb);
+                            break;
+                        }
+                        Err(_) => {
+                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
+                            return Err(SysError::Fault);
+                        }
+                    }
                 }
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
@@ -534,8 +559,8 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             {
                 break;
             }
-            let sqe = match net_sq.try_pop() {
-                Ok(Some(s)) => s,
+            let (req_id, plen) = match net_sq.try_recv(&mut ipc_buf) {
+                Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(_) => {
                     uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd SQ corrupt");
@@ -544,22 +569,33 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             };
             did_work = true;
             let cqe = if desynced {
-                make_cqe(sqe.req_id, 503, b"worker desynced\n")
+                make_cqe(req_id, 503, b"worker desynced\n")
             } else {
                 dispatch_request(
                     worker_id,
                     &engine,
                     &mut apps,
                     ack_ptr,
-                    sqe.req_id,
-                    &sqe.data[..(sqe.len as usize).min(NET_PAYLOAD_BYTES)],
+                    req_id,
+                    &ipc_buf[..plen],
                     &mut in_buf,
                     &mut out_buf,
                 )
             };
-            match net_cq.try_push(cqe) {
+            match net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
                 Ok(()) => {}
                 Err(RingErr::Full) => pending_cqes.push_back(cqe),
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match net_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => {}
+                        Err(RingErr::Full) => pending_cqes.push_back(fb),
+                        Err(_) => {
+                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
+                            return Err(SysError::Fault);
+                        }
+                    }
+                }
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
                     return Err(SysError::Fault);
@@ -887,7 +923,7 @@ fn dispatch_request(
     wire: &[u8],
     in_buf: &mut [u8; MAX_ACTOR_IO_LEN],
     out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-) -> NetCqe {
+) -> WorkerReply {
     let Some((method, path, body)) = decode_http_wire(wire) else {
         return make_cqe(req_id, 400, b"bad ipc\n");
     };
@@ -935,7 +971,7 @@ fn dispatch_request(
         }
 
         let Some(first_in_len) = encode_http_input(in_buf, req_id, method, subpath, body) else {
-            return make_cqe(req_id, 400, b"req too large\n");
+            return make_cqe(req_id, 413, b"payload too large\n");
         };
 
         slot.reqs = slot.reqs.saturating_add(1);
@@ -989,7 +1025,7 @@ fn run_multi_turn(
     first_in_len: usize,
     in_buf: &mut [u8; MAX_ACTOR_IO_LEN],
     out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-) -> NetCqe {
+) -> WorkerReply {
     let mut cmd_errs: VecDeque<(u64, u8)> = VecDeque::new();
     let mut cur_in_len = first_in_len;
     let req_start_ms = user::clock_ms();
@@ -1044,7 +1080,7 @@ fn run_multi_turn(
             return make_cqe(req_id, 500, b"worker bad cmd\n");
         };
 
-        let mut reply: Option<NetCqe> = None;
+        let mut reply: Option<WorkerReply> = None;
         let mut user_caps_in_batch = 0usize;
         let mut batch_fatal: Option<(&'static str, bool)> = None;
 

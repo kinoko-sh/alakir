@@ -9,7 +9,7 @@ use core::fmt::Write as _;
 
 use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
-    ActorInput, CAP_DB_RO, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, FmtBuf, MAX_HTTP_BODY_LEN,
+    ActorInput, CAP_DB_RO, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, FmtBuf,
     TAG_CMD_QUERY_DB, export_guest_alloc, wasm_trap_panic_handler,
 };
 
@@ -87,7 +87,7 @@ pub extern "C" fn alakir_step_web(ptr: u32, len: u32) -> u64 {
                     let _ = batch.push_reply_http(req_id, 200, buf.as_bytes());
                 }
                 (b"GET", b"/notes") => {
-                    let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+                    let mut buf = FmtBuf::<1024>::new();
                     if st.count == 0 {
                         let _ = writeln!(buf, "(no notes yet -- POST /w/notes/web/notes with a body)");
                     } else {

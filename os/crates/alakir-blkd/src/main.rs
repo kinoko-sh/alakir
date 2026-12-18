@@ -400,7 +400,7 @@ fn push_cqe_or_quarantine(
 ) -> bool {
     match cq.try_push(cqe) {
         Ok(()) => true,
-        Err(RingErr::CorruptPeer | RingErr::Full) => {
+        Err(RingErr::CorruptPeer | RingErr::Full | RingErr::TooLarge) => {
             uprintln!("EL0[blkd]: quarantining wasm-sys ring (CQ corrupt/full)");
             *quarantined = true;
             false

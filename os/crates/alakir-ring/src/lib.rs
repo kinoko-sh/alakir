@@ -18,6 +18,12 @@ pub const PAGE_SIZE: usize = 4096;
 
 pub const NET_RING_CAP: usize = 16;
 pub const NET_PAYLOAD_BYTES: usize = 1024;
+pub const NET_SLAB_BYTES: usize = 32 * 1024;
+pub const NET_SLAB_COUNT: usize = 8;
+
+/// `NetSqe::flags` / `NetCqe::flags` bit indicating the payload lives in the channel's
+/// out-of-line `SlabPool` and `data[0..8]` holds a `(slot: u16, gen: u32)` descriptor.
+pub const RING_FLAG_SLAB: u32 = 1;
 
 pub const TLS_RING_CAP: usize = 16;
 pub const TLS_CHUNK_BYTES: usize = 1024;
@@ -48,6 +54,7 @@ pub const BLK_OP_FLUSH: u32 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RingErr {
     Full,
+    TooLarge,
     CorruptPeer,
 }
 
@@ -69,10 +76,11 @@ pub struct RingBuf<T: RingRecord, const N: usize> {
     slots: [UnsafeCell<T>; N],
 }
 
-/// Producer endpoint holding a private cursor (never trusts shared `tail`).
+/// Producer endpoint holding private cursors (never trusts shared `tail` or rolling-back `head`).
 pub struct Producer<T: RingRecord, const N: usize> {
     ring: *const RingBuf<T, N>,
     local_tail: u32,
+    last_head: u32,
 }
 
 /// Consumer endpoint holding a private cursor (never trusts shared `head`).
@@ -93,12 +101,18 @@ impl<T: RingRecord, const N: usize> Producer<T, N> {
         Self {
             ring,
             local_tail: 0,
+            last_head: 0,
         }
     }
 
-    /// Number of unconsumed records currently sitting in the ring (validates peer `head`).
+    /// Number of unconsumed records currently sitting in the ring (validates monotonic peer `head`).
     pub fn used_slots(&self) -> Result<usize, RingErr> {
         let head = unsafe { (*self.ring).head.load(Ordering::Acquire) };
+        let advanced = head.wrapping_sub(self.last_head);
+        let max_advance = self.local_tail.wrapping_sub(self.last_head);
+        if advanced > max_advance {
+            return Err(RingErr::CorruptPeer);
+        }
         let used = self.local_tail.wrapping_sub(head);
         if used > N as u32 {
             return Err(RingErr::CorruptPeer);
@@ -106,14 +120,26 @@ impl<T: RingRecord, const N: usize> Producer<T, N> {
         Ok(used as usize)
     }
 
-    /// Push one record by value. Fails cleanly with `Full` or `CorruptPeer` (never blocks).
-    pub fn try_push(&mut self, val: T) -> Result<(), RingErr> {
+    /// Validate ring capacity ONCE (checking monotonic `head`), build the record via `build`,
+    /// and publish it without re-loading `head` (eliminates TOCTOU slab leaks under peer rollback).
+    pub fn try_push_with(&mut self, build: impl FnOnce() -> Result<T, RingErr>) -> Result<(), RingErr> {
         // Safety: `ring` is valid; `head` is an `AtomicU32` read with Acquire.
-        let used = self.used_slots()?;
-        if used == N {
+        let head = unsafe { (*self.ring).head.load(Ordering::Acquire) };
+        let advanced = head.wrapping_sub(self.last_head);
+        let max_advance = self.local_tail.wrapping_sub(self.last_head);
+        if advanced > max_advance {
+            return Err(RingErr::CorruptPeer);
+        }
+        let used = self.local_tail.wrapping_sub(head);
+        if used > N as u32 {
+            return Err(RingErr::CorruptPeer);
+        }
+        self.last_head = head;
+        if used == N as u32 {
             return Err(RingErr::Full);
         }
 
+        let val = build()?;
         let idx = (self.local_tail as usize) & (N - 1);
         unsafe {
             let dst = (*self.ring).slots[idx].get();
@@ -123,6 +149,11 @@ impl<T: RingRecord, const N: usize> Producer<T, N> {
             (*self.ring).tail.store(self.local_tail, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Push one record by value. Fails cleanly with `Full` or `CorruptPeer` (never blocks).
+    pub fn try_push(&mut self, val: T) -> Result<(), RingErr> {
+        self.try_push_with(|| Ok(val))
     }
 }
 
@@ -166,13 +197,14 @@ impl<T: RingRecord, const N: usize> Consumer<T, N> {
     }
 }
 
-/// Submission record from `netd` -> `wasm-sys` (inline `encode_http_input` payload).
+/// Submission record over `NetWasmChannel` (`flags == 0`: inline `data[..len]`;
+/// `flags == RING_FLAG_SLAB`: external slab descriptor in `data[0..8]`, total length in `len`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NetSqe {
     pub req_id: u64,
     pub len: u32,
-    pub _pad: u32,
+    pub flags: u32,
     pub data: [u8; NET_PAYLOAD_BYTES],
 }
 
@@ -182,20 +214,21 @@ impl NetSqe {
         Self {
             req_id,
             len: 0,
-            _pad: 0,
+            flags: 0,
             data: [0; NET_PAYLOAD_BYTES],
         }
     }
 }
 
-/// Completion record from `wasm-sys` -> `netd` (inline HTTP response body).
+/// Completion record over `NetWasmChannel` (`flags == 0`: inline `data[..len]`;
+/// `flags == RING_FLAG_SLAB`: external slab descriptor in `data[0..8]`, total length in `len`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NetCqe {
     pub req_id: u64,
     pub status: u16,
-    pub len: u16,
-    pub _pad: u32,
+    pub flags: u16,
+    pub len: u32,
     pub data: [u8; NET_PAYLOAD_BYTES],
 }
 
@@ -206,8 +239,8 @@ impl NetCqe {
         let mut cqe = Self {
             req_id,
             status,
-            len: len as u16,
-            _pad: 0,
+            flags: 0,
+            len: len as u32,
             data: [0; NET_PAYLOAD_BYTES],
         };
         cqe.data[..len].copy_from_slice(&body[..len]);
@@ -215,42 +248,354 @@ impl NetCqe {
     }
 }
 
-/// Bidirectional shared-memory channel between `netd` and `wasm-sys`.
+const _: () = assert!(core::mem::size_of::<NetSqe>() == 16 + NET_PAYLOAD_BYTES);
+const _: () = assert!(core::mem::size_of::<NetCqe>() == 16 + NET_PAYLOAD_BYTES);
+
+/// Generation-checked external slab descriptor carried inline in `data[0..8]` when `RING_FLAG_SLAB` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabDesc {
+    pub slot: u16,
+    pub generation: u32,
+    pub len: u32,
+}
+
+#[inline]
+fn encode_slab_desc(dst: &mut [u8; NET_PAYLOAD_BYTES], desc: SlabDesc) {
+    dst[0..2].copy_from_slice(&desc.slot.to_le_bytes());
+    dst[2..4].copy_from_slice(&0u16.to_le_bytes());
+    dst[4..8].copy_from_slice(&desc.generation.to_le_bytes());
+}
+
+#[inline]
+fn decode_slab_desc(src: &[u8; NET_PAYLOAD_BYTES], len: u32) -> SlabDesc {
+    SlabDesc {
+        slot: u16::from_le_bytes([src[0], src[1]]),
+        generation: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
+        len,
+    }
+}
+
+/// Cache-line-isolated per-slot ownership word for `SlabPool`.
+/// Even `state` = free (owned by producer); odd `state` = in-flight (owned by consumer).
+#[repr(C, align(64))]
+struct SlabSlotMeta {
+    state: AtomicU32,
+    _pad: [u8; 60],
+}
+
+/// Lock-free, one-way, generation-checked shared-memory slab pool for large IPC payloads (`> 1 KiB`).
+#[repr(C, align(4096))]
+pub struct SlabPool<const SLAB_BYTES: usize, const N: usize> {
+    meta: [SlabSlotMeta; N],
+    data: [UnsafeCell<[u8; SLAB_BYTES]>; N],
+}
+
+/// Single-producer handle for a `SlabPool` with a private generation mirror (never trusts shared
+/// `state` without validating against `local_gen`).
+pub struct SlabProducer<const SLAB_BYTES: usize, const N: usize> {
+    pool: *const SlabPool<SLAB_BYTES, N>,
+    local_gen: [u32; N],
+    cursor: usize,
+}
+
+/// Single-consumer handle for a `SlabPool` with strict `+2` generation progression (rejects
+/// both immediate and older-generation replays as well as arbitrary odd-generation forgery).
+pub struct SlabConsumer<const SLAB_BYTES: usize, const N: usize> {
+    pool: *const SlabPool<SLAB_BYTES, N>,
+    expected_gen: [u32; N],
+}
+
+impl<const SLAB_BYTES: usize, const N: usize> SlabProducer<SLAB_BYTES, N> {
+    /// # Safety
+    /// `pool` must point to a valid, zero-initialized `SlabPool` mapped for this handle's lifetime,
+    /// with at most one `SlabProducer`.
+    pub const unsafe fn new(pool: *const SlabPool<SLAB_BYTES, N>) -> Self {
+        assert!(N > 0 && N <= (u16::MAX as usize) && SLAB_BYTES > 0);
+        Self {
+            pool,
+            local_gen: [0; N],
+            cursor: 0,
+        }
+    }
+
+    /// Allocate a free slab, volatile-copy `payload` into it, and hand ownership to the consumer
+    /// with an odd generation published via `Release`.
+    pub fn try_write(&mut self, payload: &[u8]) -> Result<SlabDesc, RingErr> {
+        if payload.len() > SLAB_BYTES {
+            return Err(RingErr::TooLarge);
+        }
+        let mut chosen: Option<(usize, u32)> = None;
+        for offset in 0..N {
+            let i = (self.cursor + offset) % N;
+            let s = unsafe { (*self.pool).meta[i].state.load(Ordering::Acquire) };
+            let g = self.local_gen[i];
+            if (g & 1) == 0 {
+                if s != g {
+                    return Err(RingErr::CorruptPeer);
+                }
+                chosen = Some((i, g));
+                break;
+            } else if s == g {
+                continue;
+            } else if s == g.wrapping_add(1) {
+                self.local_gen[i] = s;
+                chosen = Some((i, s));
+                break;
+            } else {
+                return Err(RingErr::CorruptPeer);
+            }
+        }
+        let Some((slot, even_gen)) = chosen else {
+            return Err(RingErr::Full);
+        };
+        unsafe {
+            let dst = (*self.pool).data[slot].get().cast::<u8>();
+            volatile_copy_to_shm(dst, payload);
+            let odd_gen = even_gen.wrapping_add(1);
+            (*self.pool).meta[slot].state.store(odd_gen, Ordering::Release);
+            self.local_gen[slot] = odd_gen;
+            self.cursor = (slot + 1) % N;
+            Ok(SlabDesc {
+                slot: slot as u16,
+                generation: odd_gen,
+                len: payload.len() as u32,
+            })
+        }
+    }
+}
+
+impl<const SLAB_BYTES: usize, const N: usize> SlabConsumer<SLAB_BYTES, N> {
+    /// # Safety
+    /// `pool` must point to a valid, zero-initialized `SlabPool` mapped for this handle's lifetime,
+    /// with at most one `SlabConsumer`.
+    pub const unsafe fn new(pool: *const SlabPool<SLAB_BYTES, N>) -> Self {
+        assert!(N > 0 && N <= (u16::MAX as usize) && SLAB_BYTES > 0);
+        Self {
+            pool,
+            expected_gen: [1; N],
+        }
+    }
+
+    /// Validate `desc` against strict `+2` expected generation, copy payload once via
+    /// `volatile_copy_from_shm` into `dst`, and release the slab back to the producer by
+    /// advancing `state` to the next even generation via `Release`.
+    pub fn read_and_release(&mut self, desc: SlabDesc, dst: &mut [u8]) -> Result<usize, RingErr> {
+        let slot = desc.slot as usize;
+        let len = desc.len as usize;
+        if slot >= N || len > SLAB_BYTES || desc.generation != self.expected_gen[slot] {
+            return Err(RingErr::CorruptPeer);
+        }
+        let s = unsafe { (*self.pool).meta[slot].state.load(Ordering::Acquire) };
+        if s != desc.generation {
+            return Err(RingErr::CorruptPeer);
+        }
+        if len > dst.len() {
+            // Release slab before returning `TooLarge` so caller buffer mismatch never leaks a slot.
+            self.expected_gen[slot] = self.expected_gen[slot].wrapping_add(2);
+            unsafe {
+                (*self.pool).meta[slot]
+                    .state
+                    .store(desc.generation.wrapping_add(1), Ordering::Release);
+            }
+            return Err(RingErr::TooLarge);
+        }
+        unsafe {
+            let src = (*self.pool).data[slot].get().cast::<u8>() as *const u8;
+            volatile_copy_from_shm(src, &mut dst[..len]);
+            self.expected_gen[slot] = self.expected_gen[slot].wrapping_add(2);
+            (*self.pool).meta[slot]
+                .state
+                .store(desc.generation.wrapping_add(1), Ordering::Release);
+        }
+        Ok(len)
+    }
+}
+
+/// Client-side (`netd` / `tlsd`) SQ producer with automatic inline (`<= 1 KiB`) + 32 KiB slab fallback.
+pub struct NetSqProducer {
+    sq: Producer<NetSqe, NET_RING_CAP>,
+    slabs: SlabProducer<NET_SLAB_BYTES, NET_SLAB_COUNT>,
+}
+
+/// Client-side (`netd` / `tlsd`) CQ consumer decoding both inline (`<= 1 KiB`) and 32 KiB slab replies.
+pub struct NetCqConsumer {
+    cq: Consumer<NetCqe, NET_RING_CAP>,
+    slabs: SlabConsumer<NET_SLAB_BYTES, NET_SLAB_COUNT>,
+}
+
+/// Server-side (`wasm-sys` / `wasm-worker`) SQ consumer decoding both inline and 32 KiB slab requests.
+pub struct NetSqConsumer {
+    sq: Consumer<NetSqe, NET_RING_CAP>,
+    slabs: SlabConsumer<NET_SLAB_BYTES, NET_SLAB_COUNT>,
+}
+
+/// Server-side (`wasm-sys` / `wasm-worker`) CQ producer with automatic inline + 32 KiB slab fallback.
+pub struct NetCqProducer {
+    cq: Producer<NetCqe, NET_RING_CAP>,
+    slabs: SlabProducer<NET_SLAB_BYTES, NET_SLAB_COUNT>,
+}
+
+impl NetSqProducer {
+    #[inline]
+    pub fn used_slots(&self) -> Result<usize, RingErr> {
+        self.sq.used_slots()
+    }
+
+    /// Send a request payload (`<= 1 KiB` inline fast path, `<= 32 KiB` via slab pool).
+    pub fn try_send(&mut self, req_id: u64, payload: &[u8]) -> Result<(), RingErr> {
+        if payload.len() <= NET_PAYLOAD_BYTES {
+            let mut sqe = NetSqe::zeroed(req_id);
+            sqe.len = payload.len() as u32;
+            sqe.data[..payload.len()].copy_from_slice(payload);
+            self.sq.try_push(sqe)
+        } else if payload.len() <= NET_SLAB_BYTES {
+            let slabs = &mut self.slabs;
+            self.sq.try_push_with(|| {
+                let desc = slabs.try_write(payload)?;
+                let mut sqe = NetSqe::zeroed(req_id);
+                sqe.len = desc.len;
+                sqe.flags = RING_FLAG_SLAB;
+                encode_slab_desc(&mut sqe.data, desc);
+                Ok(sqe)
+            })
+        } else {
+            Err(RingErr::TooLarge)
+        }
+    }
+}
+
+impl NetCqConsumer {
+    /// Receive one completion into `dst`, returning `Ok(Some((req_id, status, len)))`.
+    pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<Option<(u64, u16, usize)>, RingErr> {
+        let Some(cqe) = self.cq.try_pop()? else {
+            return Ok(None);
+        };
+        if cqe.flags == 0 {
+            let len = cqe.len as usize;
+            if len > NET_PAYLOAD_BYTES {
+                return Err(RingErr::CorruptPeer);
+            }
+            if len > dst.len() {
+                return Err(RingErr::TooLarge);
+            }
+            dst[..len].copy_from_slice(&cqe.data[..len]);
+            Ok(Some((cqe.req_id, cqe.status, len)))
+        } else if u32::from(cqe.flags) == RING_FLAG_SLAB {
+            let desc = decode_slab_desc(&cqe.data, cqe.len);
+            let len = self.slabs.read_and_release(desc, dst)?;
+            Ok(Some((cqe.req_id, cqe.status, len)))
+        } else {
+            Err(RingErr::CorruptPeer)
+        }
+    }
+}
+
+impl NetSqConsumer {
+    /// Receive one request into `dst`, returning `Ok(Some((req_id, len)))`.
+    pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<Option<(u64, usize)>, RingErr> {
+        let Some(sqe) = self.sq.try_pop()? else {
+            return Ok(None);
+        };
+        if sqe.flags == 0 {
+            let len = sqe.len as usize;
+            if len > NET_PAYLOAD_BYTES {
+                return Err(RingErr::CorruptPeer);
+            }
+            if len > dst.len() {
+                return Err(RingErr::TooLarge);
+            }
+            dst[..len].copy_from_slice(&sqe.data[..len]);
+            Ok(Some((sqe.req_id, len)))
+        } else if sqe.flags == RING_FLAG_SLAB {
+            let desc = decode_slab_desc(&sqe.data, sqe.len);
+            let len = self.slabs.read_and_release(desc, dst)?;
+            Ok(Some((sqe.req_id, len)))
+        } else {
+            Err(RingErr::CorruptPeer)
+        }
+    }
+}
+
+impl NetCqProducer {
+    #[inline]
+    pub fn used_slots(&self) -> Result<usize, RingErr> {
+        self.cq.used_slots()
+    }
+
+    /// Send a completion payload (`<= 1 KiB` inline fast path, `<= 32 KiB` via slab pool).
+    pub fn try_send(&mut self, req_id: u64, status: u16, payload: &[u8]) -> Result<(), RingErr> {
+        if payload.len() <= NET_PAYLOAD_BYTES {
+            self.cq.try_push(NetCqe::from_slice(req_id, status, payload))
+        } else if payload.len() <= NET_SLAB_BYTES {
+            let slabs = &mut self.slabs;
+            self.cq.try_push_with(|| {
+                let desc = slabs.try_write(payload)?;
+                let mut cqe = NetCqe {
+                    req_id,
+                    status,
+                    flags: RING_FLAG_SLAB as u16,
+                    len: desc.len,
+                    data: [0; NET_PAYLOAD_BYTES],
+                };
+                encode_slab_desc(&mut cqe.data, desc);
+                Ok(cqe)
+            })
+        } else {
+            Err(RingErr::TooLarge)
+        }
+    }
+}
+
+/// Bidirectional shared-memory channel between `netd`/`tlsd` and `wasm-sys`/`wasm-worker`,
+/// combining inline SPSC rings (`<= 1 KiB` fast path) with per-direction 32 KiB slab pools.
 #[repr(C, align(4096))]
 pub struct NetWasmChannel {
     pub sq: RingBuf<NetSqe, NET_RING_CAP>,
     pub cq: RingBuf<NetCqe, NET_RING_CAP>,
+    pub sq_slabs: SlabPool<NET_SLAB_BYTES, NET_SLAB_COUNT>,
+    pub cq_slabs: SlabPool<NET_SLAB_BYTES, NET_SLAB_COUNT>,
 }
 
+// Each `NetWasmChannel` must fit comfortably inside the 1 MiB VA spacing used by EL0 daemons.
+const _: () = assert!(NET_WASM_PAGES as usize * 4096 <= 0x10_0000);
+
 impl NetWasmChannel {
-    /// Split into `(sq_producer, cq_consumer)` for the client side (`netd` / `tlsd`).
+    /// Split into `(NetSqProducer, NetCqConsumer)` for the client side (`netd` / `tlsd`).
     ///
     /// # Safety
     /// `chan` must point to a mapped, zero-initialized `NetWasmChannel` with a single client/server pair.
     #[inline]
-    pub unsafe fn split_client(
-        chan: *const Self,
-    ) -> (Producer<NetSqe, NET_RING_CAP>, Consumer<NetCqe, NET_RING_CAP>) {
+    pub unsafe fn split_client(chan: *const Self) -> (NetSqProducer, NetCqConsumer) {
         unsafe {
             (
-                Producer::new(&raw const (*chan).sq),
-                Consumer::new(&raw const (*chan).cq),
+                NetSqProducer {
+                    sq: Producer::new(&raw const (*chan).sq),
+                    slabs: SlabProducer::new(&raw const (*chan).sq_slabs),
+                },
+                NetCqConsumer {
+                    cq: Consumer::new(&raw const (*chan).cq),
+                    slabs: SlabConsumer::new(&raw const (*chan).cq_slabs),
+                },
             )
         }
     }
 
-    /// Split into `(sq_consumer, cq_producer)` for the server side (`wasm-sys` / `wasm-worker`).
+    /// Split into `(NetSqConsumer, NetCqProducer)` for the server side (`wasm-sys` / `wasm-worker`).
     ///
     /// # Safety
     /// `chan` must point to a mapped, zero-initialized `NetWasmChannel` with a single client/server pair.
     #[inline]
-    pub unsafe fn split_server(
-        chan: *const Self,
-    ) -> (Consumer<NetSqe, NET_RING_CAP>, Producer<NetCqe, NET_RING_CAP>) {
+    pub unsafe fn split_server(chan: *const Self) -> (NetSqConsumer, NetCqProducer) {
         unsafe {
             (
-                Consumer::new(&raw const (*chan).sq),
-                Producer::new(&raw const (*chan).cq),
+                NetSqConsumer {
+                    sq: Consumer::new(&raw const (*chan).sq),
+                    slabs: SlabConsumer::new(&raw const (*chan).sq_slabs),
+                },
+                NetCqProducer {
+                    cq: Producer::new(&raw const (*chan).cq),
+                    slabs: SlabProducer::new(&raw const (*chan).cq_slabs),
+                },
             )
         }
     }
@@ -523,24 +868,47 @@ pub struct WorkerAckShm {
 }
 
 /// Volatile copy-once byte copy out of shared memory (never constructs `&[u8]` over SHM).
+/// Uses 8-byte volatile `u64` words when `src` is 8-byte aligned (such as `SlabPool::data`).
 ///
 /// # Safety
 /// `src` must be valid for `dst.len()` volatile byte reads.
 #[inline]
 pub unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
-    for (i, slot) in dst.iter_mut().enumerate() {
-        *slot = unsafe { ptr::read_volatile(src.add(i)) };
+    let mut i = 0usize;
+    let len = dst.len();
+    if (src as usize).is_multiple_of(8) {
+        while i + 8 <= len {
+            let w = unsafe { ptr::read_volatile(src.add(i).cast::<u64>()) };
+            dst[i..i + 8].copy_from_slice(&w.to_ne_bytes());
+            i += 8;
+        }
+    }
+    while i < len {
+        dst[i] = unsafe { ptr::read_volatile(src.add(i)) };
+        i += 1;
     }
 }
 
 /// Volatile copy-once byte copy into shared memory (never constructs `&mut [u8]` over SHM).
+/// Uses 8-byte volatile `u64` words when `dst` is 8-byte aligned (such as `SlabPool::data`).
 ///
 /// # Safety
 /// `dst` must be valid for `src.len()` volatile byte writes.
 #[inline]
 pub unsafe fn volatile_copy_to_shm(dst: *mut u8, src: &[u8]) {
-    for (i, &b) in src.iter().enumerate() {
-        unsafe { ptr::write_volatile(dst.add(i), b) };
+    let mut i = 0usize;
+    let len = src.len();
+    if (dst as usize).is_multiple_of(8) {
+        while i + 8 <= len {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&src[i..i + 8]);
+            unsafe { ptr::write_volatile(dst.add(i).cast::<u64>(), u64::from_ne_bytes(bytes)) };
+            i += 8;
+        }
+    }
+    while i < len {
+        unsafe { ptr::write_volatile(dst.add(i), src[i]) };
+        i += 1;
     }
 }
 
@@ -604,12 +972,12 @@ pub const DEPLOY_SHM_PAGES: u64 = (core::mem::size_of::<DeployShm>().div_ceil(PA
 pub const WORKER_ACK_PAGES: u64 =
     (core::mem::size_of::<WorkerAckShm>().div_ceil(PAGE_SIZE)) as u64;
 
-const _: () = assert!(NET_WASM_PAGES == 9);
+const _: () = assert!(NET_WASM_PAGES <= 256);
 const _: () = assert!(NET_TLS_PAGES == 9);
 const _: () = assert!(WASM_BLK_PAGES == 17);
 const _: () = assert!(DEPLOY_SHM_PAGES <= 64);
 const _: () = assert!(WORKER_ACK_PAGES == 1);
-const _: () = assert!(NET_WASM_PAGES <= 32 && NET_TLS_PAGES <= 32 && WASM_BLK_PAGES <= 32);
+const _: () = assert!(NET_TLS_PAGES <= 32 && WASM_BLK_PAGES <= 32);
 
 #[cfg(test)]
 mod tests {
@@ -662,6 +1030,7 @@ mod tests {
         let mut prod = Producer {
             ring: ptr,
             local_tail: u32::MAX - 2,
+            last_head: u32::MAX - 2,
         };
         let mut cons = Consumer {
             ring: ptr,
@@ -723,6 +1092,7 @@ mod tests {
                     }
                     Err(RingErr::Full) => assert_eq!(model.len(), 16),
                     Err(RingErr::CorruptPeer) => panic!("unexpected corrupt peer"),
+                    Err(RingErr::TooLarge) => panic!("unexpected too large"),
                 }
             } else {
                 match cons.try_pop() {
@@ -763,6 +1133,7 @@ mod tests {
             s.spawn(move || {
                 let mut prod = unsafe { Producer::new(addr as *const RingBuf<TaggedMsg, 16>) };
                 prod.local_tail = start_idx;
+                prod.last_head = start_idx;
                 for seq in 1..=COUNT {
                     let msg = TaggedMsg {
                         seq,
@@ -774,6 +1145,7 @@ mod tests {
                             Ok(()) => break,
                             Err(RingErr::Full) => core::hint::spin_loop(),
                             Err(RingErr::CorruptPeer) => panic!("producer saw CorruptPeer"),
+                            Err(RingErr::TooLarge) => unreachable!(),
                         }
                     }
                 }
@@ -788,7 +1160,7 @@ mod tests {
                             Ok(Some(m)) => break m,
                             Ok(None) => core::hint::spin_loop(),
                             Err(RingErr::CorruptPeer) => panic!("consumer saw CorruptPeer"),
-                            Err(RingErr::Full) => unreachable!(),
+                            Err(RingErr::Full | RingErr::TooLarge) => unreachable!(),
                         }
                     };
                     assert_eq!(msg.seq, expected, "FIFO ordering violation");
@@ -831,5 +1203,304 @@ mod tests {
             let _ = prod.try_push(3);
             let _ = cons.try_pop();
         }
+    }
+
+    fn zeroed_net_wasm_channel() -> Box<NetWasmChannel> {
+        let layout = core::alloc::Layout::new::<NetWasmChannel>();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut NetWasmChannel };
+        assert!(!ptr.is_null());
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    #[test]
+    fn slab_pool_inline_vs_external_boundaries_and_exhaustion() {
+        let ch = zeroed_net_wasm_channel();
+        let ptr = &*ch as *const NetWasmChannel;
+        let (mut cli_sq, mut cli_cq) = unsafe { NetWasmChannel::split_client(ptr) };
+        let (mut srv_sq, mut srv_cq) = unsafe { NetWasmChannel::split_server(ptr) };
+        let mut rx = std::vec![0u8; NET_SLAB_BYTES];
+
+        // Exact boundary sizes: 0, 1, 1024 (inline), 1025 (slab), 32768 (slab), 32769 (TooLarge).
+        for &len in &[0usize, 1, NET_PAYLOAD_BYTES, NET_PAYLOAD_BYTES + 1, NET_SLAB_BYTES] {
+            let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8).collect();
+            assert_eq!(cli_sq.try_send(len as u64, &payload), Ok(()));
+            let (rid, got_len) = srv_sq.try_recv(&mut rx).unwrap().unwrap();
+            assert_eq!(rid, len as u64);
+            assert_eq!(got_len, len);
+            assert_eq!(&rx[..got_len], payload.as_slice());
+
+            assert_eq!(srv_cq.try_send(rid, 200, &payload), Ok(()));
+            let (crid, st, clen) = cli_cq.try_recv(&mut rx).unwrap().unwrap();
+            assert_eq!((crid, st, clen), (rid, 200, len));
+            assert_eq!(&rx[..clen], payload.as_slice());
+        }
+
+        let too_big = std::vec![0xABu8; NET_SLAB_BYTES + 1];
+        assert_eq!(cli_sq.try_send(99, &too_big), Err(RingErr::TooLarge));
+        assert_eq!(srv_cq.try_send(99, 200, &too_big), Err(RingErr::TooLarge));
+
+        // Exhaust all NET_SLAB_COUNT (8) slabs, verify 9th returns Full, then drain and reuse.
+        let big = std::vec![0x42u8; 4096];
+        for i in 0..NET_SLAB_COUNT {
+            assert_eq!(cli_sq.try_send(i as u64, &big), Ok(()));
+        }
+        assert_eq!(cli_sq.try_send(999, &big), Err(RingErr::Full));
+        // Inline fast path still succeeds while slabs are full!
+        assert_eq!(cli_sq.try_send(888, b"small-fast-path"), Ok(()));
+
+        for i in 0..NET_SLAB_COUNT {
+            let (rid, n) = srv_sq.try_recv(&mut rx).unwrap().unwrap();
+            assert_eq!((rid, n), (i as u64, 4096));
+        }
+        let (rid, n) = srv_sq.try_recv(&mut rx).unwrap().unwrap();
+        assert_eq!((rid, n), (888, 15));
+        assert_eq!(&rx[..n], b"small-fast-path");
+        // Slabs must all be reusable again.
+        for i in 0..NET_SLAB_COUNT {
+            assert_eq!(cli_sq.try_send(1000 + i as u64, &big), Ok(()));
+            let (rid, n) = srv_sq.try_recv(&mut rx).unwrap().unwrap();
+            assert_eq!((rid, n), (1000 + i as u64, 4096));
+        }
+    }
+
+    #[test]
+    fn adversarial_slab_peer_corruption_and_replay_rejected() {
+        let mut rng = 0xCAFE_BABE_1337_9999u64;
+        let mut next_rng = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 1. Direct deterministic attacks: bad slot, even gen, stale gen, replay, bogus len.
+        {
+            let ch = zeroed_net_wasm_channel();
+            let ptr = &*ch as *const NetWasmChannel;
+            let mut prod = unsafe { SlabProducer::new(&raw const (*ptr).sq_slabs) };
+            let mut cons = unsafe { SlabConsumer::new(&raw const (*ptr).sq_slabs) };
+            let mut dst = std::vec![0u8; NET_SLAB_BYTES];
+
+            let payload = std::vec![0x77u8; 2048];
+            let desc = prod.try_write(&payload).unwrap();
+            assert_eq!(
+                cons.read_and_release(SlabDesc { slot: NET_SLAB_COUNT as u16, ..desc }, &mut dst),
+                Err(RingErr::CorruptPeer)
+            );
+            assert_eq!(
+                cons.read_and_release(
+                    SlabDesc {
+                        generation: desc.generation + 1,
+                        ..desc
+                    },
+                    &mut dst
+                ),
+                Err(RingErr::CorruptPeer)
+            );
+            assert_eq!(
+                cons.read_and_release(SlabDesc { len: (NET_SLAB_BYTES + 1) as u32, ..desc }, &mut dst),
+                Err(RingErr::CorruptPeer)
+            );
+            assert_eq!(cons.read_and_release(desc, &mut dst), Ok(2048));
+            // Replay of already-consumed descriptor
+            assert_eq!(cons.read_and_release(desc, &mut dst), Err(RingErr::CorruptPeer));
+            // Compromised consumer corrupts free slot state -> producer catches CorruptPeer!
+            ch.sq_slabs.meta[desc.slot as usize].state.store(0xDEAD, Ordering::SeqCst);
+            let mut saw_corrupt = false;
+            for _ in 0..=NET_SLAB_COUNT {
+                if prod.try_write(&payload) == Err(RingErr::CorruptPeer) {
+                    saw_corrupt = true;
+                    break;
+                }
+            }
+            assert!(saw_corrupt, "producer must detect corrupted slab meta state");
+        }
+
+        // 2. Older-generation replay, arbitrary odd-gen forgery, TooLarge slab release,
+        //    u32::MAX generation wraparound, and head-rollback TOCTOU rejection.
+        {
+            let ch = zeroed_net_wasm_channel();
+            let ptr = &*ch as *const NetWasmChannel;
+            let mut prod = unsafe { SlabProducer::new(&raw const (*ptr).sq_slabs) };
+            let mut cons = unsafe { SlabConsumer::new(&raw const (*ptr).sq_slabs) };
+            let mut dst = std::vec![0u8; NET_SLAB_BYTES];
+            let payload = std::vec![0x33u8; 2048];
+
+            // Advance slot 0 through gen 1 -> 2 -> 3 -> 4 across full pool rotation.
+            let mut first_desc = SlabDesc { slot: 0, generation: 0, len: 0 };
+            for round in 0..2 {
+                for s in 0..NET_SLAB_COUNT {
+                    let d = prod.try_write(&payload).unwrap();
+                    if round == 0 && s == 0 {
+                        first_desc = d;
+                    }
+                    assert_eq!(cons.read_and_release(d, &mut dst), Ok(2048));
+                }
+            }
+            // Rewind slot 0 state to earlier odd gen=1 (older-generation replay) -> rejected!
+            ch.sq_slabs.meta[0].state.store(first_desc.generation, Ordering::SeqCst);
+            assert_eq!(cons.read_and_release(first_desc, &mut dst), Err(RingErr::CorruptPeer));
+            // Forged arbitrary odd generation -> rejected!
+            ch.sq_slabs.meta[0].state.store(0xDEAD_BEE1, Ordering::SeqCst);
+            assert_eq!(
+                cons.read_and_release(
+                    SlabDesc { slot: 0, generation: 0xDEAD_BEE1, len: 2048 },
+                    &mut dst
+                ),
+                Err(RingErr::CorruptPeer)
+            );
+            // Restore slot 0 to valid even state (4) and verify TooLarge releases the slab!
+            ch.sq_slabs.meta[0].state.store(4, Ordering::SeqCst);
+            let d_big = prod.try_write(&payload).unwrap();
+            let mut tiny = [0u8; 64];
+            assert_eq!(cons.read_and_release(d_big, &mut tiny), Err(RingErr::TooLarge));
+            // Slot 0 was released to even gen=6, so producer can immediately reuse all slots!
+            for _ in 0..NET_SLAB_COUNT {
+                let d = prod.try_write(&payload).unwrap();
+                assert_eq!(cons.read_and_release(d, &mut dst), Ok(2048));
+            }
+        }
+
+        // 3. u32::MAX -> 0 -> 1 slab generation wraparound + head-rollback TOCTOU rejection.
+        {
+            let ch = zeroed_net_wasm_channel();
+            let ptr = &*ch as *const NetWasmChannel;
+            let (mut cli_sq, _) = unsafe { NetWasmChannel::split_client(ptr) };
+            let (mut srv_sq, _) = unsafe { NetWasmChannel::split_server(ptr) };
+            let start_even = u32::MAX.wrapping_sub(3); // 0xFFFF_FFFC (even)
+            for i in 0..NET_SLAB_COUNT {
+                ch.sq_slabs.meta[i].state.store(start_even, Ordering::SeqCst);
+                cli_sq.slabs.local_gen[i] = start_even;
+                srv_sq.slabs.expected_gen[i] = start_even.wrapping_add(1);
+            }
+            let payload = std::vec![0x5Au8; 1500];
+            let mut rx = std::vec![0u8; NET_SLAB_BYTES];
+            for seq in 0..(NET_SLAB_COUNT * 4) {
+                assert_eq!(cli_sq.try_send(seq as u64, &payload), Ok(()));
+                let (rid, n) = srv_sq.try_recv(&mut rx).unwrap().unwrap();
+                assert_eq!((rid, n), (seq as u64, 1500));
+            }
+            // Advance `cli_sq.sq.last_head` to `cur_head`, then roll `head` backward by 1 -> CorruptPeer!
+            assert_eq!(cli_sq.try_send(998, &payload), Ok(()));
+            let cur_head = ch.sq.head.load(Ordering::SeqCst);
+            ch.sq.head.store(cur_head.wrapping_sub(1), Ordering::SeqCst);
+            assert_eq!(cli_sq.try_send(999, &payload), Err(RingErr::CorruptPeer));
+        }
+
+        // 4. 10,000-case fuzzed slab descriptor & shared-memory mutation sweep (zero panics/OOB),
+        //    plus interleaved persistent honest/corrupt validation.
+        let ch = zeroed_net_wasm_channel();
+        let ptr = &*ch as *const NetWasmChannel;
+        let mut dst = std::vec![0u8; NET_SLAB_BYTES];
+        let mut persist_prod = unsafe { SlabProducer::new(&raw const (*ptr).cq_slabs) };
+        let mut persist_cons = unsafe { SlabConsumer::new(&raw const (*ptr).cq_slabs) };
+        for iter in 0..10_000u64 {
+            // Honest persistent traffic on cq_slabs must NEVER report CorruptPeer.
+            let len = 64 + ((iter as usize * 97) % 4096);
+            dst[..len].fill(iter as u8);
+            let d = persist_prod.try_write(&dst[..len]).expect("honest slab write");
+            let mut out = std::vec![0u8; len];
+            assert_eq!(persist_cons.read_and_release(d, &mut out), Ok(len));
+            assert_eq!(out[0], iter as u8);
+            assert_eq!(out[len - 1], iter as u8);
+
+            // Corrupt sweep on sq_slabs.
+            let mut prod = unsafe { SlabProducer::new(&raw const (*ptr).sq_slabs) };
+            let mut cons = unsafe { SlabConsumer::new(&raw const (*ptr).sq_slabs) };
+            let slot_idx = (next_rng() as usize) % NET_SLAB_COUNT;
+            ch.sq_slabs.meta[slot_idx]
+                .state
+                .store(next_rng() as u32, Ordering::Relaxed);
+            let bogus_desc = SlabDesc {
+                slot: next_rng() as u16,
+                generation: next_rng() as u32,
+                len: next_rng() as u32,
+            };
+            let _ = cons.read_and_release(bogus_desc, &mut dst);
+            let _ = prod.try_write(&dst[..((next_rng() as usize) % 2048)]);
+        }
+    }
+
+    #[test]
+    fn real_arm64_multithreaded_slab_channel_weak_memory_stress() {
+        let ch = zeroed_net_wasm_channel();
+        let addr = (&*ch as *const NetWasmChannel) as usize;
+        const ITERS: u64 = 12_000;
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let (mut cli_sq, mut cli_cq) =
+                    unsafe { NetWasmChannel::split_client(addr as *const NetWasmChannel) };
+                let mut tx_buf = std::vec![0u8; 16 * 1024];
+                let mut rx_buf = std::vec![0u8; NET_SLAB_BYTES];
+                let mut sent = 0u64;
+                let mut recvd = 0u64;
+                while recvd < ITERS {
+                    // Allow > NET_SLAB_COUNT (8) in-flight with 75% slab-sized payloads so real
+                    // ARM64 concurrency exercises SlabPool `Full` contention + inline coexistence!
+                    if sent < ITERS && sent - recvd < 14 {
+                        let seq = sent + 1;
+                        let len = if seq % 4 != 0 {
+                            1025 + ((seq as usize * 137) % 15_000)
+                        } else {
+                            32 + ((seq as usize * 73) % 990)
+                        };
+                        let tag = (seq as u8).wrapping_mul(29) ^ 0xA5;
+                        tx_buf[..len].fill(tag);
+                        tx_buf[0..8].copy_from_slice(&seq.to_le_bytes());
+                        tx_buf[len - 8..len].copy_from_slice(&(!seq).to_le_bytes());
+                        match cli_sq.try_send(seq, &tx_buf[..len]) {
+                            Ok(()) => sent += 1,
+                            Err(RingErr::Full) => {}
+                            Err(e) => panic!("client send err: {e:?}"),
+                        }
+                    }
+                    match cli_cq.try_recv(&mut rx_buf) {
+                        Ok(Some((rid, st, n))) => {
+                            recvd += 1;
+                            assert_eq!((rid, st), (recvd, 200));
+                            let expected_len = if recvd % 4 != 0 {
+                                1025 + ((recvd as usize * 137) % 15_000)
+                            } else {
+                                32 + ((recvd as usize * 73) % 990)
+                            };
+                            assert_eq!(n, expected_len);
+                            assert_eq!(&rx_buf[0..8], &recvd.to_le_bytes());
+                            assert_eq!(&rx_buf[n - 8..n], &(!recvd).to_le_bytes());
+                        }
+                        Ok(None) => core::hint::spin_loop(),
+                        Err(e) => panic!("client recv err: {e:?}"),
+                    }
+                }
+            });
+
+            s.spawn(move || {
+                let (mut srv_sq, mut srv_cq) =
+                    unsafe { NetWasmChannel::split_server(addr as *const NetWasmChannel) };
+                let mut buf = std::vec![0u8; NET_SLAB_BYTES];
+                let mut done = 0u64;
+                while done < ITERS {
+                    match srv_sq.try_recv(&mut buf) {
+                        Ok(Some((rid, n))) => {
+                            done += 1;
+                            assert_eq!(rid, done);
+                            let tag = (done as u8).wrapping_mul(29) ^ 0xA5;
+                            assert_eq!(&buf[0..8], &done.to_le_bytes());
+                            assert_eq!(&buf[n - 8..n], &(!done).to_le_bytes());
+                            assert_eq!(buf[n / 2], tag);
+                            loop {
+                                match srv_cq.try_send(rid, 200, &buf[..n]) {
+                                    Ok(()) => break,
+                                    Err(RingErr::Full) => core::hint::spin_loop(),
+                                    Err(e) => panic!("server send err: {e:?}"),
+                                }
+                            }
+                        }
+                        Ok(None) => core::hint::spin_loop(),
+                        Err(e) => panic!("server recv err: {e:?}"),
+                    }
+                }
+            });
+        });
     }
 }

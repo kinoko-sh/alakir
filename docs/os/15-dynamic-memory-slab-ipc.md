@@ -18,8 +18,8 @@ Slice 16 removes these walls incrementally across six verifiable sub-slices (`16
 ## Sub-Slice Roadmap
 
 1. **`16a-1` — EL1 PMM Zones, Ownership State Machine & Safe Exit Reclamation** *(done)*
-2. **`16a-2` — Committed-Quota `SYS_MAP_ANON` / `SYS_UNMAP_ANON`, Growing Single-VA `El0Heap` & Heapless `netd`** *(this milestone)*
-3. **`16b-1` — Shared-Memory Slab-Pool IPC** (`<= 1 KiB` inline fast path + `(slot, gen, len)` descriptors for large HTTP/PG/S3 payloads)
+2. **`16a-2` — Committed-Quota `SYS_MAP_ANON` / `SYS_UNMAP_ANON`, Growing Single-VA `El0Heap` & Heapless `netd`** *(done)*
+3. **`16b-1` — Shared-Memory Slab-Pool IPC** (`<= 1 KiB` inline fast path + `(slot, generation, len)` 32 KiB descriptors for large HTTP/PG/S3 payloads) *(this milestone)*
 4. **`16b-2` — Dynamic Wasm Guest I/O ABI** (guest `alloc`/`free` or dynamic I/O buffer, `<= max_memory / 4`, host copies metered against fuel, off-stack `out_buf`)
 5. **`16c` — Mini-Neon Variable-Length 4 KiB Slotted Pages, Multi-Block WAL & Flushability Invariant**
 6. **`16d` — `psql` Catalog Compatibility (`\d` / `\dt`)**
@@ -134,12 +134,16 @@ ARMv8 Stage-1 L3 descriptor bit 55 (`PTE_SW_OWNED = 1 << 55`, within software-de
 
 ---
 
-## 5. Planned Subsequent Sub-Slices (`16b-1` – `16d`)
+## 5. Shared-Memory Slab-Pool IPC (`16b-1`)
 
-### `16b-1` — Shared-Memory Slab-Pool IPC
-- Keep `<= 1 KiB` payloads inline in existing ring records (fast path, zero extra indirection).
-- For payloads `> 1 KiB` (HTTP bodies, deploy bundles, SQL queries/results, S3 layers), allocate fixed-size power-of-two slabs from per-channel shared-memory pools and pass `(slot, gen, len)` descriptors in the ring record.
-- Generation-checked ownership transfer: producer writes payload + `Release` fence before enqueuing descriptor; consumer copies out and returns slab with generation bump; quarantined/dead peers' slabs are reclaimed on channel reset without touching EL1.
+- **Embedded One-Way Slab Pools (`alakir-ring`):** Each `NetWasmChannel` (`SHM_NET_WASM`, `SHM_TLS_WASM`, `SHM_NET_WORKER{0,1}`) embeds two lock-free `SlabPool<32768, 8>` regions (`sq_slabs` and `cq_slabs`, 8 × 32 KiB per direction; 139 pages per channel, ~2.17 MiB across all 4 channels within the 8 MiB contiguous SHM zone).
+- **Zero-Overhead Inline Fast Path:** Payloads `<= 1 KiB` (`NET_PAYLOAD_BYTES`) travel inline inside `NetSqe`/`NetCqe` (`flags == 0`). Payloads `1025..=32768` B set `flags == RING_FLAG_SLAB`, copy via `volatile_copy_to_shm` into an owned slab slot, publish an odd `generation` via `Release`, and carry `(slot, generation)` in `data[0..8]`.
+- **Adversarial Peer Safety:** `SlabProducer` mirrors per-slot `local_gen` (even = free, odd = in-flight) and rejects any forged state mutation with `RingErr::CorruptPeer`. `SlabConsumer` tracks `last_gen[slot]` (rejecting replayed/stale/even/OOB descriptors), copies once via `volatile_copy_from_shm`, and releases by advancing `state` to the next even generation via `Release`.
+- **Raised IPC Caps & Heapless `netd`:** `MAX_HTTP_REQ_BODY_LEN` = 16 KiB, `MAX_HTTP_BODY_LEN` = 16 KiB, `MAX_PG_QUERY_LEN` = 8 KiB, `MAX_EGRESS_BODY_LEN` = 24 KiB. `alakir-netd` stays 100% heapless (`alloc`-free, zero anon quota) by backing its HTTP/PG/IPC buffers in `TakeOnce<NetScratch>` in `.bss` with 1 MiB SHM VA spacing at `0x0300_0000..0x0330_0000`. `alakir-tlsd` chunks outbound `tx_plain` payloads into `<= 3800` B TLS 1.3 records and expands `ClientEgress` `rx_plain` cap to 28 KiB.
+
+---
+
+## 6. Planned Subsequent Sub-Slices (`16b-2` – `16d`)
 
 ### `16b-2` — Dynamic Wasm Guest I/O ABI
 - Replace the 4.5 KiB fixed guest I/O buffer with guest-allocated dynamic I/O (`alakir_io_alloc` / `alakir_io_free`, capped at `<= max_memory / 4`).

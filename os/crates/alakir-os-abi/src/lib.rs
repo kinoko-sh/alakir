@@ -23,15 +23,15 @@ pub use wire::*;
 
 pub const BLOCK_SIZE: usize = 4096;
 
-/// Shared limits for `netd` <-> `wasm-sys` HTTP/peer IPC and Wasm guest linear-memory I/O.
-pub const MAX_NET_IPC_REQ_LEN: usize = 1024;
-pub const MAX_HTTP_BODY_LEN: usize = 768;
-pub const MAX_HTTP_REQ_BODY_LEN: usize = 512;
+/// Shared limits for `netd` / `tlsd` <-> `wasm-sys` / `wasm-worker` slab-pool IPC and Wasm guest I/O.
+pub const MAX_NET_IPC_REQ_LEN: usize = 32 * 1024;
+pub const MAX_HTTP_BODY_LEN: usize = 16 * 1024;
+pub const MAX_HTTP_REQ_BODY_LEN: usize = 16 * 1024;
 pub const MAX_PEER_MSG_LEN: usize = 960;
 pub const MAX_EGRESS_PATH_LEN: usize = 256;
-pub const MAX_EGRESS_BODY_LEN: usize = 512;
+pub const MAX_EGRESS_BODY_LEN: usize = 24 * 1024;
 pub const MAX_PG_BRANCH_LEN: usize = 32;
-pub const MAX_PG_QUERY_LEN: usize = 512;
+pub const MAX_PG_QUERY_LEN: usize = 8 * 1024;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
@@ -250,7 +250,7 @@ mod tests {
         let trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
         assert_eq!(parse_http_response(trunc, false), HttpRespParse::Incomplete);
         assert_eq!(parse_http_response(trunc, true), HttpRespParse::Invalid);
-        let big = b"HTTP/1.1 200 OK\r\nContent-Length: 513\r\n\r\n";
+        let big = b"HTTP/1.1 200 OK\r\nContent-Length: 24577\r\n\r\n";
         assert_eq!(parse_http_response(big, false), HttpRespParse::Invalid);
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
         assert_eq!(parse_http_response(chunked, true), HttpRespParse::Invalid);
@@ -428,11 +428,11 @@ mod tests {
         zero_ver[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_deploy_bundle(&zero_ver), None);
 
-        let req = b"POST /admin/deploy/demo HTTP/1.1\r\nHost: node1\r\nContent-Length: 4096\r\n\r\n";
+        let req = b"POST /admin/deploy/demo HTTP/1.1\r\nHost: node1\r\nContent-Length: 20000\r\n\r\n";
         assert_eq!(parse_http_request_head(req), Err(413));
         assert_eq!(
             parse_http_request_head_with_max_body(req, MAX_DEPLOY_BUNDLE_BYTES),
-            Ok((&b"POST"[..], &b"/admin/deploy/demo"[..], 4096))
+            Ok((&b"POST"[..], &b"/admin/deploy/demo"[..], 20000))
         );
 
         let floor = AppFloorWire {

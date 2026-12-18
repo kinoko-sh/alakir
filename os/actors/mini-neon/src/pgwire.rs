@@ -2,9 +2,17 @@
 //!
 //! Emits standard PG v3 backend messages (`RowDescription` `'T'`, `DataRow` `'D'`,
 //! `CommandComplete` `'C'`, `EmptyQueryResponse` `'I'`, `ErrorResponse` `'E'`,
-//! `ReadyForQuery` `'Z'`) bounded strictly to `MAX_HTTP_BODY_LEN` (768 B).
+//! `ReadyForQuery` `'Z'`) bounded strictly to `MAX_PG_WIRE_BYTES`.
 
-use alakir_os_abi::MAX_HTTP_BODY_LEN;
+use alakir_os_abi::{MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN};
+
+/// Maximum serialized PG v3 wire response emitted in a single actor step.
+/// Bounded by `MAX_HTTP_BODY_LEN` and the current guest `OUT_BUF` capacity.
+pub const MAX_PG_WIRE_BYTES: usize = if MAX_HTTP_BODY_LEN < MAX_ACTOR_IO_LEN - 1024 {
+    MAX_HTTP_BODY_LEN
+} else {
+    MAX_ACTOR_IO_LEN - 1024
+};
 
 const TEXT_OID: u32 = 25;
 
@@ -26,7 +34,7 @@ impl PgWireBuf {
         let Ok(len_u32) = u32::try_from(total_len) else {
             return false;
         };
-        if self.buf.len().saturating_add(1).saturating_add(total_len) > MAX_HTTP_BODY_LEN {
+        if self.buf.len().saturating_add(1).saturating_add(total_len) > MAX_PG_WIRE_BYTES {
             return false;
         }
         self.buf.push(tag);
@@ -105,7 +113,7 @@ impl PgWireBuf {
         let mut out = Self::new();
         // Reserve 6 bytes for trailing ReadyForQuery ('Z', 5, 'I') and 32 bytes for ErrorResponse
         // envelope so `'Z'` can NEVER be dropped even on a long error message.
-        let max_msg = MAX_HTTP_BODY_LEN.saturating_sub(48);
+        let max_msg = MAX_PG_WIRE_BYTES.saturating_sub(48);
         let mut end = message.len().min(max_msg);
         while end > 0 && !message.is_char_boundary(end) {
             end -= 1;

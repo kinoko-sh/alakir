@@ -4,6 +4,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
 
 use alakir_heap::OsHeap;
@@ -18,8 +20,8 @@ use alakir_os_abi::{
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, BlkSqe, Consumer,
-    INTERNAL_WASM_REQ_BIT, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel,
-    Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
+    INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetWasmChannel, Producer,
+    RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, TLSD_WASM_BADGE, VirtAddr,
@@ -206,21 +208,28 @@ impl ActorInstance {
         self.guest.healthcheck(self.step_fuel)
     }
 
-    fn step(
-        &mut self,
-        in_buf: &[u8],
-        out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-    ) -> Result<usize, StepError> {
+    fn step(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<usize, StepError> {
         self.guest.step_with_fuel(self.step_fuel, in_buf, out_buf)
     }
 }
 
 /// Reusable scratch buffers allocated once on the heap (zero per-request allocation churn).
 struct Scratch {
-    in_buf: [u8; 16 + BLOCK_SIZE],
-    out_buf: [u8; MAX_ACTOR_IO_LEN],
+    in_buf: Box<[u8]>,
+    out_buf: Box<[u8]>,
     blk_tmp: [u8; BLOCK_SIZE],
-    egress_wire: [u8; NET_PAYLOAD_BYTES],
+    egress_wire: Box<[u8]>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            in_buf: alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice(),
+            out_buf: alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice(),
+            blk_tmp: [0u8; BLOCK_SIZE],
+            egress_wire: alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -364,9 +373,19 @@ fn deserialize_cwasm(engine: &Engine, label: &str, bytes: &[u8]) -> Result<Modul
     })
 }
 
+struct SysReply {
+    req_id: u64,
+    status: u16,
+    body: Vec<u8>,
+}
+
 #[inline]
-fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
-    NetCqe::from_slice(req_id, status, body)
+fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> SysReply {
+    SysReply {
+        req_id,
+        status,
+        body: body.to_vec(),
+    }
 }
 
 /// Blocking single-op helper used ONLY during startup A/B superblock recovery and quiesced
@@ -409,9 +428,11 @@ struct Dispatcher {
     counter: ActorSlot,
     core_raft: ActorSlot,
     mini_neon: ActorSlot,
-    scratch: Box<Scratch>,
-    net_cq: Producer<NetCqe, NET_RING_CAP>,
-    tls_cq: Producer<NetCqe, NET_RING_CAP>,
+    scratch: Scratch,
+    net_cq: NetCqProducer,
+    tls_cq: NetCqProducer,
+    pending_net_cqes: VecDeque<SysReply>,
+    pending_tls_cqes: VecDeque<SysReply>,
     blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
     active_reqs: [Option<TrackedReq>; NET_RING_CAP],
     inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
@@ -448,24 +469,139 @@ impl Dispatcher {
         self.counter.resetting || self.core_raft.resetting || self.mini_neon.resetting
     }
 
-    fn push_net_cqe(&mut self, cqe: NetCqe) {
-        if self.net_cq.try_push(cqe).is_err() {
-            uprintln!("{TAG}: FAIL netd CQ ring full/corrupt -- exiting loudly");
-            user::exit(1);
+    fn flush_pending_cqes(&mut self) -> bool {
+        let mut did = false;
+        while let Some(cqe) = self.pending_net_cqes.pop_front() {
+            match self.net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
+                Ok(()) => did = true,
+                Err(RingErr::Full) => {
+                    self.pending_net_cqes.push_front(cqe);
+                    break;
+                }
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match self.net_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => did = true,
+                        Err(RingErr::Full) => {
+                            self.pending_net_cqes.push_front(fb);
+                            break;
+                        }
+                        Err(_) => {
+                            uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                            user::exit(1);
+                        }
+                    }
+                }
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            }
         }
+        while let Some(cqe) = self.pending_tls_cqes.pop_front() {
+            match self.tls_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
+                Ok(()) => {
+                    self.tls_pushed = true;
+                    did = true;
+                }
+                Err(RingErr::Full) => {
+                    self.pending_tls_cqes.push_front(cqe);
+                    break;
+                }
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match self.tls_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => {
+                            self.tls_pushed = true;
+                            did = true;
+                        }
+                        Err(RingErr::Full) => {
+                            self.pending_tls_cqes.push_front(fb);
+                            break;
+                        }
+                        Err(_) => {
+                            uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                            user::exit(1);
+                        }
+                    }
+                }
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            }
+        }
+        did
     }
 
-    fn push_tls_cqe(&mut self, cqe: NetCqe) {
-        if self.tls_cq.try_push(cqe).is_err() {
-            uprintln!("{TAG}: FAIL tlsd CQ ring full/corrupt -- exiting loudly");
-            user::exit(1);
+    fn push_net_cqe(&mut self, cqe: SysReply) {
+        if self.pending_net_cqes.is_empty() {
+            match self.net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
+                Ok(()) => return,
+                Err(RingErr::Full) => {}
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match self.net_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => return,
+                        Err(RingErr::Full) => {
+                            self.pending_net_cqes.push_back(fb);
+                            return;
+                        }
+                        Err(_) => {
+                            uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                            user::exit(1);
+                        }
+                    }
+                }
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            }
         }
-        self.tls_pushed = true;
+        self.pending_net_cqes.push_back(cqe);
+    }
+
+    fn push_tls_cqe(&mut self, cqe: SysReply) {
+        if self.pending_tls_cqes.is_empty() {
+            match self.tls_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
+                Ok(()) => {
+                    self.tls_pushed = true;
+                    return;
+                }
+                Err(RingErr::Full) => {}
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
+                    match self.tls_cq.try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => {
+                            self.tls_pushed = true;
+                            return;
+                        }
+                        Err(RingErr::Full) => {
+                            self.pending_tls_cqes.push_back(fb);
+                            return;
+                        }
+                        Err(_) => {
+                            uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                            user::exit(1);
+                        }
+                    }
+                }
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            }
+        }
+        self.pending_tls_cqes.push_back(cqe);
     }
 
     /// Best-effort peer RPC transmit over authenticated `tls_cq` (`status == 0`), reserving
     /// headroom for admin mTLS HTTP responses (Raft retries dropped RPCs cleanly).
-    fn try_push_peer_cqe(&mut self, cqe: NetCqe) {
+    fn try_push_peer_cqe(&mut self, cqe: SysReply) {
+        if !self.pending_tls_cqes.is_empty() {
+            return;
+        }
         let used = match self.tls_cq.used_slots() {
             Ok(u) => u,
             Err(_) => {
@@ -476,9 +612,9 @@ impl Dispatcher {
         if used + 2 >= NET_RING_CAP {
             return;
         }
-        match self.tls_cq.try_push(cqe) {
+        match self.tls_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
             Ok(()) => self.tls_pushed = true,
-            Err(RingErr::Full) => {}
+            Err(RingErr::Full | RingErr::TooLarge) => {}
             Err(RingErr::CorruptPeer) => {
                 uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
                 user::exit(1);
@@ -526,6 +662,8 @@ impl Dispatcher {
     fn has_active_reqs(&self) -> bool {
         self.active_reqs.iter().any(Option::is_some)
             || self.inflight_egress.iter().any(Option::is_some)
+            || !self.pending_net_cqes.is_empty()
+            || !self.pending_tls_cqes.is_empty()
     }
 
     fn actor_inflight_empty(&self, id: ActorId) -> bool {
@@ -535,15 +673,17 @@ impl Dispatcher {
     }
 
     /// Backpressure gate: reserve 1 `net_cq` slot for every tracked active net request PLUS 1 for
-    /// the next SQE so `push_net_cqe` can never overflow `net_cq`, even on mass abort/reset.
+    /// the next SQE so `push_net_cqe` stays bounded even on mass abort/reset or slab saturation.
     fn can_accept_net_req(&self) -> Result<bool, RingErr> {
         let used_cq = self.net_cq.used_slots()?;
         let active_net = self.active_net_req_count();
         let active_total = active_net + self.active_tls_req_count();
-        Ok(active_total < NET_RING_CAP && active_net + used_cq < NET_RING_CAP)
+        Ok(self.pending_net_cqes.is_empty()
+            && active_total < NET_RING_CAP
+            && active_net + used_cq < NET_RING_CAP)
     }
 
-    fn push_reply_cqe(&mut self, reply_to_tls: bool, cqe: NetCqe) {
+    fn push_reply_cqe(&mut self, reply_to_tls: bool, cqe: SysReply) {
         if reply_to_tls {
             self.push_tls_cqe(cqe);
         } else {
@@ -745,7 +885,7 @@ impl Dispatcher {
         }
         match self.blk_sq.try_push(sqe) {
             Ok(()) => {}
-            Err(RingErr::Full) => return false,
+            Err(RingErr::Full | RingErr::TooLarge) => return false,
             Err(RingErr::CorruptPeer) => {
                 uprintln!("{TAG}: FAIL blkd SQ ring corrupt -- exiting loudly");
                 user::exit(1);
@@ -1265,65 +1405,76 @@ impl Dispatcher {
     /// `netd` has ZERO capability to map `SHM_TLS_WASM`, enforcing a hardware MMU trust boundary.
     fn on_tls_sqe(
         &mut self,
-        sqe: &NetSqe,
+        req_id: u64,
+        data: &[u8],
         blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
         now_ms: u64,
     ) {
-        let req_len = sqe.len as usize;
-        if !(1..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
-            if sqe.req_id != 0 {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+        let req_len = data.len();
+        if !(1..=MAX_NET_IPC_REQ_LEN).contains(&req_len) {
+            if req_id != 0 {
+                self.push_tls_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
             }
             return;
         }
 
         // Peer Raft RPCs, ClusterCfg, and S3 EgressDone arrive exclusively over `SHM_TLS_WASM`.
-        if sqe.data[0] == TAG_IN_CLUSTER_CFG {
+        if data[0] == TAG_IN_CLUSTER_CFG {
             if self.cluster_cfg.is_none()
                 && let Some(ActorInput::ClusterCfg {
                     node_id,
                     cluster_size,
-                }) = decode_input(&sqe.data[..req_len])
+                }) = decode_input(data)
             {
                 self.cluster_cfg = Some((node_id, cluster_size));
-                if !self.core_raft.resetting {
-                    self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
+                if !self.core_raft.resetting && req_len <= self.scratch.in_buf.len() {
+                    self.scratch.in_buf[..req_len].copy_from_slice(data);
                     self.step_and_dispatch(ActorId::CoreRaft, req_len);
                 }
             }
             return;
         }
-        if sqe.data[0] == TAG_IN_PEER_MSG {
-            if !self.core_raft.resetting {
-                self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
+        if data[0] == TAG_IN_PEER_MSG {
+            if !self.core_raft.resetting && req_len <= self.scratch.in_buf.len() {
+                self.scratch.in_buf[..req_len].copy_from_slice(data);
                 self.step_and_dispatch(ActorId::CoreRaft, req_len);
             }
             return;
         }
-        if sqe.data[0] == TAG_IN_EGRESS_DONE {
+        if data[0] == TAG_IN_EGRESS_DONE {
             if let Some(ActorInput::EgressDone {
                 io_id: host_io_id,
                 status,
                 body,
-            }) = decode_input(&sqe.data[..req_len])
+            }) = decode_input(data)
                 && let Some(idx) = self
                     .inflight_egress
                     .iter()
                     .position(|s| s.is_some_and(|eg| eg.host_io_id == host_io_id))
             {
                 let eg = self.inflight_egress[idx].take().unwrap();
-                if !self.actor_slot(eg.actor).resetting
-                    && let Some(in_len) =
-                        encode_egress_done(&mut self.scratch.in_buf, eg.actor_io_id, status, body)
-                {
-                    self.step_and_dispatch(eg.actor, in_len);
+                if !self.actor_slot(eg.actor).resetting {
+                    // Fail-closed synthetic status=0 if S3 reply exceeds guest `in_buf` capacity
+                    // so the actor never stalls waiting for a dropped `EgressDone`.
+                    let in_len = encode_egress_done(
+                        &mut self.scratch.in_buf,
+                        eg.actor_io_id,
+                        status,
+                        body,
+                    )
+                    .or_else(|| {
+                        encode_egress_done(&mut self.scratch.in_buf, eg.actor_io_id, 0, b"")
+                    });
+                    if let Some(in_len) = in_len {
+                        self.step_and_dispatch(eg.actor, in_len);
+                    }
                 }
             }
             return;
         }
 
-        let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
-            self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+        let Some((method, path, body)) = decode_http_wire(data) else {
+            self.push_tls_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
             return;
         };
 
@@ -1331,15 +1482,15 @@ impl Dispatcher {
         // ONLY accepted when tagged with `INTERNAL_WASM_REQ_BIT` by `tlsd` itself (external `:8443`
         // `admin.pem` sessions have `conn_id < 1<<62` and MUST NEVER mutate AppFloor directly!).
         if path.starts_with(b"/_internal/") {
-            if (sqe.req_id & INTERNAL_WASM_REQ_BIT) == 0
+            if (req_id & INTERNAL_WASM_REQ_BIT) == 0
                 || !path.starts_with(b"/_internal/app-floor/")
             {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+                self.push_tls_cqe(make_cqe(req_id, 403, b"forbidden\n"));
                 return;
             }
             self.dispatch_http_to_actor(
                 ActorId::CoreRaft,
-                sqe.req_id,
+                req_id,
                 method,
                 path,
                 body,
@@ -1352,7 +1503,7 @@ impl Dispatcher {
         if path.starts_with(b"/admin/pg/") {
             self.dispatch_http_to_actor(
                 ActorId::MiniNeon,
-                sqe.req_id,
+                req_id,
                 method,
                 path,
                 body,
@@ -1362,16 +1513,16 @@ impl Dispatcher {
             return;
         }
         if method == b"POST" && path == b"/admin/upgrade/v2" {
-            self.handle_admin_upgrade(sqe.req_id, Release::V2, blk_cq);
+            self.handle_admin_upgrade(req_id, Release::V2, blk_cq);
             return;
         }
         if method == b"POST" && path == b"/admin/upgrade/v1" {
-            self.handle_admin_upgrade(sqe.req_id, Release::V1, blk_cq);
+            self.handle_admin_upgrade(req_id, Release::V1, blk_cq);
             return;
         }
         #[cfg(feature = "test-hooks")]
         if method == b"POST" && path == b"/admin/upgrade/v3" {
-            self.handle_admin_upgrade(sqe.req_id, Release::V3Broken, blk_cq);
+            self.handle_admin_upgrade(req_id, Release::V3Broken, blk_cq);
             return;
         }
         if method == b"GET" && path == b"/admin/status" {
@@ -1381,55 +1532,55 @@ impl Dispatcher {
                 #[cfg(feature = "test-hooks")]
                 Release::V3Broken => b"release=v3\n",
             };
-            self.push_tls_cqe(make_cqe(sqe.req_id, 200, body));
+            self.push_tls_cqe(make_cqe(req_id, 200, body));
             return;
         }
-        self.push_tls_cqe(make_cqe(sqe.req_id, 404, b"not found\n"));
+        self.push_tls_cqe(make_cqe(req_id, 404, b"not found\n"));
     }
 
     /// Handle untrusted public HTTP frames arriving over `SHM_NET_WASM` from `netd`.
     /// Structurally rejects `ClusterCfg`, `PeerMsg`, `EgressDone`, and all `/admin/*` control routes.
-    fn on_net_sqe(&mut self, sqe: &NetSqe, now_ms: u64) {
-        let req_len = sqe.len as usize;
-        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
-            if sqe.req_id != 0 {
-                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+    fn on_net_sqe(&mut self, req_id: u64, data: &[u8], now_ms: u64) {
+        let req_len = data.len();
+        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) {
+            if req_id != 0 {
+                self.push_net_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
             }
             return;
         }
-        if sqe.data[0] == TAG_IN_CLUSTER_CFG
-            || sqe.data[0] == TAG_IN_PEER_MSG
-            || sqe.data[0] == TAG_IN_EGRESS_DONE
+        if data[0] == TAG_IN_CLUSTER_CFG
+            || data[0] == TAG_IN_PEER_MSG
+            || data[0] == TAG_IN_EGRESS_DONE
         {
-            if sqe.req_id != 0 {
-                self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+            if req_id != 0 {
+                self.push_net_cqe(make_cqe(req_id, 403, b"forbidden\n"));
             }
             return;
         }
-        if sqe.data[0] == TAG_IN_PG_QUERY {
-            let Some((branch, sql)) = decode_pg_wire(&sqe.data[..req_len]) else {
-                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad pg ipc\n"));
+        if data[0] == TAG_IN_PG_QUERY {
+            let Some((branch, sql)) = decode_pg_wire(data) else {
+                self.push_net_cqe(make_cqe(req_id, 400, b"bad pg ipc\n"));
                 return;
             };
             if self.mini_neon.resetting {
-                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"pg resetting\n"));
+                self.push_net_cqe(make_cqe(req_id, 503, b"pg resetting\n"));
                 return;
             }
-            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms, false) {
-                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+            if !self.track_req(ActorId::MiniNeon, req_id, now_ms, false) {
+                self.push_net_cqe(make_cqe(req_id, 503, b"busy\n"));
                 return;
             }
-            let Some(in_len) = encode_pg_input(&mut self.scratch.in_buf, sqe.req_id, branch, sql)
+            let Some(in_len) = encode_pg_input(&mut self.scratch.in_buf, req_id, branch, sql)
             else {
-                let _ = self.untrack_req(ActorId::MiniNeon, sqe.req_id);
-                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad pg ipc\n"));
+                let _ = self.untrack_req(ActorId::MiniNeon, req_id);
+                self.push_net_cqe(make_cqe(req_id, 413, b"query too large\n"));
                 return;
             };
             self.step_and_dispatch(ActorId::MiniNeon, in_len);
             return;
         }
-        let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
-            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+        let Some((method, path, body)) = decode_http_wire(data) else {
+            self.push_net_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
             return;
         };
 
@@ -1438,7 +1589,7 @@ impl Dispatcher {
             || path.starts_with(b"/admin/")
             || path.starts_with(b"/_internal/")
         {
-            self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+            self.push_net_cqe(make_cqe(req_id, 403, b"forbidden\n"));
             return;
         }
 
@@ -1447,7 +1598,7 @@ impl Dispatcher {
         } else {
             ActorId::Counter
         };
-        self.dispatch_http_to_actor(target, sqe.req_id, method, path, body, now_ms, false);
+        self.dispatch_http_to_actor(target, req_id, method, path, body, now_ms, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1485,7 +1636,7 @@ impl Dispatcher {
         let Some(in_len) = encode_http_input(&mut self.scratch.in_buf, req_id, method, path, body)
         else {
             let _ = self.untrack_req(actor, req_id);
-            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 400, b"bad ipc\n"));
+            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 413, b"payload too large\n"));
             return;
         };
         self.step_and_dispatch(actor, in_len);
@@ -1581,12 +1732,8 @@ fn run() -> Result<(), SysError> {
         MINI_NEON_CWASM,
         0,
     )?;
-    let scratch = Box::new(Scratch {
-        in_buf: [0; 16 + BLOCK_SIZE],
-        out_buf: [0; MAX_ACTOR_IO_LEN],
-        blk_tmp: [0; BLOCK_SIZE],
-        egress_wire: [0; NET_PAYLOAD_BYTES],
-    });
+    let scratch = Scratch::new();
+    let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
 
     let mut disp = Dispatcher {
         engine,
@@ -1596,6 +1743,8 @@ fn run() -> Result<(), SysError> {
         scratch,
         net_cq,
         tls_cq,
+        pending_net_cqes: VecDeque::new(),
+        pending_tls_cqes: VecDeque::new(),
         blk_sq,
         active_reqs: [None; NET_RING_CAP],
         inflight_ios: [None; BLK_RING_CAP],
@@ -1619,8 +1768,9 @@ fn run() -> Result<(), SysError> {
     );
 
     loop {
-        let mut did_work = false;
-        let mut backpressured = false;
+        let mut did_work = disp.flush_pending_cqes();
+        let mut backpressured =
+            !disp.pending_net_cqes.is_empty() || !disp.pending_tls_cqes.is_empty();
         let now_ms = user::clock_ms();
         disp.reap_expired_reqs(now_ms);
 
@@ -1666,12 +1816,14 @@ fn run() -> Result<(), SysError> {
                         return Err(SysError::Fault);
                     }
                 };
-                if used_tls_cq + disp.active_tls_req_count() >= NET_RING_CAP {
+                if !disp.pending_tls_cqes.is_empty()
+                    || used_tls_cq + disp.active_tls_req_count() >= NET_RING_CAP
+                {
                     backpressured = true;
                     break;
                 }
-                let sqe = match tls_sq.try_pop() {
-                    Ok(Some(s)) => s,
+                let (req_id, plen) = match tls_sq.try_recv(&mut ipc_buf) {
+                    Ok(Some(v)) => v,
                     Ok(None) => break,
                     Err(_) => {
                         uprintln!("{TAG}: FAIL tlsd SQ ring corrupt -- exiting loudly");
@@ -1679,7 +1831,7 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 did_work = true;
-                disp.on_tls_sqe(&sqe, &mut blk_cq, now_ms);
+                disp.on_tls_sqe(req_id, &ipc_buf[..plen], &mut blk_cq, now_ms);
             }
         }
 
@@ -1701,8 +1853,8 @@ fn run() -> Result<(), SysError> {
                     backpressured = true;
                     break;
                 }
-                let sqe = match net_sq.try_pop() {
-                    Ok(Some(s)) => s,
+                let (req_id, plen) = match net_sq.try_recv(&mut ipc_buf) {
+                    Ok(Some(v)) => v,
                     Ok(None) => break,
                     Err(_) => {
                         uprintln!("{TAG}: FAIL netd SQ ring corrupt -- exiting loudly");
@@ -1710,7 +1862,7 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 did_work = true;
-                disp.on_net_sqe(&sqe, now_ms);
+                disp.on_net_sqe(req_id, &ipc_buf[..plen], now_ms);
             }
         }
 

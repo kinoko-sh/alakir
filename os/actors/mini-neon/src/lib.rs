@@ -26,7 +26,7 @@ use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, SafekeeperGroup, W
 use alakir_core::types::NodeId;
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
-    MAX_HTTP_BODY_LEN, is_valid_app_name,
+    is_valid_app_name,
 };
 
 use codec::{
@@ -44,7 +44,9 @@ use sql::{Stmt, parse_sql};
 const MAX_QUEUED_REQS: usize = 8;
 const MAX_WAL_RECORDS_PER_ENTRY: usize = 6;
 const MAX_LAYER_CACHE_ENTRIES: usize = 16;
-const MIN_PUMP_BATCH_BYTES: usize = BLOCK_SIZE + 64;
+const MIN_PUMP_BATCH_BYTES: usize = codec::MAX_DELTA_LAYER_BYTES + 320;
+const ERROR_REPLY_HEADROOM: usize = 1024;
+const _: () = assert!(MIN_PUMP_BATCH_BYTES <= MAX_ACTOR_IO_LEN);
 const TASK_WATCHDOG_MS: u64 = 4_750;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -329,7 +331,7 @@ impl MiniNeonActor {
         self.io_inflight = None;
         self.active_task = None;
         while let Some(req) = self.queued_reqs.pop_front() {
-            if batch.remaining_bytes() < MAX_HTTP_BODY_LEN + 32 {
+            if batch.remaining_bytes() < ERROR_REPLY_HEADROOM {
                 self.queued_reqs.push_front(req);
                 break;
             }
@@ -488,7 +490,7 @@ impl MiniNeonActor {
                 let _ = batch.push_reply_http(req.req_id, 200, &w.into_bytes());
             }
             ReplyKind::HttpText => {
-                let mut out = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+                let mut out = FmtBuf::<512>::new();
                 let _ = writeln!(out, "{tag}");
                 let _ = batch.push_reply_http(req.req_id, 200, out.as_bytes());
             }
@@ -524,34 +526,38 @@ impl MiniNeonActor {
                 }
             }
             ReplyKind::HttpText => {
-                let mut out = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+                let mut out = String::with_capacity(256);
                 let mut ok = true;
                 for (i, c) in cols.iter().enumerate() {
-                    if i > 0 && out.write_str("\t").is_err() {
-                        ok = false;
-                        break;
+                    if i > 0 {
+                        out.push('\t');
                     }
-                    if out.write_str(c).is_err() {
+                    out.push_str(c);
+                    if out.len() > pgwire::MAX_PG_WIRE_BYTES {
                         ok = false;
                         break;
                     }
                 }
-                if ok && out.write_str("\n").is_err() {
-                    ok = false;
+                if ok {
+                    out.push('\n');
+                    if out.len() > pgwire::MAX_PG_WIRE_BYTES {
+                        ok = false;
+                    }
                 }
                 if ok {
                     'rows: for row in rows {
                         for (i, v) in row.iter().enumerate() {
-                            if i > 0 && out.write_str("\t").is_err() {
-                                ok = false;
-                                break 'rows;
+                            if i > 0 {
+                                out.push('\t');
                             }
-                            if out.write_str(v).is_err() {
+                            out.push_str(v);
+                            if out.len() > pgwire::MAX_PG_WIRE_BYTES {
                                 ok = false;
                                 break 'rows;
                             }
                         }
-                        if out.write_str("\n").is_err() {
+                        out.push('\n');
+                        if out.len() > pgwire::MAX_PG_WIRE_BYTES {
                             ok = false;
                             break;
                         }
@@ -586,7 +592,7 @@ impl MiniNeonActor {
                     "53100" | "58030" => 500,
                     _ => 400,
                 };
-                let mut out = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+                let mut out = FmtBuf::<512>::new();
                 let _ = writeln!(out, "ERROR {sqlstate}: {msg}");
                 let _ = batch.push_reply_http(req.req_id, status, out.as_bytes());
             }
@@ -761,7 +767,7 @@ impl MiniNeonActor {
 
         let Some((_split_lsn, flushed, encoded, continue_flush)) = chosen else {
             self.pageserver.timelines.insert(timeline, prev_timeline);
-            self.reply_error(&req, "54000", "delta layer exceeds 512B S3 egress cap", batch);
+            self.reply_error(&req, "54000", "delta layer exceeds S3 egress cap", batch);
             return;
         };
 
@@ -1450,7 +1456,7 @@ impl MiniNeonActor {
     fn pump(&mut self, batch: &mut CmdBatchWriter<'_>) {
         if let BootPhase::Failed(reason) = self.phase {
             while let Some(req) = self.queued_reqs.pop_front() {
-                if batch.remaining_bytes() < MAX_HTTP_BODY_LEN + 32 {
+                if batch.remaining_bytes() < ERROR_REPLY_HEADROOM {
                     self.queued_reqs.push_front(req);
                     break;
                 }
@@ -1468,7 +1474,14 @@ impl MiniNeonActor {
             let Some(next_req) = self.queued_reqs.pop_front() else {
                 break;
             };
+            let rem_before = batch.remaining_bytes();
             self.execute_req(next_req, 0, batch);
+            if self.active_task.is_none()
+                && self.io_inflight.is_none()
+                && batch.remaining_bytes() == rem_before
+            {
+                break;
+            }
         }
     }
 
@@ -2284,7 +2297,18 @@ mod tests {
         let (st, body) = h.sql("main", "INSERT INTO kv VALUES (13, 'ok13')");
         assert_eq!(st, 200, "post-oversize insert failed (bricked!): {body}");
 
-        // Chunked FLUSH S3 MUST succeed cleanly even with 14 unflushed LSNs (> 512 B)!
+        // Add multi-row updates (5 rows per LSN x 22 LSNs > MAX_DELTA_LAYER_BYTES = 7168 B)
+        // while staying within WAL_SLOTS (62), forcing multi-chunk S3 flush!
+        for _ in 0..5 {
+            let (st, body) = h.sql("main", "INSERT INTO kv VALUES (99, 'seed')");
+            assert_eq!(st, 200, "seed insert failed: {body}");
+        }
+        for u in 1..=22 {
+            let (st, body) = h.sql("main", &format!("UPDATE kv SET v = 'u{u}' WHERE k = 99"));
+            assert_eq!(st, 200, "multi-row update {u} failed: {body}");
+        }
+
+        // Chunked FLUSH S3 MUST succeed cleanly across multiple DeltaLayer chunks!
         let (st, body) = h.sql("main", "FLUSH S3");
         assert_eq!(st, 200, "chunked FLUSH S3 failed: {body}");
         assert!(h.s3.len() >= 2, "expected multiple S3 chunks, got {}", h.s3.len());

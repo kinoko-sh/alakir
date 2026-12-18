@@ -1,13 +1,23 @@
 //! Compact deterministic binary codecs for:
 //! 1. A/B Meta Superblocks (`NEONMT01` + CRC32C) in actor-relative LBAs `0..2`
 //! 2. Raw 4 KiB WAL blocks (`NEONWL01` + CRC32C) in actor-relative LBAs `2..64`
-//! 3. Compact S3 `DeltaLayer` objects (`NEONDL01`) fitting inside `MAX_EGRESS_BODY_LEN` (512 B)
+//! 3. Compact S3 `DeltaLayer` objects (`NEONDL01`) fitting inside `MAX_DELTA_LAYER_BYTES`
 
 use std::collections::BTreeMap;
 
 use alakir_core::pageserver::{DeltaLayer, DeltaLayerMeta, PageOp, Timeline};
 use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, WalRecord};
-use alakir_os_abi::{BLOCK_SIZE, MAX_EGRESS_BODY_LEN, ab_lba_for_seq, crc32c, pick_latest_ab};
+use alakir_os_abi::{
+    BLOCK_SIZE, MAX_ACTOR_IO_LEN, MAX_EGRESS_BODY_LEN, ab_lba_for_seq, crc32c, pick_latest_ab,
+};
+
+/// Maximum encoded S3 `DeltaLayer` size that fits inside both `MAX_EGRESS_BODY_LEN`
+/// and the current guest `OUT_BUF` command batch envelope.
+pub const MAX_DELTA_LAYER_BYTES: usize = if MAX_EGRESS_BODY_LEN < MAX_ACTOR_IO_LEN - 512 {
+    MAX_EGRESS_BODY_LEN
+} else {
+    MAX_ACTOR_IO_LEN - 512
+};
 
 pub const META_LBA_A: u64 = 0;
 pub const META_LBA_B: u64 = 1;
@@ -400,7 +410,7 @@ pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
     })
 }
 
-/// Encode an immutable `DeltaLayer` for S3 upload (`<= MAX_EGRESS_BODY_LEN` = 512 bytes).
+/// Encode an immutable `DeltaLayer` for S3 upload (`<= MAX_DELTA_LAYER_BYTES`).
 pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(DELTA_MAGIC);
@@ -449,7 +459,7 @@ pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
             out.extend_from_slice(&new_nblocks.to_le_bytes());
         }
     }
-    if out.len().saturating_add(4) > MAX_EGRESS_BODY_LEN {
+    if out.len().saturating_add(4) > MAX_DELTA_LAYER_BYTES {
         return None;
     }
     let crc = crc32c(&out);

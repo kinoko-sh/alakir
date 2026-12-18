@@ -13,8 +13,8 @@ use alakir_os_abi::{
     parse_http_request_head, write_http_response_head,
 };
 use alakir_ring::{
-    NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetTlsChannel, NetWasmChannel, Producer,
-    RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
+    NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer, RingErr,
+    TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
     TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
     TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
@@ -37,12 +37,14 @@ use xarxa_driver::{
     RxWanted,
 };
 
-const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
-const SHM_VA: VirtAddr = VirtAddr(0x0060_0000);
-const SHM_TLS_VA: VirtAddr = VirtAddr(0x0064_0000);
-const SHM_WORKER0_VA: VirtAddr = VirtAddr(0x0068_0000);
-const SHM_WORKER1_VA: VirtAddr = VirtAddr(0x006C_0000);
-const DMA_VA: VirtAddr = VirtAddr(0x0070_0000);
+// Keep MMIO/DMA well above the ELF + `.bss` window (`0x0040_0000..0x0100_0000`) and below the stack (`0x0200_0000`).
+const MMIO_VA: VirtAddr = VirtAddr(0x0100_0000);
+// 1 MiB spacing above stack (`0x0202_0000`) fits 556 KiB `NetWasmChannel` (w/ 32 KiB slab pools).
+const SHM_VA: VirtAddr = VirtAddr(0x0300_0000);
+const SHM_TLS_VA: VirtAddr = VirtAddr(0x0310_0000);
+const SHM_WORKER0_VA: VirtAddr = VirtAddr(0x0320_0000);
+const SHM_WORKER1_VA: VirtAddr = VirtAddr(0x0330_0000);
+const DMA_VA: VirtAddr = VirtAddr(0x0110_0000);
 
 const QUEUE_SIZE: usize = 16;
 const SLOT_BYTES: usize = 2048;
@@ -65,7 +67,7 @@ const MAX_TLS_SOCKS: usize =
 const PG_REQ_ID_BIT: u64 = 1u64 << 62;
 const PG_SSL_REQUEST_CODE: u32 = 8087_7103;
 const PG_PROTO_V3: u32 = 0x0003_0000;
-const PG_BUF_LEN: usize = 1024;
+const PG_BUF_LEN: usize = 9 * 1024; // Fits 8 KiB SQL query + PG v3 framing header
 const PG_STARTUP_TIMEOUT_MS: u64 = 4_000;
 const PG_MSG_TIMEOUT_MS: u64 = 4_000;
 const PG_IDLE_TIMEOUT_MS: u64 = 30_000;
@@ -82,7 +84,7 @@ const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const MAX_HTTP_HEADER_BYTES: usize = 1024;
 const HTTP_REQ_BUF_LEN: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_REQ_BODY_LEN;
-const HTTP_RESP_BUF_LEN: usize = 1024;
+const HTTP_RESP_BUF_LEN: usize = MAX_HTTP_BODY_LEN + 256;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
 const _: () = assert!(WORKER_COUNT == 2);
 
@@ -400,23 +402,43 @@ impl<T> TakeOnce<T> {
 }
 
 struct NetBufs {
-    http_rx: [[u8; 2048]; MAX_CONNS],
-    http_tx: [[u8; 1024]; MAX_CONNS],
-    pg_rx: [[u8; 2048]; MAX_PG_CONNS],
-    pg_tx: [[u8; 2048]; MAX_PG_CONNS],
+    http_rx: [[u8; 4096]; MAX_CONNS],
+    http_tx: [[u8; HTTP_RESP_BUF_LEN]; MAX_CONNS],
+    pg_rx: [[u8; 4096]; MAX_PG_CONNS],
+    pg_tx: [[u8; HTTP_RESP_BUF_LEN]; MAX_PG_CONNS],
     tls_rx: [[u8; 4096]; MAX_TLS_SOCKS],
-    tls_tx: [[u8; 16384]; MAX_TLS_SOCKS],
+    tls_tx: [[u8; 28672]; MAX_TLS_SOCKS],
+}
+
+/// Pre-allocated heapless `.bss` staging buffers for HTTP/PG requests, responses, and 32 KiB IPC
+/// slabs (zero `alloc`, zero `SYS_MAP_ANON`, and zero large arrays on the 128 KiB EL0 stack).
+struct NetScratch {
+    conn_req_bufs: [[u8; HTTP_REQ_BUF_LEN]; MAX_CONNS],
+    pg_rx_bufs: [[u8; PG_BUF_LEN]; MAX_PG_CONNS],
+    ipc_buf: [u8; NET_SLAB_BYTES],
+    resp_buf: FmtBuf<HTTP_RESP_BUF_LEN>,
 }
 
 static POOL: TakeOnce<StaticPool<1536, 32, 16>> = TakeOnce::new(StaticPool::new());
 static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
-    http_rx: [[0; 2048]; MAX_CONNS],
-    http_tx: [[0; 1024]; MAX_CONNS],
-    pg_rx: [[0; 2048]; MAX_PG_CONNS],
-    pg_tx: [[0; 2048]; MAX_PG_CONNS],
+    http_rx: [[0; 4096]; MAX_CONNS],
+    http_tx: [[0; HTTP_RESP_BUF_LEN]; MAX_CONNS],
+    pg_rx: [[0; 4096]; MAX_PG_CONNS],
+    pg_tx: [[0; HTTP_RESP_BUF_LEN]; MAX_PG_CONNS],
     tls_rx: [[0; 4096]; MAX_TLS_SOCKS],
-    tls_tx: [[0; 16384]; MAX_TLS_SOCKS],
+    tls_tx: [[0; 28672]; MAX_TLS_SOCKS],
 });
+static NET_SCRATCH: TakeOnce<NetScratch> = TakeOnce::new(NetScratch {
+    conn_req_bufs: [[0; HTTP_REQ_BUF_LEN]; MAX_CONNS],
+    pg_rx_bufs: [[0; PG_BUF_LEN]; MAX_PG_CONNS],
+    ipc_buf: [0; NET_SLAB_BYTES],
+    resp_buf: FmtBuf::new(),
+});
+
+// Keep static `.bss` well below the 4 MiB ELF window (`MMIO_VA = 0x0050_0000`).
+const _: () = assert!(
+    core::mem::size_of::<NetBufs>() + core::mem::size_of::<NetScratch>() < 2 * 1024 * 1024
+);
 
 struct PgConnSlot {
     handle: TcpHandle,
@@ -427,7 +449,7 @@ struct PgConnSlot {
     generation: u32,
     branch: [u8; MAX_PG_BRANCH_LEN],
     branch_len: usize,
-    rx_buf: [u8; PG_BUF_LEN],
+    rx_buf: &'static mut [u8; PG_BUF_LEN],
     rx_len: usize,
     in_flight_req_id: Option<u64>,
     deadline_ms: u64,
@@ -520,7 +542,7 @@ struct ConnSlot {
     generation: u32,
     in_flight_req_id: Option<u64>,
     in_flight_target: Option<ReqTarget>,
-    req_buf: [u8; HTTP_REQ_BUF_LEN],
+    req_buf: &'static mut [u8; HTTP_REQ_BUF_LEN],
     req_len: usize,
     replied: bool,
     deadline_ms: u64,
@@ -542,6 +564,7 @@ struct TlsSock {
     pending_closed_cid: u64,
     awaiting_connect: bool,
     closing: bool,
+    close_after_stash: bool,
     next_connect_ms: u64,
     deadline_ms: u64,
     tx_stash_off: usize,
@@ -561,26 +584,30 @@ impl Drop for PciResetGuard {
     }
 }
 
-fn write_static_response(status: u16, body: &str) -> FmtBuf<HTTP_RESP_BUF_LEN> {
-    let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
+fn write_static_response(status: u16, body: &str) -> FmtBuf<256> {
+    let mut resp = FmtBuf::<256>::new();
     let _ = write_http_response_head(&mut resp, status, body.len());
     let _ = resp.push_bytes(body.as_bytes());
     resp
 }
 
-fn format_cqe_response(cqe: &NetCqe) -> FmtBuf<HTTP_RESP_BUF_LEN> {
-    let status = cqe.status;
-    let body_len = cqe.len as usize;
-    if !is_valid_http_reply(status, body_len) {
-        return write_static_response(502, "bad gateway\n");
-    }
-    let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
-    if !write_http_response_head(&mut resp, status, body_len)
-        || !resp.push_bytes(&cqe.data[..body_len])
+fn format_cqe_response<'a>(
+    resp: &'a mut FmtBuf<HTTP_RESP_BUF_LEN>,
+    status: u16,
+    body: &[u8],
+) -> &'a [u8] {
+    resp.clear();
+    if is_valid_http_reply(status, body.len())
+        && write_http_response_head(resp, status, body.len())
+        && resp.push_bytes(body)
     {
-        return write_static_response(502, "bad gateway\n");
+        return resp.as_bytes();
     }
-    resp
+    resp.clear();
+    let msg = b"bad gateway\n";
+    let _ = write_http_response_head(resp, 502, msg.len());
+    let _ = resp.push_bytes(msg);
+    resp.as_bytes()
 }
 
 fn send_http_and_close(
@@ -609,6 +636,7 @@ fn abort_tls_slot(
     slot.conn_id = 0;
     slot.awaiting_connect = false;
     slot.closing = true;
+    slot.close_after_stash = false;
     slot.tx_stash_off = 0;
     slot.tx_stash_len = 0;
     slot.tx_stash_since_ms = 0;
@@ -616,7 +644,7 @@ fn abort_tls_slot(
     sock.abort();
     match tls_sq.try_push(TlsNetRec::ctrl(cid, TLS_NET_CLOSED, 0)) {
         Ok(()) => *notify_tlsd = true,
-        Err(RingErr::Full) => slot.pending_closed_cid = cid,
+        Err(RingErr::Full | RingErr::TooLarge) => slot.pending_closed_cid = cid,
         Err(RingErr::CorruptPeer) => {
             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
             return Err(SysError::Fault);
@@ -654,8 +682,9 @@ fn enqueue_http_request(
     path: &[u8],
     body: &[u8],
     req_id: u64,
-    net_sq: &mut Producer<NetSqe, NET_RING_CAP>,
-    worker_sq: &mut [Producer<NetSqe, NET_RING_CAP>; WORKER_COUNT],
+    ipc_buf: &mut [u8; NET_SLAB_BYTES],
+    net_sq: &mut NetSqProducer,
+    worker_sq: &mut [NetSqProducer; WORKER_COUNT],
     worker_inflight: &mut [usize; WORKER_COUNT],
     worker_dead: &mut [bool; WORKER_COUNT],
     worker_rr: &mut usize,
@@ -668,11 +697,10 @@ fn enqueue_http_request(
         return Ok(SubmitOutcome::Immediate(200, "bye\n"));
     }
 
-    let mut sqe = NetSqe::zeroed(req_id);
-    let Some(frame_len) = encode_http_wire(&mut sqe.data, method, path, body) else {
+    let Some(frame_len) = encode_http_wire(ipc_buf, method, path, body) else {
         return Ok(SubmitOutcome::Immediate(431, ""));
     };
-    sqe.len = frame_len as u32;
+    let wire = &ipc_buf[..frame_len];
 
     if path.starts_with(b"/w/") {
         // Least-loaded healthy worker selection with round-robin tie-breaker.
@@ -698,7 +726,7 @@ fn enqueue_http_request(
             if worker_dead[w] {
                 continue;
             }
-            match worker_sq[w].try_push(sqe) {
+            match worker_sq[w].try_send(req_id, wire) {
                 Ok(()) => match user::notify(eps[w]) {
                     Ok(()) => {
                         worker_inflight[w] = worker_inflight[w].saturating_add(1);
@@ -712,6 +740,7 @@ fn enqueue_http_request(
                     }
                 },
                 Err(RingErr::Full) => continue,
+                Err(RingErr::TooLarge) => return Ok(SubmitOutcome::Immediate(413, "payload too large\n")),
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} SQ ring");
                     worker_dead[w] = true;
@@ -723,12 +752,13 @@ fn enqueue_http_request(
         return Ok(SubmitOutcome::Immediate(503, "busy\n"));
     }
 
-    match net_sq.try_push(sqe) {
+    match net_sq.try_send(req_id, wire) {
         Ok(()) => {
             user::notify(NETD_CAP_WASM_EP)?;
             Ok(SubmitOutcome::Enqueued(req_id, ReqTarget::WasmSys))
         }
         Err(RingErr::Full) => Ok(SubmitOutcome::Immediate(503, "busy\n")),
+        Err(RingErr::TooLarge) => Ok(SubmitOutcome::Immediate(413, "payload too large\n")),
         Err(RingErr::CorruptPeer) => Err(SysError::Fault),
     }
 }
@@ -764,7 +794,7 @@ fn run() -> Result<(), SysError> {
         9,
         false,
         VirtAddr(0x0051_0000),
-        VirtAddr(0x0080_0000),
+        VirtAddr(0x0340_0000),
         VirtAddr(0x0070_0000),
     )?;
     user::expect_err(
@@ -851,13 +881,15 @@ fn run() -> Result<(), SysError> {
                 .map_err(|_| SysError::NoMem)?,
         );
     }
+    let scratch = NET_SCRATCH.take().ok_or(SysError::Fault)?;
+    let mut conn_req_iter = scratch.conn_req_bufs.iter_mut();
     let mut conns = handles.map(|h| ConnSlot {
         handle: h.unwrap(),
         active: false,
         generation: 0,
         in_flight_req_id: None,
         in_flight_target: None,
-        req_buf: [0; HTTP_REQ_BUF_LEN],
+        req_buf: conn_req_iter.next().unwrap(),
         req_len: 0,
         replied: false,
         deadline_ms: 0,
@@ -874,6 +906,7 @@ fn run() -> Result<(), SysError> {
                 .map_err(|_| SysError::NoMem)?,
         );
     }
+    let mut pg_rx_iter = scratch.pg_rx_bufs.iter_mut();
     let mut pg_conns = pg_handles.map(|h| PgConnSlot {
         handle: h.unwrap(),
         active: false,
@@ -883,11 +916,13 @@ fn run() -> Result<(), SysError> {
         generation: 0,
         branch: [0; MAX_PG_BRANCH_LEN],
         branch_len: 0,
-        rx_buf: [0; PG_BUF_LEN],
+        rx_buf: pg_rx_iter.next().unwrap(),
         rx_len: 0,
         in_flight_req_id: None,
         deadline_ms: 0,
     });
+    let ipc_buf = &mut scratch.ipc_buf;
+    let resp_buf = &mut scratch.resp_buf;
 
     let mut tls_handles = [None; MAX_TLS_SOCKS];
     for (slot, (rx, tx)) in tls_handles
@@ -923,6 +958,7 @@ fn run() -> Result<(), SysError> {
             pending_closed_cid: 0,
             awaiting_connect: false,
             closing: false,
+            close_after_stash: false,
             next_connect_ms: 0,
             deadline_ms: 0,
             tx_stash_off: 0,
@@ -1011,7 +1047,7 @@ fn run() -> Result<(), SysError> {
                         slot.busy = false;
                         notify_tlsd = true;
                     }
-                    Err(RingErr::Full) => break,
+                    Err(RingErr::Full | RingErr::TooLarge) => break,
                     Err(RingErr::CorruptPeer) => {
                         uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                         return Err(SysError::Fault);
@@ -1043,7 +1079,7 @@ fn run() -> Result<(), SysError> {
                             slot.deadline_ms = now_ms.saturating_add(ADMIN_TLS_TIMEOUT_MS);
                             notify_tlsd = true;
                         }
-                        Err(RingErr::Full) => sock.abort(),
+                        Err(RingErr::Full | RingErr::TooLarge) => sock.abort(),
                         Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                             return Err(SysError::Fault);
@@ -1078,7 +1114,7 @@ fn run() -> Result<(), SysError> {
                                     slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
                                     notify_tlsd = true;
                                 }
-                                Err(RingErr::Full) => sock.abort(),
+                                Err(RingErr::Full | RingErr::TooLarge) => sock.abort(),
                                 Err(RingErr::CorruptPeer) => {
                                     uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                                     return Err(SysError::Fault);
@@ -1126,7 +1162,7 @@ fn run() -> Result<(), SysError> {
                                     slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
                                     notify_tlsd = true;
                                 }
-                                Err(RingErr::Full) => {}
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
                                 Err(RingErr::CorruptPeer) => {
                                     uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                                     return Err(SysError::Fault);
@@ -1166,6 +1202,12 @@ fn run() -> Result<(), SysError> {
                             slot.tx_stash_off = 0;
                             slot.tx_stash_len = 0;
                             slot.tx_stash_since_ms = 0;
+                            if slot.close_after_stash {
+                                slot.close_after_stash = false;
+                                slot.closing = true;
+                                slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                                sock.close();
+                            }
                         } else if now_ms >= slot.tx_stash_since_ms.saturating_add(TX_STASH_MAX_STALL_MS) {
                             abort_slot = true;
                         }
@@ -1222,7 +1264,7 @@ fn run() -> Result<(), SysError> {
                 if !opened {
                     match tls_sq.try_push(TlsNetRec::ctrl(rec.conn_id, TLS_NET_CLOSED, 0)) {
                         Ok(()) => notify_tlsd = true,
-                        Err(RingErr::Full) => {}
+                        Err(RingErr::Full | RingErr::TooLarge) => {}
                         Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                             return Err(SysError::Fault);
@@ -1294,12 +1336,18 @@ fn run() -> Result<(), SysError> {
                 TLS_NET_CLOSE => {
                     slot.conn_id = 0;
                     slot.awaiting_connect = false;
-                    slot.closing = true;
-                    slot.tx_stash_off = 0;
-                    slot.tx_stash_len = 0;
-                    slot.tx_stash_since_ms = 0;
-                    slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
-                    sock.close();
+                    if slot.tx_stash_off < slot.tx_stash_len {
+                        // Drain remaining TLS ciphertext (and `close_notify`) before TCP FIN.
+                        slot.close_after_stash = true;
+                    } else {
+                        slot.closing = true;
+                        slot.close_after_stash = false;
+                        slot.tx_stash_off = 0;
+                        slot.tx_stash_len = 0;
+                        slot.tx_stash_since_ms = 0;
+                        slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                        sock.close();
+                    }
                 }
                 _ => {}
             }
@@ -1323,7 +1371,7 @@ fn run() -> Result<(), SysError> {
                             slot.awaiting_connect = false;
                             notify_tlsd = true;
                         }
-                        Err(RingErr::Full) => {}
+                        Err(RingErr::Full | RingErr::TooLarge) => {}
                         Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                             return Err(SysError::Fault);
@@ -1352,7 +1400,7 @@ fn run() -> Result<(), SysError> {
                                 rx_rec.len = n as u32;
                                 match tls_sq.try_push(rx_rec) {
                                     Ok(()) => notify_tlsd = true,
-                                    Err(RingErr::Full) => break,
+                                    Err(RingErr::Full | RingErr::TooLarge) => break,
                                     Err(RingErr::CorruptPeer) => {
                                         uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                                         return Err(SysError::Fault);
@@ -1384,6 +1432,7 @@ fn run() -> Result<(), SysError> {
                 slot.conn_id = 0;
                 slot.awaiting_connect = false;
                 slot.closing = false;
+                slot.close_after_stash = false;
                 slot.tx_stash_off = 0;
                 slot.tx_stash_len = 0;
                 if old_cid != 0 {
@@ -1392,7 +1441,7 @@ fn run() -> Result<(), SysError> {
                             slot.busy = false;
                             notify_tlsd = true;
                         }
-                        Err(RingErr::Full) => slot.pending_closed_cid = old_cid,
+                        Err(RingErr::Full | RingErr::TooLarge) => slot.pending_closed_cid = old_cid,
                         Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                             return Err(SysError::Fault);
@@ -1411,29 +1460,28 @@ fn run() -> Result<(), SysError> {
 
         // Drain completed plain HTTP (:8080) & native PostgreSQL v3 (:5432) responses from `wasm-sys` CQ ring.
         for _ in 0..NET_RING_CAP {
-            let cqe = match net_cq.try_pop() {
-                Ok(Some(c)) => c,
+            let (cqe_req_id, cqe_status, plen) = match net_cq.try_recv(ipc_buf) {
+                Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(_) => {
                     uprintln!("{TAG}: wasm-sys CQ ring corrupt -- exiting loudly");
                     return Err(SysError::Fault);
                 }
             };
-            if (cqe.req_id & PG_REQ_ID_BIT) != 0 {
-                let pg_idx = ((cqe.req_id & !PG_REQ_ID_BIT) >> 32) as usize;
+            if (cqe_req_id & PG_REQ_ID_BIT) != 0 {
+                let pg_idx = ((cqe_req_id & !PG_REQ_ID_BIT) >> 32) as usize;
                 if let Some(pg) = pg_conns.get_mut(pg_idx)
                     && pg.active
-                    && pg.in_flight_req_id == Some(cqe.req_id)
+                    && pg.in_flight_req_id == Some(cqe_req_id)
                 {
                     pg.in_flight_req_id = None;
                     pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
                     let mut sock = stack.tcp_socket(pg.handle);
-                    if cqe.status == 200 {
-                        let plen = (cqe.len as usize).min(NET_PAYLOAD_BYTES);
-                        if sock.send_slice(&cqe.data[..plen]) != Ok(plen) {
+                    if cqe_status == 200 {
+                        if sock.send_slice(&ipc_buf[..plen]) != Ok(plen) {
                             sock.abort();
                         }
-                    } else if cqe.status == 504 {
+                    } else if cqe_status == 504 {
                         let err = pg_fatal_bytes(b"08006", b"query timeout (outcome unknown)");
                         let b = err.as_bytes();
                         if sock.send_slice(b) == Ok(b.len()) {
@@ -1443,6 +1491,12 @@ fn run() -> Result<(), SysError> {
                         }
                         pg.closing = true;
                         pg.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                    } else if cqe_status == 413 {
+                        let err = pg_error_ready_bytes(b"54000", b"query too large");
+                        let b = err.as_bytes();
+                        if sock.send_slice(b) != Ok(b.len()) {
+                            sock.abort();
+                        }
                     } else {
                         let err = pg_error_ready_bytes(b"58000", b"mini-neon host error");
                         let b = err.as_bytes();
@@ -1453,17 +1507,17 @@ fn run() -> Result<(), SysError> {
                 }
                 continue;
             }
-            let idx = (cqe.req_id >> 32) as usize;
+            let idx = (cqe_req_id >> 32) as usize;
             if let Some(conn) = conns.get_mut(idx)
                 && conn.active
-                && conn.in_flight_req_id == Some(cqe.req_id)
+                && conn.in_flight_req_id == Some(cqe_req_id)
                 && conn.in_flight_target == Some(ReqTarget::WasmSys)
             {
                 conn.in_flight_req_id = None;
                 conn.in_flight_target = None;
-                let resp = format_cqe_response(&cqe);
+                let resp = format_cqe_response(resp_buf, cqe_status, &ipc_buf[..plen]);
                 let mut sock = stack.tcp_socket(conn.handle);
-                send_http_and_close(&mut sock, conn, resp.as_bytes(), now_ms);
+                send_http_and_close(&mut sock, conn, resp, now_ms);
             }
         }
         for (w, wcq) in worker_cq.iter_mut().enumerate() {
@@ -1471,8 +1525,8 @@ fn run() -> Result<(), SysError> {
                 continue;
             }
             for _ in 0..NET_RING_CAP {
-                let cqe = match wcq.try_pop() {
-                    Ok(Some(c)) => c,
+                let (cqe_req_id, cqe_status, plen) = match wcq.try_recv(ipc_buf) {
+                    Ok(Some(v)) => v,
                     Ok(None) => break,
                     Err(_) => {
                         uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} CQ ring");
@@ -1482,17 +1536,17 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 worker_inflight[w] = worker_inflight[w].saturating_sub(1);
-                let idx = (cqe.req_id >> 32) as usize;
+                let idx = (cqe_req_id >> 32) as usize;
                 if let Some(conn) = conns.get_mut(idx)
                     && conn.active
-                    && conn.in_flight_req_id == Some(cqe.req_id)
+                    && conn.in_flight_req_id == Some(cqe_req_id)
                     && conn.in_flight_target == Some(ReqTarget::Worker(w))
                 {
                     conn.in_flight_req_id = None;
                     conn.in_flight_target = None;
-                    let resp = format_cqe_response(&cqe);
+                    let resp = format_cqe_response(resp_buf, cqe_status, &ipc_buf[..plen]);
                     let mut sock = stack.tcp_socket(conn.handle);
-                    send_http_and_close(&mut sock, conn, resp.as_bytes(), now_ms);
+                    send_http_and_close(&mut sock, conn, resp, now_ms);
                 }
             }
         }
@@ -1561,6 +1615,7 @@ fn run() -> Result<(), SysError> {
                                         path,
                                         body,
                                         req_id,
+                                        ipc_buf,
                                         &mut net_sq,
                                         &mut worker_sq,
                                         &mut worker_inflight,
@@ -1758,16 +1813,14 @@ fn run() -> Result<(), SysError> {
                                 let req_id = PG_REQ_ID_BIT
                                     | ((pg_idx as u64) << 32)
                                     | (pg.generation as u64);
-                                let mut sqe = NetSqe::zeroed(req_id);
                                 let encoded = encode_pg_wire(
-                                    &mut sqe.data,
+                                    ipc_buf,
                                     &pg.branch[..pg.branch_len],
                                     &pg.rx_buf[5..sql_end],
                                 );
                                 pg.consume(total);
                                 if let Some(n) = encoded {
-                                    sqe.len = n as u32;
-                                    match net_sq.try_push(sqe) {
+                                    match net_sq.try_send(req_id, &ipc_buf[..n]) {
                                         Ok(()) => {
                                             if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
                                                 uprintln!("{TAG}: wasm-sys pg notify fatal {e}");
@@ -1781,6 +1834,16 @@ fn run() -> Result<(), SysError> {
                                             pg.deadline_ms =
                                                 now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
                                             let err = pg_error_ready_bytes(b"53300", b"server busy");
+                                            let b = err.as_bytes();
+                                            if sock.send_slice(b) != Ok(b.len()) {
+                                                sock.abort();
+                                            }
+                                        }
+                                        Err(RingErr::TooLarge) => {
+                                            pg.deadline_ms =
+                                                now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                                            let err =
+                                                pg_error_ready_bytes(b"54000", b"query too large");
                                             let b = err.as_bytes();
                                             if sock.send_slice(b) != Ok(b.len()) {
                                                 sock.abort();

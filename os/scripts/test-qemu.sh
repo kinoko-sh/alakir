@@ -790,10 +790,10 @@ def run_boot(
             print(f"    HTTP POST /raft/lease/acquire (gen=11) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and "lease name=pg-main holder=node-2 fence=2 " in body, f"lease2 failed: {st} {body!r}"
 
-            # 12. Slice 10: HTTP request bodies on :8080 (JSON KV write + 413 oversize body)
-            st, _ = http_req(port, "POST", "/raft/kv/huge?cas=0", body=b"X" * 600)
-            print(f"    HTTP POST /raft/kv/huge (600B body) -> {st}", flush=True)
-            assert st == 413, f"expected 413 on >512B request body, got {st}"
+            # 12. Slice 10 / 16b-1: HTTP request bodies on :8080 (JSON KV write + 413 oversize body > 16 KiB)
+            st, _ = http_req(port, "POST", "/raft/kv/huge?cas=0", body=b"X" * 17000)
+            print(f"    HTTP POST /raft/kv/huge (17000B body) -> {st}", flush=True)
+            assert st == 413, f"expected 413 on >16 KiB request body, got {st}"
 
             json_payload = b'{"engine":"alakir-os","tls":"1.3"}'
             st, body = http_req(port, "POST", "/raft/kv/doc?cas=0", body=json_payload)
@@ -820,7 +820,15 @@ def run_boot(
                 st, body = http_req(port, "GET", "/raft/s3/snap1")
                 print(f"    S3 GET /alakir-os/snap1 (TLS 1.3 + AWS SigV4) -> {st} {body.strip()!r}", flush=True)
                 assert st == 200 and body == "alakir-wal-snapshot-v1", f"s3 get failed: {st} {body!r}"
-                assert s3_srv.verified_requests == 2, f"expected 2 SigV4-verified S3 requests, got {s3_srv.verified_requests}"
+
+                # Slice 16b-1: >2 KiB S3 PUT+GET over chunked TLS 1.3 + `SHM_TLS_WASM` slab pools!
+                st, body = http_req(port, "PUT", "/raft/s3/slab1", body=b"A" * 2500)
+                print(f"    S3 PUT /alakir-os/slab1 (2500B TLS+SHM_TLS_WASM slab) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "stored\n", f"s3 slab put failed: {st} {body!r}"
+                st, body = http_req(port, "GET", "/raft/s3/slab1")
+                print(f"    S3 GET /alakir-os/slab1 (2500B TLS+SHM_TLS_WASM slab) -> {st} len={len(body)}", flush=True)
+                assert st == 200 and body == ("A" * 2500), f"s3 slab get failed: {st} len={len(body)}"
+                assert s3_srv.verified_requests == 4, f"expected 4 SigV4-verified S3 requests, got {s3_srv.verified_requests}"
 
                 # Negative S3 server-cert verification: rogue CA server MUST be rejected by tlsd!
                 rogue_body = f"10.0.2.2:{rogue_s3.port}".encode("ascii")
@@ -960,6 +968,25 @@ def run_boot(
                 rows, tag, err = pg.query("SELECT * FROM users")
                 print(f"    PG :5432 SELECT * FROM users (main) -> {rows} ({tag})", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg select failed: {rows} {err}"
+
+                # Slice 16b-1: >1 KiB SQL query exercises the 32 KiB SlabPool path on `netd <-> wasm-sys`!
+                rows, tag, err = pg.query((" " * 2048) + "SELECT * FROM users")
+                print(f"    PG :5432 >2KiB slab-IPC SELECT -> {rows} ({tag})", flush=True)
+                assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg slab select failed: {rows} {err}"
+
+                # Slice 16b-1: >2 KiB HTTP POST body (SQ slab) + 3 KiB reply (CQ slab) on `netd <-> wasm-worker`!
+                st, body = http_req(port, "POST", "/w/demo/len", body=b"x" * 2500)
+                print(f"    HTTP POST /w/demo/len (2500B SQ slab-IPC) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "len=2500\n", f"worker SQ slab POST failed: {st} {body!r}"
+
+                st, body = http_req(port, "GET", "/w/demo/slab-reply")
+                print(f"    HTTP GET /w/demo/slab-reply (3000B CQ slab-IPC) -> {st} len={len(body)}", flush=True)
+                assert st == 200 and body == ("S" * 3000), f"worker CQ slab GET failed: {st} len={len(body)}"
+
+                # Slice 16b-1 boundary: 10 KiB HTTP POST returns 413 cleanly until Slice 16b-2 lifts guest I/O.
+                st, _ = http_req(port, "POST", "/w/demo/len", body=b"y" * 10240)
+                print(f"    HTTP POST /w/demo/len (10 KiB > 8 KiB guest buf) -> {st}", flush=True)
+                assert st == 413, f"expected 413 on 10 KiB body before 16b-2, got {st}"
 
                 # Untrusted :5432 client MUST be rejected (SQLSTATE 42501) on privileged control ops!
                 for priv_sql in ("FENCE 99", "BRANCH evil", "FLUSH S3", "EVICT CACHE"):
