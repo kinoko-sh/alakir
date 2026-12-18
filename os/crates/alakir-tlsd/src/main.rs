@@ -1,19 +1,21 @@
 #![no_std]
 #![no_main]
 
-//! Isolated Ring-3 TLS 1.3 mTLS daemon (`alakir-tlsd`) for AlakirOS.
+//! Isolated Ring-3 TLS 1.3 mTLS & S3 Egress daemon (`alakir-tlsd`) for AlakirOS.
 //!
 //! Security boundary:
 //! - Holds ZERO MMIO, ZERO DMA, ZERO `#blk` disk caps, ZERO Wasm runtime, ZERO Root cap.
-//! - Exclusively holds the node's Ed25519 private key + cluster CA certificate (`netd` sees only
-//!   ciphertext; `wasm-sys` sees only mTLS-authenticated plaintext over `SHM_TLS_WASM`).
-//! - Terminates TLS 1.3 mTLS (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519) for:
-//!     1. `:9000` Raft peer-to-peer mesh (strictly requires `node-{1,2,3}.alakir.internal` SAN)
-//!     2. `:8443` Admin control plane (strictly requires `admin.alakir.internal` SAN)
+//! - Exclusively holds Ed25519 TLS private keys, Cluster CA, and S3 SigV4 credentials (`netd` sees
+//!   only ciphertext; `wasm-sys` sees only mTLS-authenticated plaintext & capability-gated egress).
+//! - Terminates TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519) for:
+//!     1. `:9000` Raft peer-to-peer mTLS mesh (`node-{1,2,3}.alakir.internal` SAN)
+//!     2. `:8443` Admin control plane mTLS (`admin.alakir.internal` SAN + CSRF/RFC 9112 checks)
+//!     3. Outbound capability-gated S3 HTTPS egress (`s3.alakir.internal` SAN + AWS SigV4)
 
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -21,23 +23,26 @@ use core::panic::PanicInfo;
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_PEER_MSG_LEN, encode_cluster_cfg, encode_http_wire,
-    encode_peer_msg,
+    EGRESS_TARGET_S3, FmtBuf, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_PEER_MSG_LEN,
+    decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
+    find_http_header_end, parse_http_content_length, parse_http_request_head,
 };
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, Producer,
     RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_CLUSTER_CFG,
-    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
-    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
+    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS,
+    TLS_WASM_CQE_PEER, TlsNetRec,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP,
     TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WASM, TLSD_CAP_WASM_EP, VirtAddr, WASM_TLSD_BADGE, uprintln,
     user,
 };
+use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
 use alakir_tls_crypto::{
-    build_mtls_client_config, build_mtls_server_config, cert_matches_dns_name, seed_rng,
-    set_uptime_secs,
+    build_mtls_client_config, build_mtls_server_config, build_tls_client_config,
+    cert_matches_dns_name, current_unix_secs, seed_rng, set_uptime_secs,
 };
 use rustls::client::UnbufferedClientConnection;
 use rustls::server::UnbufferedServerConnection;
@@ -45,21 +50,31 @@ use rustls::unbuffered::{ConnectionState, EncryptError, UnbufferedStatus};
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 const TAG: &str = "EL0[tlsd]";
 
 #[global_allocator]
-static HEAP: El0Heap<{ 2 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
 
 // Above `USER_STACK_BASE` (0x0200_0000..0x0202_0000).
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_WASM_VA: VirtAddr = VirtAddr(0x0310_0000);
 
 const MAX_TLS_SESSIONS: usize = 12;
-const MAX_CIPHER_BUF: usize = 16 * 1024;
-const MAX_PLAIN_BUF: usize = 4 * 1024;
+const MAX_CIPHER_BUF: usize = 20 * 1024; // >= RFC 8446 max record (16,645 B) + headroom
+const MAX_PLAIN_BUF: usize = 8 * 1024;
+const MAX_ADMIN_HEADER_BYTES: usize = 2048;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
+const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
+const EGRESS_TIMEOUT_MS: u64 = 6_000;
 const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
+
+// S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
+const S3_HOST_SNI: &str = "s3.alakir.internal";
+const S3_REGION: &str = "us-east-1";
+const S3_ACCESS_KEY: &str = "AKIAALAKIRTEST000001";
+const S3_SECRET_KEY: &str = "alakir-dev-s3-secret-key-0000000000000000";
 
 static CA_DER: &[u8] = include_bytes!(env!("ALAKIR_CA_DER"));
 static NODE1_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE1_DER"));
@@ -69,11 +84,12 @@ static NODE2_KEY_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE2_KEY_DER"));
 static NODE3_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_DER"));
 static NODE3_KEY_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_KEY_DER"));
 
-fn node_identity(node_id: u64) -> (&'static [u8], &'static [u8]) {
+fn node_identity(node_id: u64) -> Option<(&'static [u8], &'static [u8])> {
     match node_id {
-        2 => (NODE2_DER, NODE2_KEY_DER),
-        3 => (NODE3_DER, NODE3_KEY_DER),
-        _ => (NODE1_DER, NODE1_KEY_DER),
+        1 => Some((NODE1_DER, NODE1_KEY_DER)),
+        2 => Some((NODE2_DER, NODE2_KEY_DER)),
+        3 => Some((NODE3_DER, NODE3_KEY_DER)),
+        _ => None,
     }
 }
 
@@ -91,12 +107,14 @@ enum TlsRole {
     ServerPeer,
     ClientPeer { remote_node: u64 },
     ServerAdmin,
+    ClientEgress { host_io_id: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthedPeer {
     Node(u64),
     Admin,
+    Egress,
 }
 
 enum TlsConn {
@@ -109,34 +127,54 @@ struct TlsSession {
     role: TlsRole,
     conn: TlsConn,
     authed: Option<AuthedPeer>,
+    awaiting_tcp: bool,
+    created_ms: u64,
     rx_cipher: Vec<u8>,
     tx_cipher: VecDeque<u8>,
     rx_plain: Vec<u8>,
     tx_plain: VecDeque<Vec<u8>>,
     admin_req_sent: bool,
+    egress_replied: bool,
+    peer_closed: bool,
+    close_notify_sent: bool,
     closing: bool,
     close_after_tx: bool,
 }
 
 impl TlsSession {
-    fn new_server(conn_id: u64, role: TlsRole, cfg: Arc<ServerConfig>) -> Option<Self> {
+    fn new_server(
+        conn_id: u64,
+        role: TlsRole,
+        cfg: Arc<ServerConfig>,
+        now_ms: u64,
+    ) -> Option<Self> {
         let conn = UnbufferedServerConnection::new(cfg).ok()?;
         Some(Self {
             conn_id,
             role,
             conn: TlsConn::Server(conn),
             authed: None,
+            awaiting_tcp: false,
+            created_ms: now_ms,
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
             rx_plain: Vec::new(),
             tx_plain: VecDeque::new(),
             admin_req_sent: false,
+            egress_replied: false,
+            peer_closed: false,
+            close_notify_sent: false,
             closing: false,
             close_after_tx: false,
         })
     }
 
-    fn new_client(conn_id: u64, remote_node: u64, cfg: Arc<ClientConfig>) -> Option<Self> {
+    fn new_client_peer(
+        conn_id: u64,
+        remote_node: u64,
+        cfg: Arc<ClientConfig>,
+        now_ms: u64,
+    ) -> Option<Self> {
         let dns = node_dns_name(remote_node)?;
         let server_name = ServerName::try_from(dns).ok()?.to_owned();
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
@@ -145,11 +183,48 @@ impl TlsSession {
             role: TlsRole::ClientPeer { remote_node },
             conn: TlsConn::Client(conn),
             authed: None,
+            awaiting_tcp: false,
+            created_ms: now_ms,
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
             rx_plain: Vec::new(),
             tx_plain: VecDeque::new(),
             admin_req_sent: false,
+            egress_replied: false,
+            peer_closed: false,
+            close_notify_sent: false,
+            closing: false,
+            close_after_tx: false,
+        })
+    }
+
+    fn new_client_egress(
+        conn_id: u64,
+        host_io_id: u64,
+        sni: &str,
+        cfg: Arc<ClientConfig>,
+        http_req: Vec<u8>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let server_name = ServerName::try_from(sni).ok()?.to_owned();
+        let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
+        let mut tx_plain = VecDeque::new();
+        tx_plain.push_back(http_req);
+        Some(Self {
+            conn_id,
+            role: TlsRole::ClientEgress { host_io_id },
+            conn: TlsConn::Client(conn),
+            authed: None,
+            awaiting_tcp: true,
+            created_ms: now_ms,
+            rx_cipher: Vec::new(),
+            tx_cipher: VecDeque::new(),
+            rx_plain: Vec::new(),
+            tx_plain,
+            admin_req_sent: false,
+            egress_replied: false,
+            peer_closed: false,
+            close_notify_sent: false,
             closing: false,
             close_after_tx: false,
         })
@@ -164,6 +239,11 @@ impl TlsSession {
             TlsRole::ClientPeer { remote_node } => {
                 // Client already verified server SAN `node-{remote_node}.alakir.internal` during handshake.
                 self.authed = Some(AuthedPeer::Node(remote_node));
+                true
+            }
+            TlsRole::ClientEgress { .. } => {
+                // Client already verified server SAN (`s3.alakir.internal`) against Cluster CA.
+                self.authed = Some(AuthedPeer::Egress);
                 true
             }
             TlsRole::ServerPeer => {
@@ -209,18 +289,29 @@ impl TlsSession {
         }
     }
 
-    /// Step the sans-IO `rustls` state machine, pumping encrypted records into `tx_cipher`
-    /// and decrypted plaintext into `rx_plain`.
+    /// Step the sans-IO `rustls` state machine. Checks `tx_cipher` headroom BEFORE calling
+    /// `process_tls_records` so `EncodeTlsData` is never dropped unencoded (rustls 0.23 invariant).
     fn drive(&mut self, self_node_id: u64, scratch: &mut [u8; 4096]) {
+        if self.awaiting_tcp {
+            return;
+        }
         for _ in 0..16 {
             if self.closing {
                 return;
             }
+            if self.tx_cipher.len() + scratch.len() > MAX_CIPHER_BUF {
+                return;
+            }
             let authed = self.authed.is_some();
+            let want_close_notify = self.close_after_tx
+                && self.tx_plain.is_empty()
+                && !self.close_notify_sent
+                && authed;
             let step = match &mut self.conn {
                 TlsConn::Server(s) => step_tls_records(
                     s.process_tls_records(&mut self.rx_cipher),
                     authed,
+                    want_close_notify,
                     &mut self.tx_cipher,
                     &mut self.rx_plain,
                     &mut self.tx_plain,
@@ -229,6 +320,7 @@ impl TlsSession {
                 TlsConn::Client(c) => step_tls_records(
                     c.process_tls_records(&mut self.rx_cipher),
                     authed,
+                    want_close_notify,
                     &mut self.tx_cipher,
                     &mut self.rx_plain,
                     &mut self.tx_plain,
@@ -238,8 +330,20 @@ impl TlsSession {
             if step.discard > 0 {
                 self.rx_cipher.drain(..step.discard);
             }
+            if step.sent_close_notify {
+                self.close_notify_sent = true;
+            }
+            if step.peer_closed {
+                self.peer_closed = true;
+                if matches!(self.role, TlsRole::ServerPeer | TlsRole::ClientPeer { .. }) {
+                    self.closing = true;
+                    return;
+                }
+            }
             if step.close {
-                self.rx_plain.clear();
+                if !matches!(self.role, TlsRole::ClientEgress { .. }) {
+                    self.rx_plain.clear();
+                }
                 self.closing = true;
                 return;
             }
@@ -261,12 +365,15 @@ struct StepOutcome {
     progressed: bool,
     stop: bool,
     close: bool,
+    peer_closed: bool,
     verify_peer: bool,
+    sent_close_notify: bool,
 }
 
 fn step_tls_records<Data>(
     status: UnbufferedStatus<'_, '_, Data>,
     authed: bool,
+    want_close_notify: bool,
     tx_cipher: &mut VecDeque<u8>,
     rx_plain: &mut Vec<u8>,
     tx_plain: &mut VecDeque<Vec<u8>>,
@@ -278,13 +385,14 @@ fn step_tls_records<Data>(
         progressed: discard > 0,
         stop: false,
         close: false,
+        peer_closed: false,
         verify_peer: false,
+        sent_close_notify: false,
     };
     match state {
         Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-            if tx_cipher.len() + 2048 > MAX_CIPHER_BUF {
-                out.stop = true;
-            } else if let Ok(n) = enc.encode(scratch) {
+            // Caller already guaranteed `tx_cipher.len() + scratch.len() <= MAX_CIPHER_BUF`.
+            if let Ok(n) = enc.encode(scratch) {
                 tx_cipher.extend(&scratch[..n]);
                 out.progressed = true;
             } else {
@@ -353,11 +461,21 @@ fn step_tls_records<Data>(
                         }
                     }
                 }
+            } else if want_close_notify {
+                if let Ok(n) = wt.queue_close_notify(scratch) {
+                    tx_cipher.extend(&scratch[..n]);
+                }
+                out.sent_close_notify = true;
+                out.stop = true;
             } else {
                 out.stop = true;
             }
         }
         Ok(ConnectionState::BlockedHandshake) => {
+            out.stop = true;
+        }
+        Ok(ConnectionState::PeerClosed) => {
+            out.peer_closed = true;
             out.stop = true;
         }
         Ok(ConnectionState::Closed) | Err(_) => {
@@ -371,62 +489,145 @@ fn step_tls_records<Data>(
     out
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+/// Reject browser cross-site requests on `:8443` mTLS admin endpoints (CSRF defense-in-depth).
+fn has_cross_site_browser_headers(head: &[u8]) -> bool {
+    let Some(crlf) = head.windows(2).position(|w| w == b"\r\n") else {
+        return true;
+    };
+    let mut rest = &head[crlf + 2..];
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            let val = line[colon + 1..].trim_ascii();
+            if name.eq_ignore_ascii_case(b"origin") {
+                return true;
+            }
+            if name.eq_ignore_ascii_case(b"sec-fetch-site") && !val.eq_ignore_ascii_case(b"none") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn is_valid_path_byte(b: u8) -> bool {
-    (0x21..=0x7E).contains(&b)
-}
-
-fn parse_admin_http(req: &[u8]) -> Option<(&[u8], &[u8])> {
-    let crlf = req.windows(2).position(|w| w == b"\r\n")?;
-    let first_line = &req[..crlf];
-    let mut parts = first_line.split(|&b| b == b' ');
-    let method = parts.next()?;
-    let path = parts.next()?;
-    let version = parts.next()?;
-    if parts.next().is_some()
-        || method.is_empty()
-        || path.is_empty()
-        || !method.iter().all(|&b| is_http_token_byte(b))
-        || path[0] != b'/'
-        || !path.iter().all(|&b| is_valid_path_byte(b))
-        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
-    {
+/// Parse `<a.b.c.d>:<port>` body for `POST /admin/egress/s3`.
+fn parse_ipv4_port(body: &[u8]) -> Option<([u8; 4], u16)> {
+    let s = core::str::from_utf8(body).ok()?.trim();
+    let (ip_s, port_s) = s.split_once(':')?;
+    let port = port_s.parse::<u16>().ok()?;
+    if port == 0 {
         return None;
     }
-    Some((method, path))
+    let mut octets = [0u8; 4];
+    let mut parts = ip_s.split('.');
+    for o in &mut octets {
+        *o = parts.next()?.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((octets, port))
+}
+
+/// Parse HTTP/1.x response from outbound S3 server; returns `Some((status, body))` when complete.
+fn try_parse_http_response(buf: &[u8], eof: bool) -> Option<(u16, Vec<u8>)> {
+    let hdr_end = find_http_header_end(buf)?;
+    let head = &buf[..hdr_end];
+    let crlf = head.windows(2).position(|w| w == b"\r\n")?;
+    let status_line = &head[..crlf];
+    let mut parts = status_line.split(|&b| b == b' ');
+    let ver = parts.next()?;
+    if ver != b"HTTP/1.1" && ver != b"HTTP/1.0" {
+        return Some((0, Vec::new()));
+    }
+    let code_bytes = parts.next()?;
+    let status = core::str::from_utf8(code_bytes).ok()?.parse::<u16>().ok()?;
+
+    let mut content_len: Option<usize> = None;
+    let mut rest = &head[crlf + 2..];
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && line[..colon].eq_ignore_ascii_case(b"content-length")
+            && let Some(n) = parse_http_content_length(line[colon + 1..].trim_ascii())
+        {
+            content_len = Some(n);
+        }
+    }
+
+    let body_slice = &buf[hdr_end..];
+    if let Some(cl) = content_len {
+        if body_slice.len() < cl && !eof {
+            return None;
+        }
+        let take = body_slice.len().min(cl).min(MAX_EGRESS_BODY_LEN);
+        Some((status, body_slice[..take].to_vec()))
+    } else if eof {
+        let take = body_slice.len().min(MAX_EGRESS_BODY_LEN);
+        Some((status, body_slice[..take].to_vec()))
+    } else {
+        None
+    }
+}
+
+/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request.
+fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    let (date_stamp, amz_date) = format_amz_datetime(current_unix_secs());
+    let (uri, query) = match path.split_once('?') {
+        Some((u, q)) => (u, q),
+        None => (path, ""),
+    };
+    let sig = sign_request(&SigV4Params {
+        method,
+        canonical_uri: uri,
+        canonical_query: query,
+        host: S3_HOST_SNI,
+        region: S3_REGION,
+        service: "s3",
+        access_key: S3_ACCESS_KEY,
+        secret_key: S3_SECRET_KEY,
+        date_stamp: &date_stamp,
+        amz_date: &amz_date,
+        payload: body,
+    });
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {S3_HOST_SNI}\r\n\
+         x-amz-date: {}\r\n\
+         x-amz-content-sha256: {}\r\n\
+         Authorization: {}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        sig.amz_date,
+        sig.payload_sha256,
+        sig.authorization,
+        body.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 const fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
@@ -446,6 +647,60 @@ fn format_http_response(status: u16, body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(hdr.as_bytes());
     out.extend_from_slice(body);
     out
+}
+
+fn push_egress_done(
+    wasm_sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    pending: &mut VecDeque<(u64, u16, Vec<u8>)>,
+    notify_wasm: &mut bool,
+    io_id: u64,
+    status: u16,
+    body: Vec<u8>,
+) -> Result<(), SysError> {
+    let mut sqe = NetSqe {
+        req_id: 0,
+        len: 0,
+        _pad: 0,
+        data: [0; NET_PAYLOAD_BYTES],
+    };
+    let take = body.len().min(MAX_EGRESS_BODY_LEN);
+    if let Some(n) = encode_egress_done(&mut sqe.data, io_id, status, &body[..take]) {
+        sqe.len = n as u32;
+        match wasm_sq.try_push(sqe) {
+            Ok(()) => *notify_wasm = true,
+            Err(RingErr::Full) => {
+                if pending.len() < 16 {
+                    pending.push_back((io_id, status, body));
+                }
+            }
+            Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+        }
+    }
+    Ok(())
+}
+
+fn push_net_cq_or_queue(
+    net_cq: &mut Producer<TlsNetRec, TLS_RING_CAP>,
+    pending: &mut VecDeque<TlsNetRec>,
+    rec: TlsNetRec,
+) -> Result<(), SysError> {
+    if pending.is_empty() {
+        match net_cq.try_push(rec) {
+            Ok(()) => Ok(()),
+            Err(RingErr::Full) => {
+                if pending.len() < 32 {
+                    pending.push_back(rec);
+                }
+                Ok(())
+            }
+            Err(RingErr::CorruptPeer) => Err(SysError::Fault),
+        }
+    } else {
+        if pending.len() < 32 {
+            pending.push_back(rec);
+        }
+        Ok(())
+    }
 }
 
 fn run() -> Result<(), SysError> {
@@ -502,9 +757,15 @@ fn run() -> Result<(), SysError> {
     let mut wasm_sq = unsafe { Producer::new(&raw const (*wasm_chan).sq) };
     let mut wasm_cq = unsafe { Consumer::new(&raw const (*wasm_chan).cq) };
 
-    let mut self_node_id = 1u64;
+    let mut self_node_id = 0u64;
     let mut srv_cfg: Option<Arc<ServerConfig>> = None;
     let mut cli_cfg: Option<Arc<ClientConfig>> = None;
+    let mut egress_cli_cfg: Option<Arc<ClientConfig>> = None;
+    let mut s3_endpoint: Option<([u8; 4], u16)> = None;
+    let mut next_egress_seq = 1u64;
+    let mut pending_cluster_cfg: Option<(u64, u8)> = None;
+    let mut pending_net_cq: VecDeque<TlsNetRec> = VecDeque::new();
+    let mut pending_egress_replies: VecDeque<(u64, u16, Vec<u8>)> = VecDeque::new();
     let mut sessions: [Option<TlsSession>; MAX_TLS_SESSIONS] = [const { None }; MAX_TLS_SESSIONS];
     let mut scratch = [0u8; 4096];
 
@@ -515,6 +776,66 @@ fn run() -> Result<(), SysError> {
         let mut notify_wasm = false;
         let now_ms = user::clock_ms();
         set_uptime_secs(now_ms / 1000);
+
+        // 0a. Flush any deferred control/close records to `net_cq`.
+        while let Some(front) = pending_net_cq.front().copied() {
+            match net_cq.try_push(front) {
+                Ok(()) => {
+                    let _ = pending_net_cq.pop_front();
+                    did_work = true;
+                }
+                Err(RingErr::Full) => break,
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
+                    return Err(SysError::Fault);
+                }
+            }
+        }
+
+        // 0b. Flush any deferred `ClusterCfg` or `EgressDone` replies to `wasm_sq`.
+        if let Some((nid, csize)) = pending_cluster_cfg {
+            let mut sqe = NetSqe {
+                req_id: 0,
+                len: 0,
+                _pad: 0,
+                data: [0; NET_PAYLOAD_BYTES],
+            };
+            if let Some(n) = encode_cluster_cfg(&mut sqe.data, nid, csize) {
+                sqe.len = n as u32;
+                match wasm_sq.try_push(sqe) {
+                    Ok(()) => {
+                        pending_cluster_cfg = None;
+                        notify_wasm = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full) => {}
+                    Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+                }
+            }
+        }
+        while let Some((io_id, status, body)) = pending_egress_replies.pop_front() {
+            let mut sqe = NetSqe {
+                req_id: 0,
+                len: 0,
+                _pad: 0,
+                data: [0; NET_PAYLOAD_BYTES],
+            };
+            let take = body.len().min(MAX_EGRESS_BODY_LEN);
+            if let Some(n) = encode_egress_done(&mut sqe.data, io_id, status, &body[..take]) {
+                sqe.len = n as u32;
+                match wasm_sq.try_push(sqe) {
+                    Ok(()) => {
+                        notify_wasm = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full) => {
+                        pending_egress_replies.push_front((io_id, status, body));
+                        break;
+                    }
+                    Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+                }
+            }
+        }
 
         // 1. Drain inbound TCP events & ciphertext from `netd` (`SHM_NET_TLS`).
         for _ in 0..TLS_RING_CAP {
@@ -530,11 +851,22 @@ fn run() -> Result<(), SysError> {
 
             match rec.op {
                 TLS_NET_CLUSTER_CFG => {
-                    self_node_id = rec.conn_id.clamp(1, 3);
-                    let cluster_size = (rec.arg as u8).clamp(1, 3);
-                    let (cert_der, key_der) = node_identity(self_node_id);
+                    // Strict one-shot initialization: ignore any subsequent `ClusterCfg` attempts
+                    // and reject invalid node_id/cluster_size rather than clamping.
+                    if srv_cfg.is_some() {
+                        continue;
+                    }
+                    let Some((cert_der, key_der)) = node_identity(rec.conn_id) else {
+                        uprintln!("{TAG}: rejected invalid ClusterCfg node_id={}", rec.conn_id);
+                        continue;
+                    };
+                    if !(1..=3).contains(&rec.arg) {
+                        uprintln!("{TAG}: rejected invalid ClusterCfg cluster={}", rec.arg);
+                        continue;
+                    }
+                    self_node_id = rec.conn_id;
+                    let cluster_size = rec.arg as u8;
 
-                    // Mix node key, node id, cluster size, and uptime into ChaCha20 CSPRNG.
                     let mut h = Sha256::new();
                     h.update(b"ALAKIR-TLSD-RNG-V1");
                     h.update(self_node_id.to_le_bytes());
@@ -544,6 +876,7 @@ fn run() -> Result<(), SysError> {
                     let mut seed = [0u8; 32];
                     seed.copy_from_slice(&h.finalize());
                     seed_rng(seed);
+                    seed.zeroize();
 
                     srv_cfg = Some(
                         build_mtls_server_config(CA_DER, cert_der, key_der)
@@ -553,25 +886,10 @@ fn run() -> Result<(), SysError> {
                         build_mtls_client_config(CA_DER, cert_der, key_der)
                             .map_err(|_| SysError::Fault)?,
                     );
-
-                    // Forward ClusterCfg over authenticated `SHM_TLS_WASM` to `core-raft`.
-                    let mut sqe = NetSqe {
-                        req_id: 0,
-                        len: 0,
-                        _pad: 0,
-                        data: [0; NET_PAYLOAD_BYTES],
-                    };
-                    if let Some(n) = encode_cluster_cfg(&mut sqe.data, self_node_id, cluster_size) {
-                        sqe.len = n as u32;
-                        match wasm_sq.try_push(sqe) {
-                            Ok(()) => notify_wasm = true,
-                            Err(RingErr::Full) => {}
-                            Err(RingErr::CorruptPeer) => {
-                                uprintln!("{TAG}: FAIL wasm-sys SQ ring corrupt");
-                                return Err(SysError::Fault);
-                            }
-                        }
-                    }
+                    egress_cli_cfg = Some(
+                        build_tls_client_config(CA_DER).map_err(|_| SysError::Fault)?,
+                    );
+                    pending_cluster_cfg = Some((self_node_id, cluster_size));
                     uprintln!(
                         "{TAG}: mTLS PKI loaded (node-{self_node_id}.alakir.internal, cluster={cluster_size})"
                     );
@@ -582,7 +900,6 @@ fn run() -> Result<(), SysError> {
                     } else {
                         TlsRole::ServerAdmin
                     };
-                    // Drop any stale slot with same conn_id.
                     for s in &mut sessions {
                         if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id) {
                             *s = None;
@@ -590,7 +907,7 @@ fn run() -> Result<(), SysError> {
                     }
                     let placed = if let Some(cfg) = srv_cfg.clone()
                         && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
-                        && let Some(sess) = TlsSession::new_server(rec.conn_id, role, cfg)
+                        && let Some(sess) = TlsSession::new_server(rec.conn_id, role, cfg, now_ms)
                     {
                         *dst = Some(sess);
                         true
@@ -598,27 +915,36 @@ fn run() -> Result<(), SysError> {
                         false
                     };
                     if !placed {
-                        let _ = net_cq.try_push(TlsNetRec {
-                            conn_id: rec.conn_id,
-                            op: TLS_NET_CLOSE,
-                            arg: 0,
-                            len: 0,
-                            _pad: 0,
-                            data: [0; TLS_CHUNK_BYTES],
-                        });
+                        push_net_cq_or_queue(
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            TlsNetRec {
+                                conn_id: rec.conn_id,
+                                op: TLS_NET_CLOSE,
+                                arg: 0,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; TLS_CHUNK_BYTES],
+                            },
+                        )?;
                     }
                 }
                 TLS_NET_OPEN_CLIENT_PEER => {
                     let remote_node = rec.arg as u64;
+                    // Evict any existing session with the same conn_id OR same ClientPeer remote_node
+                    // so a stale peer session can never shadow a fresh reconnect!
                     for s in &mut sessions {
-                        if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id) {
+                        if s.as_ref().is_some_and(|x| {
+                            x.conn_id == rec.conn_id
+                                || matches!(x.role, TlsRole::ClientPeer { remote_node: r } if r == remote_node)
+                        }) {
                             *s = None;
                         }
                     }
                     let placed = if let Some(cfg) = cli_cfg.clone()
                         && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
                         && let Some(mut sess) =
-                            TlsSession::new_client(rec.conn_id, remote_node, cfg)
+                            TlsSession::new_client_peer(rec.conn_id, remote_node, cfg, now_ms)
                     {
                         sess.drive(self_node_id, &mut scratch);
                         *dst = Some(sess);
@@ -627,14 +953,29 @@ fn run() -> Result<(), SysError> {
                         false
                     };
                     if !placed {
-                        let _ = net_cq.try_push(TlsNetRec {
-                            conn_id: rec.conn_id,
-                            op: TLS_NET_CLOSE,
-                            arg: 0,
-                            len: 0,
-                            _pad: 0,
-                            data: [0; TLS_CHUNK_BYTES],
-                        });
+                        push_net_cq_or_queue(
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            TlsNetRec {
+                                conn_id: rec.conn_id,
+                                op: TLS_NET_CLOSE,
+                                arg: 0,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; TLS_CHUNK_BYTES],
+                            },
+                        )?;
+                    }
+                }
+                TLS_NET_OPEN_CLIENT_EGRESS => {
+                    // `netd` confirms TCP Established for a `tlsd`-initiated egress socket: start ClientHello!
+                    if let Some(sess) = sessions
+                        .iter_mut()
+                        .flatten()
+                        .find(|s| s.conn_id == rec.conn_id && matches!(s.role, TlsRole::ClientEgress { .. }))
+                    {
+                        sess.awaiting_tcp = false;
+                        sess.drive(self_node_id, &mut scratch);
                     }
                 }
                 TLS_NET_RX_DATA => {
@@ -654,8 +995,22 @@ fn run() -> Result<(), SysError> {
                 }
                 TLS_NET_CLOSED => {
                     for s in &mut sessions {
-                        if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id) {
-                            *s = None;
+                        if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id)
+                            && let Some(mut sess) = s.take()
+                            && let TlsRole::ClientEgress { host_io_id } = sess.role
+                            && !sess.egress_replied
+                        {
+                            sess.drive(self_node_id, &mut scratch);
+                            let (st, body) = try_parse_http_response(&sess.rx_plain, true)
+                                .unwrap_or((0, Vec::new()));
+                            push_egress_done(
+                                &mut wasm_sq,
+                                &mut pending_egress_replies,
+                                &mut notify_wasm,
+                                host_io_id,
+                                st,
+                                body,
+                            )?;
                         }
                     }
                 }
@@ -663,7 +1018,8 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 2. Drain outbound Raft peer RPCs (`status == 0`) & admin HTTP replies from `wasm-sys`.
+        // 2. Drain outbound Raft peer RPCs (`status=0`), S3 egress requests (`status=1`),
+        //    and Admin HTTP responses (`status>=200`) from `wasm-sys`.
         for _ in 0..NET_RING_CAP {
             let cqe = match wasm_cq.try_pop() {
                 Ok(Some(c)) => c,
@@ -676,8 +1032,7 @@ fn run() -> Result<(), SysError> {
             did_work = true;
             let plen = (cqe.len as usize).min(NET_PAYLOAD_BYTES);
 
-            if cqe.status == 0 {
-                // Outbound Raft peer RPC: encrypt into established `ClientPeer` session for `to_node`.
+            if cqe.status == TLS_WASM_CQE_PEER {
                 let to_node = cqe.req_id;
                 if plen <= MAX_PEER_MSG_LEN
                     && let Some(sess) = sessions.iter_mut().flatten().find(|s| {
@@ -694,8 +1049,60 @@ fn run() -> Result<(), SysError> {
                     sess.tx_plain.push_back(frame);
                     sess.drive(self_node_id, &mut scratch);
                 }
+            } else if cqe.status == TLS_WASM_CQE_EGRESS {
+                let host_io_id = cqe.req_id;
+                let opened = if let Some(req) = decode_egress_wire(&cqe.data[..plen])
+                    && req.target_id == EGRESS_TARGET_S3
+                    && let Some((ip, port)) = s3_endpoint
+                    && let Some(cfg) = egress_cli_cfg.clone()
+                    && let Ok(method) = core::str::from_utf8(req.method)
+                    && matches!(method, "GET" | "PUT" | "DELETE")
+                    && let Ok(path) = core::str::from_utf8(req.path)
+                    && path.starts_with('/')
+                    && path.bytes().all(|b| (0x21..=0x7E).contains(&b))
+                    && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                {
+                    let cid = (1u64 << 63) | next_egress_seq;
+                    next_egress_seq = next_egress_seq.wrapping_add(1).max(1);
+                    let http_req = build_signed_s3_http_request(method, path, req.body);
+                    if let Some(sess) = TlsSession::new_client_egress(
+                        cid,
+                        host_io_id,
+                        S3_HOST_SNI,
+                        cfg,
+                        http_req,
+                        now_ms,
+                    ) {
+                        let mut open_rec = TlsNetRec {
+                            conn_id: cid,
+                            op: TLS_NET_OPEN_CLIENT_EGRESS,
+                            arg: port as u32,
+                            len: 4,
+                            _pad: 0,
+                            data: [0; TLS_CHUNK_BYTES],
+                        };
+                        open_rec.data[0..4].copy_from_slice(&ip);
+                        push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)?;
+                        *dst = Some(sess);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !opened {
+                    push_egress_done(
+                        &mut wasm_sq,
+                        &mut pending_egress_replies,
+                        &mut notify_wasm,
+                        host_io_id,
+                        0,
+                        Vec::new(),
+                    )?;
+                }
             } else {
-                // Authenticated admin HTTP response: format HTTP/1.1, encrypt, then close session.
+                // Authenticated admin HTTP response: format HTTP/1.1, encrypt, close_notify, then close.
                 let body_len = plen.min(MAX_HTTP_BODY_LEN);
                 if let Some(sess) = sessions
                     .iter_mut()
@@ -710,11 +1117,22 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 3. Drive sessions, dispatch decrypted plaintext to `wasm-sys`, and flush ciphertext to `netd`.
+        // 3. Drive sessions, enforce handshake/egress timeouts, dispatch plaintext, flush ciphertext.
         for slot in &mut sessions {
             let Some(sess) = slot.as_mut() else {
                 continue;
             };
+            // Close stalled unauthenticated handshakes (:9000 slowloris defense) & timed-out egress.
+            if !sess.closing {
+                let elapsed = now_ms.saturating_sub(sess.created_ms);
+                if (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
+                    || (matches!(sess.role, TlsRole::ClientEgress { .. })
+                        && elapsed >= EGRESS_TIMEOUT_MS)
+                {
+                    sess.closing = true;
+                }
+            }
+
             sess.drive(self_node_id, &mut scratch);
 
             // Process decrypted application plaintext.
@@ -762,83 +1180,218 @@ fn run() -> Result<(), SysError> {
                         }
                     }
                     Some(AuthedPeer::Admin) => {
-                        if !sess.admin_req_sent && find_header_end(&sess.rx_plain).is_some() {
-                            sess.admin_req_sent = true;
-                            if let Some((method, path)) = parse_admin_http(&sess.rx_plain) {
-                                let mut sqe = NetSqe {
-                                    req_id: sess.conn_id,
-                                    len: 0,
-                                    _pad: 0,
-                                    data: [0; NET_PAYLOAD_BYTES],
-                                };
-                                if let Some(n) = encode_http_wire(&mut sqe.data, method, path) {
-                                    sqe.len = n as u32;
-                                    match wasm_sq.try_push(sqe) {
-                                        Ok(()) => notify_wasm = true,
-                                        Err(RingErr::Full) => {
-                                            sess.tx_plain.push_back(format_http_response(
-                                                503,
-                                                b"busy\n",
-                                            ));
+                        if !sess.admin_req_sent {
+                            if let Some(hdr_end) = find_http_header_end(&sess.rx_plain) {
+                                if hdr_end > MAX_ADMIN_HEADER_BYTES {
+                                    sess.admin_req_sent = true;
+                                    sess.tx_plain
+                                        .push_back(format_http_response(431, b"headers too large\n"));
+                                    sess.close_after_tx = true;
+                                    sess.rx_plain.clear();
+                                    sess.drive(self_node_id, &mut scratch);
+                                    did_work = true;
+                                } else if has_cross_site_browser_headers(&sess.rx_plain[..hdr_end])
+                                {
+                                    sess.admin_req_sent = true;
+                                    sess.tx_plain
+                                        .push_back(format_http_response(403, b"csrf rejected\n"));
+                                    sess.close_after_tx = true;
+                                    sess.rx_plain.clear();
+                                    sess.drive(self_node_id, &mut scratch);
+                                    did_work = true;
+                                } else {
+                                    match parse_http_request_head(&sess.rx_plain[..hdr_end]) {
+                                        Err(status) => {
+                                            sess.admin_req_sent = true;
+                                            let msg: &[u8] = if status == 413 {
+                                                b"payload too large\n"
+                                            } else {
+                                                b"bad request\n"
+                                            };
+                                            sess.tx_plain
+                                                .push_back(format_http_response(status, msg));
                                             sess.close_after_tx = true;
+                                            sess.rx_plain.clear();
+                                            sess.drive(self_node_id, &mut scratch);
+                                            did_work = true;
                                         }
-                                        Err(RingErr::CorruptPeer) => {
-                                            return Err(SysError::Fault);
+                                        Ok((method, path, cl)) => {
+                                            let total_needed = hdr_end + cl;
+                                            if sess.rx_plain.len() > total_needed {
+                                                // Reject unexpected trailing pipelined bytes.
+                                                sess.admin_req_sent = true;
+                                                sess.tx_plain.push_back(format_http_response(
+                                                    400,
+                                                    b"bad request\n",
+                                                ));
+                                                sess.close_after_tx = true;
+                                                sess.rx_plain.clear();
+                                                sess.drive(self_node_id, &mut scratch);
+                                                did_work = true;
+                                            } else if sess.rx_plain.len() == total_needed {
+                                                sess.admin_req_sent = true;
+                                                let body = &sess.rx_plain[hdr_end..total_needed];
+                                                if method == b"POST" && path == b"/admin/egress/s3" {
+                                                    if let Some((ip, port)) = parse_ipv4_port(body) {
+                                                        s3_endpoint = Some((ip, port));
+                                                        uprintln!(
+                                                            "{TAG}: configured S3 egress {}.{}.{}.{}:{port} (SNI={S3_HOST_SNI})",
+                                                            ip[0], ip[1], ip[2], ip[3]
+                                                        );
+                                                        sess.tx_plain.push_back(
+                                                            format_http_response(
+                                                                200,
+                                                                b"s3 configured\n",
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        sess.tx_plain.push_back(
+                                                            format_http_response(
+                                                                400,
+                                                                b"bad s3 endpoint\n",
+                                                            ),
+                                                        );
+                                                    }
+                                                    sess.close_after_tx = true;
+                                                } else {
+                                                    let mut sqe = NetSqe {
+                                                        req_id: sess.conn_id,
+                                                        len: 0,
+                                                        _pad: 0,
+                                                        data: [0; NET_PAYLOAD_BYTES],
+                                                    };
+                                                    if let Some(n) = encode_http_wire(
+                                                        &mut sqe.data,
+                                                        method,
+                                                        path,
+                                                        body,
+                                                    ) {
+                                                        sqe.len = n as u32;
+                                                        match wasm_sq.try_push(sqe) {
+                                                            Ok(()) => notify_wasm = true,
+                                                            Err(RingErr::Full) => {
+                                                                sess.tx_plain.push_back(
+                                                                    format_http_response(
+                                                                        503, b"busy\n",
+                                                                    ),
+                                                                );
+                                                                sess.close_after_tx = true;
+                                                            }
+                                                            Err(RingErr::CorruptPeer) => {
+                                                                return Err(SysError::Fault);
+                                                            }
+                                                        }
+                                                    } else {
+                                                        sess.tx_plain.push_back(
+                                                            format_http_response(
+                                                                400,
+                                                                b"bad request\n",
+                                                            ),
+                                                        );
+                                                        sess.close_after_tx = true;
+                                                    }
+                                                }
+                                                sess.rx_plain.clear();
+                                                sess.drive(self_node_id, &mut scratch);
+                                                did_work = true;
+                                            }
                                         }
                                     }
-                                } else {
-                                    sess.tx_plain
-                                        .push_back(format_http_response(400, b"bad request\n"));
-                                    sess.close_after_tx = true;
                                 }
-                            } else {
+                            } else if sess.rx_plain.len() > MAX_ADMIN_HEADER_BYTES {
+                                sess.admin_req_sent = true;
                                 sess.tx_plain
-                                    .push_back(format_http_response(400, b"bad request\n"));
+                                    .push_back(format_http_response(431, b"headers too large\n"));
                                 sess.close_after_tx = true;
+                                sess.rx_plain.clear();
+                                sess.drive(self_node_id, &mut scratch);
+                                did_work = true;
                             }
+                        }
+                    }
+                    Some(AuthedPeer::Egress) => {
+                        if let TlsRole::ClientEgress { host_io_id } = sess.role
+                            && !sess.egress_replied
+                            && let Some((st, body)) =
+                                try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                        {
+                            sess.egress_replied = true;
+                            sess.close_after_tx = true;
                             sess.rx_plain.clear();
+                            push_egress_done(
+                                &mut wasm_sq,
+                                &mut pending_egress_replies,
+                                &mut notify_wasm,
+                                host_io_id,
+                                st,
+                                body,
+                            )?;
                             sess.drive(self_node_id, &mut scratch);
                             did_work = true;
-                        } else if !sess.admin_req_sent && sess.rx_plain.len() > 2048 {
-                            sess.closing = true;
                         }
                     }
                     None => {}
                 }
             }
 
+            // If an egress session closed/failed before delivering a reply, send status=0 error cleanly.
+            if let TlsRole::ClientEgress { host_io_id } = sess.role
+                && !sess.egress_replied
+                && (sess.closing || sess.peer_closed)
+            {
+                let (st, body) =
+                    try_parse_http_response(&sess.rx_plain, true).unwrap_or((0, Vec::new()));
+                sess.egress_replied = true;
+                sess.closing = true;
+                push_egress_done(
+                    &mut wasm_sq,
+                    &mut pending_egress_replies,
+                    &mut notify_wasm,
+                    host_io_id,
+                    st,
+                    body,
+                )?;
+                did_work = true;
+            }
+
             // Flush encrypted ciphertext chunks to `netd` (`SHM_NET_TLS` CQ).
-            while !sess.tx_cipher.is_empty() {
-                let take = sess.tx_cipher.len().min(TLS_CHUNK_BYTES);
-                let mut rec = TlsNetRec {
-                    conn_id: sess.conn_id,
-                    op: TLS_NET_TX_DATA,
-                    arg: 0,
-                    len: take as u32,
-                    _pad: 0,
-                    data: [0; TLS_CHUNK_BYTES],
-                };
-                for i in 0..take {
-                    rec.data[i] = sess.tx_cipher[i];
-                }
-                match net_cq.try_push(rec) {
-                    Ok(()) => {
-                        for _ in 0..take {
-                            let _ = sess.tx_cipher.pop_front();
-                        }
-                        did_work = true;
+            if pending_net_cq.is_empty() {
+                while !sess.tx_cipher.is_empty() {
+                    let take = sess.tx_cipher.len().min(TLS_CHUNK_BYTES);
+                    let mut rec = TlsNetRec {
+                        conn_id: sess.conn_id,
+                        op: TLS_NET_TX_DATA,
+                        arg: 0,
+                        len: take as u32,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    };
+                    for i in 0..take {
+                        rec.data[i] = sess.tx_cipher[i];
                     }
-                    Err(RingErr::Full) => break,
-                    Err(RingErr::CorruptPeer) => {
-                        uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
-                        return Err(SysError::Fault);
+                    match net_cq.try_push(rec) {
+                        Ok(()) => {
+                            for _ in 0..take {
+                                let _ = sess.tx_cipher.pop_front();
+                            }
+                            did_work = true;
+                        }
+                        Err(RingErr::Full) => break,
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
+                            return Err(SysError::Fault);
+                        }
                     }
                 }
             }
 
-            // Once admin response (or TLS error) has flushed all ciphertext, tell `netd` to close.
-            let done_closing = (sess.closing || (sess.close_after_tx && sess.tx_plain.is_empty()))
-                && sess.tx_cipher.is_empty();
+            // Once response (including TLS 1.3 close_notify) or TLS error flushed all ciphertext, close.
+            let done_closing = (sess.closing
+                || (sess.close_after_tx
+                    && sess.tx_plain.is_empty()
+                    && (sess.close_notify_sent || sess.authed.is_none())))
+                && sess.tx_cipher.is_empty()
+                && pending_net_cq.is_empty();
             if done_closing {
                 let close_rec = TlsNetRec {
                     conn_id: sess.conn_id,
@@ -848,9 +1401,16 @@ fn run() -> Result<(), SysError> {
                     _pad: 0,
                     data: [0; TLS_CHUNK_BYTES],
                 };
-                if net_cq.try_push(close_rec).is_ok() {
-                    *slot = None;
-                    did_work = true;
+                match net_cq.try_push(close_rec) {
+                    Ok(()) => {
+                        *slot = None;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full) => {}
+                    Err(RingErr::CorruptPeer) => {
+                        uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
+                        return Err(SysError::Fault);
+                    }
                 }
             }
         }
@@ -860,13 +1420,19 @@ fn run() -> Result<(), SysError> {
             return Err(e);
         }
 
-        // Sleep in `ipc_recv` only when idle and no pending ciphertext awaits `net_cq` room.
-        let has_pending_tx = sessions
-            .iter()
-            .flatten()
-            .any(|s| !s.tx_cipher.is_empty() || s.closing || s.close_after_tx);
+        // Sleep in `ipc_recv` only when completely idle (zero pending TX, zero active handshakes/egress).
+        let has_pending_work = !pending_net_cq.is_empty()
+            || pending_cluster_cfg.is_some()
+            || !pending_egress_replies.is_empty()
+            || sessions.iter().flatten().any(|s| {
+                !s.tx_cipher.is_empty()
+                    || s.closing
+                    || s.close_after_tx
+                    || s.authed.is_none()
+                    || matches!(s.role, TlsRole::ClientEgress { .. })
+            });
         if !did_work {
-            if has_pending_tx {
+            if has_pending_work {
                 user::yield_now();
                 continue;
             }

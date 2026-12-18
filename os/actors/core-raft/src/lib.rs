@@ -16,14 +16,15 @@ use std::fmt::Write as _;
 
 use alakir_core::raft::{
     HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig, RaftEffect,
-    RaftEvent, RaftNode, RaftRole,
+    RaftEvent, RaftMsg, RaftNode, RaftRole,
 };
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::NodeId;
 #[cfg(target_arch = "wasm32")]
 use alakir_os_abi::decode_input;
 use alakir_os_abi::{
-    ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN,
+    ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
+    MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN,
 };
 
 const MAX_QUEUED_REQS: usize = 16;
@@ -79,8 +80,15 @@ struct PendingRead {
     kind: ReadKind,
 }
 
+struct QueuedHttpReq {
+    req_id: u64,
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
 struct CoreRaftActor {
-    node_id: NodeId,
+    node_id: Option<NodeId>,
     cluster_size: u8,
     phase: BootPhase,
     raft: Option<RaftNode<Command, ()>>,
@@ -100,15 +108,16 @@ struct CoreRaftActor {
     pending_apply: Vec<LogEntry<Command>>,
     pending_proposals: BTreeMap<u64, PendingProposal>,
     pending_reads: BTreeMap<u64, PendingRead>,
-    ready_reads: Vec<(u64, u64)>, // (read_id, read_index)
-    queued_reqs: VecDeque<(u64, String, String)>,
+    pending_egress: BTreeMap<u64, u64>, // io_id -> http req_id
+    ready_reads: Vec<(u64, u64)>,       // (read_id, read_index)
+    queued_reqs: VecDeque<QueuedHttpReq>,
 }
 
 impl CoreRaftActor {
     fn new() -> Self {
         Self {
-            node_id: NodeId(1),
-            cluster_size: 1,
+            node_id: None,
+            cluster_size: 0,
             phase: BootPhase::Uninitialized,
             raft: None,
             state: ClusterState::new(),
@@ -127,6 +136,7 @@ impl CoreRaftActor {
             pending_apply: Vec::new(),
             pending_proposals: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
+            pending_egress: BTreeMap::new(),
             ready_reads: Vec::new(),
             queued_reqs: VecDeque::new(),
         }
@@ -145,7 +155,7 @@ impl CoreRaftActor {
     }
 
     fn start_boot_recovery(&mut self, batch: &mut CmdBatchWriter<'_>) {
-        if !matches!(self.phase, BootPhase::Uninitialized) {
+        if !matches!(self.phase, BootPhase::Uninitialized) || self.node_id.is_none() {
             return;
         }
         self.phase = BootPhase::Recovering {
@@ -165,6 +175,10 @@ impl CoreRaftActor {
         entries: Vec<LogEntry<Command>>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        let Some(node_id) = self.node_id else {
+            self.fail_all_pending(b"unconfigured node\n", batch);
+            return;
+        };
         self.max_wal_index = entries.last().map_or(0, |e| e.index);
         // Preserve logical lease clock monotonicity across cold reboots by seeding
         // `clock_offset_ms` from the highest timestamp committed in the recovered WAL.
@@ -189,17 +203,17 @@ impl CoreRaftActor {
             heartbeat_interval: 2,
             election_timeout_min: if self.cluster_size > 1 { 6 } else { 4 },
             election_timeout_max: if self.cluster_size > 1 { 12 } else { 6 },
-            // Cap AppendEntries batch to 2 entries so every RPC fits comfortably inside 960B frames.
-            max_entries_per_append: 2,
+            // Strictly 1 entry per AppendEntries so even max-size 512B KV entries always fit in 960B frames.
+            max_entries_per_append: 1,
         };
         let voters: Vec<NodeId> = if self.cluster_size == 3 {
             vec![NodeId(1), NodeId(2), NodeId(3)]
         } else {
-            vec![self.node_id]
+            vec![node_id]
         };
-        let seed = 0xA1A8_0009u64 ^ self.node_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let seed = 0xA1A8_0009u64 ^ node_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut node = RaftNode::from_persisted(
-            self.node_id,
+            node_id,
             cfg,
             MembershipConfig::new(voters),
             hard_state,
@@ -319,9 +333,13 @@ impl CoreRaftActor {
         for (_, r) in reads {
             let _ = batch.push_reply_http(r.req_id, 500, msg);
         }
-        self.ready_reads.clear();
-        while let Some((req_id, _, _)) = self.queued_reqs.pop_front() {
+        let egress = core::mem::take(&mut self.pending_egress);
+        for (_, req_id) in egress {
             let _ = batch.push_reply_http(req_id, 500, msg);
+        }
+        self.ready_reads.clear();
+        while let Some(q) = self.queued_reqs.pop_front() {
+            let _ = batch.push_reply_http(q.req_id, 500, msg);
         }
     }
 
@@ -429,10 +447,10 @@ impl CoreRaftActor {
             if batch.remaining_bytes() < BLOCK_SIZE + 64 + MAX_HTTP_BODY_LEN {
                 return;
             }
-            let Some((req_id, method, path)) = self.queued_reqs.pop_front() else {
+            let Some(q) = self.queued_reqs.pop_front() else {
                 return;
             };
-            self.dispatch_http(req_id, &method, &path, batch);
+            self.dispatch_http(q.req_id, &q.method, &q.path, &q.body, batch);
             // Loop back to immediately submit any WAL writes generated by `dispatch_http`.
         }
     }
@@ -559,6 +577,7 @@ impl CoreRaftActor {
         req_id: u64,
         method: &str,
         raw_path: &str,
+        body: &[u8],
         batch: &mut CmdBatchWriter<'_>,
     ) {
         let (path, query) = match raw_path.split_once('?') {
@@ -579,6 +598,58 @@ impl CoreRaftActor {
             return;
         }
 
+        // Capability-gated S3 object storage egress (`POST /raft/s3/<key>` with body, `GET /raft/s3/<key>`).
+        if let Some(key) = path.strip_prefix("/raft/s3/") {
+            let valid_key = !key.is_empty()
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+            if query.is_some() || !valid_key {
+                let _ = batch.push_reply_http(req_id, 400, b"bad s3 key\n");
+                return;
+            }
+            let s3_path = format!("/alakir-os/{key}");
+            match method {
+                "POST" | "PUT" => {
+                    if body.is_empty() || body.len() > MAX_EGRESS_BODY_LEN {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad s3 body\n");
+                        return;
+                    }
+                    let io_id = self.alloc_io_id();
+                    if batch.push_egress_http(
+                        io_id,
+                        EGRESS_TARGET_S3,
+                        b"PUT",
+                        s3_path.as_bytes(),
+                        body,
+                    ) {
+                        self.pending_egress.insert(io_id, req_id);
+                    } else {
+                        let _ = batch.push_reply_http(req_id, 503, b"egress busy\n");
+                    }
+                }
+                "GET" => {
+                    let io_id = self.alloc_io_id();
+                    if batch.push_egress_http(
+                        io_id,
+                        EGRESS_TARGET_S3,
+                        b"GET",
+                        s3_path.as_bytes(),
+                        b"",
+                    ) {
+                        self.pending_egress.insert(io_id, req_id);
+                    } else {
+                        let _ = batch.push_reply_http(req_id, 503, b"egress busy\n");
+                    }
+                }
+                _ => {
+                    let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+                }
+            }
+            return;
+        }
+
         if let Some(rest) = path.strip_prefix("/raft/kv/") {
             match method {
                 "GET" => {
@@ -595,15 +666,27 @@ impl CoreRaftActor {
                     );
                 }
                 "POST" => {
-                    let Some((key, val)) = rest.split_once('/') else {
-                        let _ = batch.push_reply_http(req_id, 400, b"expected /raft/kv/<k>/<v>\n");
-                        return;
-                    };
                     let Some(expected_version) = cas_expected else {
                         let _ = batch.push_reply_http(req_id, 400, b"bad cas query\n");
                         return;
                     };
-                    if key.is_empty() || val.is_empty() || val.contains('/') {
+                    // Support BOTH `POST /raft/kv/<k>/<v>` AND `POST /raft/kv/<k>` with HTTP body!
+                    let (key, val_bytes): (&str, &[u8]) = if let Some((k, v)) = rest.split_once('/')
+                    {
+                        if !body.is_empty() || v.is_empty() || v.contains('/') {
+                            let _ = batch.push_reply_http(req_id, 400, b"bad kv args\n");
+                            return;
+                        }
+                        (k, v.as_bytes())
+                    } else {
+                        if body.is_empty() {
+                            let _ =
+                                batch.push_reply_http(req_id, 400, b"expected /raft/kv/<k>/<v> or body\n");
+                            return;
+                        }
+                        (rest, body)
+                    };
+                    if key.is_empty() {
                         let _ = batch.push_reply_http(req_id, 400, b"bad kv args\n");
                         return;
                     }
@@ -612,7 +695,7 @@ impl CoreRaftActor {
                         Command::KvCas {
                             key: key.to_string(),
                             expected_version,
-                            value: val.as_bytes().to_vec(),
+                            value: val_bytes.to_vec(),
                             now_ms: self.now_ms,
                         },
                         ProposalKind::KvCas {
@@ -768,8 +851,8 @@ impl CoreRaftActor {
                 node_id,
                 cluster_size,
             } => {
-                if matches!(self.phase, BootPhase::Uninitialized) {
-                    self.node_id = NodeId(node_id);
+                if self.node_id.is_none() && (1..=3).contains(&node_id) && (1..=3).contains(&cluster_size) {
+                    self.node_id = Some(NodeId(node_id));
                     self.cluster_size = cluster_size;
                     self.start_boot_recovery(&mut batch);
                 }
@@ -779,6 +862,15 @@ impl CoreRaftActor {
                     && let Some(msg) = rpc::decode_raft_msg(payload)
                     && let Some(raft) = self.raft.as_mut()
                 {
+                    // Bind Raft payload `candidate_id` / `leader_id` strictly to the mTLS-verified `from`.
+                    let sender_ok = match &msg {
+                        RaftMsg::VoteReq(r) => r.candidate_id == NodeId(from),
+                        RaftMsg::AppendReq(r) => r.leader_id == NodeId(from),
+                        _ => true,
+                    };
+                    if !sender_ok {
+                        return batch.finish().unwrap_or(0);
+                    }
                     let effs = raft.step(RaftEvent::Message {
                         from: NodeId(from),
                         msg,
@@ -787,6 +879,20 @@ impl CoreRaftActor {
                         self.fail_all_pending(b"wal error\n", &mut batch);
                     } else {
                         self.pump(&mut batch);
+                    }
+                }
+            }
+            ActorInput::EgressDone {
+                io_id,
+                status,
+                body,
+            } => {
+                if let Some(req_id) = self.pending_egress.remove(&io_id) {
+                    if status == 0 {
+                        let _ = batch.push_reply_http(req_id, 502, b"s3 egress error\n");
+                    } else {
+                        let take = body.len().min(MAX_HTTP_BODY_LEN);
+                        let _ = batch.push_reply_http(req_id, status, &body[..take]);
                     }
                 }
             }
@@ -818,6 +924,7 @@ impl CoreRaftActor {
                 req_id,
                 method,
                 path,
+                body,
             } => {
                 let (Ok(m), Ok(p)) = (core::str::from_utf8(method), core::str::from_utf8(path))
                 else {
@@ -828,10 +935,17 @@ impl CoreRaftActor {
                     let _ = batch.push_reply_http(req_id, 503, b"raft queue full\n");
                     return batch.finish().unwrap_or(0);
                 }
-                self.queued_reqs
-                    .push_back((req_id, m.to_string(), p.to_string()));
+                self.queued_reqs.push_back(QueuedHttpReq {
+                    req_id,
+                    method: m.to_string(),
+                    path: p.to_string(),
+                    body: body.to_vec(),
+                });
                 if matches!(self.phase, BootPhase::Uninitialized) {
-                    self.start_boot_recovery(&mut batch);
+                    // Only recover once trusted `ClusterCfg` has arrived (never default to 1-node Leader!).
+                    if self.node_id.is_some() {
+                        self.start_boot_recovery(&mut batch);
+                    }
                 } else {
                     self.pump(&mut batch);
                 }

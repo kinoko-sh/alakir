@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod chacha20poly1305;
+pub mod sigv4;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -57,9 +58,14 @@ pub const BUILD_EPOCH_SECS: u64 = 1_767_225_600;
 
 static UPTIME_SECS: AtomicU64 = AtomicU64::new(0);
 
-/// Update monotonic uptime (seconds) used by `AlakirClock` for X.509 validity checks.
+/// Update monotonic uptime (seconds) used by `AlakirClock` for X.509 validity checks and SigV4 dates.
 pub fn set_uptime_secs(secs: u64) {
     UPTIME_SECS.store(secs, Ordering::Relaxed);
+}
+
+/// Current UNIX timestamp (seconds since 1970-01-01T00:00:00Z).
+pub fn current_unix_secs() -> u64 {
+    BUILD_EPOCH_SECS.saturating_add(UPTIME_SECS.load(Ordering::Relaxed))
 }
 
 #[derive(Debug)]
@@ -612,6 +618,21 @@ pub fn build_mtls_client_config(
             vec![CertificateDer::from(cert_der.to_vec())],
             PrivateKeyDer::Pkcs8(key_pkcs8_der.to_vec().into()),
         )?;
+    Ok(Arc::new(cfg))
+}
+
+/// Build a TLS 1.3 outbound HTTPS/S3 client config verifying the server certificate against `ca_der`.
+pub fn build_tls_client_config(ca_der: &[u8]) -> Result<Arc<ClientConfig>, Error> {
+    let provider = crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca_der.to_vec()))
+        .map_err(|e| Error::General(format!("bad CA cert: {e}")))?;
+
+    let cfg = ClientConfig::builder_with_details(provider, Arc::new(AlakirClock))
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 

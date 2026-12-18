@@ -168,6 +168,7 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
             req_id,
             method,
             path,
+            body: _,
         } => {
             if method == b"GET" && path == b"/health" {
                 let _ = batch.push_reply_http(req_id, 200, b"ok\n");
@@ -233,6 +234,17 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
                             let block = [0xEEu8; BLOCK_SIZE];
                             let io_id = state.alloc_io_id();
                             let _ = batch.push_blk_write(io_id, 4, &block);
+                            return StepOut::BatchLen(batch.finish().unwrap_or(0));
+                        }
+                        b"/bad-egress" => {
+                            let io_id = state.alloc_io_id();
+                            let _ = batch.push_egress_http(
+                                io_id,
+                                alakir_os_abi::EGRESS_TARGET_S3,
+                                b"GET",
+                                b"/stolen",
+                                b"",
+                            );
                             return StepOut::BatchLen(batch.finish().unwrap_or(0));
                         }
                         _ => {}
@@ -338,7 +350,8 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
         }
         ActorInput::Tick { .. }
         | ActorInput::ClusterCfg { .. }
-        | ActorInput::PeerMsg { .. } => {}
+        | ActorInput::PeerMsg { .. }
+        | ActorInput::EgressDone { .. } => {}
     }
 
     StepOut::BatchLen(batch.finish().unwrap_or(0))

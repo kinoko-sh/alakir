@@ -34,6 +34,12 @@ pub const TLS_NET_RX_DATA: u32 = 5;
 pub const TLS_NET_CLOSED: u32 = 6;
 pub const TLS_NET_TX_DATA: u32 = 7;
 pub const TLS_NET_CLOSE: u32 = 8;
+pub const TLS_NET_OPEN_CLIENT_EGRESS: u32 = 9;
+
+/// `NetCqe::status` discriminators on `SHM_TLS_WASM` CQ (`wasm-sys` -> `tlsd`).
+/// Values `200..=599` are authenticated Admin mTLS HTTP responses.
+pub const TLS_WASM_CQE_PEER: u16 = 0;
+pub const TLS_WASM_CQE_EGRESS: u16 = 1;
 
 /// Opcodes stored in `BlkSqe::op` (plain integers — never Rust `enum`s in shared memory).
 pub const BLK_OP_READ: u32 = 1;

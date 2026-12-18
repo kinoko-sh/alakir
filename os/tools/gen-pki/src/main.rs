@@ -32,6 +32,7 @@ fn sign_leaf(
     cn: &str,
     dns_sans: &[&str],
     include_loopback_ip: bool,
+    ekus: &[ExtendedKeyUsagePurpose],
 ) -> (rcgen::Certificate, KeyPair) {
     let key = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 leaf key");
     let mut params = CertificateParams::new(
@@ -46,10 +47,7 @@ fn sign_leaf(
     params.not_before = date_time_ymd(2025, 1, 1);
     params.not_after = date_time_ymd(2035, 1, 1);
     params.distinguished_name.push(DnType::CommonName, cn);
-    params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
+    params.extended_key_usages = ekus.to_vec();
     let cert = params.signed_by(&key, ca_cert, ca_key).expect("sign leaf");
     (cert, key)
 }
@@ -61,7 +59,9 @@ fn main() {
     // Idempotent: if CA + all certs already exist, skip regeneration so cargo rebuilds stay cached.
     if out_dir.join("ca.der").is_file()
         && out_dir.join("node3.key.der").is_file()
+        && out_dir.join("node2.pem").is_file()
         && out_dir.join("admin.pem").is_file()
+        && out_dir.join("s3.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
     {
         return;
@@ -74,9 +74,25 @@ fn main() {
     for i in 1..=3 {
         let cn = format!("node-{i}");
         let san = format!("node-{i}.alakir.internal");
-        let (cert, key) = sign_leaf(&ca_cert, &ca_key, &cn, &[&san, "localhost"], true);
+        let (cert, key) = sign_leaf(
+            &ca_cert,
+            &ca_key,
+            &cn,
+            &[&san],
+            false,
+            &[
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+        );
         fs::write(out_dir.join(format!("node{i}.der")), cert.der().as_ref()).unwrap();
         fs::write(out_dir.join(format!("node{i}.key.der")), key.serialize_der()).unwrap();
+        fs::write(out_dir.join(format!("node{i}.pem")), cert.pem()).unwrap();
+        fs::write(
+            out_dir.join(format!("node{i}.key.pem")),
+            key.serialize_pem(),
+        )
+        .unwrap();
     }
 
     let (admin_cert, admin_key) = sign_leaf(
@@ -85,10 +101,22 @@ fn main() {
         "admin",
         &["admin.alakir.internal"],
         false,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
     );
     fs::write(out_dir.join("admin.der"), admin_cert.der().as_ref()).unwrap();
     fs::write(out_dir.join("admin.pem"), admin_cert.pem()).unwrap();
     fs::write(out_dir.join("admin.key.pem"), admin_key.serialize_pem()).unwrap();
+
+    let (s3_cert, s3_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "s3",
+        &["s3.alakir.internal"],
+        false,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    fs::write(out_dir.join("s3.pem"), s3_cert.pem()).unwrap();
+    fs::write(out_dir.join("s3.key.pem"), s3_key.serialize_pem()).unwrap();
 
     let (rogue_ca, rogue_ca_key) = make_ca("Untrusted Rogue CA");
     let (rogue_cert, rogue_key) = sign_leaf(
@@ -97,6 +125,7 @@ fn main() {
         "admin",
         &["admin.alakir.internal"],
         false,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
     );
     fs::write(out_dir.join("rogue.pem"), rogue_cert.pem()).unwrap();
     fs::write(out_dir.join("rogue.key.pem"), rogue_key.serialize_pem()).unwrap();

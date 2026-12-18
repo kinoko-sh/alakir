@@ -68,6 +68,11 @@ pub fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]
 }
 
 fn chacha20_xor(key: &[u8; KEY_LEN], mut counter: u32, nonce: &[u8; NONCE_LEN], buf: &mut [u8]) {
+    let blocks = buf.len().div_ceil(64);
+    assert!(
+        (counter as u64).saturating_add(blocks as u64) <= u32::MAX as u64,
+        "RFC 8439 ChaCha20 32-bit block counter overflow"
+    );
     for chunk in buf.chunks_mut(64) {
         let mut ks = chacha20_block(key, counter, nonce);
         for (b, &k) in chunk.iter_mut().zip(ks.iter()) {

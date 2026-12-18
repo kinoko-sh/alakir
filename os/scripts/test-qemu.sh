@@ -132,13 +132,19 @@ def free_port() -> int:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
-def http_req(port: int, method: str, path: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
+def http_req(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, path, headers=headers or {})
+        conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, body
+        resp_body = resp.read().decode("utf-8", errors="replace")
+        return resp.status, resp_body
     finally:
         conn.close()
 
@@ -171,6 +177,8 @@ def https_mtls_req(
     path: str,
     cert_pem: str | None = None,
     key_pem: str | None = None,
+    body: bytes = b"",
+    extra_headers: list[str] | None = None,
 ) -> tuple[int, str]:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -181,8 +189,13 @@ def https_mtls_req(
     raw = socket.create_connection(("127.0.0.1", port), timeout=5)
     try:
         with ctx.wrap_socket(raw, server_hostname="node-1.alakir.internal") as tls:
-            req = f"{method} {path} HTTP/1.1\r\nHost: node-1.alakir.internal\r\nConnection: close\r\n\r\n"
-            tls.sendall(req.encode("ascii"))
+            hdrs = [f"Host: node-1.alakir.internal", "Connection: close"]
+            if body:
+                hdrs.append(f"Content-Length: {len(body)}")
+            if extra_headers:
+                hdrs.extend(extra_headers)
+            req = f"{method} {path} HTTP/1.1\r\n" + "\r\n".join(hdrs) + "\r\n\r\n"
+            tls.sendall(req.encode("ascii") + body)
             chunks = []
             while True:
                 data = tls.recv(4096)
@@ -192,11 +205,136 @@ def https_mtls_req(
         raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
         if "\r\n\r\n" not in raw_resp:
             raise ssl.SSLError(f"incomplete TLS HTTP response: {raw_resp!r}")
-        head, body = raw_resp.split("\r\n\r\n", 1)
+        head, resp_body = raw_resp.split("\r\n\r\n", 1)
         status = int(head.split(" ", 2)[1])
-        return status, body
+        return status, resp_body
     finally:
         raw.close()
+
+class MockSigV4S3Server:
+    """Minimal TLS 1.3 HTTPS server verifying real AWS Signature Version 4 (AWS4-HMAC-SHA256)."""
+    ACCESS_KEY = "AKIAALAKIRTEST000001"
+    SECRET_KEY = "alakir-dev-s3-secret-key-0000000000000000"
+
+    def __init__(self, cert_pem: str, key_pem: str):
+        import hashlib, hmac
+        self.hashlib = hashlib
+        self.hmac = hmac
+        self.store: dict[str, bytes] = {}
+        self.verified_requests = 0
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.stop_evt = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _verify_sigv4(self, method: str, path: str, headers: dict[str, str], body: bytes) -> bool:
+        amz_date = headers.get("x-amz-date", "")
+        content_hash = headers.get("x-amz-content-sha256", "")
+        auth = headers.get("authorization", "")
+        host = headers.get("host", "")
+        if len(amz_date) < 8:
+            return False
+        date_stamp = amz_date[:8]
+        actual_hash = self.hashlib.sha256(body).hexdigest()
+        if content_hash != actual_hash:
+            return False
+        def hm(k: bytes, m: str) -> bytes:
+            return self.hmac.new(k, m.encode("utf-8"), self.hashlib.sha256).digest()
+        kd = hm(("AWS4" + self.SECRET_KEY).encode("utf-8"), date_stamp)
+        kr = hm(kd, "us-east-1")
+        ks = hm(kr, "s3")
+        krq = hm(ks, "aws4_request")
+        uri, query = (path.split("?", 1) + [""])[:2]
+        canon = (
+            f"{method}\n{uri}\n{query}\n"
+            f"host:{host}\nx-amz-content-sha256:{content_hash}\nx-amz-date:{amz_date}\n\n"
+            f"host;x-amz-content-sha256;x-amz-date\n{content_hash}"
+        )
+        scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+        sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{self.hashlib.sha256(canon.encode()).hexdigest()}"
+        expected_sig = self.hmac.new(krq, sts.encode("utf-8"), self.hashlib.sha256).hexdigest()
+        expected_auth = f"AWS4-HMAC-SHA256 Credential={self.ACCESS_KEY}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+        return self.hmac.compare_digest(auth, expected_auth)
+
+    def _handle(self, conn: socket.socket):
+        try:
+            conn.settimeout(3.0)
+            with self.ctx.wrap_socket(conn, server_side=True) as tls:
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                if b"\r\n\r\n" not in buf:
+                    return
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                lines = head.decode("utf-8", errors="replace").split("\r\n")
+                method, path, _ = lines[0].split(" ", 2)
+                headers = {}
+                for ln in lines[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                cl = int(headers.get("content-length", "0"))
+                while len(rest) < cl:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                body = rest[:cl]
+                if not self._verify_sigv4(method, path, headers, body):
+                    resp_body = b"sigv4 mismatch\n"
+                    tls.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                    return
+                self.verified_requests += 1
+                if method == "PUT":
+                    self.store[path] = body
+                    resp_body = b"stored\n"
+                    tls.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                elif method == "GET":
+                    if path in self.store:
+                        resp_body = self.store[path]
+                        tls.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                    else:
+                        resp_body = b"no such key\n"
+                        tls.sendall(f"HTTP/1.1 404 Not Found\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                else:
+                    tls.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _serve(self):
+        while not self.stop_evt.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def close(self):
+        self.stop_evt.set()
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        self.thread.join(timeout=2)
 
 def run_boot(
     boot_num: int,
@@ -300,7 +438,7 @@ def run_boot(
             print("    HTTP 5x GET /loop -> 500 'wasm trap' (OutOfFuel)", flush=True)
 
             # 6. Hostile Wasm sandbox boundary probes: unreachable, OOM grow, bad cmd, turn cap, OOB ptr,
-            #    reply flood (forged req_ids), and superblock LBA-4 write denial.
+            #    reply flood (forged req_ids), superblock LBA-4 write denial, and S3 egress cap denial.
             for route, expected_body in [
                 ("/trap", "wasm trap\n"),
                 ("/oom", "oom denied\n"),
@@ -309,6 +447,7 @@ def run_boot(
                 ("/bad-ptr", "wasm bounds\n"),
                 ("/reply-flood", "bad req id\n"),
                 ("/bad-lba", "bad lba\n"),
+                ("/bad-egress", "bad actor cmd\n"),
             ]:
                 st, body = http_req(port, "GET", route)
                 print(f"    HTTP GET {route} -> {st} {body.strip()!r}", flush=True)
@@ -392,6 +531,7 @@ def run_boot(
             for label, cert, key in [
                 ("no client cert", None, None),
                 ("rogue CA cert", f"{pki_dir}/rogue.pem", f"{pki_dir}/rogue.key.pem"),
+                ("cross-role node-2 cert", f"{pki_dir}/node2.pem", f"{pki_dir}/node2.key.pem"),
             ]:
                 rejected = False
                 try:
@@ -403,6 +543,15 @@ def run_boot(
 
             admin_cert = f"{pki_dir}/admin.pem"
             admin_key = f"{pki_dir}/admin.key.pem"
+            # CSRF & RFC 9112 header validation on :8443 Admin mTLS
+            st, _ = https_mtls_req(admin_port, "POST", "/admin/upgrade/v2", admin_cert, admin_key, extra_headers=["Origin: https://evil.example"])
+            print(f"    mTLS :8443 cross-site Origin -> {st}", flush=True)
+            assert st == 403, f"expected 403 CSRF rejection on :8443, got {st}"
+
+            st, _ = https_mtls_req(admin_port, "GET", "/admin/status", admin_cert, admin_key, extra_headers=["Transfer-Encoding: chunked"])
+            print(f"    mTLS :8443 Transfer-Encoding -> {st}", flush=True)
+            assert st == 400, f"expected 400 RFC 9112 rejection on :8443, got {st}"
+
             st, body = https_mtls_req(admin_port, "GET", "/admin/status", admin_cert, admin_key)
             print(f"    mTLS :8443 GET /admin/status -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and body == "release=v1\n", f"admin status failed: {st} {body!r}"
@@ -460,11 +609,58 @@ def run_boot(
             st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-2/60000/11")
             print(f"    HTTP POST /raft/lease/acquire (gen=11) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and "lease name=pg-main holder=node-2 fence=2 " in body, f"lease2 failed: {st} {body!r}"
+
+            # 12. Slice 10: HTTP request bodies on :8080 (JSON KV write + 413 oversize body)
+            st, _ = http_req(port, "POST", "/raft/kv/huge?cas=0", body=b"X" * 600)
+            print(f"    HTTP POST /raft/kv/huge (600B body) -> {st}", flush=True)
+            assert st == 413, f"expected 413 on >512B request body, got {st}"
+
+            json_payload = b'{"engine":"alakir-os","tls":"1.3"}'
+            st, body = http_req(port, "POST", "/raft/kv/doc?cas=0", body=json_payload)
+            print(f"    HTTP POST /raft/kv/doc (JSON body) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and 'kv key=doc val={"engine":"alakir-os","tls":"1.3"} ver=1 ' in body, f"body kv failed: {st} {body!r}"
+
+            # 13. Slice 10: Outbound TLS 1.3 + AWS SigV4 S3 Egress (fail-closed -> configured -> rogue CA rejected)
+            st, body = http_req(port, "GET", "/raft/s3/snap1")
+            print(f"    HTTP GET /raft/s3/snap1 (unconfigured) -> {st} {body.strip()!r}", flush=True)
+            assert st == 502, f"unconfigured S3 must fail closed with 502, got {st} {body!r}"
+
+            s3_srv = MockSigV4S3Server(f"{pki_dir}/s3.pem", f"{pki_dir}/s3.key.pem")
+            rogue_s3 = MockSigV4S3Server(f"{pki_dir}/rogue.pem", f"{pki_dir}/rogue.key.pem")
+            try:
+                cfg_body = f"10.0.2.2:{s3_srv.port}".encode("ascii")
+                st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+                print(f"    mTLS :8443 POST /admin/egress/s3 ({cfg_body.decode()}) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "s3 configured\n", f"s3 cfg failed: {st} {body!r}"
+
+                st, body = http_req(port, "POST", "/raft/s3/snap1", body=b"alakir-wal-snapshot-v1")
+                print(f"    S3 PUT /alakir-os/snap1 (TLS 1.3 + AWS SigV4) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "stored\n", f"s3 put failed: {st} {body!r}"
+
+                st, body = http_req(port, "GET", "/raft/s3/snap1")
+                print(f"    S3 GET /alakir-os/snap1 (TLS 1.3 + AWS SigV4) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "alakir-wal-snapshot-v1", f"s3 get failed: {st} {body!r}"
+                assert s3_srv.verified_requests == 2, f"expected 2 SigV4-verified S3 requests, got {s3_srv.verified_requests}"
+
+                # Negative S3 server-cert verification: rogue CA server MUST be rejected by tlsd!
+                rogue_body = f"10.0.2.2:{rogue_s3.port}".encode("ascii")
+                st, _ = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=rogue_body)
+                assert st == 200
+                st, body = http_req(port, "GET", "/raft/s3/snap1")
+                print(f"    S3 GET against rogue-CA server -> {st} {body.strip()!r}", flush=True)
+                assert st == 502 and rogue_s3.verified_requests == 0, f"tlsd must reject rogue S3 cert: {st} {body!r}"
+            finally:
+                s3_srv.close()
+                rogue_s3.close()
         else:
-            # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + Chubby leases & fencing tokens!
+            # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")
             print(f"    HTTP GET /raft/status (after reboot) -> {st} {body.strip()!r}", flush=True)
-            assert st == 200 and "role=Leader term=2 " in body and "kv=1 leases=1" in body, f"reboot raft status bad: {st} {body!r}"
+            assert st == 200 and "role=Leader term=2 " in body and "kv=2 leases=1" in body, f"reboot raft status bad: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/raft/kv/doc")
+            print(f"    HTTP GET /raft/kv/doc (after reboot) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == 'kv key=doc val={"engine":"alakir-os","tls":"1.3"} ver=1\n', f"reboot doc kv lost: {st} {body!r}"
 
             st, body = http_req(port, "GET", "/raft/kv/cluster")
             print(f"    HTTP GET /raft/kv/cluster (after reboot) -> {st} {body.strip()!r}", flush=True)
@@ -540,5 +736,5 @@ def run_boot(
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
 run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01..09c (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..10 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS + HTTP Bodies + AWS SigV4 S3 Egress) verified in QEMU!")
 PY

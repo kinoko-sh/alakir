@@ -10,16 +10,18 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    ActorCmd, BLOCK_SIZE, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
+    ActorCmd, ActorInput, BLOCK_SIZE, CmdBatchIter, EGRESS_TARGET_S3, MAX_ACTOR_IO_LEN,
+    MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
     MAX_PEER_MSG_LEN, ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B,
-    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG, TAG_IN_PEER_MSG,
-    decode_http_wire, encode_blk_read_done, encode_blk_status_done, encode_http_input,
+    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG, TAG_IN_EGRESS_DONE,
+    TAG_IN_PEER_MSG, decode_http_wire, decode_input, encode_blk_read_done, encode_blk_status_done,
+    encode_cluster_cfg, encode_egress_done, encode_egress_wire, encode_http_input,
     encode_tick_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
-    WasmBlkChannel,
+    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError,
@@ -74,6 +76,7 @@ const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + ele
 const REQ_TIMEOUT_MS: u64 = 3_000;
 const RAFT_TICK_INTERVAL_MS: u64 = 50;
 const STATE_SNAPSHOT_LEN: usize = 48;
+const MAX_INFLIGHT_EGRESS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActorId {
@@ -360,6 +363,13 @@ struct InFlightIo {
     kind: BlkIoKind,
 }
 
+#[derive(Clone, Copy)]
+struct InFlightEgress {
+    actor: ActorId,
+    host_io_id: u64,
+    actor_io_id: u64,
+}
+
 struct ActorSlot {
     id: ActorId,
     release: Release,
@@ -556,11 +566,13 @@ struct Dispatcher {
     blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
     active_reqs: [Option<TrackedReq>; NET_RING_CAP],
     inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
+    inflight_egress: [Option<InFlightEgress>; MAX_INFLIGHT_EGRESS],
     next_host_io_id: u64,
     blk_pushed: bool,
     tls_pushed: bool,
     last_raft_tick_ms: u64,
     superblock_seq: u64,
+    cluster_cfg: Option<(u64, u8)>,
 }
 
 impl Dispatcher {
@@ -727,6 +739,11 @@ impl Dispatcher {
                 n += 1;
             }
         }
+        for slot in &mut self.inflight_egress {
+            if slot.is_some_and(|eg| eg.actor == actor) {
+                *slot = None;
+            }
+        }
         let deadline = user::clock_ms().saturating_add(REQ_TIMEOUT_MS);
         let a = self.actor_slot_mut(actor);
         for id in orphaned.into_iter().flatten() {
@@ -755,6 +772,15 @@ impl Dispatcher {
                 user::exit(1);
             }
             self.actor_slot_mut(actor).resetting = false;
+            // Replay cached ClusterCfg immediately into a fresh CoreRaft Store so a reset can
+            // never fall back to standalone 1-node Leader defaults (split-brain defense).
+            if actor == ActorId::CoreRaft
+                && let Some((node_id, cluster_size)) = self.cluster_cfg
+                && let Some(in_len) =
+                    encode_cluster_cfg(&mut self.scratch.in_buf, node_id, cluster_size)
+            {
+                self.step_and_dispatch(ActorId::CoreRaft, in_len);
+            }
         }
     }
 
@@ -762,6 +788,10 @@ impl Dispatcher {
         let inflight = self.inflight_ios.iter().filter(|s| s.is_some()).count();
         let orphaned = self.counter.orphaned_io_count() + self.core_raft.orphaned_io_count();
         BLK_RING_CAP.saturating_sub(inflight + orphaned)
+    }
+
+    fn free_egress_slots(&self) -> usize {
+        self.inflight_egress.iter().filter(|s| s.is_none()).count()
     }
 
     fn submit_blk(
@@ -855,18 +885,10 @@ impl Dispatcher {
                     Some(&block),
                 ) {
                     Ok(c) => c,
-                    Err(e @ (SysError::NotFound | SysError::Fault)) => {
-                        uprintln!("{TAG}: FAIL blkd fatal {e} during superblock write -- exiting loudly");
+                    Err(e) => {
+                        // A timed-out or fatal write may still land on disk; never claim clean rollback.
+                        uprintln!("{TAG}: FAIL superblock write error ({e}) -- exiting loudly");
                         user::exit(1);
-                    }
-                    Err(_) => {
-                        uprintln!(
-                            "{TAG}: hot-upgrade to {} rejected (superblock write timeout) -- rolled back to {}",
-                            target.name(),
-                            prev.name()
-                        );
-                        self.push_tls_cqe(make_cqe(req_id, 500, b"superblock error\n"));
-                        return;
                     }
                 };
                 if write_cqe.status != 0 {
@@ -981,8 +1003,19 @@ impl Dispatcher {
         };
         let free_blk_sq = BLK_RING_CAP.saturating_sub(used_blk_sq);
         let max_blk_cmds = free_blk_slots.min(free_blk_sq);
+        let used_tls_cq = match self.tls_cq.used_slots() {
+            Ok(u) => u,
+            Err(_) => {
+                uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                user::exit(1);
+            }
+        };
+        let free_tls_egress = self
+            .free_egress_slots()
+            .min(NET_RING_CAP.saturating_sub(used_tls_cq.saturating_add(2)));
         let max_lba = actor.lba_len();
         let mut blk_cmds = 0usize;
+        let mut egress_cmds = 0usize;
         let mut seen_replies = [0u64; NET_RING_CAP];
         let mut seen_reply_len = 0usize;
 
@@ -1043,6 +1076,31 @@ impl Dispatcher {
                         return;
                     }
                 }
+                ActorCmd::EgressHttp {
+                    target_id,
+                    method,
+                    path,
+                    body,
+                    ..
+                } => {
+                    // Capability-gated egress: ONLY `core-raft` holds `EGRESS_TARGET_S3`.
+                    if actor != ActorId::CoreRaft
+                        || target_id != EGRESS_TARGET_S3
+                        || !matches!(method, b"GET" | b"PUT" | b"DELETE")
+                        || path.is_empty()
+                        || path[0] != b'/'
+                        || path.len() > MAX_EGRESS_PATH_LEN
+                        || body.len() > MAX_EGRESS_BODY_LEN
+                    {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                        return;
+                    }
+                    egress_cmds += 1;
+                    if egress_cmds > free_tls_egress {
+                        self.abort_and_begin_reset(actor, "EgressFull", b"egress full\n");
+                        return;
+                    }
+                }
             }
         }
 
@@ -1097,10 +1155,41 @@ impl Dispatcher {
                     self.push_net_cqe(cqe);
                 }
                 ActorCmd::SendPeer { to, payload } => {
-                    let cqe = make_cqe(to, 0, payload);
+                    let cqe = make_cqe(to, TLS_WASM_CQE_PEER, payload);
                     self.try_push_peer_cqe(cqe);
                 }
+                ActorCmd::EgressHttp {
+                    io_id,
+                    target_id,
+                    method,
+                    path,
+                    body,
+                } => {
+                    let Some(slot_idx) = self.inflight_egress.iter().position(Option::is_none)
+                    else {
+                        self.abort_and_begin_reset(actor, "EgressFull", b"egress full\n");
+                        return;
+                    };
+                    let mut wire = [0u8; NET_PAYLOAD_BYTES];
+                    let Some(wlen) = encode_egress_wire(&mut wire, target_id, method, path, body)
+                    else {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                        return;
+                    };
+                    let host_io_id = self.next_io_id();
+                    self.inflight_egress[slot_idx] = Some(InFlightEgress {
+                        actor,
+                        host_io_id,
+                        actor_io_id: io_id,
+                    });
+                    self.push_tls_cqe(make_cqe(host_io_id, TLS_WASM_CQE_EGRESS, &wire[..wlen]));
+                }
             }
+        }
+        // Reset per-wave block-turn counter once all of this actor's block I/Os have drained so
+        // 3-node Raft followers replicating >64 peer entries never trip `TooManyTurns`.
+        if self.actor_inflight_empty(actor) {
+            self.actor_slot_mut(actor).consecutive_blk_steps = 0;
         }
     }
 
@@ -1194,20 +1283,56 @@ impl Dispatcher {
             return;
         }
 
-        // Peer Raft RPCs and ClusterCfg arrive exclusively over `SHM_TLS_WASM`.
-        if sqe.data[0] == TAG_IN_CLUSTER_CFG || sqe.data[0] == TAG_IN_PEER_MSG {
+        // Peer Raft RPCs, ClusterCfg, and S3 EgressDone arrive exclusively over `SHM_TLS_WASM`.
+        if sqe.data[0] == TAG_IN_CLUSTER_CFG {
+            if self.cluster_cfg.is_none()
+                && let Some(ActorInput::ClusterCfg {
+                    node_id,
+                    cluster_size,
+                }) = decode_input(&sqe.data[..req_len])
+            {
+                self.cluster_cfg = Some((node_id, cluster_size));
+                if !self.core_raft.resetting {
+                    self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
+                    self.step_and_dispatch(ActorId::CoreRaft, req_len);
+                }
+            }
+            return;
+        }
+        if sqe.data[0] == TAG_IN_PEER_MSG {
             if !self.core_raft.resetting {
                 self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
                 self.step_and_dispatch(ActorId::CoreRaft, req_len);
             }
             return;
         }
+        if sqe.data[0] == TAG_IN_EGRESS_DONE {
+            if let Some(ActorInput::EgressDone {
+                io_id: host_io_id,
+                status,
+                body,
+            }) = decode_input(&sqe.data[..req_len])
+                && let Some(idx) = self
+                    .inflight_egress
+                    .iter()
+                    .position(|s| s.is_some_and(|eg| eg.host_io_id == host_io_id))
+            {
+                let eg = self.inflight_egress[idx].take().unwrap();
+                if !self.actor_slot(eg.actor).resetting
+                    && let Some(in_len) =
+                        encode_egress_done(&mut self.scratch.in_buf, eg.actor_io_id, status, body)
+                {
+                    self.step_and_dispatch(eg.actor, in_len);
+                }
+            }
+            return;
+        }
 
-        if req_len < 5 {
+        if req_len < 7 {
             self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         }
-        let Some((method, path)) = decode_http_wire(&sqe.data[..req_len]) else {
+        let Some((method, path, _body)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
@@ -1240,22 +1365,25 @@ impl Dispatcher {
     }
 
     /// Handle untrusted public HTTP frames arriving over `SHM_NET_WASM` from `netd`.
-    /// Structurally rejects `ClusterCfg`, `PeerMsg`, and all `/admin/upgrade/*` control routes.
+    /// Structurally rejects `ClusterCfg`, `PeerMsg`, `EgressDone`, and all `/admin/*` control routes.
     fn on_net_sqe(&mut self, sqe: &NetSqe, now_ms: u64) {
         let req_len = sqe.len as usize;
-        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+        if !(7..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
             if sqe.req_id != 0 {
                 self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             }
             return;
         }
-        if sqe.data[0] == TAG_IN_CLUSTER_CFG || sqe.data[0] == TAG_IN_PEER_MSG {
+        if sqe.data[0] == TAG_IN_CLUSTER_CFG
+            || sqe.data[0] == TAG_IN_PEER_MSG
+            || sqe.data[0] == TAG_IN_EGRESS_DONE
+        {
             if sqe.req_id != 0 {
                 self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
             }
             return;
         }
-        let Some((method, path)) = decode_http_wire(&sqe.data[..req_len]) else {
+        let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
@@ -1280,7 +1408,7 @@ impl Dispatcher {
             return;
         }
         let Some(in_len) =
-            encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path)
+            encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
         else {
             let _ = self.untrack_req(target, sqe.req_id);
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
@@ -1429,11 +1557,13 @@ fn run() -> Result<(), SysError> {
         blk_sq,
         active_reqs: [None; NET_RING_CAP],
         inflight_ios: [None; BLK_RING_CAP],
+        inflight_egress: [None; MAX_INFLIGHT_EGRESS],
         next_host_io_id: 100,
         blk_pushed: false,
         tls_pushed: false,
         last_raft_tick_ms: 0,
         superblock_seq: boot_seq,
+        cluster_cfg: None,
     };
 
     uprintln!(

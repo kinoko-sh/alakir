@@ -8,12 +8,15 @@ use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_wire};
+use alakir_os_abi::{
+    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, encode_http_wire, find_http_header_end,
+    parse_http_request_head,
+};
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetTlsChannel, NetWasmChannel,
     Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_CLUSTER_CFG,
-    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
-    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
+    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
@@ -50,12 +53,17 @@ const MAX_CONNS: usize = 8;
 const MAX_ADMIN_TLS_CONNS: usize = 2;
 const MAX_PEER_IN_CONNS: usize = 3;
 const MAX_PEER_OUT_CONNS: usize = 3;
-const MAX_TLS_SOCKS: usize = MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS + MAX_PEER_OUT_CONNS;
+const MAX_EGRESS_TLS_CONNS: usize = 4;
+const MAX_TLS_SOCKS: usize =
+    MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS + MAX_PEER_OUT_CONNS + MAX_EGRESS_TLS_CONNS;
 const PEER_TICK_NOTIFY_MS: u64 = 50;
 const PEER_RECONNECT_MS: u64 = 200;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
 const ADMIN_TLS_TIMEOUT_MS: u64 = 8_000;
+const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
+const MAX_HTTP_HEADER_BYTES: usize = 1024;
+const HTTP_REQ_BUF_LEN: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_REQ_BODY_LEN;
 const HTTP_RESP_BUF_LEN: usize = 1024;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
 
@@ -373,7 +381,7 @@ impl<T> TakeOnce<T> {
 }
 
 struct NetBufs {
-    http_rx: [[u8; 1024]; MAX_CONNS],
+    http_rx: [[u8; 2048]; MAX_CONNS],
     http_tx: [[u8; 1024]; MAX_CONNS],
     tls_rx: [[u8; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[u8; 8192]; MAX_TLS_SOCKS],
@@ -381,7 +389,7 @@ struct NetBufs {
 
 static POOL: TakeOnce<StaticPool<1536, 32, 16>> = TakeOnce::new(StaticPool::new());
 static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
-    http_rx: [[0; 1024]; MAX_CONNS],
+    http_rx: [[0; 2048]; MAX_CONNS],
     http_tx: [[0; 1024]; MAX_CONNS],
     tls_rx: [[0; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[0; 8192]; MAX_TLS_SOCKS],
@@ -392,7 +400,7 @@ struct ConnSlot {
     active: bool,
     generation: u32,
     in_flight_req_id: Option<u64>,
-    req_buf: [u8; 1024],
+    req_buf: [u8; HTTP_REQ_BUF_LEN],
     req_len: usize,
     replied: bool,
     deadline_ms: u64,
@@ -403,6 +411,7 @@ enum TlsSockKind {
     Admin,
     PeerIn,
     PeerOut { remote_node: u64 },
+    Egress,
 }
 
 struct TlsSock {
@@ -410,109 +419,11 @@ struct TlsSock {
     kind: TlsSockKind,
     busy: bool,
     conn_id: u64,
+    pending_closed_cid: u64,
+    awaiting_connect: bool,
     closing: bool,
     next_connect_ms: u64,
     deadline_ms: u64,
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
-}
-
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-}
-
-fn is_valid_path_byte(b: u8) -> bool {
-    (0x21..=0x7E).contains(&b)
-}
-
-fn trim_ows(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-/// Strictly validate RFC 9112 §5.1 header lines (reject bare CR/LF, missing `:`, empty/non-token
-/// header names including whitespace before `:` or obs-fold), require `Host` on HTTP/1.1, and
-/// reject `Transfer-Encoding` or non-zero/duplicate `Content-Length` (allows `Content-Length: 0`).
-fn validate_headers(headers_raw: &[u8], is_http11: bool) -> bool {
-    let mut seen_cl = false;
-    let mut seen_host = false;
-    let mut rest = headers_raw;
-    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-        let line = &rest[..pos];
-        rest = &rest[pos + 2..];
-        if line.is_empty() {
-            return !is_http11 || seen_host;
-        }
-        if line.iter().any(|&b| b == b'\r' || b == b'\n') {
-            return false;
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            return false;
-        };
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
-            return false;
-        }
-        let val = trim_ows(&line[colon + 1..]);
-        if name.eq_ignore_ascii_case(b"host") {
-            if seen_host || val.is_empty() {
-                return false;
-            }
-            seen_host = true;
-        }
-        if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            return false;
-        }
-        if name.eq_ignore_ascii_case(b"content-length") {
-            if seen_cl || val != b"0" {
-                return false;
-            }
-            seen_cl = true;
-        }
-    }
-    false
-}
-
-/// Strictly parse an HTTP/1.x request head (`\r\n` delimiters, exact HTTP/1.0 or HTTP/1.1,
-/// valid method token and visible-ASCII path starting with `/`, valid headers).
-fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
-    let crlf = req.windows(2).position(|w| w == b"\r\n")?;
-    let first_line = &req[..crlf];
-    let headers_raw = &req[crlf + 2..];
-
-    let mut parts = first_line.split(|&b| b == b' ');
-    let method = parts.next()?;
-    let path = parts.next()?;
-    let version = parts.next()?;
-    if parts.next().is_some()
-        || method.is_empty()
-        || path.is_empty()
-        || !method.iter().all(|&b| is_http_token_byte(b))
-        || path[0] != b'/'
-        || !path.iter().all(|&b| is_valid_path_byte(b))
-        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
-    {
-        return None;
-    }
-    if !validate_headers(headers_raw, version == b"HTTP/1.1") {
-        return None;
-    }
-    Some((method, path))
 }
 
 const fn reason_phrase(status: u16) -> &'static str {
@@ -522,6 +433,7 @@ const fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -587,31 +499,27 @@ enum SubmitOutcome {
 /// Non-blocking enqueue of a parsed HTTP request onto the lock-free `SHM_NET_WASM` SQ ring.
 /// Returns `Err(SysError)` if `wasm-sys` exited or corrupted the ring so the node fails loudly.
 fn enqueue_http_request(
-    req: &[u8],
-    conn_idx: usize,
-    generation: u32,
+    method: &[u8],
+    path: &[u8],
+    body: &[u8],
+    req_id: u64,
     sq: &mut Producer<NetSqe, NET_RING_CAP>,
     _now_ms: u64,
     _shutdown_deadline_ms: &mut Option<u64>,
 ) -> Result<SubmitOutcome, SysError> {
-    let Some((method, path)) = parse_request_line(req) else {
-        return Ok(SubmitOutcome::Immediate(400, "bad request"));
-    };
-
     #[cfg(feature = "test-hooks")]
     if method == b"POST" && path == b"/shutdown" {
         *_shutdown_deadline_ms = Some(_now_ms.saturating_add(150));
         return Ok(SubmitOutcome::Immediate(200, "bye\n"));
     }
 
-    let req_id = ((conn_idx as u64) << 32) | (generation as u64);
     let mut sqe = NetSqe {
         req_id,
         len: 0,
         _pad: 0,
         data: [0; NET_PAYLOAD_BYTES],
     };
-    let Some(frame_len) = encode_http_wire(&mut sqe.data, method, path) else {
+    let Some(frame_len) = encode_http_wire(&mut sqe.data, method, path, body) else {
         return Ok(SubmitOutcome::Immediate(431, ""));
     };
     sqe.len = frame_len as u32;
@@ -768,7 +676,7 @@ fn run() -> Result<(), SysError> {
         active: false,
         generation: 0,
         in_flight_req_id: None,
-        req_buf: [0; 1024],
+        req_buf: [0; HTTP_REQ_BUF_LEN],
         req_len: 0,
         replied: false,
         deadline_ms: 0,
@@ -785,22 +693,28 @@ fn run() -> Result<(), SysError> {
                 .map_err(|_| SysError::NoMem)?,
         );
     }
+    let peer_out_start = MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS;
+    let egress_start = peer_out_start + MAX_PEER_OUT_CONNS;
     let mut tls_socks: [TlsSock; MAX_TLS_SOCKS] = core::array::from_fn(|i| {
         let kind = if i < MAX_ADMIN_TLS_CONNS {
             TlsSockKind::Admin
-        } else if i < MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS {
+        } else if i < peer_out_start {
             TlsSockKind::PeerIn
-        } else {
-            let peer_idx = i - (MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS);
+        } else if i < egress_start {
+            let peer_idx = i - peer_out_start;
             TlsSockKind::PeerOut {
                 remote_node: (peer_idx + 1) as u64,
             }
+        } else {
+            TlsSockKind::Egress
         };
         TlsSock {
             handle: tls_handles[i].unwrap(),
             kind,
             busy: false,
             conn_id: 0,
+            pending_closed_cid: 0,
+            awaiting_connect: false,
             closing: false,
             next_connect_ms: 0,
             deadline_ms: 0,
@@ -852,8 +766,36 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // Bridge opaque TLS ciphertext sockets (:8443 admin mTLS + :9000 Raft peer mTLS) <-> `tlsd`.
+        // 0. Flush any deferred `TLS_NET_CLOSED` notifications before accepting/reading new data
+        //    so `tlsd` never leaks session slots on transient `tls_sq` saturation.
         let mut notify_tlsd = false;
+        for slot in &mut tls_socks {
+            if slot.pending_closed_cid != 0 {
+                match tls_sq.try_push(TlsNetRec {
+                    conn_id: slot.pending_closed_cid,
+                    op: TLS_NET_CLOSED,
+                    arg: 0,
+                    len: 0,
+                    _pad: 0,
+                    data: [0; TLS_CHUNK_BYTES],
+                }) {
+                    Ok(()) => {
+                        slot.pending_closed_cid = 0;
+                        slot.busy = false;
+                        notify_tlsd = true;
+                    }
+                    Err(RingErr::Full) => break,
+                    Err(RingErr::CorruptPeer) => {
+                        uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                        drop(stack);
+                        pci_handle.reset();
+                        return Err(SysError::Fault);
+                    }
+                }
+            }
+        }
+
+        // Bridge opaque TLS ciphertext sockets (:8443 admin mTLS + :9000 Raft peer mTLS) <-> `tlsd`.
         if shutdown_deadline_ms.is_none() {
             // 1. Accept inbound :8443 Admin mTLS connections.
             for slot in &mut tls_socks {
@@ -1001,7 +943,7 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 3. Drain encrypted TX ciphertext & close commands from `tlsd` (`SHM_NET_TLS` CQ).
+        // 3. Drain outbound egress connect requests, encrypted TX ciphertext, and close commands from `tlsd`.
         for _ in 0..TLS_RING_CAP {
             let rec = match tls_cq.try_pop() {
                 Ok(Some(r)) => r,
@@ -1013,6 +955,46 @@ fn run() -> Result<(), SysError> {
                     return Err(SysError::Fault);
                 }
             };
+            if rec.op == TLS_NET_OPEN_CLIENT_EGRESS {
+                let port = rec.arg as u16;
+                let opened = if ip_logged
+                    && shutdown_deadline_ms.is_none()
+                    && rec.conn_id != 0
+                    && port != 0
+                    && rec.len == 4
+                    && let Some(slot) = tls_socks
+                        .iter_mut()
+                        .find(|s| s.kind == TlsSockKind::Egress && !s.busy)
+                {
+                    let mut sock = stack.tcp_socket(slot.handle);
+                    let ip = Ipv4Addr::new(rec.data[0], rec.data[1], rec.data[2], rec.data[3]);
+                    if !sock.is_open() && sock.connect((IpAddr::V4(ip), port), 0u16).is_ok() {
+                        sock.set_timeout(Some(Duration::from_secs(6)));
+                        slot.busy = true;
+                        slot.conn_id = rec.conn_id;
+                        slot.awaiting_connect = true;
+                        slot.closing = false;
+                        slot.deadline_ms = now_ms.saturating_add(EGRESS_TLS_TIMEOUT_MS);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !opened {
+                    let _ = tls_sq.try_push(TlsNetRec {
+                        conn_id: rec.conn_id,
+                        op: TLS_NET_CLOSED,
+                        arg: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    });
+                    notify_tlsd = true;
+                }
+                continue;
+            }
             let Some(slot) = tls_socks
                 .iter_mut()
                 .find(|s| s.busy && !s.closing && s.conn_id == rec.conn_id)
@@ -1027,22 +1009,32 @@ fn run() -> Result<(), SysError> {
                         // Never silently drop ciphertext (corrupts TLS record stream): abort cleanly.
                         let cid = slot.conn_id;
                         slot.conn_id = 0;
+                        slot.awaiting_connect = false;
                         slot.closing = true;
                         slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                         sock.abort();
-                        let _ = tls_sq.try_push(TlsNetRec {
+                        match tls_sq.try_push(TlsNetRec {
                             conn_id: cid,
                             op: TLS_NET_CLOSED,
                             arg: 0,
                             len: 0,
                             _pad: 0,
                             data: [0; TLS_CHUNK_BYTES],
-                        });
-                        notify_tlsd = true;
+                        }) {
+                            Ok(()) => notify_tlsd = true,
+                            Err(RingErr::Full) => slot.pending_closed_cid = cid,
+                            Err(RingErr::CorruptPeer) => {
+                                uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                drop(stack);
+                                pci_handle.reset();
+                                return Err(SysError::Fault);
+                            }
+                        }
                     }
                 }
                 TLS_NET_CLOSE => {
                     slot.conn_id = 0;
+                    slot.awaiting_connect = false;
                     slot.closing = true;
                     slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                     sock.close();
@@ -1051,70 +1043,126 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 4. Pump inbound ciphertext from active TLS TCP sockets -> `tlsd` (`SHM_NET_TLS` SQ)
+        // 4. Notify established egress sockets, pump inbound ciphertext -> `tlsd` (`SHM_NET_TLS` SQ),
         //    and reap closed / timed-out TLS sockets cleanly.
         for slot in &mut tls_socks {
-            if !slot.busy {
+            if !slot.busy || slot.pending_closed_cid != 0 {
                 continue;
             }
             let mut sock = stack.tcp_socket(slot.handle);
             if !slot.closing && slot.conn_id != 0 {
-                while sock.can_recv() {
-                    let used = match tls_sq.used_slots() {
-                        Ok(u) => u,
-                        Err(_) => {
+                if slot.awaiting_connect && sock.state() == TcpState::Established {
+                    match tls_sq.try_push(TlsNetRec {
+                        conn_id: slot.conn_id,
+                        op: TLS_NET_OPEN_CLIENT_EGRESS,
+                        arg: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    }) {
+                        Ok(()) => {
+                            slot.awaiting_connect = false;
+                            notify_tlsd = true;
+                        }
+                        Err(RingErr::Full) => {}
+                        Err(RingErr::CorruptPeer) => {
                             uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
                             drop(stack);
                             pci_handle.reset();
                             return Err(SysError::Fault);
                         }
-                    };
-                    if used >= TLS_RING_CAP {
-                        break;
-                    }
-                    let mut rx_rec = TlsNetRec {
-                        conn_id: slot.conn_id,
-                        op: TLS_NET_RX_DATA,
-                        arg: 0,
-                        len: 0,
-                        _pad: 0,
-                        data: [0; TLS_CHUNK_BYTES],
-                    };
-                    match sock.recv_slice(&mut rx_rec.data) {
-                        Ok(n) if n > 0 => {
-                            rx_rec.len = n as u32;
-                            if tls_sq.try_push(rx_rec).is_ok() {
-                                notify_tlsd = true;
-                            }
-                        }
-                        _ => break,
                     }
                 }
-                if slot.kind == TlsSockKind::Admin && now_ms >= slot.deadline_ms {
+                if !slot.awaiting_connect {
+                    while sock.can_recv() {
+                        let used = match tls_sq.used_slots() {
+                            Ok(u) => u,
+                            Err(_) => {
+                                uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                drop(stack);
+                                pci_handle.reset();
+                                return Err(SysError::Fault);
+                            }
+                        };
+                        // Reserve 2 `tls_sq` slots for control/CLOSED notifications.
+                        if used + 2 >= TLS_RING_CAP {
+                            break;
+                        }
+                        let mut rx_rec = TlsNetRec {
+                            conn_id: slot.conn_id,
+                            op: TLS_NET_RX_DATA,
+                            arg: 0,
+                            len: 0,
+                            _pad: 0,
+                            data: [0; TLS_CHUNK_BYTES],
+                        };
+                        match sock.recv_slice(&mut rx_rec.data) {
+                            Ok(n) if n > 0 => {
+                                rx_rec.len = n as u32;
+                                match tls_sq.try_push(rx_rec) {
+                                    Ok(()) => notify_tlsd = true,
+                                    Err(RingErr::Full) => break,
+                                    Err(RingErr::CorruptPeer) => {
+                                        uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                        drop(stack);
+                                        pci_handle.reset();
+                                        return Err(SysError::Fault);
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                if matches!(slot.kind, TlsSockKind::Admin | TlsSockKind::Egress)
+                    && now_ms >= slot.deadline_ms
+                {
                     sock.abort();
                 }
             } else if slot.closing && now_ms >= slot.deadline_ms {
                 sock.abort();
             }
 
-            if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
+            // Never abort an active Admin session on client half-close (`CloseWait`) while awaiting
+            // `wasm-sys` reply; only abort `CloseWait` once closing or on non-Admin drained sockets.
+            if sock.state() == TcpState::TimeWait
+                || (sock.state() == TcpState::CloseWait
+                    && !sock.can_recv()
+                    && (slot.closing || slot.kind != TlsSockKind::Admin))
+            {
                 sock.abort();
             }
             if !sock.is_open() {
                 let old_cid = slot.conn_id;
-                slot.busy = false;
                 slot.conn_id = 0;
+                slot.awaiting_connect = false;
                 slot.closing = false;
                 if old_cid != 0 {
-                    let _ = tls_sq.try_push(TlsNetRec {
+                    match tls_sq.try_push(TlsNetRec {
                         conn_id: old_cid,
                         op: TLS_NET_CLOSED,
                         arg: 0,
                         len: 0,
                         _pad: 0,
                         data: [0; TLS_CHUNK_BYTES],
-                    });
-                    notify_tlsd = true;
+                    }) {
+                        Ok(()) => {
+                            slot.busy = false;
+                            notify_tlsd = true;
+                        }
+                        Err(RingErr::Full) => {
+                            // Keep slot busy until `TLS_NET_CLOSED` is delivered on the next poll.
+                            slot.pending_closed_cid = old_cid;
+                        }
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(SysError::Fault);
+                        }
+                    }
+                } else {
+                    slot.busy = false;
                 }
             }
         }
@@ -1186,42 +1234,86 @@ fn run() -> Result<(), SysError> {
                         conn.replied = true;
                         conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                     }
-                } else if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
-                    conn.generation = conn.generation.wrapping_add(1).max(1);
-                    let outcome = match enqueue_http_request(
-                        &conn.req_buf[..conn.req_len],
-                        conn_idx,
-                        conn.generation,
-                        &mut net_sq,
-                        now_ms,
-                        &mut shutdown_deadline_ms,
-                    ) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            uprintln!("{TAG}: wasm-sys async ring fatal {e} -- exiting loudly");
-                            drop(stack);
-                            pci_handle.reset();
-                            return Err(e);
+                } else if let Some(header_end) = find_http_header_end(&conn.req_buf[..conn.req_len]) {
+                    if header_end > MAX_HTTP_HEADER_BYTES {
+                        let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        if sock.send_slice(msg) == Ok(msg.len()) {
+                            sock.close();
+                        } else {
+                            sock.abort();
                         }
-                    };
-                    match outcome {
-                        SubmitOutcome::Enqueued(req_id) => {
-                            conn.in_flight_req_id = Some(req_id);
-                            conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
-                        }
-                        SubmitOutcome::Immediate(status, body) => {
-                            let resp = write_static_response(status, body);
-                            let bytes = resp.as_bytes();
-                            if sock.send_slice(bytes) == Ok(bytes.len()) {
-                                sock.close();
-                            } else {
-                                sock.abort();
+                        conn.replied = true;
+                        conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                    } else {
+                        match parse_http_request_head(&conn.req_buf[..header_end]) {
+                            Err(status) => {
+                                let msg = if status == 413 {
+                                    "payload too large\n"
+                                } else {
+                                    "bad request"
+                                };
+                                let resp = write_static_response(status, msg);
+                                let bytes = resp.as_bytes();
+                                if sock.send_slice(bytes) == Ok(bytes.len()) {
+                                    sock.close();
+                                } else {
+                                    sock.abort();
+                                }
+                                conn.replied = true;
+                                conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                             }
-                            conn.replied = true;
-                            conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                            Ok((method, path, content_len)) => {
+                                let total_needed = header_end + content_len;
+                                if conn.req_len >= total_needed {
+                                    conn.generation = conn.generation.wrapping_add(1).max(1);
+                                    let req_id =
+                                        ((conn_idx as u64) << 32) | (conn.generation as u64);
+                                    let body = &conn.req_buf[header_end..total_needed];
+                                    let outcome = match enqueue_http_request(
+                                        method,
+                                        path,
+                                        body,
+                                        req_id,
+                                        &mut net_sq,
+                                        now_ms,
+                                        &mut shutdown_deadline_ms,
+                                    ) {
+                                        Ok(o) => o,
+                                        Err(e) => {
+                                            uprintln!("{TAG}: wasm-sys async ring fatal {e} -- exiting loudly");
+                                            drop(stack);
+                                            pci_handle.reset();
+                                            return Err(e);
+                                        }
+                                    };
+                                    match outcome {
+                                        SubmitOutcome::Enqueued(req_id) => {
+                                            conn.in_flight_req_id = Some(req_id);
+                                            conn.deadline_ms =
+                                                now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+                                        }
+                                        SubmitOutcome::Immediate(status, body) => {
+                                            let resp = write_static_response(status, body);
+                                            let bytes = resp.as_bytes();
+                                            if sock.send_slice(bytes) == Ok(bytes.len()) {
+                                                sock.close();
+                                            } else {
+                                                sock.abort();
+                                            }
+                                            conn.replied = true;
+                                            conn.deadline_ms =
+                                                now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                                        }
+                                    }
+                                } else if sock.state() == TcpState::CloseWait
+                                    || now_ms >= conn.deadline_ms
+                                {
+                                    sock.abort();
+                                }
+                            }
                         }
                     }
-                } else if conn.req_len == conn.req_buf.len() {
+                } else if conn.req_len >= MAX_HTTP_HEADER_BYTES {
                     let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     if sock.send_slice(msg) == Ok(msg.len()) {
                         sock.close();

@@ -20,8 +20,14 @@ pub const BLOCK_SIZE: usize = 4096;
 /// Shared limits for `netd` <-> `wasm-sys` HTTP/peer IPC and Wasm guest linear-memory I/O.
 pub const MAX_NET_IPC_REQ_LEN: usize = 1024;
 pub const MAX_HTTP_BODY_LEN: usize = 768;
+pub const MAX_HTTP_REQ_BODY_LEN: usize = 512;
 pub const MAX_PEER_MSG_LEN: usize = 960;
+pub const MAX_EGRESS_PATH_LEN: usize = 256;
+pub const MAX_EGRESS_BODY_LEN: usize = 512;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
+
+/// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
+pub const EGRESS_TARGET_S3: u16 = 1;
 
 /// A/B Release Superblock persisted in `wasm-sys`'s `blkd` relative LBAs 4 & 5.
 pub const SUPERBLOCK_MAGIC: &[u8; 8] = b"ALKRAB01";
@@ -116,6 +122,7 @@ pub const TAG_IN_BLK_FLUSH_DONE: u8 = 4;
 pub const TAG_IN_TICK: u8 = 5;
 pub const TAG_IN_CLUSTER_CFG: u8 = 6;
 pub const TAG_IN_PEER_MSG: u8 = 7;
+pub const TAG_IN_EGRESS_DONE: u8 = 8;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -123,6 +130,7 @@ pub const TAG_CMD_BLK_WRITE: u8 = 2;
 pub const TAG_CMD_BLK_FLUSH: u8 = 3;
 pub const TAG_CMD_REPLY_HTTP: u8 = 4;
 pub const TAG_CMD_SEND_PEER: u8 = 5;
+pub const TAG_CMD_EGRESS_HTTP: u8 = 6;
 
 /// Decoded input event delivered to a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +139,7 @@ pub enum ActorInput<'a> {
         req_id: u64,
         method: &'a [u8],
         path: &'a [u8],
+        body: &'a [u8],
     },
     BlockReadDone {
         io_id: u64,
@@ -155,6 +164,11 @@ pub enum ActorInput<'a> {
     PeerMsg {
         from: u64,
         payload: &'a [u8],
+    },
+    EgressDone {
+        io_id: u64,
+        status: u16,
+        body: &'a [u8],
     },
 }
 
@@ -182,46 +196,147 @@ pub enum ActorCmd<'a> {
         to: u64,
         payload: &'a [u8],
     },
+    EgressHttp {
+        io_id: u64,
+        target_id: u16,
+        method: &'a [u8],
+        path: &'a [u8],
+        body: &'a [u8],
+    },
 }
 
-/// Wire encoding used by `netd` inside `NetSqe::data` (`[TAG_IN_HTTP_REQ | mlen:u16 | plen:u16 | m | p]`).
-pub fn encode_http_wire(buf: &mut [u8], method: &[u8], path: &[u8]) -> Option<usize> {
+/// Wire encoding used by `netd`/`tlsd` inside `NetSqe::data`:
+/// `[TAG_IN_HTTP_REQ | mlen:u16 | plen:u16 | blen:u16 | m | p | b]`.
+pub fn encode_http_wire(buf: &mut [u8], method: &[u8], path: &[u8], body: &[u8]) -> Option<usize> {
+    if body.len() > MAX_HTTP_REQ_BODY_LEN {
+        return None;
+    }
     let mlen = u16::try_from(method.len()).ok()?;
     let plen = u16::try_from(path.len()).ok()?;
-    let need = 5usize
+    let blen = u16::try_from(body.len()).ok()?;
+    let need = 7usize
         .checked_add(method.len())?
-        .checked_add(path.len())?;
+        .checked_add(path.len())?
+        .checked_add(body.len())?;
     if buf.len() < need {
         return None;
     }
     buf[0] = TAG_IN_HTTP_REQ;
     buf[1..3].copy_from_slice(&mlen.to_le_bytes());
     buf[3..5].copy_from_slice(&plen.to_le_bytes());
-    buf[5..5 + method.len()].copy_from_slice(method);
-    buf[5 + method.len()..need].copy_from_slice(path);
+    buf[5..7].copy_from_slice(&blen.to_le_bytes());
+    let p_start = 7 + method.len();
+    let b_start = p_start + path.len();
+    buf[7..p_start].copy_from_slice(method);
+    buf[p_start..b_start].copy_from_slice(path);
+    buf[b_start..need].copy_from_slice(body);
     Some(need)
 }
 
-pub fn decode_http_wire(buf: &[u8]) -> Option<(&[u8], &[u8])> {
-    if buf.len() < 5 || buf[0] != TAG_IN_HTTP_REQ {
+pub fn decode_http_wire(buf: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    if buf.len() < 7 || buf[0] != TAG_IN_HTTP_REQ {
         return None;
     }
     let mlen = u16::from_le_bytes([buf[1], buf[2]]) as usize;
     let plen = u16::from_le_bytes([buf[3], buf[4]]) as usize;
-    let expected = 5usize.checked_add(mlen)?.checked_add(plen)?;
+    let blen = u16::from_le_bytes([buf[5], buf[6]]) as usize;
+    if blen > MAX_HTTP_REQ_BODY_LEN {
+        return None;
+    }
+    let expected = 7usize.checked_add(mlen)?.checked_add(plen)?.checked_add(blen)?;
     if buf.len() != expected {
         return None;
     }
-    Some((&buf[5..5 + mlen], &buf[5 + mlen..expected]))
+    let p_start = 7 + mlen;
+    let b_start = p_start + plen;
+    Some((&buf[7..p_start], &buf[p_start..b_start], &buf[b_start..expected]))
 }
 
-/// Encode `ActorInput::HttpReq` (`[TAG | req_id:u64 | mlen:u16 | plen:u16 | method | path]`).
-pub fn encode_http_input(buf: &mut [u8], req_id: u64, method: &[u8], path: &[u8]) -> Option<usize> {
+/// Wire encoding used by `wasm-sys` -> `tlsd` over `SHM_TLS_WASM` CQ (`status == TLS_WASM_CQE_EGRESS`):
+/// `[target_id:u16 | mlen:u16 | plen:u16 | blen:u16 | method | path | body]`.
+pub fn encode_egress_wire(
+    buf: &mut [u8],
+    target_id: u16,
+    method: &[u8],
+    path: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if path.len() > MAX_EGRESS_PATH_LEN || body.len() > MAX_EGRESS_BODY_LEN {
+        return None;
+    }
     let mlen = u16::try_from(method.len()).ok()?;
     let plen = u16::try_from(path.len()).ok()?;
-    let need = 13usize
+    let blen = u16::try_from(body.len()).ok()?;
+    let need = 8usize
         .checked_add(method.len())?
-        .checked_add(path.len())?;
+        .checked_add(path.len())?
+        .checked_add(body.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0..2].copy_from_slice(&target_id.to_le_bytes());
+    buf[2..4].copy_from_slice(&mlen.to_le_bytes());
+    buf[4..6].copy_from_slice(&plen.to_le_bytes());
+    buf[6..8].copy_from_slice(&blen.to_le_bytes());
+    let p_start = 8 + method.len();
+    let b_start = p_start + path.len();
+    buf[8..p_start].copy_from_slice(method);
+    buf[p_start..b_start].copy_from_slice(path);
+    buf[b_start..need].copy_from_slice(body);
+    Some(need)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedEgress<'a> {
+    pub target_id: u16,
+    pub method: &'a [u8],
+    pub path: &'a [u8],
+    pub body: &'a [u8],
+}
+
+pub fn decode_egress_wire(buf: &[u8]) -> Option<DecodedEgress<'_>> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let target_id = u16::from_le_bytes([buf[0], buf[1]]);
+    let mlen = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+    let plen = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+    let blen = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+    if plen > MAX_EGRESS_PATH_LEN || blen > MAX_EGRESS_BODY_LEN {
+        return None;
+    }
+    let expected = 8usize.checked_add(mlen)?.checked_add(plen)?.checked_add(blen)?;
+    if buf.len() != expected {
+        return None;
+    }
+    let p_start = 8 + mlen;
+    let b_start = p_start + plen;
+    Some(DecodedEgress {
+        target_id,
+        method: &buf[8..p_start],
+        path: &buf[p_start..b_start],
+        body: &buf[b_start..expected],
+    })
+}
+
+/// Encode `ActorInput::HttpReq` (`[TAG | req_id:u64 | mlen:u16 | plen:u16 | blen:u16 | method | path | body]`).
+pub fn encode_http_input(
+    buf: &mut [u8],
+    req_id: u64,
+    method: &[u8],
+    path: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if body.len() > MAX_HTTP_REQ_BODY_LEN {
+        return None;
+    }
+    let mlen = u16::try_from(method.len()).ok()?;
+    let plen = u16::try_from(path.len()).ok()?;
+    let blen = u16::try_from(body.len()).ok()?;
+    let need = 15usize
+        .checked_add(method.len())?
+        .checked_add(path.len())?
+        .checked_add(body.len())?;
     if buf.len() < need {
         return None;
     }
@@ -229,8 +344,30 @@ pub fn encode_http_input(buf: &mut [u8], req_id: u64, method: &[u8], path: &[u8]
     buf[1..9].copy_from_slice(&req_id.to_le_bytes());
     buf[9..11].copy_from_slice(&mlen.to_le_bytes());
     buf[11..13].copy_from_slice(&plen.to_le_bytes());
-    buf[13..13 + method.len()].copy_from_slice(method);
-    buf[13 + method.len()..need].copy_from_slice(path);
+    buf[13..15].copy_from_slice(&blen.to_le_bytes());
+    let p_start = 15 + method.len();
+    let b_start = p_start + path.len();
+    buf[15..p_start].copy_from_slice(method);
+    buf[p_start..b_start].copy_from_slice(path);
+    buf[b_start..need].copy_from_slice(body);
+    Some(need)
+}
+
+/// Encode `ActorInput::EgressDone` (`[TAG_IN_EGRESS_DONE | io_id:u64 | status:u16 | blen:u16 | body]`).
+pub fn encode_egress_done(buf: &mut [u8], io_id: u64, status: u16, body: &[u8]) -> Option<usize> {
+    if body.len() > MAX_EGRESS_BODY_LEN {
+        return None;
+    }
+    let blen = u16::try_from(body.len()).ok()?;
+    let need = 13usize.checked_add(body.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_IN_EGRESS_DONE;
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9..11].copy_from_slice(&status.to_le_bytes());
+    buf[11..13].copy_from_slice(&blen.to_le_bytes());
+    buf[13..need].copy_from_slice(body);
     Some(need)
 }
 
@@ -300,20 +437,30 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let &tag = buf.first()?;
     match tag {
         TAG_IN_HTTP_REQ => {
-            if buf.len() < 13 {
+            if buf.len() < 15 {
                 return None;
             }
             let req_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
             let mlen = u16::from_le_bytes([buf[9], buf[10]]) as usize;
             let plen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
-            let expected = 13usize.checked_add(mlen)?.checked_add(plen)?;
+            let blen = u16::from_le_bytes([buf[13], buf[14]]) as usize;
+            if blen > MAX_HTTP_REQ_BODY_LEN {
+                return None;
+            }
+            let expected = 15usize
+                .checked_add(mlen)?
+                .checked_add(plen)?
+                .checked_add(blen)?;
             if buf.len() != expected {
                 return None;
             }
+            let p_start = 15 + mlen;
+            let b_start = p_start + plen;
             Some(ActorInput::HttpReq {
                 req_id,
-                method: &buf[13..13 + mlen],
-                path: &buf[13 + mlen..expected],
+                method: &buf[15..p_start],
+                path: &buf[p_start..b_start],
+                body: &buf[b_start..expected],
             })
         }
         TAG_IN_BLK_READ_DONE => {
@@ -379,6 +526,23 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
             Some(ActorInput::PeerMsg {
                 from,
                 payload: &buf[11..expected],
+            })
+        }
+        TAG_IN_EGRESS_DONE => {
+            if buf.len() < 13 {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let status = u16::from_le_bytes([buf[9], buf[10]]);
+            let blen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+            let expected = 13usize.checked_add(blen)?;
+            if blen > MAX_EGRESS_BODY_LEN || buf.len() != expected {
+                return None;
+            }
+            Some(ActorInput::EgressDone {
+                io_id,
+                status,
+                body: &buf[13..expected],
             })
         }
         _ => None,
@@ -456,6 +620,41 @@ pub fn encode_cmd_send_peer(buf: &mut [u8], to: u64, payload: &[u8]) -> Option<u
     Some(need)
 }
 
+pub fn encode_cmd_egress_http(
+    buf: &mut [u8],
+    io_id: u64,
+    target_id: u16,
+    method: &[u8],
+    path: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if path.len() > MAX_EGRESS_PATH_LEN || body.len() > MAX_EGRESS_BODY_LEN {
+        return None;
+    }
+    let mlen = u16::try_from(method.len()).ok()?;
+    let plen = u16::try_from(path.len()).ok()?;
+    let blen = u16::try_from(body.len()).ok()?;
+    let need = 17usize
+        .checked_add(method.len())?
+        .checked_add(path.len())?
+        .checked_add(body.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_CMD_EGRESS_HTTP;
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9..11].copy_from_slice(&target_id.to_le_bytes());
+    buf[11..13].copy_from_slice(&mlen.to_le_bytes());
+    buf[13..15].copy_from_slice(&plen.to_le_bytes());
+    buf[15..17].copy_from_slice(&blen.to_le_bytes());
+    let p_start = 17 + method.len();
+    let b_start = p_start + path.len();
+    buf[17..p_start].copy_from_slice(method);
+    buf[p_start..b_start].copy_from_slice(path);
+    buf[b_start..need].copy_from_slice(body);
+    Some(need)
+}
+
 pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -513,6 +712,35 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
             Some(ActorCmd::SendPeer {
                 to,
                 payload: &buf[11..expected],
+            })
+        }
+        TAG_CMD_EGRESS_HTTP => {
+            if buf.len() < 17 {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let target_id = u16::from_le_bytes([buf[9], buf[10]]);
+            let mlen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+            let plen = u16::from_le_bytes([buf[13], buf[14]]) as usize;
+            let blen = u16::from_le_bytes([buf[15], buf[16]]) as usize;
+            if plen > MAX_EGRESS_PATH_LEN || blen > MAX_EGRESS_BODY_LEN {
+                return None;
+            }
+            let expected = 17usize
+                .checked_add(mlen)?
+                .checked_add(plen)?
+                .checked_add(blen)?;
+            if buf.len() != expected {
+                return None;
+            }
+            let p_start = 17 + mlen;
+            let b_start = p_start + plen;
+            Some(ActorCmd::EgressHttp {
+                io_id,
+                target_id,
+                method: &buf[17..p_start],
+                path: &buf[p_start..b_start],
+                body: &buf[b_start..expected],
             })
         }
         _ => None,
@@ -596,6 +824,17 @@ impl<'a> CmdBatchWriter<'a> {
         self.push_with(|b| encode_cmd_send_peer(b, to, payload))
     }
 
+    pub fn push_egress_http(
+        &mut self,
+        io_id: u64,
+        target_id: u16,
+        method: &[u8],
+        path: &[u8],
+        body: &[u8],
+    ) -> bool {
+        self.push_with(|b| encode_cmd_egress_http(b, io_id, target_id, method, path, body))
+    }
+
     pub fn remaining_bytes(&self) -> usize {
         if self.overflowed {
             0
@@ -674,6 +913,140 @@ impl<'a> Iterator for CmdBatchIter<'a> {
     }
 }
 
+/// Shared strict RFC 9112 HTTP/1.x request-head parser used by BOTH `netd` (`:8080`) and
+/// `tlsd` (`:8443` Admin mTLS) so control-plane endpoints enforce identical anti-smuggling rules.
+pub fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_http_path_byte(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b)
+}
+
+fn trim_http_ows(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+pub fn parse_http_content_length(val: &[u8]) -> Option<usize> {
+    if val.is_empty() || !val.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc = 0usize;
+    for &b in val {
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(acc)
+}
+
+/// Strictly validate RFC 9112 §5.1 headers and parse request line (`\r\n` delimiters, exact
+/// `HTTP/1.0` or `HTTP/1.1`, mandatory single `Host` on HTTP/1.1, no `Transfer-Encoding`, no
+/// duplicate `Content-Length`, body allowed only on `POST`/`PUT` up to `MAX_HTTP_REQ_BODY_LEN`).
+pub fn parse_http_request_head(head: &[u8]) -> Result<(&[u8], &[u8], usize), u16> {
+    let crlf = head.windows(2).position(|w| w == b"\r\n").ok_or(400u16)?;
+    let first_line = &head[..crlf];
+    let headers_raw = &head[crlf + 2..];
+
+    let mut parts = first_line.split(|&b| b == b' ');
+    let method = parts.next().ok_or(400u16)?;
+    let path = parts.next().ok_or(400u16)?;
+    let version = parts.next().ok_or(400u16)?;
+    if parts.next().is_some()
+        || method.is_empty()
+        || path.is_empty()
+        || !method.iter().all(|&b| is_http_token_byte(b))
+        || path[0] != b'/'
+        || !path.iter().all(|&b| is_valid_http_path_byte(b))
+        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
+    {
+        return Err(400);
+    }
+
+    let is_http11 = version == b"HTTP/1.1";
+    let allow_body = method == b"POST" || method == b"PUT";
+    let mut content_len: Option<usize> = None;
+    let mut seen_host = false;
+    let mut rest = headers_raw;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            if is_http11 && !seen_host {
+                return Err(400);
+            }
+            return Ok((method, path, content_len.unwrap_or(0)));
+        }
+        if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err(400);
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(400);
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+            return Err(400);
+        }
+        let val = trim_http_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"host") {
+            if seen_host || val.is_empty() {
+                return Err(400);
+            }
+            seen_host = true;
+        }
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            return Err(400);
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if content_len.is_some() {
+                return Err(400);
+            }
+            let n = parse_http_content_length(val).ok_or(400u16)?;
+            if n > 0 && !allow_body {
+                return Err(400);
+            }
+            if n > MAX_HTTP_REQ_BODY_LEN {
+                return Err(413);
+            }
+            content_len = Some(n);
+        }
+    }
+    Err(400)
+}
+
 /// Fixed-capacity stack-allocated `fmt::Write` buffer shared by EL0 services and Wasm actors.
 pub struct FmtBuf<const N: usize> {
     buf: [u8; N],
@@ -730,22 +1103,49 @@ mod tests {
 
     #[test]
     fn http_wire_and_input_roundtrip_and_strict_length() {
-        let mut buf = [0u8; 64];
-        let w = encode_http_wire(&mut buf, b"GET", b"/slot/2").unwrap();
-        assert_eq!(decode_http_wire(&buf[..w]), Some((&b"GET"[..], &b"/slot/2"[..])));
+        let mut buf = [0u8; 128];
+        let w = encode_http_wire(&mut buf, b"POST", b"/raft/kv/k", b"hello-body").unwrap();
+        assert_eq!(
+            decode_http_wire(&buf[..w]),
+            Some((&b"POST"[..], &b"/raft/kv/k"[..], &b"hello-body"[..]))
+        );
         assert_eq!(decode_http_wire(&buf[..w + 1]), None);
 
-        let n = encode_http_input(&mut buf, 42, b"GET", b"/hello").unwrap();
+        let n = encode_http_input(&mut buf, 42, b"POST", b"/hello", b"payload").unwrap();
         assert_eq!(
             decode_input(&buf[..n]),
             Some(ActorInput::HttpReq {
                 req_id: 42,
-                method: b"GET",
-                path: b"/hello"
+                method: b"POST",
+                path: b"/hello",
+                body: b"payload",
             })
         );
         assert_eq!(decode_input(&buf[..n + 1]), None);
         assert_eq!(decode_input(&buf[..n - 1]), None);
+
+        let ew = encode_egress_wire(&mut buf, EGRESS_TARGET_S3, b"PUT", b"/b/k", b"obj").unwrap();
+        assert_eq!(
+            decode_egress_wire(&buf[..ew]),
+            Some(DecodedEgress {
+                target_id: EGRESS_TARGET_S3,
+                method: b"PUT",
+                path: b"/b/k",
+                body: b"obj",
+            })
+        );
+        assert_eq!(decode_egress_wire(&buf[..ew + 1]), None);
+
+        let ed = encode_egress_done(&mut buf, 99, 200, b"ok").unwrap();
+        assert_eq!(
+            decode_input(&buf[..ed]),
+            Some(ActorInput::EgressDone {
+                io_id: 99,
+                status: 200,
+                body: b"ok",
+            })
+        );
+        assert_eq!(decode_input(&buf[..ed + 1]), None);
     }
 
     #[test]
