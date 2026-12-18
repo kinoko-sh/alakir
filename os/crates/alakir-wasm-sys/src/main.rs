@@ -61,7 +61,7 @@ static COUNTER_V3_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V3_CWASM"))
 static CORE_RAFT_CWASM: &[u8] = include_bytes!(env!("ALAKIR_CORE_RAFT_CWASM"));
 static MINI_NEON_CWASM: &[u8] = include_bytes!(env!("ALAKIR_MINI_NEON_CWASM"));
 
-// Placed above `USER_STACK_BASE` (0x0200_0000..0x0202_0000) so the 8 MiB `.bss` heap and
+// Placed above `USER_STACK_BASE` (0x0200_0000..0x0202_0000) so the 12 MiB `.bss` heap and
 // embedded `.cwasm` artifacts have ample headroom below stack with zero VA overlap.
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_BLK_VA: VirtAddr = VirtAddr(0x0310_0000);
@@ -79,8 +79,10 @@ const MINI_NEON_STEP_FUEL: u64 = 4_000_000;
 const MINI_NEON_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for SafekeeperGroup + PageServerCore
 const MINI_NEON_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + flush on boot
 
-const REQ_TIMEOUT_MS: u64 = 4_000;
+const REQ_TIMEOUT_MS: u64 = 5_000;
+const EGRESS_WATCHDOG_MS: u64 = 4_500;
 const RAFT_TICK_INTERVAL_MS: u64 = 50;
+const MINI_NEON_TICK_INTERVAL_MS: u64 = 250;
 const STATE_SNAPSHOT_LEN: usize = 48;
 const MAX_INFLIGHT_EGRESS: usize = 4;
 const EXPIRED_RAFT_RING_CAP: usize = 16;
@@ -347,6 +349,8 @@ impl ActorInstance {
 struct Scratch {
     in_buf: [u8; 16 + BLOCK_SIZE],
     out_buf: [u8; MAX_ACTOR_IO_LEN],
+    blk_tmp: [u8; BLOCK_SIZE],
+    egress_wire: [u8; NET_PAYLOAD_BYTES],
 }
 
 enum StepError {
@@ -367,6 +371,7 @@ struct TrackedReq {
     actor: ActorId,
     req_id: u64,
     deadline_ms: u64,
+    reply_to_tls: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -382,6 +387,7 @@ struct InFlightEgress {
     actor: ActorId,
     host_io_id: u64,
     actor_io_id: u64,
+    deadline_ms: u64,
 }
 
 struct ActorSlot {
@@ -586,6 +592,7 @@ struct Dispatcher {
     blk_pushed: bool,
     tls_pushed: bool,
     last_raft_tick_ms: u64,
+    last_neon_tick_ms: u64,
     superblock_seq: u64,
     cluster_cfg: Option<(u64, u8)>,
     expired_raft_reqs: [u64; EXPIRED_RAFT_RING_CAP],
@@ -651,12 +658,13 @@ impl Dispatcher {
         }
     }
 
-    fn track_req(&mut self, actor: ActorId, req_id: u64, now_ms: u64) -> bool {
+    fn track_req(&mut self, actor: ActorId, req_id: u64, now_ms: u64, reply_to_tls: bool) -> bool {
         if let Some(slot) = self.active_reqs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(TrackedReq {
                 actor,
                 req_id,
                 deadline_ms: now_ms.saturating_add(REQ_TIMEOUT_MS),
+                reply_to_tls,
             });
             true
         } else {
@@ -664,22 +672,32 @@ impl Dispatcher {
         }
     }
 
-    fn untrack_req(&mut self, actor: ActorId, req_id: u64) -> bool {
+    fn untrack_req(&mut self, actor: ActorId, req_id: u64) -> Option<TrackedReq> {
         for slot in &mut self.active_reqs {
             if slot.is_some_and(|r| r.actor == actor && r.req_id == req_id) {
-                *slot = None;
-                return true;
+                return slot.take();
             }
         }
-        false
+        None
     }
 
-    fn active_req_count(&self) -> usize {
-        self.active_reqs.iter().filter(|s| s.is_some()).count()
+    fn active_net_req_count(&self) -> usize {
+        self.active_reqs
+            .iter()
+            .filter(|s| s.is_some_and(|r| !r.reply_to_tls))
+            .count()
+    }
+
+    fn active_tls_req_count(&self) -> usize {
+        self.active_reqs
+            .iter()
+            .filter(|s| s.is_some_and(|r| r.reply_to_tls))
+            .count()
     }
 
     fn has_active_reqs(&self) -> bool {
         self.active_reqs.iter().any(Option::is_some)
+            || self.inflight_egress.iter().any(Option::is_some)
     }
 
     fn actor_inflight_empty(&self, id: ActorId) -> bool {
@@ -688,12 +706,21 @@ impl Dispatcher {
             .all(|s| s.is_none_or(|io| io.actor != id))
     }
 
-    /// Backpressure gate: reserve 1 `net_cq` slot for every tracked active request PLUS 1 for
+    /// Backpressure gate: reserve 1 `net_cq` slot for every tracked active net request PLUS 1 for
     /// the next SQE so `push_net_cqe` can never overflow `net_cq`, even on mass abort/reset.
     fn can_accept_net_req(&self) -> Result<bool, RingErr> {
         let used_cq = self.net_cq.used_slots()?;
-        let active = self.active_req_count();
-        Ok(active < NET_RING_CAP && active + used_cq < NET_RING_CAP)
+        let active_net = self.active_net_req_count();
+        let active_total = active_net + self.active_tls_req_count();
+        Ok(active_total < NET_RING_CAP && active_net + used_cq < NET_RING_CAP)
+    }
+
+    fn push_reply_cqe(&mut self, reply_to_tls: bool, cqe: NetCqe) {
+        if reply_to_tls {
+            self.push_tls_cqe(cqe);
+        } else {
+            self.push_net_cqe(cqe);
+        }
     }
 
     fn reap_expired_reqs(&mut self, now_ms: u64) {
@@ -707,6 +734,26 @@ impl Dispatcher {
                 user::exit(1);
             }
         }
+        // Egress watchdog: if `tlsd` drops or stalls an outbound S3 request beyond
+        // `EGRESS_WATCHDOG_MS`, synthesize `EgressDone(status=0)` so stateful actors never wedge.
+        let mut expired_egress = [(ActorId::Counter, 0u64); MAX_INFLIGHT_EGRESS];
+        let mut expired_egress_len = 0usize;
+        for slot in &mut self.inflight_egress {
+            if slot.is_some_and(|eg| now_ms >= eg.deadline_ms)
+                && let Some(eg) = slot.take()
+            {
+                expired_egress[expired_egress_len] = (eg.actor, eg.actor_io_id);
+                expired_egress_len += 1;
+            }
+        }
+        for &(actor, actor_io_id) in &expired_egress[..expired_egress_len] {
+            if !self.actor_slot(actor).resetting
+                && let Some(in_len) = encode_egress_done(&mut self.scratch.in_buf, actor_io_id, 0, b"")
+            {
+                self.step_and_dispatch(actor, in_len);
+            }
+        }
+
         for id in [ActorId::Counter, ActorId::CoreRaft, ActorId::MiniNeon] {
             if self.actor_slot(id).resetting {
                 continue;
@@ -727,7 +774,7 @@ impl Dispatcher {
                         self.expired_raft_reqs[self.expired_raft_cursor] = req.req_id;
                         self.expired_raft_cursor =
                             (self.expired_raft_cursor + 1) % EXPIRED_RAFT_RING_CAP;
-                        self.push_net_cqe(make_cqe(req.req_id, 504, msg));
+                        self.push_reply_cqe(req.reply_to_tls, make_cqe(req.req_id, 504, msg));
                     }
                 }
             } else if self
@@ -767,7 +814,7 @@ impl Dispatcher {
             if self.active_reqs[i].is_some_and(|r| r.actor == actor)
                 && let Some(req) = self.active_reqs[i].take()
             {
-                self.push_net_cqe(make_cqe(req.req_id, 500, body));
+                self.push_reply_cqe(req.reply_to_tls, make_cqe(req.req_id, 500, body));
             }
         }
         let mut orphaned = [None; BLK_RING_CAP];
@@ -844,7 +891,7 @@ impl Dispatcher {
         actor_io_id: u64,
         kind: BlkIoKind,
         rel_lba: u64,
-        data: Option<&[u8; BLOCK_SIZE]>,
+        use_blk_tmp: bool,
     ) -> bool {
         if (kind != BlkIoKind::Flush && rel_lba >= actor.lba_len()) || self.free_blk_slots() == 0 {
             return false;
@@ -870,8 +917,8 @@ impl Dispatcher {
             _pad: 0,
             data: [0; BLK_PAYLOAD_BYTES],
         };
-        if let Some(bytes) = data {
-            sqe.data.copy_from_slice(bytes);
+        if use_blk_tmp {
+            sqe.data.copy_from_slice(&self.scratch.blk_tmp);
         }
         match self.blk_sq.try_push(sqe) {
             Ok(()) => {}
@@ -994,276 +1041,301 @@ impl Dispatcher {
     }
 
     /// Step `actor` with `self.scratch.in_buf[..in_len]` and atomically validate + dispatch commands.
-    fn step_and_dispatch(&mut self, actor: ActorId, in_len: usize) {
-        let step_res = match actor {
-            ActorId::Counter => self
-                .counter
-                .inst
-                .as_mut()
-                .ok_or(StepError::Host)
-                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
-            ActorId::CoreRaft => self
-                .core_raft
-                .inst
-                .as_mut()
-                .ok_or(StepError::Host)
-                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
-            ActorId::MiniNeon => self
-                .mini_neon
-                .inst
-                .as_mut()
-                .ok_or(StepError::Host)
-                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
-        };
+    /// Drains any synthetically rejected egress completions iteratively (zero stack recursion).
+    fn step_and_dispatch(&mut self, actor: ActorId, initial_in_len: usize) {
+        let mut pending_rejected = [0u64; NET_RING_CAP];
+        let mut pending_head = 0usize;
+        let mut pending_tail = 0usize;
+        let mut next_in_len = Some(initial_in_len);
 
-        let out_len = match step_res {
-            Ok(n) => n,
-            Err(StepError::Trap(trap)) => {
-                let name = match trap {
-                    Some(Trap::OutOfFuel) => "OutOfFuel",
-                    Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
-                    _ => "Trap",
-                };
-                self.abort_and_begin_reset(actor, name, b"wasm trap\n");
-                return;
-            }
-            Err(StepError::Bounds) => {
-                self.abort_and_begin_reset(actor, "Bounds", b"wasm bounds\n");
-                return;
-            }
-            Err(StepError::Host) => {
-                self.abort_and_begin_reset(actor, "HostErr", b"wasm host err\n");
-                return;
-            }
-        };
+        while let Some(in_len) = next_in_len {
+            let step_res = match actor {
+                ActorId::Counter => self
+                    .counter
+                    .inst
+                    .as_mut()
+                    .ok_or(StepError::Host)
+                    .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+                ActorId::CoreRaft => self
+                    .core_raft
+                    .inst
+                    .as_mut()
+                    .ok_or(StepError::Host)
+                    .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+                ActorId::MiniNeon => self
+                    .mini_neon
+                    .inst
+                    .as_mut()
+                    .ok_or(StepError::Host)
+                    .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+            };
 
-        // Pass 1: Read-only semantic validation over the entire batch before ANY side effect
-        // (zero partial block writes, zero cross-actor LBA escape, zero forged/duplicate replies).
-        let Some(iter) = CmdBatchIter::new(&self.scratch.out_buf[..out_len]) else {
-            self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
-            return;
-        };
-        let free_blk_slots = self.free_blk_slots();
-        let used_blk_sq = match self.blk_sq.used_slots() {
-            Ok(u) => u,
-            Err(_) => {
-                uprintln!("{TAG}: FAIL blkd SQ ring corrupt -- exiting loudly");
-                user::exit(1);
-            }
-        };
-        let free_blk_sq = BLK_RING_CAP.saturating_sub(used_blk_sq);
-        let max_blk_cmds = free_blk_slots.min(free_blk_sq);
-        let used_tls_cq = match self.tls_cq.used_slots() {
-            Ok(u) => u,
-            Err(_) => {
-                uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
-                user::exit(1);
-            }
-        };
-        let free_tls_egress = self
-            .free_egress_slots()
-            .min(NET_RING_CAP.saturating_sub(used_tls_cq.saturating_add(2)));
-        let max_lba = actor.lba_len();
-        let mut blk_cmds = 0usize;
-        let mut seen_replies = [0u64; NET_RING_CAP];
-        let mut seen_reply_len = 0usize;
-
-        for cmd in iter {
-            match cmd {
-                ActorCmd::BlockRead { lba, .. } | ActorCmd::BlockWrite { lba, .. } => {
-                    if lba >= max_lba {
-                        self.abort_and_begin_reset(actor, "BadLba", b"bad lba\n");
-                        return;
-                    }
-                    blk_cmds += 1;
-                    if blk_cmds > max_blk_cmds {
-                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
-                        return;
-                    }
+            let out_len = match step_res {
+                Ok(n) => n,
+                Err(StepError::Trap(trap)) => {
+                    let name = match trap {
+                        Some(Trap::OutOfFuel) => "OutOfFuel",
+                        Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
+                        _ => "Trap",
+                    };
+                    self.abort_and_begin_reset(actor, name, b"wasm trap\n");
+                    return;
                 }
-                ActorCmd::BlockFlush { .. } => {
-                    blk_cmds += 1;
-                    if blk_cmds > max_blk_cmds {
-                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
-                        return;
-                    }
+                Err(StepError::Bounds) => {
+                    self.abort_and_begin_reset(actor, "Bounds", b"wasm bounds\n");
+                    return;
                 }
-                ActorCmd::ReplyHttp {
-                    req_id,
-                    status,
-                    body,
-                } => {
-                    if !(200..=599).contains(&status)
-                        || ((status == 204 || status == 304) && !body.is_empty())
-                    {
-                        self.abort_and_begin_reset(actor, "BadStatus", b"bad status\n");
-                        return;
-                    }
-                    if body.len() > MAX_HTTP_BODY_LEN {
-                        self.abort_and_begin_reset(actor, "BodyTooLarge", b"body too large\n");
-                        return;
-                    }
-                    let is_tracked = self
-                        .active_reqs
-                        .iter()
-                        .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
-                    let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
-                    // For `CoreRaft`/`MiniNeon`, drop late untracked replies cleanly rather than
-                    // resetting stateful actors on `BadReqId`.
-                    let untracked_ok =
-                        matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon) && req_id != 0;
-                    if (!is_tracked && !untracked_ok) || is_dup || seen_reply_len >= NET_RING_CAP {
-                        self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
-                        return;
-                    }
-                    seen_replies[seen_reply_len] = req_id;
-                    seen_reply_len += 1;
-                }
-                ActorCmd::SendPeer { to, payload } => {
-                    // Only `core-raft` holds peer-network send authority; `counter` cannot send RPCs.
-                    if actor != ActorId::CoreRaft
-                        || !(1..=3).contains(&to)
-                        || payload.len() > MAX_PEER_MSG_LEN
-                    {
-                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
-                        return;
-                    }
-                }
-                ActorCmd::EgressHttp {
-                    target_id,
-                    method,
-                    path,
-                    body,
-                    ..
-                } => {
-                    // Capability-gated egress: ONLY `core-raft` and `mini-neon` hold `EGRESS_TARGET_S3`.
-                    if !matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon)
-                        || target_id != EGRESS_TARGET_S3
-                        || !matches!(method, b"GET" | b"PUT" | b"DELETE")
-                        || path.is_empty()
-                        || path[0] != b'/'
-                        || path.len() > MAX_EGRESS_PATH_LEN
-                        || body.len() > MAX_EGRESS_BODY_LEN
-                    {
-                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
-                        return;
-                    }
-                    // Transient egress saturation is handled fail-closed in Pass 2 by delivering
-                    // `EgressDone(status=0)` instead of resetting the live `CoreRaft` actor.
-                }
-            }
-        }
-
-        // Pass 2: Execute validated commands atomically.
-        let mut sent_egress = 0usize;
-        let mut rejected_egress = [0u64; NET_RING_CAP];
-        let mut rejected_egress_len = 0usize;
-        let count = u16::from_le_bytes([self.scratch.out_buf[0], self.scratch.out_buf[1]]);
-        let mut pos = 2usize;
-        for _ in 0..count {
-            let clen =
-                u16::from_le_bytes([self.scratch.out_buf[pos], self.scratch.out_buf[pos + 1]])
-                    as usize;
-            let start = pos + 2;
-            let end = start + clen;
-            pos = end;
-
-            let cmd = match alakir_os_abi::decode_cmd(&self.scratch.out_buf[start..end]) {
-                Some(c) => c,
-                None => {
-                    self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                Err(StepError::Host) => {
+                    self.abort_and_begin_reset(actor, "HostErr", b"wasm host err\n");
                     return;
                 }
             };
 
-            match cmd {
-                ActorCmd::BlockRead { io_id, lba } => {
-                    if !self.submit_blk(actor, io_id, BlkIoKind::Read, lba, None) {
-                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
-                        return;
+            // Pass 1: Read-only semantic validation over the entire batch before ANY side effect
+            // (zero partial block writes, zero cross-actor LBA escape, zero forged/duplicate replies).
+            let Some(iter) = CmdBatchIter::new(&self.scratch.out_buf[..out_len]) else {
+                self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                return;
+            };
+            let free_blk_slots = self.free_blk_slots();
+            let used_blk_sq = match self.blk_sq.used_slots() {
+                Ok(u) => u,
+                Err(_) => {
+                    uprintln!("{TAG}: FAIL blkd SQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            };
+            let free_blk_sq = BLK_RING_CAP.saturating_sub(used_blk_sq);
+            let max_blk_cmds = free_blk_slots.min(free_blk_sq);
+            let used_tls_cq = match self.tls_cq.used_slots() {
+                Ok(u) => u,
+                Err(_) => {
+                    uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                    user::exit(1);
+                }
+            };
+            let free_tls_egress = self
+                .free_egress_slots()
+                .min(NET_RING_CAP.saturating_sub(used_tls_cq.saturating_add(2)));
+            let max_lba = actor.lba_len();
+            let mut blk_cmds = 0usize;
+            let mut seen_replies = [0u64; NET_RING_CAP];
+            let mut seen_reply_len = 0usize;
+
+            for cmd in iter {
+                match cmd {
+                    ActorCmd::BlockRead { lba, .. } | ActorCmd::BlockWrite { lba, .. } => {
+                        if lba >= max_lba {
+                            self.abort_and_begin_reset(actor, "BadLba", b"bad lba\n");
+                            return;
+                        }
+                        blk_cmds += 1;
+                        if blk_cmds > max_blk_cmds {
+                            self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+                            return;
+                        }
+                    }
+                    ActorCmd::BlockFlush { .. } => {
+                        blk_cmds += 1;
+                        if blk_cmds > max_blk_cmds {
+                            self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+                            return;
+                        }
+                    }
+                    ActorCmd::ReplyHttp {
+                        req_id,
+                        status,
+                        body,
+                    } => {
+                        if !(200..=599).contains(&status)
+                            || ((status == 204 || status == 304) && !body.is_empty())
+                        {
+                            self.abort_and_begin_reset(actor, "BadStatus", b"bad status\n");
+                            return;
+                        }
+                        if body.len() > MAX_HTTP_BODY_LEN {
+                            self.abort_and_begin_reset(actor, "BodyTooLarge", b"body too large\n");
+                            return;
+                        }
+                        let is_tracked = self
+                            .active_reqs
+                            .iter()
+                            .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
+                        let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
+                        // For `CoreRaft`/`MiniNeon`, allow dropping late replies ONLY for req_ids
+                        // that genuinely timed out in `expired_raft_reqs`.
+                        let untracked_ok = matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon)
+                            && req_id != 0
+                            && self.expired_raft_reqs.contains(&req_id);
+                        if (!is_tracked && !untracked_ok)
+                            || is_dup
+                            || seen_reply_len >= NET_RING_CAP
+                        {
+                            self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
+                            return;
+                        }
+                        seen_replies[seen_reply_len] = req_id;
+                        seen_reply_len += 1;
+                    }
+                    ActorCmd::SendPeer { to, payload } => {
+                        // Only `core-raft` holds peer-network send authority; `counter` cannot send RPCs.
+                        if actor != ActorId::CoreRaft
+                            || !(1..=3).contains(&to)
+                            || payload.len() > MAX_PEER_MSG_LEN
+                        {
+                            self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                            return;
+                        }
+                    }
+                    ActorCmd::EgressHttp {
+                        target_id,
+                        method,
+                        path,
+                        body,
+                        ..
+                    } => {
+                        // Capability-gated egress: ONLY `core-raft` and `mini-neon` hold `EGRESS_TARGET_S3`.
+                        if !matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon)
+                            || target_id != EGRESS_TARGET_S3
+                            || !matches!(method, b"GET" | b"PUT" | b"DELETE")
+                            || path.is_empty()
+                            || path[0] != b'/'
+                            || path.len() > MAX_EGRESS_PATH_LEN
+                            || body.len() > MAX_EGRESS_BODY_LEN
+                        {
+                            self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                            return;
+                        }
+                        // Transient egress saturation is handled fail-closed in Pass 2 by delivering
+                        // `EgressDone(status=0)` instead of resetting stateful actors.
                     }
                 }
-                ActorCmd::BlockWrite { io_id, lba, data } => {
-                    let mut tmp = [0u8; BLOCK_SIZE];
-                    tmp.copy_from_slice(data);
-                    if !self.submit_blk(actor, io_id, BlkIoKind::Write, lba, Some(&tmp)) {
-                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+            }
+
+            // Pass 2: Execute validated commands atomically.
+            let mut sent_egress = 0usize;
+            let now_ms = user::clock_ms();
+            let count = u16::from_le_bytes([self.scratch.out_buf[0], self.scratch.out_buf[1]]);
+            let mut pos = 2usize;
+            for _ in 0..count {
+                let clen = u16::from_le_bytes([
+                    self.scratch.out_buf[pos],
+                    self.scratch.out_buf[pos + 1],
+                ]) as usize;
+                let start = pos + 2;
+                let end = start + clen;
+                pos = end;
+
+                let cmd = match alakir_os_abi::decode_cmd(&self.scratch.out_buf[start..end]) {
+                    Some(c) => c,
+                    None => {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }
-                }
-                ActorCmd::BlockFlush { io_id } => {
-                    if !self.submit_blk(actor, io_id, BlkIoKind::Flush, 0, None) {
-                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
-                        return;
+                };
+
+                match cmd {
+                    ActorCmd::BlockRead { io_id, lba } => {
+                        if !self.submit_blk(actor, io_id, BlkIoKind::Read, lba, false) {
+                            self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+                            return;
+                        }
                     }
-                }
-                ActorCmd::ReplyHttp {
-                    req_id,
-                    status,
-                    body,
-                } => {
-                    let cqe = make_cqe(req_id, status, body);
-                    if self.untrack_req(actor, req_id) {
-                        self.actor_slot_mut(actor).consecutive_blk_steps = 0;
-                        self.push_net_cqe(cqe);
-                    } else if actor == ActorId::CoreRaft {
-                        // Drop late reply for an individually timed-out CoreRaft request cleanly.
-                        for slot in &mut self.expired_raft_reqs {
-                            if *slot == req_id {
-                                *slot = 0;
-                                break;
+                    ActorCmd::BlockWrite { io_id, lba, data } => {
+                        self.scratch.blk_tmp.copy_from_slice(data);
+                        if !self.submit_blk(actor, io_id, BlkIoKind::Write, lba, true) {
+                            self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+                            return;
+                        }
+                    }
+                    ActorCmd::BlockFlush { io_id } => {
+                        if !self.submit_blk(actor, io_id, BlkIoKind::Flush, 0, false) {
+                            self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
+                            return;
+                        }
+                    }
+                    ActorCmd::ReplyHttp {
+                        req_id,
+                        status,
+                        body,
+                    } => {
+                        let cqe = make_cqe(req_id, status, body);
+                        if let Some(tracked) = self.untrack_req(actor, req_id) {
+                            self.actor_slot_mut(actor).consecutive_blk_steps = 0;
+                            self.push_reply_cqe(tracked.reply_to_tls, cqe);
+                        } else if matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon) {
+                            // Drop late reply for an individually timed-out stateful actor request cleanly.
+                            for slot in &mut self.expired_raft_reqs {
+                                if *slot == req_id {
+                                    *slot = 0;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                ActorCmd::SendPeer { to, payload } => {
-                    let cqe = make_cqe(to, TLS_WASM_CQE_PEER, payload);
-                    self.try_push_peer_cqe(cqe);
-                }
-                ActorCmd::EgressHttp {
-                    io_id,
-                    target_id,
-                    method,
-                    path,
-                    body,
-                } => {
-                    if sent_egress >= free_tls_egress {
-                        if rejected_egress_len < rejected_egress.len() {
-                            rejected_egress[rejected_egress_len] = io_id;
-                            rejected_egress_len += 1;
-                        }
-                        continue;
+                    ActorCmd::SendPeer { to, payload } => {
+                        let cqe = make_cqe(to, TLS_WASM_CQE_PEER, payload);
+                        self.try_push_peer_cqe(cqe);
                     }
-                    let Some(slot_idx) = self.inflight_egress.iter().position(Option::is_none)
-                    else {
-                        if rejected_egress_len < rejected_egress.len() {
-                            rejected_egress[rejected_egress_len] = io_id;
-                            rejected_egress_len += 1;
+                    ActorCmd::EgressHttp {
+                        io_id,
+                        target_id,
+                        method,
+                        path,
+                        body,
+                    } => {
+                        if sent_egress >= free_tls_egress {
+                            if pending_tail < pending_rejected.len() {
+                                pending_rejected[pending_tail] = io_id;
+                                pending_tail += 1;
+                            }
+                            continue;
                         }
-                        continue;
-                    };
-                    let mut wire = [0u8; NET_PAYLOAD_BYTES];
-                    let Some(wlen) = encode_egress_wire(&mut wire, target_id, method, path, body)
-                    else {
-                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
-                        return;
-                    };
-                    let host_io_id = self.next_io_id();
-                    self.inflight_egress[slot_idx] = Some(InFlightEgress {
-                        actor,
-                        host_io_id,
-                        actor_io_id: io_id,
-                    });
-                    sent_egress += 1;
-                    self.push_tls_cqe(make_cqe(host_io_id, TLS_WASM_CQE_EGRESS, &wire[..wlen]));
+                        let Some(slot_idx) = self.inflight_egress.iter().position(Option::is_none)
+                        else {
+                            if pending_tail < pending_rejected.len() {
+                                pending_rejected[pending_tail] = io_id;
+                                pending_tail += 1;
+                            }
+                            continue;
+                        };
+                        let Some(wlen) = encode_egress_wire(
+                            &mut self.scratch.egress_wire,
+                            target_id,
+                            method,
+                            path,
+                            body,
+                        ) else {
+                            self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                            return;
+                        };
+                        let host_io_id = self.next_io_id();
+                        self.inflight_egress[slot_idx] = Some(InFlightEgress {
+                            actor,
+                            host_io_id,
+                            actor_io_id: io_id,
+                            deadline_ms: now_ms.saturating_add(EGRESS_WATCHDOG_MS),
+                        });
+                        sent_egress += 1;
+                        let cqe = make_cqe(
+                            host_io_id,
+                            TLS_WASM_CQE_EGRESS,
+                            &self.scratch.egress_wire[..wlen],
+                        );
+                        self.push_tls_cqe(cqe);
+                    }
                 }
             }
-        }
-        // Synthesize fail-closed `EgressDone(status=0)` for any egress commands rejected due to
-        // transient slot/ring pressure without ever resetting `CoreRaft`.
-        for &io_id in &rejected_egress[..rejected_egress_len] {
-            if let Some(in_len) = encode_egress_done(&mut self.scratch.in_buf, io_id, 0, b"") {
-                self.step_and_dispatch(actor, in_len);
+
+            // Prepare next iterative synthetic `EgressDone(status=0)` if any egress was rejected.
+            next_in_len = None;
+            while pending_head < pending_tail {
+                let io_id = pending_rejected[pending_head];
+                pending_head += 1;
+                if let Some(len) = encode_egress_done(&mut self.scratch.in_buf, io_id, 0, b"") {
+                    next_in_len = Some(len);
+                    break;
+                }
             }
         }
         // Reset per-wave block-turn counter once all of this actor's block I/Os have drained so
@@ -1280,6 +1352,16 @@ impl Dispatcher {
         self.last_raft_tick_ms = now_ms;
         if let Some(in_len) = encode_tick_input(&mut self.scratch.in_buf, now_ms) {
             self.step_and_dispatch(ActorId::CoreRaft, in_len);
+        }
+    }
+
+    fn deliver_mini_neon_tick(&mut self, now_ms: u64) {
+        if self.mini_neon.resetting {
+            return;
+        }
+        self.last_neon_tick_ms = now_ms;
+        if let Some(in_len) = encode_tick_input(&mut self.scratch.in_buf, now_ms) {
+            self.step_and_dispatch(ActorId::MiniNeon, in_len);
         }
     }
 
@@ -1354,6 +1436,7 @@ impl Dispatcher {
         &mut self,
         sqe: &NetSqe,
         blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
+        now_ms: u64,
     ) {
         let req_len = sqe.len as usize;
         if !(1..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
@@ -1412,12 +1495,31 @@ impl Dispatcher {
             self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         }
-        let Some((method, path, _body)) = decode_http_wire(&sqe.data[..req_len]) else {
+        let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
 
         // Authenticated mTLS Admin control plane (`admin.alakir.internal` verified by `tlsd`).
+        if path.starts_with(b"/admin/pg/") {
+            if self.mini_neon.resetting {
+                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"pg resetting\n"));
+                return;
+            }
+            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms, true) {
+                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+                return;
+            }
+            let Some(in_len) =
+                encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
+            else {
+                let _ = self.untrack_req(ActorId::MiniNeon, sqe.req_id);
+                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+                return;
+            };
+            self.step_and_dispatch(ActorId::MiniNeon, in_len);
+            return;
+        }
         if method == b"POST" && path == b"/admin/upgrade/v2" {
             self.handle_admin_upgrade(sqe.req_id, Release::V2, blk_cq);
             return;
@@ -1472,7 +1574,7 @@ impl Dispatcher {
                 self.push_net_cqe(make_cqe(sqe.req_id, 503, b"pg resetting\n"));
                 return;
             }
-            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms) {
+            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms, false) {
                 self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
                 return;
             }
@@ -1490,10 +1592,14 @@ impl Dispatcher {
             return;
         };
 
+        // Public untrusted HTTP (`:8080`) MUST NEVER reach privileged `/pg/*` or `/admin/*` control routes.
+        if path.starts_with(b"/pg/") || path.starts_with(b"/admin/") {
+            self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+            return;
+        }
+
         let target = if path.starts_with(b"/raft/") {
             ActorId::CoreRaft
-        } else if path.starts_with(b"/pg/") {
-            ActorId::MiniNeon
         } else {
             ActorId::Counter
         };
@@ -1507,7 +1613,7 @@ impl Dispatcher {
             }
         }
 
-        if !self.track_req(target, sqe.req_id, now_ms) {
+        if !self.track_req(target, sqe.req_id, now_ms, false) {
             self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
             return;
         }
@@ -1656,6 +1762,8 @@ fn run() -> Result<(), SysError> {
     let scratch = Box::new(Scratch {
         in_buf: [0; 16 + BLOCK_SIZE],
         out_buf: [0; MAX_ACTOR_IO_LEN],
+        blk_tmp: [0; BLOCK_SIZE],
+        egress_wire: [0; NET_PAYLOAD_BYTES],
     });
 
     let mut disp = Dispatcher {
@@ -1674,6 +1782,7 @@ fn run() -> Result<(), SysError> {
         blk_pushed: false,
         tls_pushed: false,
         last_raft_tick_ms: 0,
+        last_neon_tick_ms: 0,
         superblock_seq: boot_seq,
         cluster_cfg: None,
         expired_raft_reqs: [0; EXPIRED_RAFT_RING_CAP],
@@ -1707,13 +1816,19 @@ fn run() -> Result<(), SysError> {
             disp.on_blk_cqe(&cqe);
         }
 
-        // 2. Periodic Raft tick (every 50 ms when core-raft has no block I/O in flight).
+        // 2. Periodic Raft tick (every 50 ms) & Mini-Neon watchdog tick (every 250 ms).
         if now_ms >= disp.last_raft_tick_ms.saturating_add(RAFT_TICK_INTERVAL_MS)
             && !disp.core_raft.resetting
             && disp.actor_inflight_empty(ActorId::CoreRaft)
         {
             did_work = true;
             disp.deliver_raft_tick(now_ms);
+        }
+        if now_ms >= disp.last_neon_tick_ms.saturating_add(MINI_NEON_TICK_INTERVAL_MS)
+            && !disp.mini_neon.resetting
+        {
+            did_work = true;
+            disp.deliver_mini_neon_tick(now_ms);
         }
 
         // 3a. Drain mTLS-authenticated control & peer Raft frames from `tlsd` (`SHM_TLS_WASM`).
@@ -1729,7 +1844,7 @@ fn run() -> Result<(), SysError> {
                         return Err(SysError::Fault);
                     }
                 };
-                if used_tls_cq >= NET_RING_CAP {
+                if used_tls_cq + disp.active_tls_req_count() >= NET_RING_CAP {
                     backpressured = true;
                     break;
                 }
@@ -1742,7 +1857,7 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 did_work = true;
-                disp.on_tls_sqe(&sqe, &mut blk_cq);
+                disp.on_tls_sqe(&sqe, &mut blk_cq, now_ms);
             }
         }
 

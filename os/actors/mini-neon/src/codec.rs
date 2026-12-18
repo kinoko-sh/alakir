@@ -59,6 +59,10 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let s = self.buf.get(self.pos..end)?;
@@ -209,7 +213,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
     let active_fence = cur.u64()?;
     let wal_seq = cur.u64()?;
     let tl_count = cur.u16()? as usize;
-    let mut timelines = Vec::with_capacity(tl_count);
+    let mut timelines = Vec::with_capacity(tl_count.min(cur.remaining() / 32).min(64));
     for _ in 0..tl_count {
         let id = cur.str_u16()?;
         let parent = match cur.u8()? {
@@ -222,7 +226,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
         let next_layer_seq = cur.u64()?;
         let index_generation = cur.u64()?;
         let d_count = cur.u16()? as usize;
-        let mut delta_layers = Vec::with_capacity(d_count);
+        let mut delta_layers = Vec::with_capacity(d_count.min(cur.remaining() / 24).min(64));
         for _ in 0..d_count {
             let did = cur.str_u16()?;
             let start_lsn = cur.u64()?;
@@ -368,7 +372,7 @@ pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
     let fence_token = cur.u64()?;
     let tx_id = cur.u64()?;
     let rcount = cur.u16()? as usize;
-    let mut records = Vec::with_capacity(rcount);
+    let mut records = Vec::with_capacity(rcount.min(cur.remaining() / 9).min(64));
     for _ in 0..rcount {
         match cur.u8()? {
             REC_PAGE_IMAGE => {
@@ -462,27 +466,37 @@ pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
             out.extend_from_slice(&new_nblocks.to_le_bytes());
         }
     }
-    if out.len() > MAX_EGRESS_BODY_LEN {
+    if out.len().saturating_add(4) > MAX_EGRESS_BODY_LEN {
         return None;
     }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
     Some(out)
 }
 
-/// Decode an immutable `DeltaLayer` fetched back from S3.
+/// Decode and CRC32C-verify an immutable `DeltaLayer` fetched back from S3.
 pub fn decode_s3_delta_layer(layer_id: &str, bytes: &[u8]) -> Option<DeltaLayer> {
-    if bytes.len() < 8 || &bytes[0..8] != DELTA_MAGIC {
+    if bytes.len() < 12 || &bytes[0..8] != DELTA_MAGIC {
         return None;
     }
-    let mut cur = Cursor::new(&bytes[8..]);
+    let crc_off = bytes.len() - 4;
+    let expected_crc = u32::from_le_bytes(bytes[crc_off..].try_into().ok()?);
+    if crc32c(&bytes[..crc_off]) != expected_crc {
+        return None;
+    }
+    let mut cur = Cursor::new(&bytes[8..crc_off]);
     let timeline_id = cur.str_u16()?;
     let start_lsn = cur.u64()?;
     let end_lsn = cur.u64()?;
+    if start_lsn > end_lsn {
+        return None;
+    }
     let pcount = cur.u16()? as usize;
     let mut ops: BTreeMap<PageId, Vec<(Lsn, PageOp)>> = BTreeMap::new();
     for _ in 0..pcount {
         let pid = PageId::new(cur.u32()?, cur.u32()?);
         let ocount = cur.u16()? as usize;
-        let mut page_ops = Vec::with_capacity(ocount);
+        let mut page_ops = Vec::with_capacity(ocount.min(cur.remaining() / 9).min(64));
         for _ in 0..ocount {
             let lsn = cur.u64()?;
             let op = match cur.u8()? {
@@ -504,7 +518,7 @@ pub fn decode_s3_delta_layer(layer_id: &str, bytes: &[u8]) -> Option<DeltaLayer>
     for _ in 0..tcount {
         let rel = cur.u32()?;
         let n = cur.u16()? as usize;
-        let mut truncs = Vec::with_capacity(n);
+        let mut truncs = Vec::with_capacity(n.min(cur.remaining() / 12).min(64));
         for _ in 0..n {
             truncs.push((cur.u64()?, cur.u32()?));
         }

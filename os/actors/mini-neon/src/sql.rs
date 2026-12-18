@@ -190,24 +190,39 @@ pub fn encode_deleted_row_slot() -> [u8; SLOT_BYTES] {
     [0u8; SLOT_BYTES]
 }
 
-fn unquote(raw: &str) -> String {
+fn unquote(raw: &str) -> Result<String, &'static str> {
     let s = raw.trim();
-    if s.len() >= 2 && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"'))) {
-        s[1..s.len() - 1].to_string()
+    let val = if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
+    } else if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].replace("\"\"", "\"")
     } else {
         s.to_string()
+    };
+    if val
+        .bytes()
+        .any(|b| b == 0 || b == b'\t' || b == b'\r' || b == b'\n')
+    {
+        return Err("control character not allowed in value");
     }
+    Ok(val)
 }
 
-fn split_csv(raw: &str) -> Vec<String> {
+fn split_csv(raw: &str) -> Result<Vec<String>, &'static str> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
-                in_quote = !in_quote;
                 cur.push(ch);
+                if in_quote && chars.peek() == Some(&'\'') {
+                    // SQL `''` escaped single quote inside string literal.
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_quote = !in_quote;
+                }
             }
             ',' if !in_quote => {
                 parts.push(cur.trim().to_string());
@@ -216,25 +231,53 @@ fn split_csv(raw: &str) -> Vec<String> {
             _ => cur.push(ch),
         }
     }
+    if in_quote {
+        return Err("unterminated string literal");
+    }
     if !cur.trim().is_empty() {
         parts.push(cur.trim().to_string());
     }
-    parts
+    Ok(parts)
 }
 
 fn parse_eq_clause(raw: &str) -> Result<(String, String), &'static str> {
     let (lhs, rhs) = raw.split_once('=').ok_or("expected col = val")?;
     let col = lhs.trim().to_ascii_lowercase();
-    let val = unquote(rhs);
+    let val = unquote(rhs)?;
     if col.is_empty() {
         return Err("empty column name");
     }
     Ok((col, val))
 }
 
+/// Quote-aware ASCII case-insensitive keyword search (never matches inside `'...'` literals).
 fn find_keyword_ci(s: &str, kw: &str) -> Option<usize> {
-    let upper = s.to_ascii_uppercase();
-    upper.find(kw)
+    let sb = s.as_bytes();
+    let kb = kw.as_bytes();
+    if kb.is_empty() || kb.len() > sb.len() {
+        return None;
+    }
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < sb.len() {
+        if sb[i] == b'\'' {
+            if in_quote && i + 1 < sb.len() && sb[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote
+            && i + kb.len() <= sb.len()
+            && sb[i..i + kb.len()].eq_ignore_ascii_case(kb)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_at_lsn(raw: &str) -> Result<(&str, Option<Lsn>), &'static str> {
@@ -343,7 +386,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         if !is_valid_ident(&table) || table.len() > MAX_TABLE_NAME {
             return Err("invalid table name");
         }
-        let raw_cols = split_csv(&rest[open + 1..close]);
+        let raw_cols = split_csv(&rest[open + 1..close])?;
         if raw_cols.is_empty() || raw_cols.len() > 3 {
             return Err("tables support 1..=3 columns");
         }
@@ -357,6 +400,9 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             if !is_valid_ident(&cname) || cname.len() > MAX_COL_NAME {
                 return Err("invalid column name");
             }
+            if cols.iter().any(|existing: &String| existing == &cname) {
+                return Err("duplicate column name");
+            }
             cols.push(cname);
         }
         return Ok(ParsedSql {
@@ -368,12 +414,10 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         let rest = s[12..].trim();
         let v_idx = find_keyword_ci(rest, " VALUES").ok_or("missing VALUES")?;
         let table_part = rest[..v_idx].trim();
-        let table = table_part
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        if table_part.contains('(') {
+            return Err("explicit column list in INSERT not supported");
+        }
+        let table = table_part.to_ascii_lowercase();
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }
@@ -383,10 +427,10 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         if close <= open {
             return Err("malformed VALUES");
         }
-        let vals: Vec<String> = split_csv(&val_part[open + 1..close])
-            .into_iter()
-            .map(|v| unquote(&v))
-            .collect();
+        let mut vals = Vec::new();
+        for v in split_csv(&val_part[open + 1..close])? {
+            vals.push(unquote(&v)?);
+        }
         if vals.is_empty() || vals.len() > 3 {
             return Err("invalid VALUES count");
         }

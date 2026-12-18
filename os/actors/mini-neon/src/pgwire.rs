@@ -103,7 +103,14 @@ impl PgWireBuf {
 
     pub fn finish_error(sqlstate: &str, message: &str) -> Vec<u8> {
         let mut out = Self::new();
-        let _ = out.push_error(sqlstate, message);
+        // Reserve 6 bytes for trailing ReadyForQuery ('Z', 5, 'I') and 32 bytes for ErrorResponse
+        // envelope so `'Z'` can NEVER be dropped even on a long error message.
+        let max_msg = MAX_HTTP_BODY_LEN.saturating_sub(48);
+        let mut end = message.len().min(max_msg);
+        while end > 0 && !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let _ = out.push_error(sqlstate, &message[..end]);
         let _ = out.push_ready();
         out.into_bytes()
     }

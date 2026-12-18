@@ -66,8 +66,11 @@ const PG_REQ_ID_BIT: u64 = 1u64 << 62;
 const PG_SSL_REQUEST_CODE: u32 = 8087_7103;
 const PG_PROTO_V3: u32 = 0x0003_0000;
 const PG_BUF_LEN: usize = 1024;
+const PG_STARTUP_TIMEOUT_MS: u64 = 4_000;
+const PG_MSG_TIMEOUT_MS: u64 = 4_000;
 const PG_IDLE_TIMEOUT_MS: u64 = 30_000;
 const PG_QUERY_TIMEOUT_MS: u64 = 6_000;
+const _: () = assert!((MAX_CONNS as u64) < (PG_REQ_ID_BIT >> 32));
 const PEER_TICK_NOTIFY_MS: u64 = 50;
 const PEER_RECONNECT_MS: u64 = 200;
 const PEER_IDLE_TIMEOUT_MS: u64 = 10_000;
@@ -419,6 +422,8 @@ struct PgConnSlot {
     handle: TcpHandle,
     active: bool,
     started: bool,
+    closing: bool,
+    in_ext_error: bool,
     generation: u32,
     branch: [u8; MAX_PG_BRANCH_LEN],
     branch_len: usize,
@@ -447,19 +452,40 @@ fn pg_startup_ok_bytes() -> FmtBuf<160> {
     out
 }
 
-fn pg_error_ready_bytes(sqlstate: &[u8; 5], msg: &[u8]) -> FmtBuf<192> {
+fn pg_error_bytes(
+    severity: &[u8; 5],
+    sqlstate: &[u8; 5],
+    msg: &[u8],
+    with_ready: bool,
+) -> FmtBuf<192> {
     let mut out = FmtBuf::<192>::new();
-    // Payload: S ERROR\0 V ERROR\0 C <5B>\0 M <msg>\0 \0
-    let payload_len = 2 + 6 + 2 + 6 + 2 + 5 + 1 + 1 + msg.len() + 1 + 1;
+    let msg = &msg[..msg.len().min(140)];
+    // Payload: 'S'<5B>\0 'V'<5B>\0 'C'<5B>\0 'M'<msg>\0 \0
+    // Exact byte count: 7 + 7 + 7 + 1 + msg.len() + 2 = 24 + msg.len().
+    let payload_len = 24 + msg.len();
     let _ = out.push_bytes(b"E");
     let _ = out.push_bytes(&((payload_len + 4) as u32).to_be_bytes());
-    let _ = out.push_bytes(b"SERROR\0VERROR\0C");
+    let _ = out.push_bytes(b"S");
+    let _ = out.push_bytes(severity);
+    let _ = out.push_bytes(b"\0V");
+    let _ = out.push_bytes(severity);
+    let _ = out.push_bytes(b"\0C");
     let _ = out.push_bytes(sqlstate);
     let _ = out.push_bytes(b"\0M");
     let _ = out.push_bytes(msg);
     let _ = out.push_bytes(&[0, 0]);
-    let _ = out.push_bytes(&[b'Z', 0, 0, 0, 5, b'I']);
+    if with_ready {
+        let _ = out.push_bytes(&[b'Z', 0, 0, 0, 5, b'I']);
+    }
     out
+}
+
+fn pg_error_ready_bytes(sqlstate: &[u8; 5], msg: &[u8]) -> FmtBuf<192> {
+    pg_error_bytes(b"ERROR", sqlstate, msg, true)
+}
+
+fn pg_fatal_bytes(sqlstate: &[u8; 5], msg: &[u8]) -> FmtBuf<192> {
+    pg_error_bytes(b"FATAL", sqlstate, msg, false)
 }
 
 /// Extract `database` parameter from a PG v3 StartupMessage parameter list (`k\0v\0...\0`).
@@ -870,6 +896,8 @@ fn run() -> Result<(), SysError> {
         handle: h.unwrap(),
         active: false,
         started: false,
+        closing: false,
+        in_ext_error: false,
         generation: 0,
         branch: [0; MAX_PG_BRANCH_LEN],
         branch_len: 0,
@@ -980,10 +1008,12 @@ fn run() -> Result<(), SysError> {
                     sock.set_timeout(Some(Duration::from_secs(30)));
                     pg.active = true;
                     pg.started = false;
+                    pg.closing = false;
+                    pg.in_ext_error = false;
                     pg.branch_len = 0;
                     pg.rx_len = 0;
                     pg.in_flight_req_id = None;
-                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                    pg.deadline_ms = now_ms.saturating_add(PG_STARTUP_TIMEOUT_MS);
                 }
             }
         }
@@ -1556,6 +1586,19 @@ fn run() -> Result<(), SysError> {
                         if sock.send_slice(&cqe.data[..plen]) != Ok(plen) {
                             sock.abort();
                         }
+                    } else if cqe.status == 504 {
+                        // Ambiguous timeout (an in-flight write may still commit): report FATAL
+                        // 08006 (connection failure / outcome unknown) and close rather than
+                        // sending ReadyForQuery as if the statement definitively rolled back.
+                        let err = pg_fatal_bytes(b"08006", b"query timeout (outcome unknown)");
+                        let b = err.as_bytes();
+                        if sock.send_slice(b) == Ok(b.len()) {
+                            sock.close();
+                        } else {
+                            sock.abort();
+                        }
+                        pg.closing = true;
+                        pg.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                     } else {
                         let err = pg_error_ready_bytes(b"58000", b"mini-neon host error");
                         let b = err.as_bytes();
@@ -1794,28 +1837,41 @@ fn run() -> Result<(), SysError> {
                 continue;
             }
             let mut sock = stack.tcp_socket(pg.handle);
-            if sock.can_recv()
+            let prev_rx_len = pg.rx_len;
+            if !pg.closing
+                && sock.can_recv()
                 && pg.rx_len < pg.rx_buf.len()
                 && let Ok(n) = sock.recv_slice(&mut pg.rx_buf[pg.rx_len..])
                 && n > 0
             {
                 pg.rx_len += n;
-                if pg.in_flight_req_id.is_none() {
-                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                // Only start a bounded per-message deadline when transitioning from idle
+                // (`prev_rx_len == 0`) after startup; never extend startup or partial-frame
+                // deadlines on trickle writes (slowloris protection).
+                if pg.started && pg.in_flight_req_id.is_none() && prev_rx_len == 0 {
+                    pg.deadline_ms = now_ms.saturating_add(PG_MSG_TIMEOUT_MS);
                 }
             }
 
-            if let Some(_req_id) = pg.in_flight_req_id {
+            if pg.closing {
+                if now_ms >= pg.deadline_ms {
+                    sock.abort();
+                }
+            } else if let Some(_req_id) = pg.in_flight_req_id {
                 if now_ms >= pg.deadline_ms {
                     pg.in_flight_req_id = None;
-                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
-                    let err = pg_error_ready_bytes(b"57014", b"query timeout");
+                    let err = pg_fatal_bytes(b"08006", b"query timeout (outcome unknown)");
                     let b = err.as_bytes();
-                    if sock.send_slice(b) != Ok(b.len()) {
+                    if sock.send_slice(b) == Ok(b.len()) {
+                        sock.close();
+                    } else {
                         sock.abort();
                     }
+                    pg.closing = true;
+                    pg.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                 }
             } else if !pg.started {
+                let mut complete_frame = false;
                 if pg.rx_len >= 8 {
                     let msg_len = u32::from_be_bytes([
                         pg.rx_buf[0],
@@ -1832,6 +1888,7 @@ fn run() -> Result<(), SysError> {
                     if !(8..=PG_BUF_LEN).contains(&msg_len) {
                         sock.abort();
                     } else if pg.rx_len >= msg_len {
+                        complete_frame = true;
                         if msg_len == 8 && code == PG_SSL_REQUEST_CODE {
                             pg.rx_buf.copy_within(8..pg.rx_len, 0);
                             pg.rx_len -= 8;
@@ -1842,15 +1899,28 @@ fn run() -> Result<(), SysError> {
                             let db = parse_pg_startup_database(&pg.rx_buf[8..msg_len])
                                 .unwrap_or(b"main");
                             if !is_valid_app_name(db) || db.len() > MAX_PG_BRANCH_LEN {
-                                let err = pg_error_ready_bytes(b"3D000", b"invalid branch name");
-                                let _ = sock.send_slice(err.as_bytes());
-                                sock.close();
+                                pg.rx_buf.copy_within(msg_len..pg.rx_len, 0);
+                                pg.rx_len -= msg_len;
+                                let err = pg_fatal_bytes(b"3D000", b"invalid branch name");
+                                let b = err.as_bytes();
+                                if sock.send_slice(b) == Ok(b.len()) {
+                                    sock.close();
+                                } else {
+                                    sock.abort();
+                                }
+                                pg.closing = true;
+                                pg.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                             } else {
                                 pg.branch[..db.len()].copy_from_slice(db);
                                 pg.branch_len = db.len();
                                 pg.rx_buf.copy_within(msg_len..pg.rx_len, 0);
                                 pg.rx_len -= msg_len;
                                 pg.started = true;
+                                pg.deadline_ms = now_ms.saturating_add(if pg.rx_len > 0 {
+                                    PG_MSG_TIMEOUT_MS
+                                } else {
+                                    PG_IDLE_TIMEOUT_MS
+                                });
                                 let ok = pg_startup_ok_bytes();
                                 let b = ok.as_bytes();
                                 if sock.send_slice(b) != Ok(b.len()) {
@@ -1861,98 +1931,158 @@ fn run() -> Result<(), SysError> {
                             sock.abort();
                         }
                     }
-                } else if sock.state() == TcpState::CloseWait || now_ms >= pg.deadline_ms {
+                }
+                if !complete_frame
+                    && !pg.closing
+                    && (now_ms >= pg.deadline_ms
+                        || (sock.state() == TcpState::CloseWait && !sock.can_recv()))
+                {
                     sock.abort();
                 }
-            } else if pg.rx_len >= 5 {
-                let tag = pg.rx_buf[0];
-                let body_len = u32::from_be_bytes([
-                    pg.rx_buf[1],
-                    pg.rx_buf[2],
-                    pg.rx_buf[3],
-                    pg.rx_buf[4],
-                ]) as usize;
-                let total = body_len.saturating_add(1);
-                if body_len < 4 || total > PG_BUF_LEN {
-                    sock.abort();
-                } else if pg.rx_len >= total {
-                    match tag {
-                        b'X' => {
-                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
-                            pg.rx_len -= total;
-                            sock.close();
-                        }
-                        b'Q' => {
-                            let mut sql_end = total;
-                            if sql_end > 5 && pg.rx_buf[sql_end - 1] == 0 {
-                                sql_end -= 1;
+            } else {
+                let mut complete_frame = false;
+                if pg.rx_len >= 5 {
+                    let tag = pg.rx_buf[0];
+                    let body_len = u32::from_be_bytes([
+                        pg.rx_buf[1],
+                        pg.rx_buf[2],
+                        pg.rx_buf[3],
+                        pg.rx_buf[4],
+                    ]) as usize;
+                    let total = body_len.saturating_add(1);
+                    if body_len < 4 || total > PG_BUF_LEN {
+                        sock.abort();
+                    } else if pg.rx_len >= total {
+                        complete_frame = true;
+                        match tag {
+                            b'X' => {
+                                pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                                pg.rx_len -= total;
+                                sock.close();
+                                pg.closing = true;
+                                pg.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                             }
-                            pg.generation = pg.generation.wrapping_add(1).max(1);
-                            let req_id = PG_REQ_ID_BIT
-                                | ((pg_idx as u64) << 32)
-                                | (pg.generation as u64);
-                            let mut sqe = NetSqe {
-                                req_id,
-                                len: 0,
-                                _pad: 0,
-                                data: [0; NET_PAYLOAD_BYTES],
-                            };
-                            let encoded = encode_pg_wire(
-                                &mut sqe.data,
-                                &pg.branch[..pg.branch_len],
-                                &pg.rx_buf[5..sql_end],
-                            );
-                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
-                            pg.rx_len -= total;
-                            if let Some(n) = encoded {
-                                sqe.len = n as u32;
-                                match net_sq.try_push(sqe) {
-                                    Ok(()) => {
-                                        if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
-                                            uprintln!("{TAG}: wasm-sys pg notify fatal {e}");
+                            b'S' => {
+                                // Extended Query Protocol Sync: clear error state and emit single 'Z'.
+                                pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                                pg.rx_len -= total;
+                                pg.in_ext_error = false;
+                                pg.deadline_ms = now_ms.saturating_add(if pg.rx_len > 0 {
+                                    PG_MSG_TIMEOUT_MS
+                                } else {
+                                    PG_IDLE_TIMEOUT_MS
+                                });
+                                if sock.send_slice(&[b'Z', 0, 0, 0, 5, b'I']) != Ok(6) {
+                                    sock.abort();
+                                }
+                            }
+                            b'Q' => {
+                                pg.in_ext_error = false;
+                                let mut sql_end = total;
+                                if sql_end > 5 && pg.rx_buf[sql_end - 1] == 0 {
+                                    sql_end -= 1;
+                                }
+                                pg.generation = pg.generation.wrapping_add(1).max(1);
+                                let req_id = PG_REQ_ID_BIT
+                                    | ((pg_idx as u64) << 32)
+                                    | (pg.generation as u64);
+                                let mut sqe = NetSqe {
+                                    req_id,
+                                    len: 0,
+                                    _pad: 0,
+                                    data: [0; NET_PAYLOAD_BYTES],
+                                };
+                                let encoded = encode_pg_wire(
+                                    &mut sqe.data,
+                                    &pg.branch[..pg.branch_len],
+                                    &pg.rx_buf[5..sql_end],
+                                );
+                                pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                                pg.rx_len -= total;
+                                if let Some(n) = encoded {
+                                    sqe.len = n as u32;
+                                    match net_sq.try_push(sqe) {
+                                        Ok(()) => {
+                                            if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
+                                                uprintln!("{TAG}: wasm-sys pg notify fatal {e}");
+                                                drop(stack);
+                                                pci_handle.reset();
+                                                return Err(e);
+                                            }
+                                            pg.in_flight_req_id = Some(req_id);
+                                            pg.deadline_ms =
+                                                now_ms.saturating_add(PG_QUERY_TIMEOUT_MS);
+                                        }
+                                        Err(RingErr::Full) => {
+                                            pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                                            let err = pg_error_ready_bytes(b"53300", b"server busy");
+                                            let b = err.as_bytes();
+                                            if sock.send_slice(b) != Ok(b.len()) {
+                                                sock.abort();
+                                            }
+                                        }
+                                        Err(RingErr::CorruptPeer) => {
+                                            uprintln!("{TAG}: wasm-sys SQ ring corrupt -- exiting loudly");
                                             drop(stack);
                                             pci_handle.reset();
-                                            return Err(e);
-                                        }
-                                        pg.in_flight_req_id = Some(req_id);
-                                        pg.deadline_ms =
-                                            now_ms.saturating_add(PG_QUERY_TIMEOUT_MS);
-                                    }
-                                    Err(RingErr::Full) => {
-                                        let err = pg_error_ready_bytes(b"53300", b"server busy");
-                                        let b = err.as_bytes();
-                                        if sock.send_slice(b) != Ok(b.len()) {
-                                            sock.abort();
+                                            return Err(SysError::Fault);
                                         }
                                     }
-                                    Err(RingErr::CorruptPeer) => {
-                                        uprintln!("{TAG}: wasm-sys SQ ring corrupt -- exiting loudly");
-                                        drop(stack);
-                                        pci_handle.reset();
-                                        return Err(SysError::Fault);
+                                } else {
+                                    pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                                    let err = pg_error_ready_bytes(b"54000", b"query too large");
+                                    let b = err.as_bytes();
+                                    if sock.send_slice(b) != Ok(b.len()) {
+                                        sock.abort();
                                     }
                                 }
-                            } else {
-                                let err = pg_error_ready_bytes(b"54000", b"query too large");
+                            }
+                            b'P' | b'B' | b'D' | b'E' | b'C' | b'H' | b'F' => {
+                                // Extended Query Protocol message: send one ErrorResponse without
+                                // 'Z', then discard subsequent messages until Sync ('S') restores
+                                // framing per PostgreSQL v3 spec.
+                                pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                                pg.rx_len -= total;
+                                pg.deadline_ms = now_ms.saturating_add(if pg.rx_len > 0 {
+                                    PG_MSG_TIMEOUT_MS
+                                } else {
+                                    PG_IDLE_TIMEOUT_MS
+                                });
+                                if !pg.in_ext_error {
+                                    pg.in_ext_error = true;
+                                    let err = pg_error_bytes(
+                                        b"ERROR",
+                                        b"0A000",
+                                        b"simple query protocol only",
+                                        false,
+                                    );
+                                    let b = err.as_bytes();
+                                    if sock.send_slice(b) != Ok(b.len()) {
+                                        sock.abort();
+                                    }
+                                }
+                            }
+                            _ => {
+                                pg.rx_buf.copy_within(total..pg.rx_len, 0);
+                                pg.rx_len -= total;
+                                pg.deadline_ms = now_ms.saturating_add(PG_IDLE_TIMEOUT_MS);
+                                let err =
+                                    pg_error_ready_bytes(b"0A000", b"simple query protocol only");
                                 let b = err.as_bytes();
                                 if sock.send_slice(b) != Ok(b.len()) {
                                     sock.abort();
                                 }
                             }
                         }
-                        _ => {
-                            pg.rx_buf.copy_within(total..pg.rx_len, 0);
-                            pg.rx_len -= total;
-                            let err = pg_error_ready_bytes(b"0A000", b"simple query protocol only");
-                            let b = err.as_bytes();
-                            if sock.send_slice(b) != Ok(b.len()) {
-                                sock.abort();
-                            }
-                        }
                     }
                 }
-            } else if sock.state() == TcpState::CloseWait || now_ms >= pg.deadline_ms {
-                sock.abort();
+                if !complete_frame
+                    && !pg.closing
+                    && (now_ms >= pg.deadline_ms
+                        || (sock.state() == TcpState::CloseWait && !sock.can_recv()))
+                {
+                    sock.abort();
+                }
             }
 
             if sock.state() == TcpState::TimeWait {
@@ -1961,6 +2091,8 @@ fn run() -> Result<(), SysError> {
             if !sock.is_open() {
                 pg.active = false;
                 pg.started = false;
+                pg.closing = false;
+                pg.in_ext_error = false;
                 pg.in_flight_req_id = None;
             }
         }
@@ -1968,7 +2100,8 @@ fn run() -> Result<(), SysError> {
         stack.poll(Instant::from_millis(user::clock_ms() as u32));
 
         let shutdown_ready = shutdown_deadline_ms.is_some_and(|deadline| {
-            conns.iter().all(|c| !c.active) || user::clock_ms() >= deadline
+            (conns.iter().all(|c| !c.active) && pg_conns.iter().all(|p| !p.active))
+                || user::clock_ms() >= deadline
         });
         if shutdown_ready {
             drop(stack);

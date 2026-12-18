@@ -81,7 +81,7 @@ const INITIAL_ADMIN_PLAIN_CAP: usize = 18 * 1024;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
-const EGRESS_TIMEOUT_MS: u64 = 6_000;
+const EGRESS_TIMEOUT_MS: u64 = 3_500;
 const DEPLOY_TIMEOUT_MS: u64 = 4_000;
 const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
 

@@ -655,8 +655,8 @@ def run_boot(
             # 9. Slice 09c: Admin control plane MUST reject unauthenticated HTTP (:8080),
             #    missing client cert (:8443), and rogue-CA client cert (:8443)!
             st, _ = http_req(port, "POST", "/admin/upgrade/v2")
-            print(f"    Plain HTTP POST /admin/upgrade/v2 -> {st} (must be 405/404)", flush=True)
-            assert st in (404, 405), f"plain HTTP must NOT expose /admin/upgrade, got {st}"
+            print(f"    Plain HTTP POST /admin/upgrade/v2 -> {st} (must be 403)", flush=True)
+            assert st == 403, f"plain HTTP must reject /admin/upgrade with 403, got {st}"
 
             for label, cert, key in [
                 ("no client cert", None, None),
@@ -795,9 +795,9 @@ def run_boot(
             with open(f"{bundle_dir}/user_worker_v3_broken.bundle", "rb") as f:
                 v3_bundle = f.read()
 
-            # Negative check: plain HTTP :8080 deploy MUST be rejected (not 200)!
+            # Negative check: plain HTTP :8080 deploy MUST be rejected with 403!
             st, _ = http_req(port, "POST", "/admin/deploy/demo", body=b"plain")
-            assert st in (404, 405), f"plain HTTP deploy must fail with 404/405, got {st}"
+            assert st == 403, f"plain HTTP deploy must fail with 403, got {st}"
 
             # Negative check: 1-byte tampered bundle MUST be rejected with 403 BEFORE deserialization!
             tampered = bytearray(v1_bundle)
@@ -893,6 +893,12 @@ def run_boot(
             st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
             assert st == 200 and body == "s3 configured\n", f"neon s3 cfg failed: {st} {body!r}"
 
+            # Untrusted public HTTP :8080 MUST NEVER reach /pg/* or /admin/pg/* control endpoints!
+            st, body = http_req(port, "GET", "/pg/status")
+            assert st == 403, f"public :8080 /pg/status must 403, got {st} {body!r}"
+            st, body = http_req(port, "POST", "/pg/sql", body=b"FENCE 999")
+            assert st == 403, f"public :8080 /pg/sql must 403, got {st} {body!r}"
+
             pg = PgClient(pg_port, database="main")
             try:
                 _, tag, err = pg.query("CREATE TABLE users (id INT, name TEXT)")
@@ -905,21 +911,36 @@ def run_boot(
                 print(f"    PG :5432 SELECT * FROM users (main) -> {rows} ({tag})", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg select failed: {rows} {err}"
 
-                # Chubby compute fencing: advance fence=5, reject stale zombie fence=4 (SQLSTATE 40001)!
-                _, tag, err = pg.query("FENCE 5")
-                assert err is None, f"pg fence failed: {err}"
+                # Untrusted :5432 client MUST be rejected (SQLSTATE 42501) on privileged control ops!
+                for priv_sql in ("FENCE 99", "BRANCH evil", "FLUSH S3", "EVICT CACHE"):
+                    _, _, err = pg.query(priv_sql)
+                    assert err is not None and err.get("C") == "42501", f"expected 42501 on :5432 {priv_sql!r}: {err}"
+
+                # Verify netd-side PG error framing (exact ErrorResponse length) + Extended Query Parse/Sync recovery!
+                pg.sock.sendall(b"P" + pg.struct.pack("!I", 7) + b"\x00\x00\x00" + b"S" + pg.struct.pack("!I", 4))
+                t1, p1 = pg._read_msg()
+                t2, p2 = pg._read_msg()
+                assert t1 == b"E" and pg._parse_error(p1).get("C") == "0A000", f"bad ext-query err: {t1} {p1!r}"
+                assert t2 == b"Z" and p2 == b"I", f"bad ext-query sync ready: {t2} {p2!r}"
+
+                # Chubby compute fencing via mTLS :8443 /admin/pg/sql: advance fence=5,
+                # then reject BOTH stale fence=4 AND omitted fence on :5432 (SQLSTATE 40001)!
+                st, body = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"FENCE 5")
+                assert st == 200 and "FENCE 5" in body, f"admin fence failed: {st} {body!r}"
                 _, _, err = pg.query("WITH FENCE 4 INSERT INTO users VALUES (9, 'zombie')")
                 print(f"    PG :5432 zombie write (fence=4 < 5) -> SQLSTATE {err}", flush=True)
                 assert err is not None and err.get("C") == "40001", f"expected 40001 fencing rejection: {err}"
+                _, _, err = pg.query("INSERT INTO users VALUES (9, 'no_fence')")
+                assert err is not None and err.get("C") == "40001", f"expected 40001 for omitted fence: {err}"
 
-                # O(1) Copy-on-Write Branching (`BRANCH dev`) + cross-branch isolation!
-                _, tag, err = pg.query("BRANCH dev")
-                assert err is None, f"pg branch failed: {err}"
+                # O(1) Copy-on-Write Branching (`BRANCH dev` via mTLS admin) + cross-branch isolation!
+                st, body = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"BRANCH dev")
+                assert st == 200 and "BRANCH dev" in body, f"admin branch failed: {st} {body!r}"
                 pg_dev = PgClient(pg_port, database="dev")
                 try:
-                    _, tag, err = pg_dev.query("UPDATE users SET name = 'bobby' WHERE id = 2")
+                    _, tag, err = pg_dev.query("WITH FENCE 5 UPDATE users SET name = 'bobby' WHERE id = 2")
                     assert err is None and tag == "UPDATE 1", f"pg dev update failed: {tag} {err}"
-                    _, tag, err = pg_dev.query("INSERT INTO users VALUES (3, 'carol')")
+                    _, tag, err = pg_dev.query("WITH FENCE 5 INSERT INTO users VALUES (3, 'carol')")
                     assert err is None and tag == "INSERT 0 1", f"pg dev insert failed: {tag} {err}"
                     dev_rows, _, err = pg_dev.query("SELECT * FROM users")
                     print(f"    PG :5432 SELECT * FROM users (branch=dev) -> {dev_rows}", flush=True)
@@ -936,22 +957,22 @@ def run_boot(
                 print(f"    PG :5432 time-travel AT LSN 2 -> {tt_rows}", flush=True)
                 assert err is None and tt_rows == [("1", "alice")], f"time-travel bad: {tt_rows}"
 
-                # Real TLS 1.3 + AWS SigV4 S3 DeltaLayer upload (`FLUSH S3`) + cache eviction + cold GET hydration!
-                _, ftag, err = pg.query("FLUSH S3")
-                print(f"    PG :5432 FLUSH S3 (TLS 1.3 + SigV4 PUT) -> {ftag}", flush=True)
-                assert err is None and ftag is not None and ftag.startswith("FLUSHED "), f"s3 flush failed: {ftag} {err}"
+                # Real TLS 1.3 + AWS SigV4 S3 DeltaLayer upload (`FLUSH S3` via mTLS) + cache eviction + cold GET hydration!
+                st, ftag = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"FLUSH S3")
+                print(f"    mTLS :8443 FLUSH S3 (TLS 1.3 + SigV4 PUT) -> {st} {ftag.strip()!r}", flush=True)
+                assert st == 200 and ftag.startswith("FLUSHED "), f"s3 flush failed: {st} {ftag!r}"
                 assert neon_s3.verified_requests >= 1 and len(neon_s3.store) == 1, f"expected 1 SigV4 S3 layer: {neon_s3.store.keys()}"
 
-                _, _, err = pg.query("EVICT CACHE")
-                assert err is None, f"evict failed: {err}"
+                st, _ = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"EVICT CACHE")
+                assert st == 200, f"evict failed: {st}"
                 cold_rows, _, err = pg.query("SELECT * FROM users")
                 print(f"    PG :5432 cold S3 hydrated SELECT -> {cold_rows}", flush=True)
                 assert err is None and cold_rows == [("1", "alice"), ("2", "bob")], f"cold s3 read failed: {cold_rows} {err}"
                 assert neon_s3.verified_requests >= 2, f"expected SigV4 S3 GET hydration, got {neon_s3.verified_requests}"
 
-                st, pg_st = http_req(port, "GET", "/pg/status")
-                print(f"    HTTP GET /pg/status -> {st} {pg_st.strip()!r}", flush=True)
-                assert st == 200 and "main\t4\t4\t5\t1\t1\t1\t1" in pg_st, f"bad /pg/status: {pg_st!r}"
+                st, pg_st = https_mtls_req(admin_port, "GET", "/admin/pg/status", admin_cert, admin_key)
+                print(f"    mTLS :8443 GET /admin/pg/status -> {st} {pg_st.strip()!r}", flush=True)
+                assert st == 200 and "main\t4\t4\t5\t1\t1\t1\t1" in pg_st, f"bad /admin/pg/status: {pg_st!r}"
             finally:
                 pg.close()
         else:

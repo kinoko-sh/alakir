@@ -77,9 +77,12 @@ impl<const N: usize> El0Heap<N> {
         assert!(N >= 4096 && N.is_multiple_of(HEADER_ALIGN));
         Self {
             in_use: AtomicBool::new(false),
+            // Keep all fields all-zero so static `El0Heap<N>` arenas live in `.bss` (`filesz = 0`)
+            // rather than inflating every EL0 ELF's `.data` segment by megabytes of zero bytes.
+            // `ensure_init` initializes `head` and the root `FreeNode` on first allocation.
             state: UnsafeCell::new(FreeListState {
                 initialized: false,
-                head: NONE,
+                head: 0,
             }),
             arena: UnsafeCell::new(Arena([0; N])),
         }
