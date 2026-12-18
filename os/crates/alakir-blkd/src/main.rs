@@ -5,8 +5,8 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 
 use alakir_ring::{
-    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, Consumer,
-    Producer, RingErr, WasmBlkChannel,
+    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, Producer, RingErr,
+    WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP, Badge,
@@ -416,15 +416,10 @@ fn run() -> Result<(), SysError> {
     }
 
     let shm_client = user::map_shared(BLKD_CAP_SHM_CLIENT, SHM_CLIENT_VA)?;
-    let shm_wasm = user::map_shared(BLKD_CAP_SHM_WASM, SHM_WASM_VA)?;
-    if shm_wasm.len() < core::mem::size_of::<WasmBlkChannel>() {
-        return Err(SysError::InvalidArg);
-    }
-    let wasm_chan = shm_wasm.as_ptr().cast::<WasmBlkChannel>();
+    let wasm_chan = user::map_shared_typed::<WasmBlkChannel>(BLKD_CAP_SHM_WASM, SHM_WASM_VA)?;
     // Safety: kernel mapped a zero-initialized shared region >= size_of::<WasmBlkChannel>();
     // blkd is the sole SQ consumer and sole CQ producer.
-    let mut wasm_sq = unsafe { Consumer::new(&raw const (*wasm_chan).sq) };
-    let mut wasm_cq = unsafe { Producer::new(&raw const (*wasm_chan).cq) };
+    let (mut wasm_sq, mut wasm_cq) = unsafe { WasmBlkChannel::split_server(wasm_chan) };
 
     let dma_pa = user::alloc_dma(DMA_PAGES, DMA_VA)?;
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;
@@ -457,26 +452,16 @@ fn run() -> Result<(), SysError> {
                     flush_in_flight = false;
                     if let Some(wait_id) = pending_flush_id.take()
                         && !wasm_quarantined
+                        && push_cqe_or_quarantine(
+                            &mut wasm_cq,
+                            BlkCqe::new(wait_id, status),
+                            &mut wasm_quarantined,
+                        )
                     {
-                        let cqe = BlkCqe {
-                            io_id: wait_id,
-                            status,
-                            _pad0: 0,
-                            _pad1: 0,
-                            data: [0; BLK_PAYLOAD_BYTES],
-                        };
-                        if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
-                            completed_async = true;
-                        }
+                        completed_async = true;
                     }
                 } else if !wasm_quarantined {
-                    let mut cqe = BlkCqe {
-                        io_id,
-                        status,
-                        _pad0: 0,
-                        _pad1: 0,
-                        data: [0; BLK_PAYLOAD_BYTES],
-                    };
+                    let mut cqe = BlkCqe::new(io_id, status);
                     if req_type == VIRTIO_BLK_T_IN && comp.ok {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -512,14 +497,11 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 let Some(dma_idx) = free_slot else {
-                    let cqe = BlkCqe {
-                        io_id: sqe.io_id,
-                        status: SysError::Io.to_raw(),
-                        _pad0: 0,
-                        _pad1: 0,
-                        data: [0; BLK_PAYLOAD_BYTES],
-                    };
-                    if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
+                    if push_cqe_or_quarantine(
+                        &mut wasm_cq,
+                        BlkCqe::new(sqe.io_id, SysError::Io.to_raw()),
+                        &mut wasm_quarantined,
+                    ) {
                         completed_async = true;
                     }
                     continue;
@@ -557,33 +539,20 @@ fn run() -> Result<(), SysError> {
                                     .is_ok()
                                 {
                                     submitted = true;
-                                } else {
-                                    let cqe = BlkCqe {
-                                        io_id: sqe.io_id,
-                                        status: SysError::Io.to_raw(),
-                                        _pad0: 0,
-                                        _pad1: 0,
-                                        data: [0; BLK_PAYLOAD_BYTES],
-                                    };
-                                    if push_cqe_or_quarantine(
-                                        &mut wasm_cq,
-                                        cqe,
-                                        &mut wasm_quarantined,
-                                    ) {
-                                        completed_async = true;
-                                    }
+                                } else if push_cqe_or_quarantine(
+                                    &mut wasm_cq,
+                                    BlkCqe::new(sqe.io_id, SysError::Io.to_raw()),
+                                    &mut wasm_quarantined,
+                                ) {
+                                    completed_async = true;
                                 }
                             }
                             Err(e) => {
-                                let cqe = BlkCqe {
-                                    io_id: sqe.io_id,
-                                    status: e.to_raw(),
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                    data: [0; BLK_PAYLOAD_BYTES],
-                                };
-                                if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined)
-                                {
+                                if push_cqe_or_quarantine(
+                                    &mut wasm_cq,
+                                    BlkCqe::new(sqe.io_id, e.to_raw()),
+                                    &mut wasm_quarantined,
+                                ) {
                                     completed_async = true;
                                 }
                             }
@@ -595,14 +564,11 @@ fn run() -> Result<(), SysError> {
                         break;
                     }
                     _ => {
-                        let cqe = BlkCqe {
-                            io_id: sqe.io_id,
-                            status: SysError::InvalidArg.to_raw(),
-                            _pad0: 0,
-                            _pad1: 0,
-                            data: [0; BLK_PAYLOAD_BYTES],
-                        };
-                        if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
+                        if push_cqe_or_quarantine(
+                            &mut wasm_cq,
+                            BlkCqe::new(sqe.io_id, SysError::InvalidArg.to_raw()),
+                            &mut wasm_quarantined,
+                        ) {
                             completed_async = true;
                         }
                     }
@@ -634,17 +600,14 @@ fn run() -> Result<(), SysError> {
                 }
             } else {
                 pending_flush_id = None;
-                if !wasm_quarantined {
-                    let cqe = BlkCqe {
-                        io_id: wait_id,
-                        status: 0,
-                        _pad0: 0,
-                        _pad1: 0,
-                        data: [0; BLK_PAYLOAD_BYTES],
-                    };
-                    if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
-                        completed_async = true;
-                    }
+                if !wasm_quarantined
+                    && push_cqe_or_quarantine(
+                        &mut wasm_cq,
+                        BlkCqe::new(wait_id, 0),
+                        &mut wasm_quarantined,
+                    )
+                {
+                    completed_async = true;
                 }
                 // Re-scan SQ immediately so ops queued behind this flush are never stranded.
                 rescan_sq = !wasm_quarantined;

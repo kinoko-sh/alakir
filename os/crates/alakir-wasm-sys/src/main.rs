@@ -17,16 +17,15 @@ use alakir_os_abi::{
     encode_egress_wire, encode_http_input, encode_pg_input, encode_tick_input,
 };
 use alakir_ring::{
-    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
-    Consumer, INTERNAL_WASM_REQ_BIT, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe,
-    NetWasmChannel, Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
+    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, BlkSqe, Consumer,
+    INTERNAL_WASM_REQ_BIT, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel,
+    Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
-    BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError,
-    TLSD_WASM_BADGE, VirtAddr, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET,
-    WASM_CAP_SHM_TLS, WASM_CAP_TLS_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE,
-    WASM_COUNTER_BLOCKS, WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS,
-    uprintln, user,
+    BLKD_WASM_BADGE, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, TLSD_WASM_BADGE, VirtAddr,
+    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS,
+    WASM_CAP_TLS_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS,
+    WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS, uprintln, user,
 };
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
 use wasmtime::{Engine, Module, Trap};
@@ -365,16 +364,9 @@ fn deserialize_cwasm(engine: &Engine, label: &str, bytes: &[u8]) -> Result<Modul
     })
 }
 
+#[inline]
 fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
-    let mut cqe = NetCqe {
-        req_id,
-        status,
-        len: body.len() as u16,
-        _pad: 0,
-        data: [0; NET_PAYLOAD_BYTES],
-    };
-    cqe.data[..body.len()].copy_from_slice(body);
-    cqe
+    NetCqe::from_slice(req_id, status, body)
 }
 
 /// Blocking single-op helper used ONLY during startup A/B superblock recovery and quiesced
@@ -387,13 +379,7 @@ fn sync_blk_op(
     lba: u64,
     write_data: Option<&[u8; BLOCK_SIZE]>,
 ) -> Result<BlkCqe, SysError> {
-    let mut sqe = BlkSqe {
-        io_id,
-        lba,
-        op,
-        _pad: 0,
-        data: [0; BLK_PAYLOAD_BYTES],
-    };
+    let mut sqe = BlkSqe::new(io_id, lba, op);
     if let Some(d) = write_data {
         sqe.data.copy_from_slice(d);
     }
@@ -748,17 +734,12 @@ impl Dispatcher {
         };
         let host_io_id = self.next_io_id();
 
-        let mut sqe = BlkSqe {
-            io_id: host_io_id,
-            lba: blkd_lba,
-            op: match kind {
-                BlkIoKind::Read => BLK_OP_READ,
-                BlkIoKind::Write => BLK_OP_WRITE,
-                BlkIoKind::Flush => BLK_OP_FLUSH,
-            },
-            _pad: 0,
-            data: [0; BLK_PAYLOAD_BYTES],
+        let op = match kind {
+            BlkIoKind::Read => BLK_OP_READ,
+            BlkIoKind::Write => BLK_OP_WRITE,
+            BlkIoKind::Flush => BLK_OP_FLUSH,
         };
+        let mut sqe = BlkSqe::new(host_io_id, blkd_lba, op);
         if use_blk_tmp {
             sqe.data.copy_from_slice(&self.scratch.blk_tmp);
         }
@@ -1341,10 +1322,6 @@ impl Dispatcher {
             return;
         }
 
-        if req_len < 7 {
-            self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
-            return;
-        }
         let Some((method, path, body)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
@@ -1360,49 +1337,28 @@ impl Dispatcher {
                 self.push_tls_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
                 return;
             }
-            if self.core_raft.resetting {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
-                return;
-            }
-            if now_ms > self.last_raft_tick_ms {
-                self.deliver_raft_tick(now_ms);
-                if self.core_raft.resetting {
-                    self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
-                    return;
-                }
-            }
-            if !self.track_req(ActorId::CoreRaft, sqe.req_id, now_ms, true) {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
-                return;
-            }
-            let Some(in_len) =
-                encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
-            else {
-                let _ = self.untrack_req(ActorId::CoreRaft, sqe.req_id);
-                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
-                return;
-            };
-            self.step_and_dispatch(ActorId::CoreRaft, in_len);
+            self.dispatch_http_to_actor(
+                ActorId::CoreRaft,
+                sqe.req_id,
+                method,
+                path,
+                body,
+                now_ms,
+                true,
+            );
             return;
         }
         // Authenticated mTLS Admin control plane (`admin.alakir.internal` verified by `tlsd`).
         if path.starts_with(b"/admin/pg/") {
-            if self.mini_neon.resetting {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"pg resetting\n"));
-                return;
-            }
-            if !self.track_req(ActorId::MiniNeon, sqe.req_id, now_ms, true) {
-                self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
-                return;
-            }
-            let Some(in_len) =
-                encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
-            else {
-                let _ = self.untrack_req(ActorId::MiniNeon, sqe.req_id);
-                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
-                return;
-            };
-            self.step_and_dispatch(ActorId::MiniNeon, in_len);
+            self.dispatch_http_to_actor(
+                ActorId::MiniNeon,
+                sqe.req_id,
+                method,
+                path,
+                body,
+                now_ms,
+                true,
+            );
             return;
         }
         if method == b"POST" && path == b"/admin/upgrade/v2" {
@@ -1491,28 +1447,48 @@ impl Dispatcher {
         } else {
             ActorId::Counter
         };
+        self.dispatch_http_to_actor(target, sqe.req_id, method, path, body, now_ms, false);
+    }
 
-        // Keep `core-raft`'s logical clock fresh to the millisecond before lease/KV requests.
-        if target == ActorId::CoreRaft && now_ms > self.last_raft_tick_ms {
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_http_to_actor(
+        &mut self,
+        actor: ActorId,
+        req_id: u64,
+        method: &[u8],
+        path: &[u8],
+        body: &[u8],
+        now_ms: u64,
+        reply_to_tls: bool,
+    ) {
+        let resetting_msg: &[u8] = match actor {
+            ActorId::CoreRaft => b"raft resetting\n",
+            ActorId::MiniNeon => b"pg resetting\n",
+            ActorId::Counter => b"busy\n",
+        };
+        if self.actor_slot(actor).resetting {
+            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, resetting_msg));
+            return;
+        }
+        // Keep `core-raft`'s logical clock fresh to the millisecond before lease/KV/AppFloor ops.
+        if actor == ActorId::CoreRaft && now_ms > self.last_raft_tick_ms {
             self.deliver_raft_tick(now_ms);
             if self.core_raft.resetting {
-                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
+                self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, resetting_msg));
                 return;
             }
         }
-
-        if !self.track_req(target, sqe.req_id, now_ms, false) {
-            self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+        if !self.track_req(actor, req_id, now_ms, reply_to_tls) {
+            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, b"busy\n"));
             return;
         }
-        let Some(in_len) =
-            encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path, body)
+        let Some(in_len) = encode_http_input(&mut self.scratch.in_buf, req_id, method, path, body)
         else {
-            let _ = self.untrack_req(target, sqe.req_id);
-            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            let _ = self.untrack_req(actor, req_id);
+            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 400, b"bad ipc\n"));
             return;
         };
-        self.step_and_dispatch(target, in_len);
+        self.step_and_dispatch(actor, in_len);
     }
 }
 
@@ -1562,65 +1538,23 @@ fn init_storage_and_recover_release(
 
 fn run() -> Result<(), SysError> {
     // Full 32-slot zero-MMIO self-check, empty slots 6..32 check, + DMA/Root denial checks.
-    for slot in 0..(MAX_CAPS as u64) {
-        user::expect_err(
-            user::map_mmio(CapSlot(slot), VirtAddr(0x0050_0000)),
-            SysError::Perm,
-            TAG,
-            "map_mmio",
-        )?;
-        if slot >= 6 {
-            user::expect_err(
-                user::map_shared(CapSlot(slot), VirtAddr(0x0330_0000)),
-                SysError::Perm,
-                TAG,
-                "empty slot map_shared",
-            )?;
-            user::expect_err(
-                user::ipc_call(CapSlot(slot), [0; 4]),
-                SysError::Perm,
-                TAG,
-                "empty slot ipc_call",
-            )?;
-        }
-    }
-    user::expect_err(
-        user::alloc_dma(1, VirtAddr(0x0070_0000)),
-        SysError::Perm,
+    user::verify_cap_hygiene(
         TAG,
-        "alloc_dma",
-    )?;
-    user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
-    user::expect_err(
-        user::new_shared(1, CapSlot(6)),
-        SysError::Perm,
-        TAG,
-        "new_shared",
+        6,
+        true,
+        VirtAddr(0x0050_0000),
+        VirtAddr(0x0330_0000),
+        VirtAddr(0x0070_0000),
     )?;
 
-    let shm_net = user::map_shared(WASM_CAP_SHM_NET, SHM_NET_VA)?;
-    if shm_net.len() < core::mem::size_of::<NetWasmChannel>() {
-        return Err(SysError::InvalidArg);
-    }
-    let net_chan = shm_net.as_ptr().cast::<NetWasmChannel>();
-    let mut net_sq = unsafe { Consumer::new(&raw const (*net_chan).sq) };
-    let net_cq = unsafe { Producer::new(&raw const (*net_chan).cq) };
+    let net_chan = user::map_shared_typed::<NetWasmChannel>(WASM_CAP_SHM_NET, SHM_NET_VA)?;
+    let (mut net_sq, net_cq) = unsafe { NetWasmChannel::split_server(net_chan) };
 
-    let shm_tls = user::map_shared(WASM_CAP_SHM_TLS, SHM_TLS_VA)?;
-    if shm_tls.len() < core::mem::size_of::<NetWasmChannel>() {
-        return Err(SysError::InvalidArg);
-    }
-    let tls_chan = shm_tls.as_ptr().cast::<NetWasmChannel>();
-    let mut tls_sq = unsafe { Consumer::new(&raw const (*tls_chan).sq) };
-    let tls_cq = unsafe { Producer::new(&raw const (*tls_chan).cq) };
+    let tls_chan = user::map_shared_typed::<NetWasmChannel>(WASM_CAP_SHM_TLS, SHM_TLS_VA)?;
+    let (mut tls_sq, tls_cq) = unsafe { NetWasmChannel::split_server(tls_chan) };
 
-    let shm_blk = user::map_shared(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
-    if shm_blk.len() < core::mem::size_of::<WasmBlkChannel>() {
-        return Err(SysError::InvalidArg);
-    }
-    let blk_chan = shm_blk.as_ptr().cast::<WasmBlkChannel>();
-    let mut blk_sq = unsafe { Producer::new(&raw const (*blk_chan).sq) };
-    let mut blk_cq = unsafe { Consumer::new(&raw const (*blk_chan).cq) };
+    let blk_chan = user::map_shared_typed::<WasmBlkChannel>(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
+    let (mut blk_sq, mut blk_cq) = unsafe { WasmBlkChannel::split_client(blk_chan) };
 
     let (boot_release, boot_seq, boot_swaps) =
         init_storage_and_recover_release(&mut blk_sq, &mut blk_cq)?;

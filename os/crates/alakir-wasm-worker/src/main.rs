@@ -38,20 +38,20 @@ use alakir_app_manifest::{
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_WM01, ActorCmd, CMD_ERR_CAP_DENIED,
-    CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES, MAX_HTTP_BODY_LEN,
-    OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire,
-    encode_cmd_err_input, encode_http_input, is_valid_app_name, parse_deploy_bundle,
+    CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES, OS_DEFAULT_TURNS,
+    OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire, encode_cmd_err_input,
+    encode_http_input, is_valid_app_name, is_valid_http_reply, parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
-    ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, Consumer,
-    DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
-    DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe,
-    NetWasmChannel, Producer, RingErr, WorkerAckShm,
+    ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
+    DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm,
+    MAX_WORKER_ACK_APPS, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetWasmChannel, RingErr,
+    WorkerAckShm, volatile_copy_from_shm,
 };
 use alakir_syscall::{
-    CapSlot, ElfId, MAX_CAPS, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK,
-    WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_TLS_EP, uprintln, user,
+    NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
+    WORKER_CAP_SHM_NET, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
@@ -140,17 +140,9 @@ struct StagedDeploy {
     action: StagedAction,
 }
 
+#[inline]
 fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
-    let n = body.len().min(NET_PAYLOAD_BYTES);
-    let mut cqe = NetCqe {
-        req_id,
-        status,
-        len: n as u16,
-        _pad: 0,
-        data: [0u8; NET_PAYLOAD_BYTES],
-    };
-    cqe.data[..n].copy_from_slice(&body[..n]);
-    cqe
+    NetCqe::from_slice(req_id, status, body)
 }
 
 /// Split `/w/<app>[/<rest>]` -> `(app, rest_with_leading_slash_or_query)`.
@@ -179,13 +171,6 @@ fn split_object_subroute(rest: &[u8]) -> Option<(&[u8], &[u8])> {
             (!obj.is_empty()).then_some((obj, sub))
         }
         None => Some((after_slash, b"/")),
-    }
-}
-
-/// Volatile copy-once byte copy out of shared memory (never constructs `&[u8]` over SHM).
-unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
-    for (i, slot) in dst.iter_mut().enumerate() {
-        *slot = unsafe { ptr::read_volatile(src.add(i)) };
     }
 }
 
@@ -336,76 +321,26 @@ fn update_app_counters(
 
 fn run(worker_id: u64) -> Result<(), SysError> {
     // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 5..32 empty.
-    for slot in 0..(MAX_CAPS as u64) {
-        user::expect_err(
-            user::map_mmio(CapSlot(slot), VirtAddr(0x0400_0000)),
-            SysError::Perm,
-            "EL0[wasm-worker]",
-            "map_mmio",
-        )?;
-        if slot >= 5 {
-            user::expect_err(
-                user::map_shared(CapSlot(slot), VirtAddr(0x0340_0000)),
-                SysError::Perm,
-                "EL0[wasm-worker]",
-                "empty slot map_shared",
-            )?;
-            user::expect_err(
-                user::ipc_call(CapSlot(slot), [0; 4]),
-                SysError::Perm,
-                "EL0[wasm-worker]",
-                "empty slot ipc_call",
-            )?;
-        }
-    }
-    user::expect_err(
-        user::alloc_dma(1, VirtAddr(0x0410_0000)),
-        SysError::Perm,
+    user::verify_cap_hygiene(
         "EL0[wasm-worker]",
-        "alloc_dma",
-    )?;
-    user::expect_err(
-        user::spawn(ElfId::Init, 0),
-        SysError::Perm,
-        "EL0[wasm-worker]",
-        "spawn",
-    )?;
-    user::expect_err(
-        user::new_shared(1, CapSlot(6)),
-        SysError::Perm,
-        "EL0[wasm-worker]",
-        "new_shared",
+        5,
+        true,
+        VirtAddr(0x0400_0000),
+        VirtAddr(0x0340_0000),
+        VirtAddr(0x0410_0000),
     )?;
 
     let deploy_pubkey: [u8; 32] = DEPLOY_PUBKEY_RAW
         .try_into()
         .map_err(|_| SysError::InvalidArg)?;
 
-    let shm_net = user::map_shared(WORKER_CAP_SHM_NET, SHM_NET_VA)?;
-    if shm_net.len() < core::mem::size_of::<NetWasmChannel>() {
-        return Err(SysError::NoMem);
-    }
-    let shm_dep = user::map_shared(WORKER_CAP_SHM_DEPLOY, SHM_DEPLOY_VA)?;
-    if shm_dep.len() < core::mem::size_of::<DeployShm>() {
-        return Err(SysError::NoMem);
-    }
+    let net_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_NET, SHM_NET_VA)?;
+    let deploy_shm = user::map_shared_typed::<DeployShm>(WORKER_CAP_SHM_DEPLOY, SHM_DEPLOY_VA)?;
     // Verify EL1 genuinely mapped `DeployShm` as `PagePerm::UserRo` (SYS_GETRANDOM requires writable RAM).
-    user::expect_err(
-        user::getrandom_raw(SHM_DEPLOY_VA, 16),
-        SysError::Fault,
-        "EL0[wasm-worker]",
-        "deploy shm UserRo check",
-    )?;
-    let shm_ack = user::map_shared(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
-    if shm_ack.len() < core::mem::size_of::<WorkerAckShm>() {
-        return Err(SysError::NoMem);
-    }
+    user::verify_ro_shm("EL0[wasm-worker]", SHM_DEPLOY_VA, "deploy shm UserRo check")?;
+    let ack_ptr = user::map_shared_typed::<WorkerAckShm>(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
 
-    let net_ch = shm_net.as_ptr().cast::<NetWasmChannel>();
-    let mut net_sq = unsafe { Consumer::new(&raw const (*net_ch).sq) };
-    let mut net_cq = unsafe { Producer::new(&raw const (*net_ch).cq) };
-    let deploy_shm = shm_dep.as_ptr().cast::<DeployShm>();
-    let ack_ptr = shm_ack.as_ptr().cast::<WorkerAckShm>();
+    let (mut net_sq, mut net_cq) = unsafe { NetWasmChannel::split_server(net_ch) };
     unsafe {
         (*ack_ptr).worker_id.store(worker_id as u32, Ordering::Relaxed);
     }
@@ -1123,9 +1058,7 @@ fn run_multi_turn(
                     if reply.is_some()
                         || user_caps_in_batch > 0
                         || r_id != req_id
-                        || !(200..=599).contains(&status)
-                        || ((status == 204 || status == 304) && !r_body.is_empty())
-                        || r_body.len() > MAX_HTTP_BODY_LEN
+                        || !is_valid_http_reply(status, r_body.len())
                     {
                         batch_fatal = Some(("BadReply", false));
                         break;
