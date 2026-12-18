@@ -419,6 +419,7 @@ const fn encode_result(res: Result<u64, SysError>) -> u64 {
 fn run_cpu_loop() {
     let me = percpu::current();
     let cpu = me.cpu_idx as usize;
+    me.in_run_loop.store(true, Ordering::Release);
 
     loop {
         if SHUTDOWN_FLAG.load(Ordering::Acquire) || FINAL_HALT.load(Ordering::Acquire) {
@@ -491,6 +492,7 @@ fn run_cpu_loop() {
     }
     me.idle.store(false, Ordering::Release);
     me.in_el0.store(false, Ordering::Release);
+    me.in_run_loop.store(false, Ordering::Release);
 }
 
 /// Entry loop for secondary CPUs once their GICv3 redistributor and CPU interface are live.
@@ -613,11 +615,12 @@ pub fn run_system(
     gic::broadcast_resched_ipi();
     run_cpu_loop();
 
-    // Wait until every secondary core has exited EL0 before quiescing PCI DMA devices.
+    // Wait until every secondary core has exited EL0 and `run_cpu_loop()` before quiescing DMA.
     let n = percpu::discovered_count();
     for i in 1..n {
         let s = percpu::slot(i);
-        while s.in_el0.load(Ordering::Acquire) {
+        while s.in_el0.load(Ordering::Acquire) || s.in_run_loop.load(Ordering::Acquire) {
+            gic::broadcast_resched_ipi();
             core::hint::spin_loop();
         }
     }
@@ -722,13 +725,24 @@ fn handle_sys_getrandom(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<
     }
 
     let mut tmp = [0u8; MAX_GETRANDOM_LEN];
-    rng::fill_bytes(&mut tmp[..len])?;
+    let fill_res = rng::fill_bytes(&mut tmp[..len]);
+    if let Err(e) = fill_res {
+        unsafe {
+            core::ptr::write_volatile(&raw mut tmp, [0u8; MAX_GETRANDOM_LEN]);
+        }
+        return Err(e);
+    }
 
     // Pass 2: Copy validated random bytes into EL0 Normal RAM and scrub stack staging buffer.
     let mut copied = 0usize;
     let mut va = user_ptr;
     while copied < len {
-        let pa = pt.translate_user_ram_writable(va).ok_or(SysError::Fault)?;
+        let Some(pa) = pt.translate_user_ram_writable(va) else {
+            unsafe {
+                core::ptr::write_volatile(&raw mut tmp, [0u8; MAX_GETRANDOM_LEN]);
+            }
+            return Err(SysError::Fault);
+        };
         let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
         let chunk = (len - copied).min(page_rem);
         unsafe {

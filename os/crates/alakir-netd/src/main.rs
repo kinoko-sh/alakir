@@ -59,6 +59,8 @@ const MAX_TLS_SOCKS: usize =
 const PEER_TICK_NOTIFY_MS: u64 = 50;
 const PEER_RECONNECT_MS: u64 = 200;
 const PEER_IDLE_TIMEOUT_MS: u64 = 10_000;
+const TX_STASH_MAX_STALL_MS: u64 = 1_500;
+const TLS_TX_STASH_CAP: usize = 2048;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
 const ADMIN_TLS_TIMEOUT_MS: u64 = 8_000;
 const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
@@ -425,10 +427,13 @@ struct TlsSock {
     closing: bool,
     next_connect_ms: u64,
     deadline_ms: u64,
-    tx_stash: [u8; TLS_CHUNK_BYTES],
     tx_stash_off: usize,
     tx_stash_len: usize,
+    tx_stash_since_ms: u64,
 }
+
+static TLS_TX_STASH: TakeOnce<[[u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]> =
+    TakeOnce::new([[0u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]);
 
 const fn reason_phrase(status: u16) -> &'static str {
     match status {
@@ -711,11 +716,12 @@ fn run() -> Result<(), SysError> {
             closing: false,
             next_connect_ms: 0,
             deadline_ms: 0,
-            tx_stash: [0; TLS_CHUNK_BYTES],
             tx_stash_off: 0,
             tx_stash_len: 0,
+            tx_stash_since_ms: 0,
         }
     });
+    let tls_tx_stashes = TLS_TX_STASH.take().ok_or(SysError::Fault)?;
 
     let mut next_tls_conn_id = 1u64;
     let mut ip_logged = false;
@@ -945,30 +951,67 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 2b. Flush any stashed partial TLS TX ciphertext before popping new CQ records.
-        let mut any_tx_stashed = false;
-        for slot in &mut tls_socks {
+        // 2b. Flush per-slot stashed TLS TX ciphertext; abort ONLY an errored or chronically
+        //     stalled socket (`TX_STASH_MAX_STALL_MS`) so one slow peer never head-of-line blocks
+        //     other Raft peers, admin mTLS, or S3 egress!
+        for (sidx, slot) in tls_socks.iter_mut().enumerate() {
             if slot.busy && !slot.closing && slot.tx_stash_off < slot.tx_stash_len {
                 let mut sock = stack.tcp_socket(slot.handle);
-                if let Ok(n) = sock.send_slice(&slot.tx_stash[slot.tx_stash_off..slot.tx_stash_len]) {
-                    slot.tx_stash_off += n;
-                    if n > 0 && matches!(slot.kind, TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }) {
-                        slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
+                let stash = &tls_tx_stashes[sidx];
+                let mut abort_slot = false;
+                match sock.send_slice(&stash[slot.tx_stash_off..slot.tx_stash_len]) {
+                    Ok(n) => {
+                        slot.tx_stash_off += n;
+                        if n > 0
+                            && matches!(slot.kind, TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. })
+                        {
+                            slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
+                        }
+                        if slot.tx_stash_off >= slot.tx_stash_len {
+                            slot.tx_stash_off = 0;
+                            slot.tx_stash_len = 0;
+                            slot.tx_stash_since_ms = 0;
+                        } else if now_ms >= slot.tx_stash_since_ms.saturating_add(TX_STASH_MAX_STALL_MS) {
+                            abort_slot = true;
+                        }
                     }
-                    if slot.tx_stash_off >= slot.tx_stash_len {
-                        slot.tx_stash_off = 0;
-                        slot.tx_stash_len = 0;
-                    } else {
-                        any_tx_stashed = true;
+                    Err(_) => {
+                        abort_slot = true;
                     }
-                } else {
-                    any_tx_stashed = true;
+                }
+                if abort_slot {
+                    let cid = slot.conn_id;
+                    slot.conn_id = 0;
+                    slot.awaiting_connect = false;
+                    slot.closing = true;
+                    slot.tx_stash_off = 0;
+                    slot.tx_stash_len = 0;
+                    slot.tx_stash_since_ms = 0;
+                    slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                    sock.abort();
+                    match tls_sq.try_push(TlsNetRec {
+                        conn_id: cid,
+                        op: TLS_NET_CLOSED,
+                        arg: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    }) {
+                        Ok(()) => notify_tlsd = true,
+                        Err(RingErr::Full) => slot.pending_closed_cid = cid,
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(SysError::Fault);
+                        }
+                    }
                 }
             }
         }
 
-        // 3. Drain outbound egress connect requests, encrypted TX ciphertext, and close commands from `tlsd`.
-        if !any_tx_stashed {
+        // 3. Always drain outbound egress connect requests, encrypted TX ciphertext, and close
+        //    commands from `tlsd` (per-slot TX backpressure avoids global head-of-line blocking).
         for _ in 0..TLS_RING_CAP {
             let rec = match tls_cq.try_pop() {
                 Ok(Some(r)) => r,
@@ -999,6 +1042,9 @@ fn run() -> Result<(), SysError> {
                         slot.conn_id = rec.conn_id;
                         slot.awaiting_connect = true;
                         slot.closing = false;
+                        slot.tx_stash_off = 0;
+                        slot.tx_stash_len = 0;
+                        slot.tx_stash_since_ms = 0;
                         slot.deadline_ms = now_ms.saturating_add(EGRESS_TLS_TIMEOUT_MS);
                         true
                     } else {
@@ -1008,21 +1054,30 @@ fn run() -> Result<(), SysError> {
                     false
                 };
                 if !opened {
-                    let _ = tls_sq.try_push(TlsNetRec {
+                    match tls_sq.try_push(TlsNetRec {
                         conn_id: rec.conn_id,
                         op: TLS_NET_CLOSED,
                         arg: 0,
                         len: 0,
                         _pad: 0,
                         data: [0; TLS_CHUNK_BYTES],
-                    });
-                    notify_tlsd = true;
+                    }) {
+                        Ok(()) => notify_tlsd = true,
+                        Err(RingErr::Full) => {}
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(SysError::Fault);
+                        }
+                    }
                 }
                 continue;
             }
-            let Some(slot) = tls_socks
+            let Some((sidx, slot)) = tls_socks
                 .iter_mut()
-                .find(|s| s.busy && !s.closing && s.conn_id == rec.conn_id)
+                .enumerate()
+                .find(|(_, s)| s.busy && !s.closing && s.conn_id == rec.conn_id)
             else {
                 continue;
             };
@@ -1031,50 +1086,77 @@ fn run() -> Result<(), SysError> {
                 TLS_NET_TX_DATA => {
                     let len = (rec.len as usize).min(TLS_CHUNK_BYTES);
                     if len > 0 {
-                        match sock.send_slice(&rec.data[..len]) {
-                            Ok(n) if n == len => {
-                                if matches!(slot.kind, TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }) {
-                                    slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
-                                }
-                            }
-                            Ok(n) => {
-                                // Short write into TCP TX buffer: stash remainder and pause CQ drain
-                                // so TLS ciphertext is NEVER dropped or unnecessarily torn down!
-                                let rem = len - n;
-                                slot.tx_stash[..rem].copy_from_slice(&rec.data[n..len]);
+                        let mut abort_slot = false;
+                        let stash = &mut tls_tx_stashes[sidx];
+                        if slot.tx_stash_off < slot.tx_stash_len {
+                            // Compact existing per-slot stash and append if within per-slot cap.
+                            let rem = slot.tx_stash_len - slot.tx_stash_off;
+                            if slot.tx_stash_off > 0 {
+                                stash.copy_within(slot.tx_stash_off..slot.tx_stash_len, 0);
                                 slot.tx_stash_off = 0;
                                 slot.tx_stash_len = rem;
-                                if n > 0 && matches!(slot.kind, TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }) {
-                                    slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
-                                }
-                                break;
                             }
-                            Err(_) => {
-                                // Socket not writable/closed: abort cleanly and notify tlsd.
-                                let cid = slot.conn_id;
-                                slot.conn_id = 0;
-                                slot.awaiting_connect = false;
-                                slot.closing = true;
-                                slot.tx_stash_off = 0;
-                                slot.tx_stash_len = 0;
-                                slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
-                                sock.abort();
-                                match tls_sq.try_push(TlsNetRec {
-                                    conn_id: cid,
-                                    op: TLS_NET_CLOSED,
-                                    arg: 0,
-                                    len: 0,
-                                    _pad: 0,
-                                    data: [0; TLS_CHUNK_BYTES],
-                                }) {
-                                    Ok(()) => notify_tlsd = true,
-                                    Err(RingErr::Full) => slot.pending_closed_cid = cid,
-                                    Err(RingErr::CorruptPeer) => {
-                                        uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
-                                        drop(stack);
-                                        pci_handle.reset();
-                                        return Err(SysError::Fault);
+                            if rem + len <= TLS_TX_STASH_CAP {
+                                stash[rem..rem + len].copy_from_slice(&rec.data[..len]);
+                                slot.tx_stash_len = rem + len;
+                            } else {
+                                abort_slot = true;
+                            }
+                        } else {
+                            match sock.send_slice(&rec.data[..len]) {
+                                Ok(n) if n == len => {
+                                    if matches!(
+                                        slot.kind,
+                                        TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }
+                                    ) {
+                                        slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
                                     }
+                                }
+                                Ok(n) => {
+                                    let rem = len - n;
+                                    stash[..rem].copy_from_slice(&rec.data[n..len]);
+                                    slot.tx_stash_off = 0;
+                                    slot.tx_stash_len = rem;
+                                    slot.tx_stash_since_ms = now_ms;
+                                    if n > 0
+                                        && matches!(
+                                            slot.kind,
+                                            TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }
+                                        )
+                                    {
+                                        slot.deadline_ms = now_ms.saturating_add(PEER_IDLE_TIMEOUT_MS);
+                                    }
+                                }
+                                Err(_) => {
+                                    abort_slot = true;
+                                }
+                            }
+                        }
+                        if abort_slot {
+                            let cid = slot.conn_id;
+                            slot.conn_id = 0;
+                            slot.awaiting_connect = false;
+                            slot.closing = true;
+                            slot.tx_stash_off = 0;
+                            slot.tx_stash_len = 0;
+                            slot.tx_stash_since_ms = 0;
+                            slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                            sock.abort();
+                            match tls_sq.try_push(TlsNetRec {
+                                conn_id: cid,
+                                op: TLS_NET_CLOSED,
+                                arg: 0,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; TLS_CHUNK_BYTES],
+                            }) {
+                                Ok(()) => notify_tlsd = true,
+                                Err(RingErr::Full) => slot.pending_closed_cid = cid,
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    drop(stack);
+                                    pci_handle.reset();
+                                    return Err(SysError::Fault);
                                 }
                             }
                         }
@@ -1086,12 +1168,12 @@ fn run() -> Result<(), SysError> {
                     slot.closing = true;
                     slot.tx_stash_off = 0;
                     slot.tx_stash_len = 0;
+                    slot.tx_stash_since_ms = 0;
                     slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                     sock.close();
                 }
                 _ => {}
             }
-        }
         }
 
         // 4. Notify established egress sockets, pump inbound ciphertext -> `tlsd` (`SHM_NET_TLS` SQ),

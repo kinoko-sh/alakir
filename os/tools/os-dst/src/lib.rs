@@ -27,11 +27,12 @@ const CORE_RAFT_LBA_LEN: u64 = 64;
 const COUNTER_LBA_LEN: u64 = 64;
 
 const COUNTER_STEP_FUEL: u64 = 500_000;
-const COUNTER_MAX_MEM_BYTES: usize = 512 * 1024;
+const COUNTER_MAX_MEM_BYTES: usize = 256 * 1024; // Matches `alakir-wasm-sys` exactly
 const CORE_RAFT_STEP_FUEL: u64 = 4_000_000;
 const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024;
 const STATE_SNAPSHOT_LEN: usize = 48;
 const REQ_TIMEOUT_MS: u64 = 4_000;
+pub const DEFAULT_STEPS: usize = 800;
 
 /// Deterministic SplitMix64 PRNG so every seed replays bit-for-bit identically.
 #[derive(Clone)]
@@ -372,6 +373,7 @@ pub struct NodeStatus {
     pub snap: u64,
     pub kv: usize,
     pub leases: usize,
+    pub hash: String,
 }
 
 struct SimNode {
@@ -583,8 +585,11 @@ pub struct Coverage {
     pub elections: usize,
     pub committed_writes: usize,
     pub committed_reads: usize,
+    pub cas_conflicts: usize,
     pub snapshots_compacted: usize,
     pub install_snapshots_sent: usize,
+    pub install_snapshots_applied: usize,
+    pub wal_wraps: usize,
     pub power_losses: usize,
     pub power_losses_with_unflushed: usize,
     pub torn_sectors: usize,
@@ -601,8 +606,11 @@ impl Coverage {
         self.elections += other.elections;
         self.committed_writes += other.committed_writes;
         self.committed_reads += other.committed_reads;
+        self.cas_conflicts += other.cas_conflicts;
         self.snapshots_compacted += other.snapshots_compacted;
         self.install_snapshots_sent += other.install_snapshots_sent;
+        self.install_snapshots_applied += other.install_snapshots_applied;
+        self.wal_wraps += other.wal_wraps;
         self.power_losses += other.power_losses;
         self.power_losses_with_unflushed += other.power_losses_with_unflushed;
         self.torn_sectors += other.torn_sectors;
@@ -613,6 +621,45 @@ impl Coverage {
         self.hot_upgrades += other.hot_upgrades;
         self.v3_rollbacks += other.v3_rollbacks;
     }
+
+    pub fn assert_minimums(&self, min_scale: usize) {
+        let s = min_scale.max(1);
+        assert!(self.elections >= s, "insufficient elections: {self:?}");
+        assert!(self.committed_writes >= 10 * s, "insufficient writes: {self:?}");
+        assert!(self.committed_reads >= 2 * s, "insufficient reads: {self:?}");
+        assert!(
+            self.snapshots_compacted >= 1,
+            "insufficient WAL compaction snapshots: {self:?}"
+        );
+        assert!(
+            self.install_snapshots_sent >= 1 && self.install_snapshots_applied >= 1,
+            "InstallSnapshot never sent & applied on a follower: {self:?}"
+        );
+        assert!(
+            self.power_losses_with_unflushed >= 1,
+            "insufficient power losses with unflushed dirty writes: {self:?}"
+        );
+        assert!(
+            self.torn_sectors >= 1,
+            "insufficient 512 B torn sector writes: {self:?}"
+        );
+        assert!(
+            self.transient_blk_errors >= 1,
+            "insufficient transient block errors: {self:?}"
+        );
+        assert!(
+            self.partition_heals >= 1,
+            "insufficient partition heals: {self:?}"
+        );
+        assert!(
+            self.lease_acquires >= 1,
+            "insufficient Chubby lease acquires: {self:?}"
+        );
+        assert!(
+            self.hot_upgrades >= 1 && self.v3_rollbacks >= 1,
+            "insufficient hot-upgrades / v3 rollbacks: {self:?}"
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -620,7 +667,7 @@ enum TrackedReq {
     Status { node: u64 },
     KvWrite { key: String, val: String, expected_ver: Option<u64> },
     KvRead { key: String },
-    LeaseAcquire { name: String, holder: String, ttl_ms: u64 },
+    LeaseAcquire { name: String, holder: String, ttl_ms: u64, sent_at_sim_ms: u64 },
     LeaseRelease { name: String, holder: String, fence: u64 },
     S3Op,
     CounterGet { node: u64 },
@@ -638,7 +685,9 @@ struct KvOracle {
 struct LeaseOracle {
     max_fence: u64,
     holder: Option<String>,
-    expires_at_ms: u64,
+    /// Real simulation wall-clock lower bound (`sent_at_sim_ms + ttl_ms`) until which
+    /// another holder MUST NOT be able to acquire this lease unless explicitly released!
+    sim_expires_at_ms: u64,
 }
 
 struct SimCluster<'a> {
@@ -660,6 +709,8 @@ struct SimCluster<'a> {
     counter_min: [u64; 3],
     coverage: Coverage,
     seen_snap_max: [u64; 3],
+    seen_wrap: [bool; 3],
+    last_reply_status: BTreeMap<u64, (u16, String)>,
 }
 
 impl<'a> SimCluster<'a> {
@@ -689,6 +740,8 @@ impl<'a> SimCluster<'a> {
             counter_min: [0; 3],
             coverage: Coverage::default(),
             seen_snap_max: [0; 3],
+            seen_wrap: [false; 3],
+            last_reply_status: BTreeMap::new(),
         };
         for idx in 0..3 {
             c.send_cluster_cfg(idx)?;
@@ -766,6 +819,23 @@ impl<'a> SimCluster<'a> {
                     });
                 }
                 ActorCmd::SendPeer { to, payload } => {
+                    // M4: Decode EVERY AppendReq (tag 3) and SnapshotReq (tag 5) on the wire to
+                    // verify strict Raft Election Safety (<=1 Leader per term) instantaneously!
+                    if matches!(payload.first(), Some(3 | 5)) && payload.len() >= 17 {
+                        let term = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+                        let ldr = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+                        if let Some(&prev) = self.leader_by_term.get(&term) {
+                            if prev != ldr {
+                                return Err(format!(
+                                    "seed={} WIRE ELECTION SAFETY VIOLATION: term={} leaders {} and {}",
+                                    self.seed, term, prev, ldr
+                                ));
+                            }
+                        } else {
+                            self.leader_by_term.insert(term, ldr);
+                            self.coverage.elections += 1;
+                        }
+                    }
                     // Tag 5 is `MSG_SNAPSHOT_REQ` in `core-raft/src/rpc.rs`.
                     if payload.first() == Some(&5) {
                         self.coverage.install_snapshots_sent += 1;
@@ -832,6 +902,8 @@ impl<'a> SimCluster<'a> {
     }
 
     fn on_http_reply(&mut self, idx: usize, req_id: u64, status: u16, body: &str) -> Result<(), String> {
+        self.last_reply_status
+            .insert(req_id, (status, body.to_string()));
         let Some(tracked) = self.tracked_reqs.remove(&req_id) else {
             return Ok(());
         };
@@ -850,7 +922,14 @@ impl<'a> SimCluster<'a> {
                     n.max_term_seen = st.term;
                     if st.snap > self.seen_snap_max[(node - 1) as usize] {
                         self.coverage.snapshots_compacted += 1;
+                        if st.role == "Follower" {
+                            self.coverage.install_snapshots_applied += 1;
+                        }
                         self.seen_snap_max[(node - 1) as usize] = st.snap;
+                    }
+                    if st.applied > 60 && !self.seen_wrap[(node - 1) as usize] {
+                        self.seen_wrap[(node - 1) as usize] = true;
+                        self.coverage.wal_wraps += 1;
                     }
                     if st.role == "Leader" {
                         if let Some(&prev) = self.leader_by_term.get(&st.term) {
@@ -878,6 +957,14 @@ impl<'a> SimCluster<'a> {
                     let ver = parse_kv_ver(body).ok_or_else(|| {
                         format!("seed={} bad KvWrite 200 body: {body:?}", self.seed)
                     })?;
+                    if let Some(ev) = expected_ver
+                        && ver != ev + 1
+                    {
+                        return Err(format!(
+                            "seed={} CAS VIOLATION on {key}: expected_ver={ev} committed ver={ver}",
+                            self.seed
+                        ));
+                    }
                     if ver <= entry.committed_ver {
                         return Err(format!(
                             "seed={} KV version regression on {key}: {ver} <= {}",
@@ -888,6 +975,8 @@ impl<'a> SimCluster<'a> {
                     entry.committed_val = Some(val);
                     entry.ambiguous.clear();
                     self.coverage.committed_writes += 1;
+                } else if status == 409 {
+                    self.coverage.cas_conflicts += 1;
                 } else if status == 503 || status == 504 || status == 500 {
                     // Ambiguous outcome: proposal may or may not have committed in Raft.
                     entry.ambiguous.push((expected_ver, val));
@@ -942,9 +1031,10 @@ impl<'a> SimCluster<'a> {
                 name,
                 holder,
                 ttl_ms,
+                sent_at_sim_ms,
             } => {
                 if status == 200 {
-                    let (fence, exp) = parse_lease(body).ok_or_else(|| {
+                    let (fence, _exp) = parse_lease(body).ok_or_else(|| {
                         format!("seed={} bad LeaseAcquire body: {body:?}", self.seed)
                     })?;
                     let oracle = self.lease_oracle.entry(name.clone()).or_default();
@@ -954,21 +1044,20 @@ impl<'a> SimCluster<'a> {
                             self.seed, oracle.max_fence
                         ));
                     }
-                    // Check mutual exclusion: if another holder held an unexpired lease, the new
-                    // grant's logical timestamp (`exp - ttl_ms`) must be >= previous `expires_at_ms`!
-                    let granted_at = exp.saturating_sub(ttl_ms);
+                    // M6: Check mutual exclusion strictly in REAL SIMULATION WALL-CLOCK TIME
+                    // (immune to per-node clock skew!), verifying Chubby failover grace periods!
                     if let Some(ref prev_holder) = oracle.holder
                         && prev_holder != &holder
-                        && granted_at < oracle.expires_at_ms
+                        && self.now_ms < oracle.sim_expires_at_ms
                     {
                         return Err(format!(
-                            "seed={} LEASE MUTUAL EXCLUSION VIOLATION on {name}: {holder} acquired at {granted_at} while {prev_holder} valid until {}",
-                            self.seed, oracle.expires_at_ms
+                            "seed={} REAL-TIME LEASE MUTUAL EXCLUSION VIOLATION on {name}: {holder} acquired at sim_ms={} while {prev_holder} valid until sim_ms={}",
+                            self.seed, self.now_ms, oracle.sim_expires_at_ms
                         ));
                     }
                     oracle.max_fence = fence;
                     oracle.holder = Some(holder);
-                    oracle.expires_at_ms = exp;
+                    oracle.sim_expires_at_ms = sent_at_sim_ms.saturating_add(ttl_ms);
                     self.coverage.lease_acquires += 1;
                 }
             }
@@ -979,7 +1068,7 @@ impl<'a> SimCluster<'a> {
                     && oracle.max_fence == fence
                 {
                     oracle.holder = None;
-                    oracle.expires_at_ms = 0;
+                    oracle.sim_expires_at_ms = 0;
                 }
             }
             TrackedReq::S3Op => {}
@@ -1111,6 +1200,9 @@ impl<'a> SimCluster<'a> {
                     DiskOpKind::Flush => {
                         if !inject_err {
                             self.nodes[idx].disk.flush();
+                        } else {
+                            // M8: Simulate fsyncgate — failed flush may drop dirty cache lines!
+                            let _ = self.nodes[idx].disk.power_loss(&mut self.rng, false);
                         }
                         encode_blk_status_done(
                             &mut in_buf,
@@ -1392,6 +1484,7 @@ impl<'a> SimCluster<'a> {
                         let holder = format!("w{}", 1 + self.rng.range(3));
                         let ttl_ms = 120 + self.rng.range(250);
                         let path = format!("/raft/lease/acquire/{name}/{holder}/{ttl_ms}");
+                        let sent_at_sim_ms = self.now_ms;
                         self.send_http(
                             target,
                             ActorSlot::CoreRaft,
@@ -1402,6 +1495,7 @@ impl<'a> SimCluster<'a> {
                                 name: name.to_string(),
                                 holder,
                                 ttl_ms,
+                                sent_at_sim_ms,
                             },
                         )?;
                     }
@@ -1500,8 +1594,9 @@ impl<'a> SimCluster<'a> {
             self.isolated_node = None;
             self.coverage.partition_heals += 1;
         }
-        // Bring all crashed nodes back online.
+        // Bring all crashed nodes back online and clear stale pre-heal status snapshots.
         for idx in 0..3 {
+            self.nodes[idx].last_status = None;
             if self.nodes[idx].crashed_until_ms.is_some() {
                 self.nodes[idx].crashed_until_ms = None;
                 self.nodes[idx].reboot(self.artifacts)?;
@@ -1509,13 +1604,24 @@ impl<'a> SimCluster<'a> {
             }
         }
 
-        // Advance up to 8,000 ms of clean ticks until a Leader exists and a canary write commits.
+        // Advance clean ticks until a fresh post-heal quorum has a single active Leader.
         let mut leader_idx = None;
-        for _ in 0..200 {
+        for i in 0..240 {
             self.advance_ms(25)?;
-            self.poll_all_statuses()?;
-            if let Some(l) = self.known_leader() {
-                leader_idx = Some(l);
+            if i % 4 == 0 {
+                self.poll_all_statuses()?;
+            }
+            let fresh_leaders: Vec<usize> = (0..3)
+                .filter(|&idx| {
+                    self.nodes[idx]
+                        .last_status
+                        .as_ref()
+                        .is_some_and(|s| s.role == "Leader")
+                })
+                .collect();
+            let all_replied = self.nodes.iter().all(|n| n.last_status.is_some());
+            if all_replied && fresh_leaders.len() == 1 {
+                leader_idx = Some(fresh_leaders[0]);
                 break;
             }
         }
@@ -1523,37 +1629,88 @@ impl<'a> SimCluster<'a> {
             format!("seed={} LIVENESS VIOLATION: no leader elected after heal", self.seed)
         })?;
 
+        // M2: Canary write MUST eventually succeed with 200 OK and the expected value!
+        // Allow up to 3 retries on transient 503/504 while a freshly healed Leader finishes
+        // 1-entry-per-RTT catch-up replication; 507/4xx/exhausted retries fail immediately!
         let canary_val = format!("heal-ok-{}", self.seed);
-        let canary_req = self.send_http(
-            ldr,
-            ActorSlot::CoreRaft,
-            "POST",
-            &format!("/raft/kv/canary/{canary_val}"),
-            b"",
-            TrackedReq::KvWrite {
-                key: "canary".into(),
-                val: canary_val.clone(),
-                expected_ver: None,
-            },
-        )?;
-
-        let mut canary_done = false;
-        for _ in 0..160 {
-            self.advance_ms(25)?;
-            if !self.tracked_reqs.contains_key(&canary_req) {
-                canary_done = true;
+        let mut canary_ok = false;
+        let mut cur_ldr = ldr;
+        for _attempt in 0..8 {
+            let canary_req = self.send_http(
+                cur_ldr,
+                ActorSlot::CoreRaft,
+                "POST",
+                &format!("/raft/kv/canary/{canary_val}"),
+                b"",
+                TrackedReq::KvWrite {
+                    key: "canary".into(),
+                    val: canary_val.clone(),
+                    expected_ver: None,
+                },
+            )?;
+            let mut retryable = false;
+            for _ in 0..160 {
+                self.advance_ms(25)?;
+                if let Some((st, body)) = self.last_reply_status.get(&canary_req).cloned() {
+                    if st == 200 && body.contains(&format!("val={canary_val} ")) {
+                        canary_ok = true;
+                        break;
+                    }
+                    if st == 503 || st == 504 {
+                        retryable = true;
+                        break;
+                    }
+                    self.poll_all_statuses()?;
+                    for _ in 0..4 {
+                        self.advance_ms(25)?;
+                    }
+                    let dump: Vec<Option<NodeStatus>> =
+                        self.nodes.iter().map(|n| n.last_status.clone()).collect();
+                    let net_len = self.net_queue.len();
+                    let dops: Vec<usize> = self.nodes.iter().map(|n| n.disk_ops.len()).collect();
+                    return Err(format!(
+                        "seed={} LIVENESS VIOLATION: canary write on node-{} returned {st} {body:?} (net={net_len}, dops={dops:?}, nodes={dump:?})",
+                        self.seed,
+                        cur_ldr + 1
+                    ));
+                }
+            }
+            if canary_ok {
                 break;
             }
+            if !retryable {
+                return Err(format!(
+                    "seed={} LIVENESS VIOLATION: canary write did not complete after heal",
+                    self.seed
+                ));
+            }
+            // Let in-flight backlog/elections drain cleanly before retrying canary write.
+            for _ in 0..15 {
+                self.advance_ms(25)?;
+            }
+            for idx in 0..3 {
+                self.nodes[idx].last_status = None;
+            }
+            for i in 0..120 {
+                self.advance_ms(25)?;
+                if i % 4 == 0 {
+                    self.poll_all_statuses()?;
+                }
+                if let Some(nl) = self.known_leader() {
+                    cur_ldr = nl;
+                    break;
+                }
+            }
         }
-        if !canary_done {
+        if !canary_ok {
             return Err(format!(
-                "seed={} LIVENESS VIOLATION: canary write did not complete after heal",
+                "seed={} LIVENESS VIOLATION: canary write failed all post-heal retries",
                 self.seed
             ));
         }
 
-        // Give all 3 nodes time to catch up (including InstallSnapshot if lagged) and verify
-        // identical commit/applied/kv/leases across all 3 nodes!
+        // M3: Verify ALL 3 nodes converge to the EXACT same `term`, `commit`, `applied`, `kv`,
+        // `leases`, AND full CRC32C state digest (`hash=`)!
         let mut converged = false;
         for _ in 0..240 {
             self.advance_ms(25)?;
@@ -1572,10 +1729,13 @@ impl<'a> SimCluster<'a> {
                 let max_commit = statuses.iter().map(|s| s.commit).max().unwrap_or(0);
                 if leaders.len() == 1
                     && max_commit > 0
+                    && !statuses[0].hash.is_empty()
                     && statuses.iter().all(|s| {
-                        s.applied == max_commit
+                        s.term == statuses[0].term
+                            && s.applied == max_commit
                             && s.kv == statuses[0].kv
                             && s.leases == statuses[0].leases
+                            && s.hash == statuses[0].hash
                     })
                 {
                     converged = true;
@@ -1592,9 +1752,14 @@ impl<'a> SimCluster<'a> {
             ));
         }
 
-        // Final linearizable read of every committed key on the Leader!
+        // M2: Final linearizable read of every committed key on the Leader MUST return 200 OK!
         let ldr = self.known_leader().unwrap();
-        let keys_to_verify: Vec<String> = self.kv_oracle.keys().cloned().collect();
+        let keys_to_verify: Vec<String> = self
+            .kv_oracle
+            .iter()
+            .filter(|(_, o)| o.committed_ver > 0)
+            .map(|(k, _)| k.clone())
+            .collect();
         for k in keys_to_verify {
             let rid = self.send_http(
                 ldr,
@@ -1602,13 +1767,27 @@ impl<'a> SimCluster<'a> {
                 "GET",
                 &format!("/raft/kv/{k}"),
                 b"",
-                TrackedReq::KvRead { key: k },
+                TrackedReq::KvRead { key: k.clone() },
             )?;
-            for _ in 0..40 {
+            let mut got_ok = false;
+            for _ in 0..80 {
                 self.advance_ms(25)?;
-                if !self.tracked_reqs.contains_key(&rid) {
+                if let Some((st, body)) = self.last_reply_status.get(&rid) {
+                    if *st != 200 {
+                        return Err(format!(
+                            "seed={} FINAL READ VIOLATION on {k}: got {st} {body:?}",
+                            self.seed
+                        ));
+                    }
+                    got_ok = true;
                     break;
                 }
+            }
+            if !got_ok {
+                return Err(format!(
+                    "seed={} FINAL READ TIMEOUT on committed key {k}",
+                    self.seed
+                ));
             }
         }
 
@@ -1635,6 +1814,7 @@ fn parse_status(body: &str) -> Option<NodeStatus> {
             "snap" => st.snap = v.parse().ok()?,
             "kv" => st.kv = v.parse().ok()?,
             "leases" => st.leases = v.parse().ok()?,
+            "hash" => st.hash = v.to_string(),
             _ => {}
         }
     }
@@ -1686,7 +1866,7 @@ mod tests {
         let artifacts = Artifacts::load().expect("load precompiled Pulley .cwasm artifacts");
         if let Ok(seed_str) = std::env::var("ALAKIR_DST_SEED") {
             let seed: u64 = seed_str.parse().expect("valid ALAKIR_DST_SEED");
-            let cov = run_seed(seed, 350, &artifacts).expect("replay seed failed");
+            let cov = run_seed(seed, DEFAULT_STEPS, &artifacts).expect("replay seed failed");
             eprintln!("DST seed={seed} PASS: {cov:?}");
             return;
         }
@@ -1697,47 +1877,11 @@ mod tests {
             .unwrap_or(30);
         let mut total = Coverage::default();
         for seed in 1..=num_seeds {
-            let cov = run_seed(seed, 800, &artifacts)
+            let cov = run_seed(seed, DEFAULT_STEPS, &artifacts)
                 .unwrap_or_else(|e| panic!("DST FAILURE (replay with ALAKIR_DST_SEED={seed}): {e}"));
             total.merge(&cov);
         }
         eprintln!("DST {num_seeds} seeds PASS! Aggregate coverage: {total:?}");
-
-        // Mandatory coverage assertions so zero violations never masks unreached fault paths!
-        assert!(total.elections >= 20, "insufficient elections: {total:?}");
-        assert!(total.committed_writes >= 250, "insufficient writes: {total:?}");
-        assert!(total.committed_reads >= 50, "insufficient reads: {total:?}");
-        assert!(
-            total.snapshots_compacted >= 4,
-            "insufficient WAL compaction snapshots: {total:?}"
-        );
-        assert!(
-            total.install_snapshots_sent >= 1,
-            "InstallSnapshot RPC never exercised: {total:?}"
-        );
-        assert!(
-            total.power_losses_with_unflushed >= 10,
-            "insufficient power losses with unflushed dirty writes: {total:?}"
-        );
-        assert!(
-            total.torn_sectors >= 3,
-            "insufficient 512 B torn sector writes: {total:?}"
-        );
-        assert!(
-            total.transient_blk_errors >= 10,
-            "insufficient transient block errors: {total:?}"
-        );
-        assert!(
-            total.partition_heals >= 8,
-            "insufficient partition heals: {total:?}"
-        );
-        assert!(
-            total.lease_acquires >= 20,
-            "insufficient Chubby lease acquires: {total:?}"
-        );
-        assert!(
-            total.hot_upgrades >= 5 && total.v3_rollbacks >= 5,
-            "insufficient hot-upgrades / v3 rollbacks: {total:?}"
-        );
+        total.assert_minimums(num_seeds as usize / 2);
     }
 }

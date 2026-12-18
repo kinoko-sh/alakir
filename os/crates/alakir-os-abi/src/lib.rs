@@ -800,26 +800,32 @@ impl<'a> CmdBatchWriter<'a> {
         true
     }
 
+    #[must_use]
     pub fn push_blk_read(&mut self, io_id: u64, lba: u64) -> bool {
         self.push_with(|b| encode_cmd_blk_read(b, io_id, lba))
     }
 
+    #[must_use]
     pub fn push_blk_write(&mut self, io_id: u64, lba: u64, data: &[u8; BLOCK_SIZE]) -> bool {
         self.push_with(|b| encode_cmd_blk_write(b, io_id, lba, data))
     }
 
+    #[must_use]
     pub fn push_blk_flush(&mut self, io_id: u64) -> bool {
         self.push_with(|b| encode_cmd_blk_flush(b, io_id))
     }
 
+    #[must_use]
     pub fn push_reply_http(&mut self, req_id: u64, status: u16, body: &[u8]) -> bool {
         self.push_with(|b| encode_cmd_reply_http(b, req_id, status, body))
     }
 
+    #[must_use]
     pub fn push_send_peer(&mut self, to: u64, payload: &[u8]) -> bool {
         self.push_with(|b| encode_cmd_send_peer(b, to, payload))
     }
 
+    #[must_use]
     pub fn push_egress_http(
         &mut self,
         io_id: u64,
@@ -1119,6 +1125,9 @@ pub fn parse_http_response(mut buf: &[u8], eof: bool) -> HttpRespParse<'_> {
             return HttpRespParse::Invalid;
         };
         let status_line = &head[..crlf];
+        if status_line.contains(&b'\r') || status_line.contains(&b'\n') {
+            return HttpRespParse::Invalid;
+        }
         let mut parts = status_line.split(|&b| b == b' ');
         let Some(ver) = parts.next() else {
             return HttpRespParse::Invalid;

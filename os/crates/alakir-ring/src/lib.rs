@@ -404,12 +404,18 @@ mod tests {
         unsafe impl RingRecord for TaggedMsg {}
 
         let ring = zeroed_ring::<TaggedMsg, 16>();
+        // Start head/tail right below u32::MAX so the live 2-thread ARM64 weak-memory run
+        // exercises u32::MAX -> 0 index wraparound under contention.
+        let start_idx = u32::MAX.wrapping_sub(32);
+        ring.head.store(start_idx, Ordering::Relaxed);
+        ring.tail.store(start_idx, Ordering::Relaxed);
         let addr = (&*ring as *const RingBuf<TaggedMsg, 16>) as usize;
         const COUNT: u64 = 200_000;
 
         std::thread::scope(|s| {
             s.spawn(move || {
                 let mut prod = unsafe { Producer::new(addr as *const RingBuf<TaggedMsg, 16>) };
+                prod.local_tail = start_idx;
                 for seq in 1..=COUNT {
                     let msg = TaggedMsg {
                         seq,
@@ -428,6 +434,7 @@ mod tests {
 
             s.spawn(move || {
                 let mut cons = unsafe { Consumer::new(addr as *const RingBuf<TaggedMsg, 16>) };
+                cons.local_head = start_idx;
                 for expected in 1..=COUNT {
                     let msg = loop {
                         match cons.try_pop() {

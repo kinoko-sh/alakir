@@ -1034,7 +1034,6 @@ impl Dispatcher {
             .min(NET_RING_CAP.saturating_sub(used_tls_cq.saturating_add(2)));
         let max_lba = actor.lba_len();
         let mut blk_cmds = 0usize;
-        let mut egress_cmds = 0usize;
         let mut seen_replies = [0u64; NET_RING_CAP];
         let mut seen_reply_len = 0usize;
 
@@ -1077,12 +1076,11 @@ impl Dispatcher {
                         .active_reqs
                         .iter()
                         .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
-                    let is_expired_raft = actor == ActorId::CoreRaft
-                        && req_id != 0
-                        && self.expired_raft_reqs.contains(&req_id);
                     let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
-                    if (!is_tracked && !is_expired_raft) || is_dup || seen_reply_len >= NET_RING_CAP
-                    {
+                    // For `CoreRaft`, drop late untracked replies cleanly (even if >16 requests
+                    // expired while stalled) rather than resetting consensus on `BadReqId`.
+                    let untracked_ok = actor == ActorId::CoreRaft && req_id != 0;
+                    if (!is_tracked && !untracked_ok) || is_dup || seen_reply_len >= NET_RING_CAP {
                         self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
                         return;
                     }
@@ -1118,16 +1116,16 @@ impl Dispatcher {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }
-                    egress_cmds += 1;
-                    if egress_cmds > free_tls_egress {
-                        self.abort_and_begin_reset(actor, "EgressFull", b"egress full\n");
-                        return;
-                    }
+                    // Transient egress saturation is handled fail-closed in Pass 2 by delivering
+                    // `EgressDone(status=0)` instead of resetting the live `CoreRaft` actor.
                 }
             }
         }
 
         // Pass 2: Execute validated commands atomically.
+        let mut sent_egress = 0usize;
+        let mut rejected_egress = [0u64; NET_RING_CAP];
+        let mut rejected_egress_len = 0usize;
         let count = u16::from_le_bytes([self.scratch.out_buf[0], self.scratch.out_buf[1]]);
         let mut pos = 2usize;
         for _ in 0..count {
@@ -1197,10 +1195,20 @@ impl Dispatcher {
                     path,
                     body,
                 } => {
+                    if sent_egress >= free_tls_egress {
+                        if rejected_egress_len < rejected_egress.len() {
+                            rejected_egress[rejected_egress_len] = io_id;
+                            rejected_egress_len += 1;
+                        }
+                        continue;
+                    }
                     let Some(slot_idx) = self.inflight_egress.iter().position(Option::is_none)
                     else {
-                        self.abort_and_begin_reset(actor, "EgressFull", b"egress full\n");
-                        return;
+                        if rejected_egress_len < rejected_egress.len() {
+                            rejected_egress[rejected_egress_len] = io_id;
+                            rejected_egress_len += 1;
+                        }
+                        continue;
                     };
                     let mut wire = [0u8; NET_PAYLOAD_BYTES];
                     let Some(wlen) = encode_egress_wire(&mut wire, target_id, method, path, body)
@@ -1214,8 +1222,16 @@ impl Dispatcher {
                         host_io_id,
                         actor_io_id: io_id,
                     });
+                    sent_egress += 1;
                     self.push_tls_cqe(make_cqe(host_io_id, TLS_WASM_CQE_EGRESS, &wire[..wlen]));
                 }
+            }
+        }
+        // Synthesize fail-closed `EgressDone(status=0)` for any egress commands rejected due to
+        // transient slot/ring pressure without ever resetting `CoreRaft`.
+        for &io_id in &rejected_egress[..rejected_egress_len] {
+            if let Some(in_len) = encode_egress_done(&mut self.scratch.in_buf, io_id, 0, b"") {
+                self.step_and_dispatch(actor, in_len);
             }
         }
         // Reset per-wave block-turn counter once all of this actor's block I/Os have drained so

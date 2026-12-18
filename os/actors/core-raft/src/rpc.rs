@@ -173,13 +173,16 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<Command, Vec<u8>>> {
             let leader_commit = get_u64(buf, &mut pos)?;
             let read_round = get_u64(buf, &mut pos)?;
             let count = get_u16(buf, &mut pos)? as usize;
-            if count > 16 {
+            if count > 16 || prev_log_index.checked_add(count as u64).is_none() {
                 return None;
             }
             let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
+            for i in 0..count {
                 let index = get_u64(buf, &mut pos)?;
                 let eterm = get_u64(buf, &mut pos)?;
+                if eterm == 0 || index != prev_log_index + 1 + i as u64 {
+                    return None;
+                }
                 let plen = get_u16(buf, &mut pos)? as usize;
                 let end = pos.checked_add(plen)?;
                 let slice = buf.get(pos..end)?;

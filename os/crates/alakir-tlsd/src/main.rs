@@ -949,7 +949,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             && !sess.egress_replied
                         {
                             sess.drive(self_node_id, &mut scratch);
-                            let (st, body) = try_parse_http_response(&sess.rx_plain, true)
+                            // Only treat EOF as authenticated HTTP termination if TLS 1.3
+                            // `close_notify` (`sess.peer_closed`) was received (RFC 8446 §6.1).
+                            let (st, body) = try_parse_http_response(&sess.rx_plain, sess.peer_closed)
                                 .unwrap_or((0, Vec::new()));
                             push_egress_done(
                                 &mut wasm_sq,
@@ -1286,8 +1288,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 && !sess.egress_replied
                 && (sess.closing || sess.peer_closed)
             {
+                // Only allow close-delimited HTTP completion when TLS `close_notify` arrived.
                 let (st, body) =
-                    try_parse_http_response(&sess.rx_plain, true).unwrap_or((0, Vec::new()));
+                    try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                        .unwrap_or((0, Vec::new()));
                 sess.egress_replied = true;
                 sess.closing = true;
                 push_egress_done(

@@ -40,6 +40,8 @@ pub struct PerCpu {
     pub online: AtomicBool,
     /// True while this core is executing in EL0 (`enter_el0` active).
     pub in_el0: AtomicBool,
+    /// True while this core is inside `proc::run_cpu_loop()`.
+    pub in_run_loop: AtomicBool,
     /// True while this core is parked in `wfi` waiting for work.
     pub idle: AtomicBool,
     /// Per-CPU ARM Generic Timer preemption IRQ counter.
@@ -65,6 +67,7 @@ impl PerCpu {
             scan_cursor: AtomicU32::new(1),
             online: AtomicBool::new(false),
             in_el0: AtomicBool::new(false),
+            in_run_loop: AtomicBool::new(false),
             idle: AtomicBool::new(false),
             timer_irqs: AtomicU64::new(0),
             ipi_irqs: AtomicU64::new(0),

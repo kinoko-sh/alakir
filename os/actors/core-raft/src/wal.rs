@@ -37,6 +37,7 @@ const PAYLOAD_RELEASE_LEASE: u8 = 6;
 
 pub const MAX_STR_LEN: usize = 128;
 pub const MAX_VAL_LEN: usize = 512;
+pub const MAX_LEASE_TTL_MS: u64 = 300_000;
 
 /// Validate that `cmd` is supported by the WAL codec, has non-empty identifiers, and fits
 /// strictly inside both the 4 KiB WAL block and `MAX_HTTP_BODY_LEN` (768 B) formatted replies.
@@ -63,6 +64,7 @@ pub fn validate_command(cmd: &Command) -> bool {
                 && name.len() <= MAX_STR_LEN
                 && holder.len() <= MAX_STR_LEN
                 && *ttl_ms > 0
+                && *ttl_ms <= MAX_LEASE_TTL_MS
         }
         Command::ReleaseLease { name, holder, .. } => {
             !name.is_empty()
@@ -493,14 +495,54 @@ pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
     })
 }
 
-/// Encode `ClusterState` (KV + Leases + monotonic lease high-water marks + `next_fence_token`)
-/// into a compact deterministic binary payload (`<= MAX_SNAPSHOT_DATA_LEN` bytes for RPC transport).
-pub fn encode_cluster_state(state: &ClusterState) -> Option<Vec<u8>> {
+/// Deterministically prune leases expired at `committed_clock_ms` (which is derived strictly
+/// from committed log timestamps and therefore identical across all replicas at any log index).
+pub fn prune_expired_leases(state: &mut ClusterState, committed_clock_ms: u64) {
+    state
+        .leases
+        .retain(|_, lease| lease.expires_at_ms > committed_clock_ms);
+}
+
+/// Deterministic CRC32C digest of the full replicated `ClusterState` (for convergence verification).
+pub fn state_digest(state: &ClusterState) -> u32 {
+    let mut crc = !0u32;
+    crc = crc32c_update(crc, &state.next_fence_token.to_le_bytes());
+    crc = crc32c_update(crc, &(state.kv.len() as u32).to_le_bytes());
+    for (k, v) in &state.kv {
+        crc = crc32c_update(crc, &(k.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, k.as_bytes());
+        crc = crc32c_update(crc, &v.version.to_le_bytes());
+        crc = crc32c_update(crc, &(v.value.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, &v.value);
+    }
+    crc = crc32c_update(crc, &(state.leases.len() as u32).to_le_bytes());
+    for (name, l) in &state.leases {
+        crc = crc32c_update(crc, &(name.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, name.as_bytes());
+        crc = crc32c_update(crc, &(l.holder.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, l.holder.as_bytes());
+        crc = crc32c_update(crc, &l.fence_token.to_le_bytes());
+        crc = crc32c_update(crc, &l.expires_at_ms.to_le_bytes());
+        crc = crc32c_update(crc, &l.ttl_ms.to_le_bytes());
+    }
+    crc = crc32c_update(crc, &(state.lease_generations.len() as u32).to_le_bytes());
+    for (name, &lease_gen) in &state.lease_generations {
+        crc = crc32c_update(crc, &(name.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, name.as_bytes());
+        crc = crc32c_update(crc, &lease_gen.to_le_bytes());
+    }
+    !crc
+}
+
+/// Encode `ClusterState` (KV + Leases + monotonic lease high-water marks + `next_fence_token`
+/// + `committed_clock_ms`) into a compact deterministic binary payload (`<= MAX_SNAPSHOT_DATA_LEN`).
+pub fn encode_cluster_state(state: &ClusterState, committed_clock_ms: u64) -> Option<Vec<u8>> {
     let mut buf = [0u8; MAX_SNAPSHOT_DATA_LEN];
     let mut enc = Enc::new(&mut buf);
     for &b in CLUSTER_STATE_MAGIC {
         enc.put_u8(b)?;
     }
+    enc.put_u64(committed_clock_ms)?;
     enc.put_u64(state.next_fence_token)?;
     enc.put_u16(u16::try_from(state.kv.len()).ok()?)?;
     for (k, v) in &state.kv {
@@ -526,12 +568,13 @@ pub fn encode_cluster_state(state: &ClusterState) -> Option<Vec<u8>> {
     Some(buf[..len].to_vec())
 }
 
-/// Decode a `ClusterState` snapshot payload (strict exact length).
-pub fn decode_cluster_state(bytes: &[u8]) -> Option<ClusterState> {
+/// Decode a `ClusterState` + `committed_clock_ms` snapshot payload (strict exact length).
+pub fn decode_cluster_state(bytes: &[u8]) -> Option<(ClusterState, u64)> {
     if bytes.len() < 8 || &bytes[..8] != CLUSTER_STATE_MAGIC {
         return None;
     }
     let mut dec = Dec::new(&bytes[8..]);
+    let committed_clock_ms = dec.get_u64()?;
     let mut st = ClusterState::new();
     st.next_fence_token = dec.get_u64()?.max(1);
     let kv_count = dec.get_u16()? as usize;
@@ -574,7 +617,7 @@ pub fn decode_cluster_state(bytes: &[u8]) -> Option<ClusterState> {
         st.lease_generations.insert(name, lease_gen);
     }
     dec.finish()?;
-    Some(st)
+    Some((st, committed_clock_ms))
 }
 
 /// Encode `Snapshot<Vec<u8>>` into a zeroed 4 KiB A/B superblock (`ALKRSN01` + CRC32C).
@@ -806,12 +849,14 @@ mod tests {
             now_ms: 1234,
             generation: Some(3),
         });
-        let data = encode_cluster_state(&st).unwrap();
-        let dec_st = decode_cluster_state(&data).unwrap();
+        let data = encode_cluster_state(&st, 9876).unwrap();
+        let (dec_st, dec_clk) = decode_cluster_state(&data).unwrap();
+        assert_eq!(dec_clk, 9876);
         assert_eq!(dec_st.kv.len(), 1);
         assert_eq!(dec_st.leases.len(), 1);
         assert_eq!(dec_st.next_fence_token, st.next_fence_token);
         assert_eq!(dec_st.lease_generations.get("pg"), Some(&3));
+        assert_eq!(state_digest(&dec_st), state_digest(&st));
 
         let snap1 = Snapshot {
             last_included_index: 24,

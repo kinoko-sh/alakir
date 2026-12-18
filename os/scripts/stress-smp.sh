@@ -139,6 +139,7 @@ class QemuVm:
         self.ready_re = re.compile(ready_re)
         self.proc = None
         self.lines: list[str] = []
+        self.all_logs: list[str] = []
         self.ready = threading.Event()
         self.thread = None
 
@@ -176,6 +177,7 @@ class QemuVm:
                     line_b, buf = buf.split(b"\n", 1)
                     line = line_b.decode("utf-8", errors="replace").rstrip("\r")
                     self.lines.append(line)
+                    self.all_logs.append(line)
                     if self.ready_re.search(line):
                         self.ready.set()
 
@@ -206,9 +208,10 @@ class QemuVm:
         return rc
 
 def assert_no_kernel_panics(vm: QemuVm):
-    bad = [l for l in vm.lines if "PANIC" in l or "EL1: unhandled" in l]
+    bad_re = re.compile(r"panic|FATAL|EL1: unhandled|EL0\[.*\]: FAIL|EL1: EL0 process faulted", re.IGNORECASE)
+    bad = [l for l in vm.all_logs if bad_re.search(l)]
     if bad:
-        raise AssertionError(f"{vm.name} had kernel panic/fault: {bad[:5]}")
+        raise AssertionError(f"{vm.name} had unexpected panic/fatal/EL0 FAIL: {bad[:5]}")
 
 # ==============================================================================
 # PHASE 1: 4-core SMP (HVF/MTTCG) Torture + Live Protocol Fuzzing + Compaction
@@ -307,6 +310,8 @@ try:
                             committed_kv[key] = val
                         break
                     if st in (503, 504):
+                        if attempt == 4:
+                            errors.append(f"kv_writer {key}={val} exhausted retries: {st} {b!r}")
                         time.sleep(0.05)
                         continue
                     errors.append(f"kv_writer {key}={val} got {st} {b!r}")
@@ -472,19 +477,34 @@ try:
             pass
     print("    :9000 peer slowloris/garbage flood (6 conns > MAX_PEER_IN_CONNS=4) -> quorum unaffected!")
 
-    # 2b. 3-Round SIGKILL Leader Chaos Loop (with monotonic Chubby fence & KV durability checks!)
-    oracle_kv: dict[str, str] = {"slowloris": "survived"}
-    max_fence = 0
-    for rnd in range(1, 4):
-        # Write 6 KV entries + 1 lease acquire on current Leader
-        for j in range(1, 7):
-            k = f"r{rnd}_k{j}"
-            v = f"val_{rnd}_{j}"
-            st, b = http_req(nodes[leader][1], "POST", f"/raft/kv/{k}/{v}?cas=0", timeout=5.0)
-            assert st == 200, f"round {rnd} write {k} failed: {st} {b!r}"
-            oracle_kv[k] = v
+    # 2b. Acquire one persistent active lease and verify competing takeover is REJECTED (409)
+    #     across EVERY Leader SIGKILL failover (proving Chubby failover grace + persistence)!
+    st, b = http_req(
+        nodes[leader][1],
+        "POST",
+        "/raft/lease/acquire/shared-lock/primary-holder/30000",
+        timeout=5.0,
+    )
+    assert st == 200, f"initial shared-lock acquire failed: {st} {b!r}"
+    m = re.search(r"fence=(\d+)", b)
+    assert m, f"missing fence in {b!r}"
+    max_fence = int(m.group(1))
 
-        # Acquire a fresh Chubby lease (unique lease name per round or expired/released)
+    # 3-Round SIGKILL Leader Chaos Loop (with monotonic Chubby fence, active-lease contention,
+    # exact state hash= convergence, CAS version progression, & KV durability checks!)
+    oracle_kv: dict[str, tuple[str, int]] = {"slowloris": ("survived", 1)}
+    for rnd in range(1, 4):
+        # Update 6 KV keys with strict CAS (`cas=prev_ver`) + 1 lease acquire on current Leader
+        # (21+ Raft log entries across rounds -> triggers live WAL compaction & snapshot catch-up!).
+        for j in range(1, 7):
+            k = f"k{j}"
+            v = f"val_{rnd}_{j}"
+            prev_ver = oracle_kv.get(k, ("", 0))[1]
+            st, b = http_req(nodes[leader][1], "POST", f"/raft/kv/{k}/{v}?cas={prev_ver}", timeout=5.0)
+            assert st == 200, f"round {rnd} write {k} failed: {st} {b!r}"
+            oracle_kv[k] = (v, prev_ver + 1)
+
+        # Acquire a fresh Chubby lease (unique lease name per round)
         st, b = http_req(
             nodes[leader][1],
             "POST",
@@ -498,7 +518,7 @@ try:
         assert fence > max_fence, f"FENCE MONOTONICITY VIOLATION: {fence} <= {max_fence}"
         max_fence = fence
 
-        # SIGKILL the current Leader mid-flight!
+        # SIGKILL the current Leader!
         victim = leader
         survivors = [n for n in (1, 2, 3) if n != victim]
         print(f"    Round {rnd}: SIGKILL Leader node-{victim} (committed {len(oracle_kv)} keys, max_fence={max_fence})...")
@@ -509,19 +529,31 @@ try:
         cur_term = int(st_map[new_leader]["term"])
         leader = new_leader
 
-        # Verify EVERY previously acknowledged KV key survived SIGKILL!
-        for k, expected_v in oracle_kv.items():
+        # Competing holder MUST be rejected (409) on active `shared-lock` after Leader failover!
+        st_take, b_take = http_req(
+            nodes[leader][1],
+            "POST",
+            f"/raft/lease/acquire/shared-lock/intruder-{rnd}/30000",
+            timeout=5.0,
+        )
+        assert st_take == 409, f"active lease takeover MUST return 409 after failover: {st_take} {b_take!r}"
+
+        # Verify EVERY previously acknowledged KV key & version survived SIGKILL!
+        for k, (expected_v, expected_ver) in oracle_kv.items():
             st, b = http_req(nodes[leader][1], "GET", f"/raft/kv/{k}", timeout=5.0)
-            assert st == 200 and f"val={expected_v} " in b, f"LOST WRITE {k} after SIGKILL: {st} {b!r}"
+            assert st == 200 and f"val={expected_v} ver={expected_ver}" in b, (
+                f"LOST WRITE {k} after SIGKILL: {st} {b!r}"
+            )
 
         # Write post-failover key on the new Leader
-        pk = f"post_kill_{rnd}"
+        pk = "post_kill"
         pv = f"term_{cur_term}"
-        st, b = http_req(nodes[leader][1], "POST", f"/raft/kv/{pk}/{pv}?cas=0", timeout=5.0)
+        prev_ver = oracle_kv.get(pk, ("", 0))[1]
+        st, b = http_req(nodes[leader][1], "POST", f"/raft/kv/{pk}/{pv}?cas={prev_ver}", timeout=5.0)
         assert st == 200, f"post-failover write failed: {st} {b!r}"
-        oracle_kv[pk] = pv
+        oracle_kv[pk] = (pv, prev_ver + 1)
 
-        # Restart killed Leader against its persisted `cache=none` disk & verify catch-up!
+        # Restart killed Leader against its persisted `cache=none` disk & verify exact `hash=` catch-up!
         nodes[victim][0].start()
         deadline = time.time() + 15.0
         caught_up = False
@@ -536,9 +568,11 @@ try:
                         and int(iv["applied"]) >= int(il["commit"])
                         and iv["kv"] == il["kv"]
                         and iv["leases"] == il["leases"]
+                        and iv.get("hash") == il.get("hash")
+                        and iv.get("hash")
                     ):
                         caught_up = True
-                        print(f"    Round {rnd}: node-{victim} rejoined & caught up (term={cur_term}, kv={iv['kv']}, leases={iv['leases']}, snap={iv['snap']})")
+                        print(f"    Round {rnd}: node-{victim} rejoined & caught up (term={cur_term}, kv={iv['kv']}, leases={iv['leases']}, snap={iv['snap']}, hash={iv['hash']})")
                         break
             except Exception:
                 pass

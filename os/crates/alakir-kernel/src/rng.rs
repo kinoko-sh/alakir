@@ -15,6 +15,7 @@ use crate::spin::SpinLock;
 use crate::timer;
 
 const RNG_TIMEOUT_MS: u64 = 500;
+const RNG_MAX_POLL_ITERS: u32 = 10_000_000;
 
 const QUEUE_SIZE: usize = 4;
 const STATUS_ACK: u8 = 1;
@@ -70,10 +71,12 @@ struct RngDmaPage {
 const _: () = assert!(core::mem::size_of::<RngDmaPage>() <= 4096);
 
 struct VirtioRng {
+    bar_va: usize,
+    bar_bytes: u64,
     common_va: usize,
     notify_va: usize,
+    notify_off: u16,
     notify_mult: u32,
-    notify_base_va: usize,
     dma: *mut RngDmaPage,
     dma_pa: PhysAddr,
     avail_idx: u16,
@@ -90,6 +93,10 @@ impl VirtioRng {
                 break;
             }
             core::hint::spin_loop();
+        }
+        // Fail closed if the device refuses reset so we never zero DMA memory while DMA is active.
+        if r8(self.common_va + 0x14) != 0 {
+            return Err(SysError::Io);
         }
         w8(self.common_va + 0x14, STATUS_ACK);
         w8(self.common_va + 0x14, STATUS_ACK | STATUS_DRIVER);
@@ -122,6 +129,19 @@ impl VirtioRng {
         if max_q < QUEUE_SIZE as u16 {
             return Err(SysError::Io);
         }
+        let q_notify_off = r16(self.common_va + 0x1E);
+        let notify_rel = (self.notify_off as u64)
+            .checked_add(
+                (q_notify_off as u64)
+                    .checked_mul(self.notify_mult as u64)
+                    .ok_or(SysError::OutOfBounds)?,
+            )
+            .ok_or(SysError::OutOfBounds)?;
+        if notify_rel + 2 > self.bar_bytes {
+            return Err(SysError::OutOfBounds);
+        }
+        self.notify_va = self.bar_va + (notify_rel as usize);
+
         let desc_pa = self.dma_pa.add(offset_of!(RngDmaPage, descs) as u64).as_u64();
         let avail_pa = self.dma_pa.add(offset_of!(RngDmaPage, avail) as u64).as_u64();
         let used_pa = self.dma_pa.add(offset_of!(RngDmaPage, used) as u64).as_u64();
@@ -132,8 +152,7 @@ impl VirtioRng {
         w32(self.common_va + 0x2C, (avail_pa >> 32) as u32);
         w32(self.common_va + 0x30, used_pa as u32);
         w32(self.common_va + 0x34, (used_pa >> 32) as u32);
-        let q_notify_off = r16(self.common_va + 0x1E);
-        self.notify_va = self.notify_base_va + (q_notify_off as usize) * (self.notify_mult as usize);
+        dsb_sy();
         w16(self.common_va + 0x1C, 1);
 
         w8(
@@ -273,10 +292,12 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     );
 
     *RNG.lock() = Some(VirtioRng {
+        bar_va,
+        bar_bytes,
         common_va,
         notify_va,
+        notify_off: layout.notify_off,
         notify_mult: layout.notify_mult,
-        notify_base_va: bar_va + layout.notify_off as usize,
         dma,
         dma_pa,
         avail_idx: 0,
@@ -328,10 +349,15 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
 
         let deadline_ms = timer::uptime_ms().saturating_add(RNG_TIMEOUT_MS);
         let mut completed = false;
-        while timer::uptime_ms() < deadline_ms {
+        let mut iters = 0u32;
+        loop {
             let hw_used = unsafe { core::ptr::read_volatile(&raw const (*dev.dma).used.idx) };
             if hw_used != dev.used_idx {
                 completed = true;
+                break;
+            }
+            iters = iters.saturating_add(1);
+            if timer::uptime_ms() >= deadline_ms || iters >= RNG_MAX_POLL_ITERS {
                 break;
             }
             core::hint::spin_loop();
@@ -349,6 +375,12 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
         let elem = unsafe { core::ptr::read_volatile(&raw const (*dev.dma).used.ring[used_ring_idx]) };
         dev.used_idx = dev.used_idx.wrapping_add(1);
 
+        if elem.id != 0 {
+            if dev.reset_and_reinit().is_err() {
+                *guard = None;
+            }
+            return Err(SysError::Io);
+        }
         let got = (elem.len as usize).min(want);
         if got == 0 {
             return Err(SysError::Io);
@@ -364,10 +396,10 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
     Ok(())
 }
 
-/// Quiesce VirtIO-RNG DMA cleanly before system power-off.
+/// Quiesce VirtIO-RNG DMA cleanly before system power-off (fail closed for any future callers).
 pub fn quiesce() {
     let mut guard = RNG.lock();
-    if let Some(dev) = guard.as_mut() {
+    if let Some(dev) = guard.take() {
         w8(dev.common_va + 0x14, 0);
     }
 }

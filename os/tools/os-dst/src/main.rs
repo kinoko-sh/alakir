@@ -1,9 +1,9 @@
-use os_dst::{Artifacts, Coverage, run_seed};
+use os_dst::{Artifacts, Coverage, DEFAULT_STEPS, run_seed};
 
 fn main() {
     let mut single_seed: Option<u64> = None;
-    let mut num_seeds: u64 = 20;
-    let mut steps: usize = 320;
+    let mut num_seeds: u64 = 30;
+    let mut steps: usize = DEFAULT_STEPS;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -33,6 +33,9 @@ fn main() {
         let cov = run_seed(seed, steps, &artifacts)
             .unwrap_or_else(|e| panic!("DST seed {seed} FAILED: {e}"));
         total.merge(&cov);
+    }
+    if num_seeds >= 20 {
+        total.assert_minimums(num_seeds as usize / 2);
     }
     println!("DST {num_seeds} seeds PASS: {total:?}");
 }

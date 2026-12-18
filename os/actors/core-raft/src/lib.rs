@@ -12,7 +12,7 @@ mod wal;
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use alakir_core::raft::{
@@ -29,8 +29,10 @@ use alakir_os_abi::{
 };
 
 const MAX_QUEUED_REQS: usize = 16;
+const MAX_UNCOMMITTED_ENTRIES: u64 = 16;
 const MAX_PENDING_SENDS: usize = 32;
 const MAX_PENDING_REPLIES: usize = 64;
+const MAX_CONCURRENT_EGRESS: usize = 4;
 const RAFT_TICK_MIN_INTERVAL_MS: u64 = 50;
 const RECOVER_RETRY_DELAY_MS: u64 = 50;
 const REQ_INTERNAL_TIMEOUT_MS: u64 = 2_500;
@@ -47,7 +49,7 @@ enum IoOp {
     ScrubWrite,
     ScrubFlush,
     Write,
-    Flush,
+    Flush { snap_idx: u64 },
 }
 
 struct RecoverState {
@@ -68,9 +70,16 @@ enum BootPhase {
     Running,
 }
 
-struct PendingWrite {
-    lba: u64,
-    block: Box<[u8; BLOCK_SIZE]>,
+enum PendingDiskIo {
+    Write {
+        lba: u64,
+        block: Box<[u8; BLOCK_SIZE]>,
+    },
+    /// Ordered flush barrier; `snap_idx > 0` advances `durable_snapshot_index` ONLY when
+    /// this exact flush barrier completes via `BlockFlushDone`.
+    Flush {
+        snap_idx: u64,
+    },
 }
 
 enum ProposalKind {
@@ -127,18 +136,24 @@ struct CoreRaftActor {
     hard_state_seq: u64,
     snapshot_seq: u64,
     durable_snapshot_index: u64,
-    flushing_snapshot_index: u64,
+    /// Snapshot index strictly preceded by an explicit `PendingDiskIo::Flush { snap_idx }` barrier.
+    barrier_snapshot_index: u64,
     max_wal_index: u64,
     last_applied: u64,
+    /// Deterministic max timestamp of all committed commands/snapshots applied up to `last_applied`.
+    committed_clock_ms: u64,
     clock_offset_ms: u64,
     raw_uptime_ms: u64,
     now_ms: u64,
+    leader_since_raw_ms: u64,
+    /// Leases `(name, fence_token)` granted or renewed during our own current leadership term.
+    owned_leases: BTreeSet<(String, u64)>,
     last_raft_tick_ms: u64,
     recover_retry_after_ms: u64,
     next_io_id: u64,
     next_read_id: u64,
     io_inflight: Option<(u64, IoOp)>,
-    pending_writes: VecDeque<PendingWrite>,
+    pending_disk_io: VecDeque<PendingDiskIo>,
     needs_flush: bool,
     pending_sends: VecDeque<(u64, Vec<u8>)>,
     pending_snapshot_apply: Option<Snapshot<Vec<u8>>>,
@@ -162,18 +177,21 @@ impl CoreRaftActor {
             hard_state_seq: 0,
             snapshot_seq: 0,
             durable_snapshot_index: 0,
-            flushing_snapshot_index: 0,
+            barrier_snapshot_index: 0,
             max_wal_index: 0,
             last_applied: 0,
+            committed_clock_ms: 0,
             clock_offset_ms: 0,
             raw_uptime_ms: 0,
             now_ms: 0,
+            leader_since_raw_ms: 0,
+            owned_leases: BTreeSet::new(),
             last_raft_tick_ms: 0,
             recover_retry_after_ms: 0,
             next_io_id: 1,
             next_read_id: 1,
             io_inflight: None,
-            pending_writes: VecDeque::new(),
+            pending_disk_io: VecDeque::new(),
             needs_flush: false,
             pending_sends: VecDeque::new(),
             pending_snapshot_apply: None,
@@ -233,20 +251,27 @@ impl CoreRaftActor {
         }
     }
 
-    fn advance_clock_from_command(&mut self, cmd: &Command) {
-        let ts = match cmd {
+    fn command_timestamp(cmd: &Command) -> u64 {
+        match cmd {
             Command::KvCas { now_ms, .. }
             | Command::AcquireLease { now_ms, .. }
             | Command::RenewLease { now_ms, .. } => *now_ms,
             _ => 0,
-        };
+        }
+    }
+
+    fn advance_clock_from_applied_command(&mut self, cmd: &Command) {
+        let ts = Self::command_timestamp(cmd);
+        if ts > self.committed_clock_ms {
+            self.committed_clock_ms = ts;
+        }
         if ts > 0 {
             self.advance_clock_floor(ts);
         }
     }
 
-    fn advance_clock_from_state(&mut self, state: &ClusterState) {
-        let mut max_ts = 0u64;
+    fn advance_clock_from_state(&mut self, state: &ClusterState, snap_clock_ms: u64) {
+        let mut max_ts = snap_clock_ms;
         for v in state.kv.values() {
             if v.updated_at_ms > max_ts {
                 max_ts = v.updated_at_ms;
@@ -260,6 +285,9 @@ impl CoreRaftActor {
             if granted_at > max_ts {
                 max_ts = granted_at;
             }
+        }
+        if max_ts > self.committed_clock_ms {
+            self.committed_clock_ms = max_ts;
         }
         if max_ts > 0 {
             self.advance_clock_floor(max_ts);
@@ -303,31 +331,37 @@ impl CoreRaftActor {
             return;
         };
 
-        let (snap_seq, snap_opt, restored_state) = match snapshot {
+        let (snap_seq, snap_opt, restored_state, snap_clock_ms) = match snapshot {
             Some((seq, s)) => match wal::decode_cluster_state(&s.data) {
-                Some(st) => (seq, Some(s), st),
+                Some((st, clk)) => (seq, Some(s), st, clk),
                 None => {
                     self.fail_all_pending(b"corrupt snapshot payload\n", batch);
                     return;
                 }
             },
-            None => (0, None, ClusterState::new()),
+            None => (0, None, ClusterState::new(), 0),
         };
 
         let snap_idx = snap_opt.as_ref().map_or(0, |s| s.last_included_index);
         self.snapshot_seq = snap_seq;
         self.durable_snapshot_index = snap_idx;
-        self.flushing_snapshot_index = snap_idx;
+        self.barrier_snapshot_index = snap_idx;
         self.last_applied = snap_idx;
+        self.committed_clock_ms = snap_clock_ms;
         self.state = restored_state;
+        self.owned_leases.clear();
         self.max_wal_index = entries.last().map_or(snap_idx, |e| e.index);
 
-        // Preserve logical lease clock monotonicity across cold reboots from both snapshot & WAL.
+        // Preserve local logical lease clock floor across cold reboots from both snapshot & WAL,
+        // WITHOUT pre-advancing deterministic `committed_clock_ms` past unapplied WAL entries!
         let snapshot_state = self.state.clone();
-        self.advance_clock_from_state(&snapshot_state);
+        self.advance_clock_from_state(&snapshot_state, snap_clock_ms);
         for e in &entries {
             if let LogPayload::Command(cmd) = &e.payload {
-                self.advance_clock_from_command(cmd);
+                let ts = Self::command_timestamp(cmd);
+                if ts > 0 {
+                    self.advance_clock_floor(ts);
+                }
             }
         }
 
@@ -379,7 +413,7 @@ impl CoreRaftActor {
         for offset in (0..count).rev() {
             let idx = from_idx + offset;
             if let Some(lba) = wal::entry_lba(idx) {
-                self.pending_writes.push_back(PendingWrite {
+                self.pending_disk_io.push_back(PendingDiskIo::Write {
                     lba,
                     block: Box::new([0u8; BLOCK_SIZE]),
                 });
@@ -388,7 +422,7 @@ impl CoreRaftActor {
         }
     }
 
-    /// Translate `RaftEffect`s into WAL writes, buffered sends, and buffered applies.
+    /// Translate `RaftEffect`s into ordered disk writes/flushes, buffered sends, and buffered applies.
     /// Returns `false` (fail-closed) if any `PersistEffect` cannot be encoded or exceeds WAL capacity.
     #[must_use]
     fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, Vec<u8>>>) -> bool {
@@ -398,7 +432,7 @@ impl CoreRaftActor {
                     self.hard_state_seq = self.hard_state_seq.saturating_add(1);
                     let mut block = Box::new([0u8; BLOCK_SIZE]);
                     wal::encode_hard_state(self.hard_state_seq, &hs, &mut block);
-                    self.pending_writes.push_back(PendingWrite {
+                    self.pending_disk_io.push_back(PendingDiskIo::Write {
                         lba: wal::hard_state_lba_for_seq(self.hard_state_seq),
                         block,
                     });
@@ -406,10 +440,12 @@ impl CoreRaftActor {
                 }
                 RaftEffect::Persist(PersistEffect::Entries(entries)) => {
                     for entry in entries {
-                        // Never wrap around and overwrite an uncompacted WAL ring slot!
+                        // Never wrap around and overwrite a WAL ring slot unless a snapshot
+                        // covering the old entry is already durable OR strictly preceded by an
+                        // ordered `PendingDiskIo::Flush { snap_idx }` barrier in `pending_disk_io`!
                         let safe_floor = self
                             .durable_snapshot_index
-                            .max(self.flushing_snapshot_index);
+                            .max(self.barrier_snapshot_index);
                         if entry.index > safe_floor.saturating_add(wal::WAL_SLOTS) {
                             return false;
                         }
@@ -423,7 +459,8 @@ impl CoreRaftActor {
                         if entry.index > self.max_wal_index {
                             self.max_wal_index = entry.index;
                         }
-                        self.pending_writes.push_back(PendingWrite { lba, block });
+                        self.pending_disk_io
+                            .push_back(PendingDiskIo::Write { lba, block });
                         self.needs_flush = true;
                     }
                 }
@@ -438,14 +475,17 @@ impl CoreRaftActor {
                 }
                 RaftEffect::Persist(PersistEffect::Snapshot(snap)) => {
                     // If `RaftNode::install_snapshot` discarded divergent uncommitted entries past
-                    // `snap.last_included_index`, zero those stale WAL blocks BEFORE writing the
-                    // new snapshot superblock so a crash never resurrects divergent tail entries.
+                    // `snap.last_included_index`, zero those stale WAL blocks AND flush a barrier
+                    // BEFORE writing the new snapshot superblock so a crash can NEVER resurrect
+                    // divergent tail entries on top of the new snapshot!
                     let raft_last = self
                         .raft
                         .as_ref()
                         .map_or(snap.last_included_index, |r| r.last_log_index());
                     if self.max_wal_index > raft_last {
                         self.queue_zero_range(raft_last.saturating_add(1), self.max_wal_index);
+                        self.pending_disk_io
+                            .push_back(PendingDiskIo::Flush { snap_idx: 0 });
                         self.max_wal_index = raft_last;
                     }
                     self.snapshot_seq = self.snapshot_seq.saturating_add(1);
@@ -453,16 +493,22 @@ impl CoreRaftActor {
                     if wal::encode_snapshot_block(self.snapshot_seq, &snap, &mut block).is_none() {
                         return false;
                     }
-                    self.flushing_snapshot_index =
-                        self.flushing_snapshot_index.max(snap.last_included_index);
                     if snap.last_included_index > self.max_wal_index {
                         self.max_wal_index = snap.last_included_index;
                     }
-                    self.pending_writes.push_back(PendingWrite {
+                    self.pending_disk_io.push_back(PendingDiskIo::Write {
                         lba: wal::snapshot_lba_for_seq(self.snapshot_seq),
                         block,
                     });
-                    self.needs_flush = true;
+                    // Insert an explicit ordered flush barrier bound to `snap.last_included_index`
+                    // so (1) no overlapping earlier flush can falsely promote `durable_snapshot_index`
+                    // and (2) no subsequent wrapped WAL entry write can execute before this flush!
+                    self.pending_disk_io.push_back(PendingDiskIo::Flush {
+                        snap_idx: snap.last_included_index,
+                    });
+                    self.barrier_snapshot_index =
+                        self.barrier_snapshot_index.max(snap.last_included_index);
+                    self.needs_flush = false;
                 }
                 RaftEffect::ApplySnapshot(snap) => {
                     self.pending_snapshot_apply = Some(snap);
@@ -483,7 +529,12 @@ impl CoreRaftActor {
                         self.pending_sends.push_back((to.0, bytes));
                     }
                 }
-                RaftEffect::BecameLeader { .. } => {}
+                RaftEffect::BecameLeader { .. } => {
+                    // Start a Chubby-style failover grace period using local raw monotonic uptime
+                    // so inherited leases can NEVER be prematurely taken over due to clock skew.
+                    self.leader_since_raw_ms = self.raw_uptime_ms;
+                    self.owned_leases.clear();
+                }
             }
         }
         true
@@ -500,10 +551,12 @@ impl CoreRaftActor {
         self.hard_state_seq = 0;
         self.snapshot_seq = 0;
         self.durable_snapshot_index = 0;
-        self.flushing_snapshot_index = 0;
+        self.barrier_snapshot_index = 0;
         self.max_wal_index = 0;
+        self.committed_clock_ms = 0;
+        self.owned_leases.clear();
         self.io_inflight = None;
-        self.pending_writes.clear();
+        self.pending_disk_io.clear();
         self.needs_flush = false;
         self.pending_sends.clear();
         self.pending_snapshot_apply = None;
@@ -592,7 +645,7 @@ impl CoreRaftActor {
         if !self.pending_apply.is_empty() || self.pending_snapshot_apply.is_some() {
             return false;
         }
-        let Some(data) = wal::encode_cluster_state(&self.state) else {
+        let Some(data) = wal::encode_cluster_state(&self.state, self.committed_clock_ms) else {
             return false;
         };
         let Some(raft) = self.raft.as_mut() else {
@@ -633,16 +686,33 @@ impl CoreRaftActor {
                 self.drain_replies(batch);
                 return;
             }
-            if let Some(w) = self.pending_writes.pop_front() {
-                if batch.remaining_bytes() < BLOCK_SIZE + 32 {
-                    self.pending_writes.push_front(w);
-                    return;
+            if let Some(op) = self.pending_disk_io.pop_front() {
+                match op {
+                    PendingDiskIo::Write { lba, block } => {
+                        if batch.remaining_bytes() < BLOCK_SIZE + 32 {
+                            self.pending_disk_io
+                                .push_front(PendingDiskIo::Write { lba, block });
+                            return;
+                        }
+                        let io_id = self.alloc_io_id();
+                        self.io_inflight = Some((io_id, IoOp::Write));
+                        let _ = batch.push_blk_write(io_id, lba, &block);
+                        self.drain_replies(batch);
+                        return;
+                    }
+                    PendingDiskIo::Flush { snap_idx } => {
+                        if batch.remaining_bytes() < 32 {
+                            self.pending_disk_io
+                                .push_front(PendingDiskIo::Flush { snap_idx });
+                            return;
+                        }
+                        let io_id = self.alloc_io_id();
+                        self.io_inflight = Some((io_id, IoOp::Flush { snap_idx }));
+                        let _ = batch.push_blk_flush(io_id);
+                        self.drain_replies(batch);
+                        return;
+                    }
                 }
-                let io_id = self.alloc_io_id();
-                self.io_inflight = Some((io_id, IoOp::Write));
-                let _ = batch.push_blk_write(io_id, w.lba, &w.block);
-                self.drain_replies(batch);
-                return;
             }
             if self.needs_flush {
                 if batch.remaining_bytes() < 32 {
@@ -650,7 +720,7 @@ impl CoreRaftActor {
                 }
                 self.needs_flush = false;
                 let io_id = self.alloc_io_id();
-                self.io_inflight = Some((io_id, IoOp::Flush));
+                self.io_inflight = Some((io_id, IoOp::Flush { snap_idx: 0 }));
                 let _ = batch.push_blk_flush(io_id);
                 self.drain_replies(batch);
                 return;
@@ -669,13 +739,15 @@ impl CoreRaftActor {
             }
 
             if let Some(snap) = self.pending_snapshot_apply.take() {
-                let Some(decoded) = wal::decode_cluster_state(&snap.data) else {
+                let Some((decoded, snap_clk)) = wal::decode_cluster_state(&snap.data) else {
                     self.fail_all_pending(b"corrupt snapshot apply\n", batch);
                     return;
                 };
                 self.state = decoded;
+                self.owned_leases.clear();
                 let snap_state = self.state.clone();
-                self.advance_clock_from_state(&snap_state);
+                self.advance_clock_from_state(&snap_state, snap_clk);
+                wal::prune_expired_leases(&mut self.state, self.committed_clock_ms);
                 if snap.last_included_index > self.last_applied {
                     self.last_applied = snap.last_included_index;
                 }
@@ -704,7 +776,10 @@ impl CoreRaftActor {
                     }
                     let outcome = match &entry.payload {
                         LogPayload::Command(cmd) => {
-                            self.advance_clock_from_command(cmd);
+                            self.advance_clock_from_applied_command(cmd);
+                            // Deterministically prune expired leases at `committed_clock_ms` on
+                            // every replica so `ClusterState` stays bounded & identical across nodes!
+                            wal::prune_expired_leases(&mut self.state, self.committed_clock_ms);
                             self.state.apply_mut(cmd)
                         }
                         LogPayload::Noop | LogPayload::Config(_) => CommandOutcome::Ok,
@@ -712,6 +787,9 @@ impl CoreRaftActor {
                     self.last_applied = entry.index;
                     if let Some(prop) = self.pending_proposals.remove(&entry.index) {
                         if prop.term == entry.term {
+                            if let CommandOutcome::Lease(ref l) = outcome {
+                                self.owned_leases.insert((l.name.clone(), l.fence_token));
+                            }
                             self.queue_proposal_reply(prop, entry.index, outcome);
                         } else {
                             self.queue_reply(prop.req_id, 503, b"proposal overwritten\n");
@@ -731,9 +809,10 @@ impl CoreRaftActor {
                 .as_ref()
                 .is_some_and(|r| r.role() != RaftRole::Leader)
             {
+                self.owned_leases.clear();
                 let props = core::mem::take(&mut self.pending_proposals);
                 for (_, p) in props {
-                    self.queue_reply(p.req_id, 503, b"not leader\n");
+                    self.queue_reply(p.req_id, 503, b"proposal indeterminate\n");
                 }
                 let reads = core::mem::take(&mut self.pending_reads);
                 for (_, r) in reads {
@@ -787,10 +866,11 @@ impl CoreRaftActor {
             RaftRole::PreCandidate => "PreCandidate",
         };
         let leader = raft.leader_id().map_or(0, |id| id.0);
+        let digest = wal::state_digest(&self.state);
         let mut buf = FmtBuf::<256>::new();
         let _ = writeln!(
             buf,
-            "role={role} term={} leader={leader} commit={} applied={} snap={} node={} kv={} leases={}",
+            "role={role} term={} leader={leader} commit={} applied={} snap={} node={} kv={} leases={} hash={digest:08x}",
             raft.current_term(),
             raft.commit_index(),
             self.last_applied,
@@ -922,10 +1002,86 @@ impl CoreRaftActor {
             self.queue_reply(req_id, 503, b"not leader\n");
             return;
         }
+        // Chubby lease pre-checks:
+        // 1. Always reject stale explicit `generation <= hwm` immediately with `stale hwm=<n>`.
+        // 2. Enforce Chubby failover grace period: if a newly elected leader inherited an existing
+        //    lease from a prior leader/reboot, block takeover by a different holder until
+        //    `existing.ttl_ms` real monotonic uptime has elapsed since `BecameLeader`.
+        if let Command::AcquireLease {
+            ref name,
+            ref holder,
+            generation,
+            ..
+        } = cmd
+        {
+            if let Some(g) = generation
+                && let Some(&hwm) = self.state.lease_generations.get(name)
+                && g <= hwm
+            {
+                let mut buf = FmtBuf::<64>::new();
+                let _ = writeln!(buf, "stale hwm={hwm}");
+                self.queue_reply(req_id, 409, buf.as_bytes());
+                return;
+            }
+            if let Some(existing) = self.state.leases.get(name)
+                && existing.holder != *holder
+                && !self
+                    .owned_leases
+                    .contains(&(name.clone(), existing.fence_token))
+                && self.raw_uptime_ms < self.leader_since_raw_ms.saturating_add(existing.ttl_ms)
+            {
+                self.queue_reply(req_id, 409, b"lease grace period\n");
+                return;
+            }
+        }
+
+        // Snapshot budget admission control: simulate ALL uncommitted log entries plus `cmd` so
+        // even concurrent in-flight proposals can NEVER push `ClusterState` past
+        // `MAX_SNAPSHOT_DATA_LEN` (800 B) and permanently wedge compaction. Always admit shrinking
+        // commands (`KvDelete` / `ReleaseLease`) using reserved headroom.
+        let is_shrink = matches!(cmd, Command::KvDelete { .. } | Command::ReleaseLease { .. });
+        if !is_shrink {
+            let mut preview = self.state.clone();
+            let mut preview_clk = self.committed_clock_ms.max(self.now_ms);
+            for idx in self.last_applied.saturating_add(1)..=raft.last_log_index() {
+                if let Some(LogEntry {
+                    payload: LogPayload::Command(c),
+                    ..
+                }) = raft.entry_at(idx)
+                {
+                    if let Command::KvCas { now_ms, .. }
+                        | Command::AcquireLease { now_ms, .. }
+                        | Command::RenewLease { now_ms, .. } = c
+                    {
+                        preview_clk = preview_clk.max(*now_ms);
+                    }
+                    wal::prune_expired_leases(&mut preview, preview_clk);
+                    preview.apply_mut(c);
+                }
+            }
+            wal::prune_expired_leases(&mut preview, preview_clk);
+            preview.apply_mut(&cmd);
+            if wal::encode_cluster_state(&preview, preview_clk).is_none() {
+                self.queue_reply(req_id, 413, b"state budget exceeded\n");
+                return;
+            }
+        }
+
         let next_idx = raft.last_log_index().saturating_add(1);
-        // Reserve 2 ring slots for a post-reboot leader election Noop and prevent overwriting
-        // any WAL slot whose old entry is not yet durably covered by a flushed snapshot.
-        let max_safe_idx = self.durable_snapshot_index.saturating_add(wal::WAL_SLOTS - 2);
+        // Cap uncommitted backlog on a partitioned/stalled Leader so a minority Leader never fills
+        // the 60-slot WAL ring with zombie proposals before healing.
+        if !is_shrink
+            && raft.last_log_index().saturating_sub(raft.commit_index()) >= MAX_UNCOMMITTED_ENTRIES
+        {
+            self.queue_reply(req_id, 503, b"raft backlog full\n");
+            return;
+        }
+        // Reserve 4 ring slots on growing writes (2 for deletes/releases + 2 for election Noops)
+        // and prevent overwriting any WAL slot not yet covered by a durably flushed snapshot.
+        let reserve = if is_shrink { 2 } else { 4 };
+        let max_safe_idx = self
+            .durable_snapshot_index
+            .saturating_add(wal::WAL_SLOTS - reserve);
         if next_idx > max_safe_idx {
             if self.last_applied > self.durable_snapshot_index {
                 self.queue_reply(req_id, 503, b"wal compacting\n");
@@ -986,11 +1142,18 @@ impl CoreRaftActor {
         if let Some(key) = path.strip_prefix("/raft/s3/") {
             let valid_key = !key.is_empty()
                 && key.len() <= 128
+                && key != "."
+                && key != ".."
+                && !key.contains("..")
                 && key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
             if query.is_some() || !valid_key {
                 self.queue_reply(req_id, 400, b"bad s3 key\n");
+                return;
+            }
+            if self.pending_egress.len() >= MAX_CONCURRENT_EGRESS {
+                self.queue_reply(req_id, 503, b"egress busy\n");
                 return;
             }
             let s3_path = format!("/alakir-os/{key}");
@@ -1472,10 +1635,14 @@ impl CoreRaftActor {
                         let outcome = if let BootPhase::Recovering(r) = &mut self.phase {
                             if let Some(e) = wal::decode_entry(data)
                                 && wal::entry_lba(e.index) == Some(lba)
-                                && e.term > 0
-                                && e.term <= r.hard_state.current_term
                             {
-                                r.found_entries.insert(e.index, (lba, e));
+                                if e.term > 0 && e.term <= r.hard_state.current_term {
+                                    r.found_entries.insert(e.index, (lba, e));
+                                } else {
+                                    // Unflushed HardState crash artifact (`e.term > current_term`):
+                                    // scrub before Running so it can NEVER resurrect once term catches up!
+                                    r.scrub_lbas.push_back(lba);
+                                }
                             }
                             if slot + 1 < wal::WAL_SLOTS {
                                 ScanOutcome::NextSlot(slot + 1)
@@ -1546,7 +1713,7 @@ impl CoreRaftActor {
                     | IoOp::ScrubWrite
                     | IoOp::ScrubFlush
                     | IoOp::Write
-                    | IoOp::Flush => {}
+                    | IoOp::Flush { .. } => {}
                 }
                 self.drain_replies(&mut batch);
             }
@@ -1577,7 +1744,7 @@ impl CoreRaftActor {
                 if exp_id != io_id
                     || !matches!(
                         op,
-                        IoOp::Flush | IoOp::FlushBeforeRecover | IoOp::ScrubFlush
+                        IoOp::Flush { .. } | IoOp::FlushBeforeRecover | IoOp::ScrubFlush
                     )
                 {
                     self.drain_replies(&mut batch);
@@ -1610,9 +1777,9 @@ impl CoreRaftActor {
                             self.pump(&mut batch);
                         }
                     }
-                    IoOp::Flush => {
-                        if self.flushing_snapshot_index > self.durable_snapshot_index {
-                            self.durable_snapshot_index = self.flushing_snapshot_index;
+                    IoOp::Flush { snap_idx } => {
+                        if snap_idx > self.durable_snapshot_index {
+                            self.durable_snapshot_index = snap_idx;
                         }
                         self.pump(&mut batch);
                     }
@@ -1975,7 +2142,7 @@ mod tests {
         let mut h = TestHarness::new(1);
         h.step(ActorInput::Tick { now_ms: 100 });
         assert_eq!(h.actor.now_ms, 100);
-        h.actor.advance_clock_from_command(&Command::AcquireLease {
+        h.actor.advance_clock_from_applied_command(&Command::AcquireLease {
             name: "l".into(),
             holder: "n2".into(),
             ttl_ms: 5000,
@@ -2036,12 +2203,19 @@ mod tests {
                 "recovery must always succeed cleanly from any corrupt/torn disk"
             );
             let last_idx = h.actor.raft.as_ref().unwrap().last_log_index();
-            // After recovery + scrub, NO WAL slot on disk may hold a valid entry with index > last_idx!
+            // After recovery + scrub, NO WAL slot on disk may hold a valid entry with index > last_idx
+            // OR with term > current_term!
+            let cur_term = h.actor.raft.as_ref().unwrap().current_term();
             for lba in wal::LOG_BASE_LBA..(wal::LOG_BASE_LBA + wal::WAL_SLOTS) {
                 if let Some(e) = wal::decode_entry(&h.disk[lba as usize])
                     && wal::entry_lba(e.index) == Some(lba)
-                    && e.term <= h.actor.raft.as_ref().unwrap().current_term()
                 {
+                    assert!(
+                        e.term <= cur_term,
+                        "unscrubbed future-term entry term={} > cur_term={}",
+                        e.term,
+                        cur_term
+                    );
                     assert!(
                         e.index <= last_idx,
                         "unscrubbed orphan entry index={} > last_idx={} at lba={}",
@@ -2052,5 +2226,126 @@ mod tests {
                 }
             }
         }
+
+        // Verify untouched compacted disk ALWAYS recovers every committed key (non-vacuous check).
+        let mut intact = TestHarness::with_disk(1, 1, base.disk.clone());
+        let (st, body) = intact.http(999, "GET", "/raft/kv/k0", b"");
+        assert_eq!(st, 200, "intact disk lost committed key: {body}");
+        assert!(body.contains("val=v40"), "unexpected value: {body}");
+    }
+
+    /// Dual-review C1 / Neon #5 regression: 2x500 B KV writes must NOT wedge compaction;
+    /// admission rejects the second oversized write with 413, and 70+ subsequent writes + DELETE work.
+    #[test]
+    fn review_c1_snapshot_budget_admission_prevents_permanent_wedge() {
+        let mut h = TestHarness::new(1);
+        let big = vec![b'x'; 500];
+        let (st1, _) = h.http(1, "POST", "/raft/kv/a", &big);
+        assert_eq!(st1, 200);
+        let (st2, body2) = h.http(2, "POST", "/raft/kv/b", &big);
+        assert_eq!(st2, 413, "expected 413 state budget exceeded, got {st2} {body2}");
+        // Cluster stays 100% healthy past 70 writes + compaction + delete!
+        for i in 3u64..=75 {
+            let path = format!("/raft/kv/small/v{i}");
+            let (st, b) = h.http(i, "POST", &path, b"");
+            assert_eq!(st, 200, "write {i} wedged: {b}");
+        }
+        assert!(h.actor.durable_snapshot_index >= 48);
+        let (st_del, _) = h.http(200, "DELETE", "/raft/kv/a", b"");
+        assert_eq!(st_del, 200);
+    }
+
+    /// Dual-review Neon #4 regression: a WAL entry with `e.term > hard_state.current_term`
+    /// (unflushed HardState crash) MUST be scrubbed on boot recovery so it can never resurrect.
+    #[test]
+    fn review_neon4_future_term_wal_entry_scrubbed_on_boot() {
+        let mut h = TestHarness::new(1);
+        let (st, _) = h.http(1, "POST", "/raft/kv/ok/1", b"");
+        assert_eq!(st, 200);
+        let future_idx = h.actor.last_applied + 1;
+        let future_lba = wal::entry_lba(future_idx).unwrap() as usize;
+        let phantom = LogEntry {
+            index: future_idx,
+            term: 99, // > current_term (1)
+            payload: LogPayload::Command(Command::KvCas {
+                key: "phantom".into(),
+                expected_version: None,
+                value: b"ghost".to_vec(),
+                now_ms: 100,
+            }),
+        };
+        wal::encode_entry(&phantom, &mut h.disk[future_lba]).unwrap();
+
+        // Reboot as a 3-node follower (no automatic Noop append) and assert the block is zeroed!
+        let h2 = TestHarness::with_disk(1, 3, h.disk.clone());
+        assert_eq!(
+            wal::decode_entry(&h2.disk[future_lba]),
+            None,
+            "future-term WAL entry must be scrubbed during boot recovery"
+        );
+    }
+
+    /// Dual-review H2 / Neon #9 regression: newly elected Leader with a much higher raw uptime
+    /// MUST honor a Chubby grace period for inherited leases before allowing takeover by another holder.
+    #[test]
+    fn review_h2_chubby_failover_grace_period_blocks_premature_takeover() {
+        let mut h = TestHarness::new(1);
+        h.step(ActorInput::Tick { now_ms: 1_000 });
+        let (st, b) = h.http(1, "POST", "/raft/lease/acquire/lock/w1/5000", b"");
+        assert_eq!(st, 200, "{b}");
+
+        // Cold reboot onto a node whose uptime is already 60 seconds ahead (simulating failover
+        // to a longer-running peer with unsynchronized clock!).
+        let mut h2 = TestHarness::with_disk(1, 1, h.disk.clone());
+        h2.step(ActorInput::Tick { now_ms: 60_000 });
+        h2.actor.leader_since_raw_ms = 60_000;
+        // Immediate competing acquire MUST be rejected with 409 during the 5000 ms grace window!
+        let (st_early, b_early) = h2.http(2, "POST", "/raft/lease/acquire/lock/w2/5000", b"");
+        assert_eq!(
+            st_early, 409,
+            "inherited lease must reject competing takeover during grace period: {b_early}"
+        );
+
+        // Once 5000 ms of real monotonic uptime elapses under the new Leader, takeover succeeds!
+        h2.step(ActorInput::Tick { now_ms: 65_100 });
+        let (st_ok, b_ok) = h2.http(3, "POST", "/raft/lease/acquire/lock/w2/5000", b"");
+        assert_eq!(st_ok, 200, "takeover must succeed after grace period: {b_ok}");
+    }
+
+    /// Dual-review Neon #1 regression: completing an earlier non-snapshot flush MUST NOT
+    /// prematurely promote `durable_snapshot_index` before the snapshot's own flush barrier finishes.
+    #[test]
+    fn review_neon1_overlapping_flush_does_not_promote_durable_snapshot() {
+        let mut actor = CoreRaftActor::new();
+        let mut out = [0u8; MAX_ACTOR_IO_LEN];
+        let mut h = TestHarness::new(1);
+        // Simulate an older flush in-flight (`snap_idx: 0`) while a snapshot barrier (`snap_idx: 24`)
+        // is queued behind it in `pending_disk_io`.
+        actor.phase = BootPhase::Running;
+        actor.durable_snapshot_index = 0;
+        actor.barrier_snapshot_index = 24;
+        actor.io_inflight = Some((77, IoOp::Flush { snap_idx: 0 }));
+        let _ = actor.handle_input(
+            ActorInput::BlockFlushDone {
+                io_id: 77,
+                ok: true,
+            },
+            &mut out,
+        );
+        assert_eq!(
+            actor.durable_snapshot_index, 0,
+            "non-snapshot flush must NEVER advance durable_snapshot_index"
+        );
+        // Only the flush bound to `snap_idx: 24` advances `durable_snapshot_index`.
+        actor.io_inflight = Some((78, IoOp::Flush { snap_idx: 24 }));
+        let _ = actor.handle_input(
+            ActorInput::BlockFlushDone {
+                io_id: 78,
+                ok: true,
+            },
+            &mut out,
+        );
+        assert_eq!(actor.durable_snapshot_index, 24);
+        let _ = h.http(1, "GET", "/raft/status", b"");
     }
 }
