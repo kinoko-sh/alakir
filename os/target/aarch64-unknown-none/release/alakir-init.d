@@ -1,0 +1,1 @@
+/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init: /Users/marcecoll/proj/alakir/os/crates/alakir-init/build.rs /Users/marcecoll/proj/alakir/os/crates/alakir-init/linker.ld /Users/marcecoll/proj/alakir/os/crates/alakir-init/src/main.rs /Users/marcecoll/proj/alakir/os/crates/alakir-syscall/src/lib.rs

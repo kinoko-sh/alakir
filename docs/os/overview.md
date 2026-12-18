@@ -1,0 +1,44 @@
+# AlakirOS — Pure-Wasm Microkernel Plan
+
+AlakirOS eliminates Linux kernel and userspace CVE surfaces by running Alakir on a tiny pure-Rust **AArch64 EL1/EL0 microkernel** (~1k LOC in Ring 0) where hardware drivers, networking (`smoltcp`), TLS (`rustls`), and the Wasm runtime (`wasmtime`) all live in hardware MMU-isolated **EL0 (Ring 3)** processes, and core Alakir subsystems (`core-raft`, `safekeeper`, `pageserver`, `ingress`, `sql`) run as hot-upgradable resident Wasm actors.
+
+---
+
+## Architecture Boundaries
+
+```text
+┌────────────────────────────────────────────────────────────────────────┐
+│ EL0 (Ring 3) · Hardware MMU-Isolated Processes                         │
+│                                                                        │
+│  supervisor (PID 1: caps, A/B superblock, Erlang upgrade watchdogs)    │
+│  blkd       (virtio-blk MMIO only · 4 KiB region-scoped Read/Write/Flush)│
+│  netd       (virtio-net + virtio-rng MMIO · smoltcp TCP/UDP)           │
+│  tlsd       (rustls + node mTLS keys · zero MMIO)                      │
+│  wasm-sys   (EL0 wasmtime · resident core-raft, safekeeper, pageserver)│
+│  wasm-user  (EL0 wasmtime · user Workers, DOs, Workflows · isolated)   │
+├────────────────────────────────────────────────────────────────────────┤
+│ EL1 (Ring 0) · Tiny Rust Microkernel (~1k LOC, zero parsers/crypto)    │
+│  AArch64 MMU (W^X, TTBR0/TTBR1) · GIC/Timer · 6 capability syscalls    │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+### Core Design Rules
+1. **Zero parsers/crypto/Wasm in Ring 0:** EL1 owns only MMU page tables, exception/IRQ routing, physical page allocation, and capability-gated IPC.
+2. **seL4-style Capability Table:** Each EL0 process has a fixed kernel-owned `[Option<KernelCap>; 64]` table (`Root`, `Endpoint { owner, badge, rights }`, `Mmio`, `Irq`, `SharedMem`, `Quota`). EL1 stamps unforgeable `badge` values on delivered IPC messages.
+3. **Zero-Filesystem Raw Block Storage:** `blkd` exposes only `Read`, `Write`, and `Flush` over 4 KiB blocks scoped by Region Capabilities. Crash safety uses A/B ping-pong slots (superblock, snapshots, `.cwasm` bundles) and CRC32C-chained 4 KiB-aligned append-only WALs.
+4. **Erlang-like Live Upgrades:** System Wasm actors live in A/B module slots with a boot-image genesis fallback. Upgrades run `export_state -> migrate -> heartbeat watchdog`, auto-rolling back on trap or missed heartbeat.
+
+---
+
+## Stacked Slices
+
+| Slice | Bookmark | Scope & QEMU Verification |
+|---|---|---|
+| **00** | `mcoll/os-00-plan` | Architecture & slice specs (`docs/os/`). |
+| **01** | `mcoll/os-01-el1-el0-boot` | AArch64 EL1 boot, exception vectors, W^X MMU (TTBR0/TTBR1), `svc #0` syscalls, `eret` into EL0 init binary + negative fault isolation test in QEMU. |
+| **02** | `mcoll/os-02-ipc-blkd` | Capability Handle Table, multi-process scheduler, synchronous badged IPC, `SharedMem`/`map_mmio`/`alloc_dma`/`spawn`, isolated EL0 `supervisor` + `blkd` (`virtio-blk`) + 3-boot persistence & isolation test. |
+| **03** | `mcoll/os-03-netd-smoltcp` | GICv2 IRQs (`wait_irq`), isolated EL0 `netd` (`virtio-net` + `virtio-rng` + `smoltcp`) + `curl` HTTP-to-`blkd` persistence test. |
+| **04** | `mcoll/os-04-el0-wasm` | `alakir-os-abi` (CBOR) + `wasmtime` (`no_std`) inside unprivileged EL0 `wasm-sys` + first resident `hello` Wasm actor handling HTTP & raw-block persistence. |
+| **05** | `mcoll/os-05-erlang-upgrades` | EL0 `supervisor` A/B superblock + `SwapActor` (`ExportState` → `Migrate` → watchdog `Heartbeat`) with live upgrade & broken-v3 rollback QEMU test. |
+| **06** | `mcoll/os-06-core-raft` | 1-node `core-raft` resident Wasm actor (`alakir-core::raft` + Chubby leases) over `blkd` WAL with reboot recovery QEMU test. |
+| **07** | `mcoll/os-07-cluster-tlsd` | Isolated EL0 `tlsd` (`rustls` `no_std`) + 3-node QEMU Raft quorum, leader kill/re-election, and catch-up. |

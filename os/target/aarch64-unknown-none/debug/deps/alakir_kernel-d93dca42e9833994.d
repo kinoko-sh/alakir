@@ -1,0 +1,20 @@
+/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/debug/deps/alakir_kernel-d93dca42e9833994.d: crates/alakir-kernel/src/main.rs crates/alakir-kernel/src/elf.rs crates/alakir-kernel/src/mmu.rs crates/alakir-kernel/src/pmm.rs crates/alakir-kernel/src/proc.rs crates/alakir-kernel/src/psci.rs crates/alakir-kernel/src/timer.rs crates/alakir-kernel/src/uart.rs crates/alakir-kernel/src/boot.S crates/alakir-kernel/src/vectors.S /Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init Cargo.toml
+
+/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/debug/deps/libalakir_kernel-d93dca42e9833994.rmeta: crates/alakir-kernel/src/main.rs crates/alakir-kernel/src/elf.rs crates/alakir-kernel/src/mmu.rs crates/alakir-kernel/src/pmm.rs crates/alakir-kernel/src/proc.rs crates/alakir-kernel/src/psci.rs crates/alakir-kernel/src/timer.rs crates/alakir-kernel/src/uart.rs crates/alakir-kernel/src/boot.S crates/alakir-kernel/src/vectors.S /Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init Cargo.toml
+
+crates/alakir-kernel/src/main.rs:
+crates/alakir-kernel/src/elf.rs:
+crates/alakir-kernel/src/mmu.rs:
+crates/alakir-kernel/src/pmm.rs:
+crates/alakir-kernel/src/proc.rs:
+crates/alakir-kernel/src/psci.rs:
+crates/alakir-kernel/src/timer.rs:
+crates/alakir-kernel/src/uart.rs:
+crates/alakir-kernel/src/boot.S:
+crates/alakir-kernel/src/vectors.S:
+/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init:
+Cargo.toml:
+
+# env-dep:ALAKIR_INIT_ELF=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init
+# env-dep:CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+# env-dep:CLIPPY_CONF_DIR
