@@ -6,7 +6,7 @@ Boot a minimal pure-Rust `aarch64-unknown-none` microkernel on QEMU `virt`, enab
 
 ## Crate Layout
 
-Keeping the bare-metal crates outside the default host Cargo workspace members (or in a dedicated `os/` Cargo workspace) prevents `cargo test --workspace` on macOS/Linux from trying to compile `no_std` AArch64 assembly targets with host `std` flags, while keeping a single repo and clean `./os/test.sh` runner.
+Keeping the bare-metal crates in a dedicated `os/` Cargo workspace prevents `cargo test --workspace` on macOS/Linux from trying to compile `no_std` AArch64 assembly targets with host `std` flags, while keeping a single repo and clean `./os/scripts/test-qemu.sh` runner.
 
 ```text
 os/

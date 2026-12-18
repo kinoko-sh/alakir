@@ -5,7 +5,7 @@ use core::panic::PanicInfo;
 
 use alakir_syscall::{
     INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, KERNEL_VMA_BASE,
-    SysError, uprintln, user,
+    SysError, VirtAddr, uprintln, user,
 };
 
 fn run(mode: u64) -> Result<(), SysError> {
@@ -13,11 +13,10 @@ fn run(mode: u64) -> Result<(), SysError> {
         INIT_MODE_HELLO => {
             let ms = user::clock_ms();
 
-            // Verify EL1 rejects a crafted syscall pointer into kernel TTBR1 space.
-            let bad_slice = unsafe {
-                core::slice::from_raw_parts((KERNEL_VMA_BASE + 0x4008_0000) as *const u8, 16)
-            };
-            if user::write(bad_slice) != Err(SysError::Fault) {
+            // Verify EL1 rejects a crafted syscall pointer into kernel TTBR1 space
+            // without constructing an invalid Rust slice.
+            if user::write_raw(VirtAddr(KERNEL_VMA_BASE + 0x4008_0000), 16) != Err(SysError::Fault)
+            {
                 uprintln!("EL0: FAIL kernel pointer was not rejected!");
                 return Err(SysError::Fault);
             }

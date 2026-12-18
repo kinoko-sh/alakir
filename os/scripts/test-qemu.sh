@@ -37,7 +37,12 @@ run_boot() {
     local expected_next="$3"
 
     echo "==> QEMU Boot #$boot_num (expect counter $expected_prev -> $expected_next)..."
-    qemu-system-aarch64 \
+    python3 -c '
+import subprocess, sys
+cmd = sys.argv[1:]
+proc = subprocess.run(cmd, timeout=15)
+sys.exit(proc.returncode)
+' qemu-system-aarch64 \
         -machine virt \
         -cpu cortex-a72 \
         -m 128M \

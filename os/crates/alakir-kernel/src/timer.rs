@@ -15,9 +15,9 @@ pub fn ticks() -> u64 {
 }
 
 pub fn uptime_ms() -> u64 {
-    let f = freq_hz();
+    let f = freq_hz() as u128;
     if f == 0 {
         return 0;
     }
-    ticks().saturating_mul(1000) / f
+    ((ticks() as u128 * 1000) / f) as u64
 }

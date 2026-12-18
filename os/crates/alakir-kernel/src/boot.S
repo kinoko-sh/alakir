@@ -11,7 +11,6 @@ _start:
     cmp x0, #2
     b.ne 1f
 
-    // Configure EL1 as AArch64 and allow EL1 timer access.
     mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1)
     msr hcr_el2, x0
     mov x0, #3                  // CNTHCTL_EL2: allow EL1 physical timer/counter
@@ -44,7 +43,7 @@ _start:
     b 2b
 
 3:
-    // Populate temporary 1 GiB L1 block mappings for both TTBR0 (identity) and TTBR1 (higher half).
+    // Populate temporary 1 GiB L1 block mappings for TTBR0 (identity) and TTBR1 (higher half).
     // Entry 0: 0x0000_0000 .. 0x3FFF_FFFF -> Device-nGnRnE, UXN=1, PXN=1, AF=1
     // Entry 1: 0x4000_0000 .. 0x7FFF_FFFF -> Normal WBWA, IS, UXN=1, AF=1
     ldr x2, =0x0060000000000401
@@ -60,6 +59,9 @@ _start:
     str  x2, [x1, #0]
     str  x3, [x1, #8]
 
+    // Ensure page table stores are visible to table walker before enabling MMU.
+    dsb ishst
+
     // MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WBWA)
     ldr x4, =0x000000000000FF00
     msr mair_el1, x4
@@ -70,17 +72,14 @@ _start:
 
     msr ttbr0_el1, x0
     msr ttbr1_el1, x1
-    dsb ish
     isb
     tlbi vmalle1
     dsb ish
     isb
 
-    // Enable MMU + data/instruction caches (SCTLR_EL1: M | C | I).
-    mrs x4, sctlr_el1
-    orr x4, x4, #(1 << 0)       // M: MMU enable
-    orr x4, x4, #(1 << 2)       // C: data cache
-    orr x4, x4, #(1 << 12)      // I: instruction cache
+    // Explicitly initialize SCTLR_EL1 to clean ARMv8 RES1 baseline + M | C | I
+    // (clears any stale/UNKNOWN firmware bits like WXN, EE, E0E, A).
+    ldr x4, =0x30D01805
     msr sctlr_el1, x4
     isb
 
@@ -109,8 +108,13 @@ __high_entry:
     msr vbar_el1, x0
     isb
 
-    // Drop temporary boot identity map from TTBR0_EL1 (keep EPD0=0; we'll load per-process TTBR0).
+    // Disable TTBR0 walks (EPD0=1) BEFORE zeroing TTBR0_EL1 to prevent speculative walks at PA 0.
+    mrs x0, tcr_el1
+    orr x0, x0, #(1 << 7)
+    msr tcr_el1, x0
+    isb
     msr ttbr0_el1, xzr
+    isb
     tlbi vmalle1
     dsb ish
     isb
@@ -119,7 +123,6 @@ __high_entry:
     mov x0, x19
     bl  kernel_main
 
-    // Should never return.
 6:
     wfi
     b 6b

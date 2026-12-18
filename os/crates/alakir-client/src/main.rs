@@ -4,7 +4,8 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, SysError, VirtAddr, uprintln, user,
+    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, SysError, VirtAddr, uprintln,
+    user::{self, SharedPage},
 };
 
 const SHM_VA: VirtAddr = VirtAddr(0x0060_0000);
@@ -17,6 +18,16 @@ fn expect_err<T>(res: Result<T, SysError>, expected: SysError, label: &str) -> R
             uprintln!("EL0[client]: FAIL {label} expected {expected}");
             Err(SysError::Fault)
         }
+    }
+}
+
+fn read_header(shm: SharedPage) -> Option<u64> {
+    let mut hdr = [0u8; 16];
+    shm.read_into(0, &mut hdr);
+    if &hdr[0..8] == MAGIC {
+        Some(u64::from_le_bytes(hdr[8..16].try_into().unwrap()))
+    } else {
+        None
     }
 }
 
@@ -33,10 +44,15 @@ fn run() -> Result<(), SysError> {
         "alloc_dma",
     )?;
     expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, "spawn")?;
+    expect_err(
+        user::new_shared(1, CapSlot(5)),
+        SysError::Perm,
+        "new_shared",
+    )?;
 
-    // 2. Map shared IPC buffer.
+    // 2. Map shared IPC buffer (raw-pointer wrapper avoids &mut aliasing UB).
     let shm_va = user::map_shared(CLIENT_CAP_SHM, SHM_VA)?;
-    let shm = unsafe { &mut *(shm_va.as_usize() as *mut [u8; 4096]) };
+    let shm = SharedPage::from_va(shm_va);
 
     // 3. Negative region-bounds check: badge=1 only owns blocks 0..4.
     expect_err(
@@ -47,27 +63,19 @@ fn run() -> Result<(), SysError> {
 
     // 4. Read block 0, increment counter, write + flush, and verify read-back.
     user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Read { lba: 0 })?;
-    let prev_counter = if &shm[0..8] == MAGIC {
-        u64::from_le_bytes(shm[8..16].try_into().unwrap())
-    } else {
-        0
-    };
+    let prev_counter = read_header(shm).unwrap_or(0);
     let next_counter = prev_counter + 1;
 
-    shm.fill(0);
-    shm[0..8].copy_from_slice(MAGIC);
-    shm[8..16].copy_from_slice(&next_counter.to_le_bytes());
+    shm.zero();
+    shm.write_from(0, MAGIC);
+    shm.write_from(8, &next_counter.to_le_bytes());
 
     user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Write { lba: 0 })?;
     user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Flush)?;
 
-    shm.fill(0);
+    shm.zero();
     user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Read { lba: 0 })?;
-    let verified = if &shm[0..8] == MAGIC {
-        u64::from_le_bytes(shm[8..16].try_into().unwrap())
-    } else {
-        return Err(SysError::Io);
-    };
+    let verified = read_header(shm).ok_or(SysError::Io)?;
     if verified != next_counter {
         return Err(SysError::Io);
     }

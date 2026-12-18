@@ -43,7 +43,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
 
     let kernel_end_phys = virt_to_phys(VirtAddr((&raw const __kernel_end) as u64));
     pmm::init(kernel_end_phys);
-    let _kernel_pt = mmu::install_kernel_wx_tables();
+    mmu::install_kernel_wx_tables();
     kprintln!(
         "EL1: strict 4 KiB W^X TTBR1_EL1 active (free_ram_start={:#x})",
         kernel_end_phys.as_u64()

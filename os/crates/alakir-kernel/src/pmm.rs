@@ -10,8 +10,16 @@ static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
 static END_FRAME: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+pub const fn checked_align_up(addr: u64, align: u64) -> Option<u64> {
+    match addr.checked_add(align - 1) {
+        Some(v) => Some(v & !(align - 1)),
+        None => None,
+    }
+}
+
+#[inline]
 pub const fn align_up(addr: u64, align: u64) -> u64 {
-    (addr + align - 1) & !(align - 1)
+    checked_align_up(addr, align).expect("align_up overflow")
 }
 
 #[inline]
@@ -29,7 +37,7 @@ pub const fn virt_to_phys(va: VirtAddr) -> PhysAddr {
     PhysAddr(va.as_u64() - KERNEL_VMA_BASE)
 }
 
-/// Initialize the 4 KiB bump frame allocator after the kernel image.
+/// Initialize the 4 KiB physical frame allocator after the kernel image.
 pub fn init(free_start: PhysAddr) {
     let start = align_up(free_start.as_u64(), PAGE_SIZE);
     let end = RAM_BASE + RAM_SIZE;
@@ -43,17 +51,27 @@ pub fn alloc_zeroed() -> Option<PhysAddr> {
     alloc_contiguous_zeroed(1)
 }
 
-/// Allocate `pages` contiguous zeroed 4 KiB physical frames.
+/// Allocate `pages` contiguous zeroed 4 KiB physical frames without poisoning state on OOM.
 pub fn alloc_contiguous_zeroed(pages: usize) -> Option<PhysAddr> {
     if pages == 0 {
         return None;
     }
     let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
-    let raw = NEXT_FRAME.fetch_add(bytes, Ordering::SeqCst);
-    if raw.checked_add(bytes)? > END_FRAME.load(Ordering::SeqCst) {
-        return None;
+    let end = END_FRAME.load(Ordering::SeqCst);
+
+    let mut cur = NEXT_FRAME.load(Ordering::SeqCst);
+    loop {
+        let next = cur.checked_add(bytes)?;
+        if next > end {
+            return None;
+        }
+        match NEXT_FRAME.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
     }
-    let pa = PhysAddr(raw);
+
+    let pa = PhysAddr(cur);
     unsafe {
         core::ptr::write_bytes(phys_to_virt(pa), 0, bytes as usize);
     }

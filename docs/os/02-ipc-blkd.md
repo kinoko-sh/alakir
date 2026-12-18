@@ -11,14 +11,19 @@ Turn the EL1 microkernel into a real multi-process capability microkernel with s
 - **Syscalls (`alakir-syscall`):**
   - `SYS_SPAWN(elf_id, arg0) -> pid` *(Root only)*
   - `SYS_GRANT(target_pid, src_slot, dst_slot, badge_or_ro) -> 0` *(Root only; never grants Root; Endpoint attenuated to `RIGHT_SEND` with caller-chosen badge; SharedMem attenuation-only)*
-  - `SYS_NEW_ENDPOINT(dst_slot) -> 0` *(creates `Endpoint { owner: self, badge: 0, rights: SEND|RECV }`)*
-  - `SYS_NEW_SHARED(pages, dst_slot) -> 0` *(allocates zeroed physical page(s) as `SharedMem`)*
+  - `SYS_NEW_ENDPOINT(owner_pid, caller_slot, owner_slot) -> 0` *(creates `Endpoint { owner, badge: 0, rights: SEND|RECV }`)*
+  - `SYS_NEW_SHARED(pages, dst_slot) -> 0` *(Root only; allocates zeroed physical page(s) as `SharedMem`)*
   - `SYS_MAP_MMIO(cap_slot, va) -> mapped_va_with_offset` *(maps `UserDevice`)*
   - `SYS_MAP_SHARED(cap_slot, va) -> mapped_va` *(maps `UserRw` or `UserRo`)*
-  - `SYS_ALLOC_DMA(pages, va) -> paddr` *(allocates contiguous zeroed RAM, maps `UserRw`, returns physical address)*
+  - `SYS_ALLOC_DMA(pages, va) -> paddr` *(requires `Mmio` cap; allocates contiguous zeroed RAM, maps `UserRw`, returns physical address)*
   - `SYS_IPC_CALL(cap_slot, m0, m1, m2, m3) -> (status, r0, r1, r2, r3)` *(EL1 stamps `badge`!)*
   - `SYS_IPC_RECV(cap_slot) -> (badge, m0, m1, m2, m3)`
   - `SYS_IPC_REPLY(r0, r1, r2, r3) -> 0`
+  - `SYS_WAIT_EXIT(target_pid) -> exit_code` *(Root only; reaps exited/faulted slot)*
+
+## Driver Isolation Note (Slice 02 → Slice 03)
+
+Slice 02 attaches only one `virtio-mmio` device (`virtio-blk`). Because QEMU `virt` packs 8 `virtio-mmio` slots per 4 KiB page (`0x200` stride), Slice 03 migrates drivers to **`virtio-pci`** so every device (`virtio-blk`, `virtio-net`, `virtio-rng`) gets its own page-isolated BAR and can be paired with `smmuv3` for hardware DMA isolation.
 
 ## EL0 Processes
 

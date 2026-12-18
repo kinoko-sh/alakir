@@ -59,12 +59,21 @@ impl CapTable {
         *self.slots.get(slot.0 as usize)?
     }
 
-    pub fn set(&mut self, slot: CapSlot, cap: KernelCap) -> Result<(), SysError> {
-        let dst = self
+    /// Check that `slot` is in bounds and currently unoccupied (prevents silent clobbering).
+    pub fn validate_empty(&self, slot: CapSlot) -> Result<(), SysError> {
+        let entry = self
             .slots
-            .get_mut(slot.0 as usize)
+            .get(slot.0 as usize)
             .ok_or(SysError::InvalidArg)?;
-        *dst = Some(cap);
+        if entry.is_some() {
+            return Err(SysError::InvalidArg);
+        }
+        Ok(())
+    }
+
+    pub fn set(&mut self, slot: CapSlot, cap: KernelCap) -> Result<(), SysError> {
+        self.validate_empty(slot)?;
+        self.slots[slot.0 as usize] = Some(cap);
         Ok(())
     }
 

@@ -7,7 +7,8 @@ use core::panic::PanicInfo;
 
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM, Badge, BlkReq, PhysAddr, SysError, VirtAddr,
-    uprintln, user,
+    uprintln,
+    user::{self, SharedPage},
 };
 
 const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
@@ -71,15 +72,19 @@ struct VirtioBlkReqHeader {
     sector: u64,
 }
 
-/// Contiguous 2-page DMA layout; Rust computes exact field offsets via `offset_of!`.
+/// Page 0 of the DMA area; compiler aligns it to 4 KiB automatically (no manual pad math).
 #[repr(C, align(4096))]
-struct DmaArea {
+struct DmaMeta {
     descs: [VirtqDesc; QUEUE_SIZE],
     avail: VirtqAvail,
     used: VirtqUsed,
     hdr: VirtioBlkReqHeader,
     status: u8,
-    _pad: [u8; 4096 - 256 - 40 - 136 - 16 - 1],
+}
+
+#[repr(C, align(4096))]
+struct DmaArea {
+    meta: DmaMeta,
     data: [u8; BLOCK_SIZE],
 }
 
@@ -88,6 +93,11 @@ const _: () = assert!(core::mem::size_of::<DmaArea>() == 2 * BLOCK_SIZE);
 #[inline(always)]
 fn dmb_sy() {
     unsafe { asm!("dmb sy", options(nostack)) };
+}
+
+#[inline(always)]
+fn dsb_sy() {
+    unsafe { asm!("dsb sy", options(nostack)) };
 }
 
 struct VirtioMmio(VirtAddr);
@@ -136,11 +146,13 @@ impl VirtioBlk {
             return Err(SysError::NotFound);
         }
 
-        // Reset, acknowledge, negotiate VIRTIO_F_VERSION_1 + optional FLUSH.
+        // VirtIO 1.1 §3.1.1: Reset -> ACKNOWLEDGE -> DRIVER (distinct writes).
         dev.mmio.w32(0x070, 0);
         while dev.mmio.r32(0x070) != 0 {}
+        dev.mmio.w32(0x070, STATUS_ACK);
         dev.mmio.w32(0x070, STATUS_ACK | STATUS_DRIVER);
 
+        // Negotiate VIRTIO_F_VERSION_1 + optional FLUSH.
         dev.mmio.w32(0x014, 0);
         let feat0 = dev.mmio.r32(0x010);
         dev.mmio.w32(0x014, 1);
@@ -167,9 +179,21 @@ impl VirtioBlk {
             return Err(SysError::Io);
         }
         dev.mmio.w32(0x038, QUEUE_SIZE as u32);
-        dev.mmio.w64_pair(0x080, 0x084, dev.dma_phys(offset_of!(DmaArea, descs)));
-        dev.mmio.w64_pair(0x090, 0x094, dev.dma_phys(offset_of!(DmaArea, avail)));
-        dev.mmio.w64_pair(0x0A0, 0x0A4, dev.dma_phys(offset_of!(DmaArea, used)));
+        dev.mmio.w64_pair(
+            0x080,
+            0x084,
+            dev.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, descs)),
+        );
+        dev.mmio.w64_pair(
+            0x090,
+            0x094,
+            dev.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, avail)),
+        );
+        dev.mmio.w64_pair(
+            0x0A0,
+            0x0A4,
+            dev.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, used)),
+        );
         dev.mmio.w32(0x044, 1);
 
         dev.mmio.w32(
@@ -177,9 +201,17 @@ impl VirtioBlk {
             STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
         );
 
-        let cap_lo = dev.mmio.r32(0x100) as u64;
-        let cap_hi = dev.mmio.r32(0x104) as u64;
-        dev.capacity_blocks = ((cap_hi << 32) | cap_lo) / SECTORS_PER_BLOCK;
+        // VirtIO §2.4.1: read 64-bit capacity consistently via ConfigGeneration (0x0FC).
+        let capacity_sectors = loop {
+            let gen1 = dev.mmio.r32(0x0FC);
+            let lo = dev.mmio.r32(0x100) as u64;
+            let hi = dev.mmio.r32(0x104) as u64;
+            let gen2 = dev.mmio.r32(0x0FC);
+            if gen1 == gen2 {
+                break (hi << 32) | lo;
+            }
+        };
+        dev.capacity_blocks = capacity_sectors / SECTORS_PER_BLOCK;
         Ok(dev)
     }
 
@@ -188,28 +220,31 @@ impl VirtioBlk {
         self.dma_pa.add(field_offset as u64).as_u64()
     }
 
-    fn dma_data_mut(&mut self) -> &mut [u8; BLOCK_SIZE] {
-        unsafe { &mut (*self.dma).data }
+    fn dma_data_ptr(&self) -> *mut u8 {
+        unsafe { (&raw mut (*self.dma).data) as *mut u8 }
     }
 
     fn submit(&mut self, req_type: u32, lba: u64) -> Result<(), SysError> {
-        let hdr_pa = self.dma_phys(offset_of!(DmaArea, hdr));
+        let sector = lba
+            .checked_mul(SECTORS_PER_BLOCK)
+            .ok_or(SysError::OutOfBounds)?;
+        let hdr_pa = self.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, hdr));
         let data_pa = self.dma_phys(offset_of!(DmaArea, data));
-        let status_pa = self.dma_phys(offset_of!(DmaArea, status));
+        let status_pa = self.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, status));
 
         unsafe {
-            let dma = self.dma;
+            let meta = &raw mut (*self.dma).meta;
             core::ptr::write_volatile(
-                &raw mut (*dma).hdr,
+                &raw mut (*meta).hdr,
                 VirtioBlkReqHeader {
                     req_type,
                     reserved: 0,
-                    sector: lba * SECTORS_PER_BLOCK,
+                    sector,
                 },
             );
-            core::ptr::write_volatile(&raw mut (*dma).status, 0xFF);
+            core::ptr::write_volatile(&raw mut (*meta).status, 0xFF);
 
-            let descs = &raw mut (*dma).descs as *mut VirtqDesc;
+            let descs = &raw mut (*meta).descs as *mut VirtqDesc;
             if req_type == VIRTIO_BLK_T_FLUSH {
                 core::ptr::write_volatile(
                     descs.add(0),
@@ -240,23 +275,25 @@ impl VirtioBlk {
             }
 
             let slot = (self.avail_idx as usize) % QUEUE_SIZE;
-            core::ptr::write_volatile(&raw mut (*dma).avail.ring[slot], 0);
+            core::ptr::write_volatile(&raw mut (*meta).avail.ring[slot], 0);
             dmb_sy();
             self.avail_idx = self.avail_idx.wrapping_add(1);
-            core::ptr::write_volatile(&raw mut (*dma).avail.idx, self.avail_idx);
-            dmb_sy();
+            core::ptr::write_volatile(&raw mut (*meta).avail.idx, self.avail_idx);
+            // Guarantee Normal DMA writes complete before Device MMIO QueueNotify doorbell.
+            dsb_sy();
         }
 
         self.mmio.w32(0x050, 0);
 
         let expected = self.used_idx.wrapping_add(1);
         loop {
-            dmb_sy();
-            let cur = unsafe { core::ptr::read_volatile(&raw const (*self.dma).used.idx) };
+            let cur = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.used.idx) };
             if cur == expected {
                 break;
             }
         }
+        // Acquire barrier AFTER observing used.idx so status/data reads never reorder ahead.
+        dmb_sy();
         self.used_idx = expected;
 
         let isr = self.mmio.r32(0x060);
@@ -264,7 +301,7 @@ impl VirtioBlk {
             self.mmio.w32(0x064, isr);
         }
 
-        let st = unsafe { core::ptr::read_volatile(&raw const (*self.dma).status) };
+        let st = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.status) };
         if st == 0 { Ok(()) } else { Err(SysError::Io) }
     }
 }
@@ -286,31 +323,35 @@ impl Region {
         }
     }
 
-    fn resolve(self, rel_lba: u64) -> Result<u64, SysError> {
+    fn resolve(self, rel_lba: u64, capacity_blocks: u64) -> Result<u64, SysError> {
         if rel_lba >= self.blocks {
             return Err(SysError::OutOfBounds);
         }
-        Ok(self.start_lba + rel_lba)
+        let abs = self.start_lba.checked_add(rel_lba).ok_or(SysError::OutOfBounds)?;
+        if abs >= capacity_blocks {
+            return Err(SysError::OutOfBounds);
+        }
+        Ok(abs)
     }
 }
 
 fn handle_request(
     blk: &mut VirtioBlk,
-    shm: &mut [u8; BLOCK_SIZE],
+    shm: SharedPage,
     badge: Badge,
     words: [u64; 4],
 ) -> Result<(), SysError> {
     let region = Region::for_badge(badge)?;
     match BlkReq::from_words(words)? {
         BlkReq::Read { lba } => {
-            let abs_lba = region.resolve(lba)?;
+            let abs_lba = region.resolve(lba, blk.capacity_blocks)?;
             blk.submit(VIRTIO_BLK_T_IN, abs_lba)?;
-            shm.copy_from_slice(blk.dma_data_mut());
+            unsafe { shm.copy_from_raw(blk.dma_data_ptr(), BLOCK_SIZE) };
             Ok(())
         }
         BlkReq::Write { lba } => {
-            let abs_lba = region.resolve(lba)?;
-            blk.dma_data_mut().copy_from_slice(shm);
+            let abs_lba = region.resolve(lba, blk.capacity_blocks)?;
+            unsafe { shm.copy_to_raw(blk.dma_data_ptr(), BLOCK_SIZE) };
             blk.submit(VIRTIO_BLK_T_OUT, abs_lba)
         }
         BlkReq::Flush => {
@@ -325,6 +366,12 @@ fn handle_request(
 
 fn run() -> Result<(), SysError> {
     let mmio_va = user::map_mmio(BLKD_CAP_MMIO, MMIO_VA)?;
+    // Verify EL1 rejects SYS_WRITE over UserDevice MMIO pages (must never read MMIO as RAM).
+    if user::write_raw(mmio_va, 16) != Err(SysError::Fault) {
+        uprintln!("EL0[blkd]: FAIL SYS_WRITE on MMIO page was not rejected");
+        return Err(SysError::Fault);
+    }
+
     let shm_va = user::map_shared(BLKD_CAP_SHM, SHM_VA)?;
     let dma_pa = user::alloc_dma(2, DMA_VA)?;
 
@@ -333,7 +380,7 @@ fn run() -> Result<(), SysError> {
         return Err(SysError::Io);
     }
 
-    let shm = unsafe { &mut *(shm_va.as_usize() as *mut [u8; BLOCK_SIZE]) };
+    let shm = SharedPage::from_va(shm_va);
     uprintln!("EL0[blkd]: virtio-blk v2 ready in ring 3");
 
     loop {

@@ -95,6 +95,14 @@ impl VirtAddr {
     }
 
     #[inline]
+    pub const fn checked_add(self, offset: u64) -> Option<Self> {
+        match self.0.checked_add(offset) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
     pub const fn add(self, offset: u64) -> Self {
         Self(self.0 + offset)
     }
@@ -109,6 +117,14 @@ impl PhysAddr {
     #[inline]
     pub const fn as_u64(self) -> u64 {
         self.0
+    }
+
+    #[inline]
+    pub const fn checked_add(self, offset: u64) -> Option<Self> {
+        match self.0.checked_add(offset) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
     }
 
     #[inline]
@@ -224,17 +240,71 @@ pub mod user {
 
     #[inline(always)]
     pub fn write(bytes: &[u8]) -> Result<usize, SysError> {
+        write_raw(VirtAddr(bytes.as_ptr() as u64), bytes.len())
+    }
+
+    /// Raw pointer variant for negative fault tests (avoids constructing an invalid `&[u8]`).
+    #[inline(always)]
+    pub fn write_raw(ptr: VirtAddr, len: usize) -> Result<usize, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_WRITE,
-                inlateout("x0") bytes.as_ptr() as u64 => ret,
-                in("x1") bytes.len() as u64,
+                inlateout("x0") ptr.0 => ret,
+                in("x1") len as u64,
                 options(nostack),
             );
         }
         SysError::from_raw(ret).map(|n| n as usize)
+    }
+
+    /// Raw-pointer wrapper over a shared 4 KiB IPC page (avoids `&mut [u8]` aliasing UB).
+    #[derive(Clone, Copy)]
+    pub struct SharedPage(*mut u8);
+
+    impl SharedPage {
+        #[inline]
+        pub const fn from_va(va: VirtAddr) -> Self {
+            Self(va.as_usize() as *mut u8)
+        }
+
+        #[inline]
+        pub fn zero(&self) {
+            unsafe { core::ptr::write_bytes(self.0, 0, 4096) };
+        }
+
+        #[inline]
+        pub fn read_into(&self, offset: usize, dst: &mut [u8]) {
+            assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= 4096));
+            unsafe { core::ptr::copy_nonoverlapping(self.0.add(offset), dst.as_mut_ptr(), dst.len()) };
+        }
+
+        #[inline]
+        pub fn write_from(&self, offset: usize, src: &[u8]) {
+            assert!(offset.checked_add(src.len()).is_some_and(|e| e <= 4096));
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.0.add(offset), src.len()) };
+        }
+
+        /// Copy `len` bytes from this shared page into `dst`.
+        ///
+        /// # Safety
+        /// `dst` must be valid for writes of `len` bytes and not overlap this shared page.
+        #[inline]
+        pub unsafe fn copy_to_raw(&self, dst: *mut u8, len: usize) {
+            assert!(len <= 4096);
+            unsafe { core::ptr::copy_nonoverlapping(self.0, dst, len) };
+        }
+
+        /// Copy `len` bytes from `src` into this shared page.
+        ///
+        /// # Safety
+        /// `src` must be valid for reads of `len` bytes and not overlap this shared page.
+        #[inline]
+        pub unsafe fn copy_from_raw(&self, src: *const u8, len: usize) {
+            assert!(len <= 4096);
+            unsafe { core::ptr::copy_nonoverlapping(src, self.0, len) };
+        }
     }
 
     #[inline(always)]

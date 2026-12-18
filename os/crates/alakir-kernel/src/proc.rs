@@ -21,19 +21,28 @@ const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
 const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 16;
+const MAX_USER_MAPPED_PAGES: u64 = 256; // Hard per-process page-table & mapping cap
+const MAX_BADGE: u64 = (1u64 << 63) - 1; // Bit 63 reserved for negative SysError encoding
 
 /// ESR_EL1 Exception Class (bits [31:26]).
 const EC_SVC_AARCH64: u64 = 0x15;
 
-/// Matches `vectors.S` TrapFrame layout (272 bytes).
-#[repr(C)]
+/// Matches `vectors.S` TrapFrame layout (816 bytes, 16-byte aligned).
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct TrapFrame {
     pub x: [u64; 31],
     pub sp_el0: u64,
     pub elr_el1: u64,
     pub spsr_el1: u64,
+    pub tpidr_el0: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    pub _pad: u64,
+    pub q: [[u64; 2]; 32],
 }
+
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 816);
 
 impl TrapFrame {
     const fn zeroed() -> Self {
@@ -42,6 +51,11 @@ impl TrapFrame {
             sp_el0: 0,
             elr_el1: 0,
             spsr_el1: 0,
+            tpidr_el0: 0,
+            fpcr: 0,
+            fpsr: 0,
+            _pad: 0,
+            q: [[0; 2]; 32],
         }
     }
 }
@@ -56,7 +70,7 @@ pub enum ProcessOutcome {
 enum ProcState {
     Free,
     Ready,
-    BlockedRecv { ep_owner: usize },
+    BlockedRecv,
     BlockedCall { target_pid: usize, badge: Badge, msg: [u64; 4] },
     BlockedReply { target_pid: usize },
     BlockedWaitExit { target_pid: usize },
@@ -71,6 +85,8 @@ struct ProcSlot {
     frame: TrapFrame,
     caps: CapTable,
     reply_to: Option<usize>,
+    mapped_pages: u64,
+    ipc_scan_cursor: usize,
 }
 
 impl ProcSlot {
@@ -81,6 +97,8 @@ impl ProcSlot {
             frame: TrapFrame::zeroed(),
             caps: CapTable::empty(),
             reply_to: None,
+            mapped_pages: 0,
+            ipc_scan_cursor: 1,
         }
     }
 }
@@ -112,9 +130,17 @@ impl Scheduler {
         self.elfs = elfs;
     }
 
-    fn require_live_pid(&self, raw_pid: u64) -> Result<usize, SysError> {
+    fn require_allocated_pid(&self, raw_pid: u64) -> Result<usize, SysError> {
         let pid = raw_pid as usize;
         if pid == 0 || pid >= MAX_PROCS || matches!(self.procs[pid].state, ProcState::Free) {
+            return Err(SysError::NotFound);
+        }
+        Ok(pid)
+    }
+
+    fn require_runnable_pid(&self, raw_pid: u64) -> Result<usize, SysError> {
+        let pid = self.require_allocated_pid(raw_pid)?;
+        if matches!(self.procs[pid].state, ProcState::Exited(_) | ProcState::Faulted) {
             return Err(SysError::NotFound);
         }
         Ok(pid)
@@ -129,16 +155,26 @@ impl Scheduler {
             .find(|&i| matches!(self.procs[i].state, ProcState::Free))
             .ok_or(SysError::NoMem)?;
 
-        let mut pt = PageTable::new();
-        let entry = elf::load_elf_into_user_pt(elf_bytes, &mut pt).map_err(|_| SysError::NoMem)?;
+        let mut pt = PageTable::new()?;
+        let stack_start = USER_STACK_BASE.as_u64();
+        let stack_end = stack_start + USER_STACK_PAGES * PAGE_SIZE;
+        let (entry, elf_pages) = elf::load_elf_into_user_pt(
+            elf_bytes,
+            &mut pt,
+            USER_VA_MIN,
+            USER_VA_MAX,
+            stack_start,
+            stack_end,
+        )
+        .map_err(|_| SysError::NoMem)?;
 
         for i in 0..USER_STACK_PAGES {
             let pa = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
-            pt.map_page(USER_STACK_BASE.add(i * PAGE_SIZE), pa, PagePerm::UserRw);
+            pt.map_page(USER_STACK_BASE.add(i * PAGE_SIZE), pa, PagePerm::UserRw)?;
         }
 
         let mut frame = TrapFrame::zeroed();
-        frame.sp_el0 = USER_STACK_BASE.add(USER_STACK_PAGES * PAGE_SIZE).as_u64();
+        frame.sp_el0 = stack_end;
         frame.elr_el1 = entry.as_u64();
         frame.spsr_el1 = 0; // EL0t, DAIF unmasked
         frame.x[0] = arg0;
@@ -149,6 +185,8 @@ impl Scheduler {
             frame,
             caps: CapTable::empty(),
             reply_to: None,
+            mapped_pages: elf_pages + USER_STACK_PAGES,
+            ipc_scan_cursor: 1,
         };
         Ok(pid)
     }
@@ -169,24 +207,33 @@ impl Scheduler {
         None
     }
 
-    fn wake_waiters_on_termination(&mut self, pid: usize, result: Result<u64, SysError>) {
-        let encoded = encode_result(result);
-        let is_fault = result.is_err();
+    fn wake_waiters_on_termination(&mut self, pid: usize, exit_result: Result<u64, SysError>) {
+        let wait_encoded = encode_result(exit_result);
+        let ipc_err = if exit_result.is_err() {
+            SysError::Fault
+        } else {
+            SysError::NotFound
+        };
+        let mut reaped = false;
         for i in 1..MAX_PROCS {
             match self.procs[i].state {
                 ProcState::BlockedWaitExit { target_pid } if target_pid == pid => {
-                    self.procs[i].frame.x[0] = encoded;
+                    self.procs[i].frame.x[0] = wait_encoded;
                     self.procs[i].state = ProcState::Ready;
+                    reaped = true;
                 }
                 ProcState::BlockedCall { target_pid, .. }
                 | ProcState::BlockedReply { target_pid }
-                    if target_pid == pid && is_fault =>
+                    if target_pid == pid =>
                 {
-                    self.procs[i].frame.x[0] = encode_result(Err(SysError::Fault));
+                    self.procs[i].frame.x[0] = encode_result(Err(ipc_err));
                     self.procs[i].state = ProcState::Ready;
                 }
                 _ => {}
             }
+        }
+        if reaped && pid != self.root_pid {
+            self.procs[pid] = ProcSlot::empty();
         }
     }
 }
@@ -200,9 +247,13 @@ unsafe extern "C" {
     fn enter_el0(frame: &TrapFrame) -> u64;
 }
 
-fn sched_mut() -> &'static mut Scheduler {
-    // Safety: AlakirOS EL1 runs single-core with interrupts masked during trap handling.
-    unsafe { &mut *SCHED.0.get() }
+/// Scoped exclusive access to the single-core EL1 scheduler.
+/// Guarantees no `&mut Scheduler` is ever live across `enter_el0`.
+fn with_sched<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
+    // Safety: AlakirOS EL1 runs single-core with interrupts masked during trap handling,
+    // and this helper never re-enters across `enter_el0`.
+    let s = unsafe { &mut *SCHED.0.get() };
+    f(s)
 }
 
 #[inline]
@@ -215,54 +266,67 @@ const fn encode_result(res: Result<u64, SysError>) -> u64 {
 
 /// Run a single standalone EL0 binary to completion (used by Slice 01 isolation checks).
 pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
-    let s = sched_mut();
-    s.reset([elf_bytes, &[], &[], &[]]);
-    let pid = s
-        .spawn(ElfId::Init, arg0)
-        .expect("failed to spawn single ELF");
-    s.root_pid = pid;
-    s.current = pid;
+    let (root_paddr, frame) = with_sched(|s| {
+        s.reset([elf_bytes, &[], &[], &[]]);
+        let pid = s
+            .spawn(ElfId::Init, arg0)
+            .expect("failed to spawn single ELF");
+        s.root_pid = pid;
+        s.current = pid;
+        (
+            s.procs[pid].page_table.unwrap().root_paddr(),
+            s.procs[pid].frame,
+        )
+    });
 
-    let pt = s.procs[pid].page_table.unwrap();
-    let frame = s.procs[pid].frame;
-    mmu::switch_user_ttbr0(Some(pt.root_paddr()));
+    mmu::switch_user_ttbr0(Some(root_paddr));
     let _ = unsafe { enter_el0(&frame) };
     mmu::switch_user_ttbr0(None);
 
-    s.root_outcome.expect("EL0 returned without outcome")
+    with_sched(|s| s.root_outcome.expect("EL0 returned without outcome"))
 }
 
 /// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + optional `blk_mmio`.
 pub fn run_system(elfs: [&'static [u8]; 4], blk_mmio: Option<KernelCap>) -> ProcessOutcome {
-    let s = sched_mut();
-    s.reset(elfs);
-    let sup_pid = s
-        .spawn(ElfId::Supervisor, 0)
-        .expect("failed to spawn supervisor");
-    assert_eq!(sup_pid, 1);
-    s.procs[sup_pid]
-        .caps
-        .set(SUP_CAP_ROOT, KernelCap::Root)
-        .unwrap();
-    if let Some(mmio) = blk_mmio {
-        s.procs[sup_pid].caps.set(SUP_CAP_BLK_MMIO, mmio).unwrap();
-    }
+    let (root_paddr, frame) = with_sched(|s| {
+        s.reset(elfs);
+        let sup_pid = s
+            .spawn(ElfId::Supervisor, 0)
+            .expect("failed to spawn supervisor");
+        assert_eq!(sup_pid, 1);
+        s.procs[sup_pid]
+            .caps
+            .set(SUP_CAP_ROOT, KernelCap::Root)
+            .unwrap();
+        if let Some(mmio) = blk_mmio {
+            s.procs[sup_pid].caps.set(SUP_CAP_BLK_MMIO, mmio).unwrap();
+        }
+        s.root_pid = sup_pid;
+        s.current = sup_pid;
+        (
+            s.procs[sup_pid].page_table.unwrap().root_paddr(),
+            s.procs[sup_pid].frame,
+        )
+    });
 
-    s.root_pid = sup_pid;
-    s.current = sup_pid;
-
-    let pt = s.procs[sup_pid].page_table.unwrap();
-    let frame = s.procs[sup_pid].frame;
-    mmu::switch_user_ttbr0(Some(pt.root_paddr()));
+    mmu::switch_user_ttbr0(Some(root_paddr));
     let _ = unsafe { enter_el0(&frame) };
     mmu::switch_user_ttbr0(None);
 
-    s.root_outcome.expect("supervisor returned without outcome")
+    with_sched(|s| s.root_outcome.expect("supervisor returned without outcome"))
 }
 
-fn validate_free_user_va_range(pt: &PageTable, va: VirtAddr, pages: u64) -> Result<(), SysError> {
+fn validate_free_user_va_range(
+    pt: &PageTable,
+    mapped_pages: u64,
+    va: VirtAddr,
+    pages: u64,
+) -> Result<(), SysError> {
     if pages == 0 || pages > MAX_ALLOC_PAGES || !va.is_aligned(PAGE_SIZE) {
         return Err(SysError::InvalidArg);
+    }
+    if mapped_pages.saturating_add(pages) > MAX_USER_MAPPED_PAGES {
+        return Err(SysError::NoMem);
     }
     if va.as_u64() < USER_VA_MIN {
         return Err(SysError::InvalidArg);
@@ -275,7 +339,7 @@ fn validate_free_user_va_range(pt: &PageTable, va: VirtAddr, pages: u64) -> Resu
         return Err(SysError::InvalidArg);
     }
     for i in 0..pages {
-        if pt.translate_user(va.add(i * PAGE_SIZE)).is_some() {
+        if pt.is_user_mapped(va.add(i * PAGE_SIZE)) {
             return Err(SysError::InvalidArg);
         }
     }
@@ -291,14 +355,25 @@ fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64,
         return Err(SysError::InvalidArg);
     }
     user_ptr
-        .as_u64()
         .checked_add(len as u64)
         .ok_or(SysError::Fault)?;
 
+    // Pass 1: Validate every spanned page is EL0-accessible Normal RAM (rejects MMIO & kernel VAs).
+    let mut check_rem = len;
+    let mut check_va = user_ptr;
+    while check_rem > 0 {
+        let _ = pt.translate_user_ram(check_va).ok_or(SysError::Fault)?;
+        let page_rem = (PAGE_SIZE - (check_va.as_u64() & (PAGE_SIZE - 1))) as usize;
+        let chunk = check_rem.min(page_rem);
+        check_va = check_va.add(chunk as u64);
+        check_rem -= chunk;
+    }
+
+    // Pass 2: Emit validated bytes to UART.
     let mut remaining = len;
     let mut va = user_ptr;
     while remaining > 0 {
-        let pa = pt.translate_user(va).ok_or(SysError::Fault)?;
+        let pa = pt.translate_user_ram(va).ok_or(SysError::Fault)?;
         let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
         let chunk = remaining.min(page_rem);
         let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
@@ -320,7 +395,8 @@ fn handle_sys_grant(
     if !s.procs[cur].caps.has_root() {
         return Err(SysError::Perm);
     }
-    let tpid = s.require_live_pid(target_pid)?;
+    let tpid = s.require_runnable_pid(target_pid)?;
+    s.procs[tpid].caps.validate_empty(dst_slot)?;
     let src_cap = s.procs[cur].caps.get(src_slot).ok_or(SysError::Perm)?;
 
     // Attenuation-only transfer; Root can never be granted.
@@ -332,6 +408,9 @@ fn handle_sys_grant(
             rights,
         } => {
             let new_badge = if rights & RIGHT_RECV != 0 {
+                if badge_or_ro > MAX_BADGE {
+                    return Err(SysError::InvalidArg);
+                }
                 Badge(badge_or_ro)
             } else {
                 badge
@@ -375,8 +454,14 @@ fn handle_sys_new_endpoint(
         if !s.procs[cur].caps.has_root() {
             return Err(SysError::Perm);
         }
-        s.require_live_pid(owner_pid)?
+        s.require_runnable_pid(owner_pid)?
     };
+    // Validate BOTH destination slots before mutating either.
+    s.procs[cur].caps.validate_empty(caller_slot)?;
+    if owner != cur {
+        s.procs[owner].caps.validate_empty(owner_slot)?;
+    }
+
     let ep = KernelCap::Endpoint {
         owner,
         badge: Badge(0),
@@ -395,9 +480,14 @@ fn handle_sys_new_shared(
     pages: u64,
     dst_slot: CapSlot,
 ) -> Result<u64, SysError> {
+    if !s.procs[cur].caps.has_root() {
+        return Err(SysError::Perm);
+    }
     if pages == 0 || pages > MAX_ALLOC_PAGES {
         return Err(SysError::InvalidArg);
     }
+    s.procs[cur].caps.validate_empty(dst_slot)?;
+
     let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     let cap = KernelCap::SharedMem {
         paddr,
@@ -422,16 +512,19 @@ fn handle_sys_map_mmio(
     else {
         return Err(SysError::Perm);
     };
+    let mapped = s.procs[cur].mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, target_va, pages as u64)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
     for i in 0..(pages as u64) {
         pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             PagePerm::UserDevice,
-        );
+        )?;
     }
-    mmu::switch_user_ttbr0(Some(pt.root_paddr()));
+    let root = pt.root_paddr();
+    s.procs[cur].mapped_pages += pages as u64;
+    mmu::switch_user_ttbr0(Some(root));
     Ok(target_va.add(offset as u64).as_u64())
 }
 
@@ -444,17 +537,20 @@ fn handle_sys_map_shared(
     let Some(KernelCap::SharedMem { paddr, pages, rw }) = s.procs[cur].caps.get(cap_slot) else {
         return Err(SysError::Perm);
     };
+    let mapped = s.procs[cur].mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, target_va, pages as u64)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
     let perm = if rw { PagePerm::UserRw } else { PagePerm::UserRo };
     for i in 0..(pages as u64) {
         pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             perm,
-        );
+        )?;
     }
-    mmu::switch_user_ttbr0(Some(pt.root_paddr()));
+    let root = pt.root_paddr();
+    s.procs[cur].mapped_pages += pages as u64;
+    mmu::switch_user_ttbr0(Some(root));
     Ok(target_va.as_u64())
 }
 
@@ -467,17 +563,20 @@ fn handle_sys_alloc_dma(
     if !s.procs[cur].caps.has_mmio() {
         return Err(SysError::Perm);
     }
+    let mapped = s.procs[cur].mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, target_va, pages)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages)?;
     let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     for i in 0..pages {
         pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             PagePerm::UserRw,
-        );
+        )?;
     }
-    mmu::switch_user_ttbr0(Some(pt.root_paddr()));
+    let root = pt.root_paddr();
+    s.procs[cur].mapped_pages += pages;
+    mmu::switch_user_ttbr0(Some(root));
     Ok(paddr.as_u64())
 }
 
@@ -502,9 +601,13 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
         return Some(cur);
     }
+    if owner == cur {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
+        return Some(cur);
+    }
 
     match s.procs[owner].state {
-        ProcState::BlockedRecv { ep_owner } if ep_owner == owner => {
+        ProcState::BlockedRecv => {
             s.procs[owner].frame.x[0] = badge.0;
             s.procs[owner].frame.x[1..5].copy_from_slice(&msg);
             s.procs[owner].reply_to = Some(cur);
@@ -528,6 +631,10 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
 }
 
 fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
+    if s.procs[cur].reply_to.is_some() {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
+        return Some(cur);
+    }
     let cap_slot = CapSlot(s.procs[cur].frame.x[0]);
     let Some(KernelCap::Endpoint { owner, rights, .. }) = s.procs[cur].caps.get(cap_slot) else {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
@@ -538,7 +645,12 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         return Some(cur);
     }
 
-    for caller in 1..MAX_PROCS {
+    let start = s.procs[cur].ipc_scan_cursor;
+    for offset in 0..MAX_PROCS {
+        let caller = (start + offset) % MAX_PROCS;
+        if caller == 0 {
+            continue;
+        }
         if let ProcState::BlockedCall {
             target_pid,
             badge,
@@ -546,6 +658,7 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         } = s.procs[caller].state
             && target_pid == cur
         {
+            s.procs[cur].ipc_scan_cursor = (caller + 1) % MAX_PROCS;
             s.procs[cur].frame.x[0] = badge.0;
             s.procs[cur].frame.x[1..5].copy_from_slice(&msg);
             s.procs[cur].reply_to = Some(caller);
@@ -554,7 +667,7 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         }
     }
 
-    s.procs[cur].state = ProcState::BlockedRecv { ep_owner: cur };
+    s.procs[cur].state = ProcState::BlockedRecv;
     None
 }
 
@@ -582,8 +695,12 @@ fn handle_sys_wait_exit(s: &mut Scheduler, cur: usize, target_pid: u64) -> Optio
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
         return Some(cur);
     }
-    let tpid = match s.require_live_pid(target_pid) {
-        Ok(p) => p,
+    let tpid = match s.require_allocated_pid(target_pid) {
+        Ok(p) if p != cur => p,
+        Ok(_) => {
+            s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
+            return Some(cur);
+        }
         Err(e) => {
             s.procs[cur].frame.x[0] = encode_result(Err(e));
             return Some(cur);
@@ -591,10 +708,12 @@ fn handle_sys_wait_exit(s: &mut Scheduler, cur: usize, target_pid: u64) -> Optio
     };
     match s.procs[tpid].state {
         ProcState::Exited(code) => {
+            s.procs[tpid] = ProcSlot::empty();
             s.procs[cur].frame.x[0] = code;
             Some(cur)
         }
         ProcState::Faulted => {
+            s.procs[tpid] = ProcSlot::empty();
             s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
             Some(cur)
         }
@@ -615,90 +734,95 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack));
     }
 
-    let s = sched_mut();
-    let cur = s.current;
-    s.procs[cur].frame = *frame;
+    with_sched(|s| {
+        let cur = s.current;
+        s.procs[cur].frame = *frame;
 
-    let ec = (esr >> 26) & 0x3F;
-    let prefer_next: Option<usize>;
+        let ec = (esr >> 26) & 0x3F;
+        let prefer_next: Option<usize>;
 
-    if ec != EC_SVC_AARCH64 {
-        let outcome = ProcessOutcome::Fault {
-            ec,
-            esr,
-            far,
-            elr: frame.elr_el1,
-        };
-        s.procs[cur].state = ProcState::Faulted;
-        s.wake_waiters_on_termination(cur, Err(SysError::Fault));
-        if cur == s.root_pid {
-            s.root_outcome = Some(outcome);
-            return 1;
-        }
-        prefer_next = None;
-    } else {
-        let nr = s.procs[cur].frame.x[8];
-        let a0 = s.procs[cur].frame.x[0];
-        let a1 = s.procs[cur].frame.x[1];
-        let a2 = s.procs[cur].frame.x[2];
-        let a3 = s.procs[cur].frame.x[3];
+        if ec != EC_SVC_AARCH64 {
+            let outcome = ProcessOutcome::Fault {
+                ec,
+                esr,
+                far,
+                elr: frame.elr_el1,
+            };
+            s.procs[cur].state = ProcState::Faulted;
+            s.wake_waiters_on_termination(cur, Err(SysError::Fault));
+            if cur == s.root_pid {
+                s.root_outcome = Some(outcome);
+                return 1;
+            }
+            prefer_next = None;
+        } else {
+            let nr = s.procs[cur].frame.x[8];
+            let a0 = s.procs[cur].frame.x[0];
+            let a1 = s.procs[cur].frame.x[1];
+            let a2 = s.procs[cur].frame.x[2];
+            let a3 = s.procs[cur].frame.x[3];
 
-        match nr {
-            SYS_EXIT => {
-                s.procs[cur].state = ProcState::Exited(a0);
-                s.wake_waiters_on_termination(cur, Ok(a0));
-                if cur == s.root_pid {
-                    s.root_outcome = Some(ProcessOutcome::Exited(a0));
-                    return 1;
+            match nr {
+                SYS_EXIT => {
+                    // Mask exit code to u32 so children cannot spoof negative SysError values.
+                    let code = a0 & 0xFFFF_FFFF;
+                    s.procs[cur].state = ProcState::Exited(code);
+                    s.wake_waiters_on_termination(cur, Ok(code));
+                    if cur == s.root_pid {
+                        s.root_outcome = Some(ProcessOutcome::Exited(code));
+                        return 1;
+                    }
+                    prefer_next = None;
                 }
-                prefer_next = None;
-            }
-            SYS_IPC_CALL => prefer_next = handle_sys_ipc_call(s, cur),
-            SYS_IPC_RECV => prefer_next = handle_sys_ipc_recv(s, cur),
-            SYS_WAIT_EXIT => prefer_next = handle_sys_wait_exit(s, cur, a0),
-            _ => {
-                let res: Result<u64, SysError> = match nr {
-                    SYS_WRITE => {
-                        let pt = s.procs[cur].page_table.unwrap();
-                        handle_sys_write(&pt, VirtAddr(a0), a1)
-                    }
-                    SYS_CLOCK_MS => Ok(timer::uptime_ms()),
-                    SYS_SPAWN => {
-                        if !s.procs[cur].caps.has_root() {
-                            Err(SysError::Perm)
-                        } else {
-                            ElfId::from_raw(a0)
-                                .and_then(|elf| s.spawn(elf, a1))
-                                .map(|pid| pid as u64)
+                SYS_IPC_CALL => prefer_next = handle_sys_ipc_call(s, cur),
+                SYS_IPC_RECV => prefer_next = handle_sys_ipc_recv(s, cur),
+                SYS_WAIT_EXIT => prefer_next = handle_sys_wait_exit(s, cur, a0),
+                _ => {
+                    let res: Result<u64, SysError> = match nr {
+                        SYS_WRITE => {
+                            let pt = s.procs[cur].page_table.unwrap();
+                            handle_sys_write(&pt, VirtAddr(a0), a1)
                         }
-                    }
-                    SYS_GRANT => handle_sys_grant(s, cur, a0, CapSlot(a1), CapSlot(a2), a3),
-                    SYS_NEW_ENDPOINT => {
-                        handle_sys_new_endpoint(s, cur, a0, CapSlot(a1), CapSlot(a2))
-                    }
-                    SYS_NEW_SHARED => handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
-                    SYS_MAP_MMIO => handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)),
-                    SYS_MAP_SHARED => handle_sys_map_shared(s, cur, CapSlot(a0), VirtAddr(a1)),
-                    SYS_ALLOC_DMA => handle_sys_alloc_dma(s, cur, a0, VirtAddr(a1)),
-                    SYS_IPC_REPLY => handle_sys_ipc_reply(s, cur),
-                    _ => Err(SysError::UnknownSyscall),
-                };
-                s.procs[cur].frame.x[0] = encode_result(res);
-                prefer_next = Some(cur);
+                        SYS_CLOCK_MS => Ok(timer::uptime_ms()),
+                        SYS_SPAWN => {
+                            if !s.procs[cur].caps.has_root() {
+                                Err(SysError::Perm)
+                            } else {
+                                ElfId::from_raw(a0)
+                                    .and_then(|elf| s.spawn(elf, a1))
+                                    .map(|pid| pid as u64)
+                            }
+                        }
+                        SYS_GRANT => handle_sys_grant(s, cur, a0, CapSlot(a1), CapSlot(a2), a3),
+                        SYS_NEW_ENDPOINT => {
+                            handle_sys_new_endpoint(s, cur, a0, CapSlot(a1), CapSlot(a2))
+                        }
+                        SYS_NEW_SHARED => handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
+                        SYS_MAP_MMIO => handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)),
+                        SYS_MAP_SHARED => {
+                            handle_sys_map_shared(s, cur, CapSlot(a0), VirtAddr(a1))
+                        }
+                        SYS_ALLOC_DMA => handle_sys_alloc_dma(s, cur, a0, VirtAddr(a1)),
+                        SYS_IPC_REPLY => handle_sys_ipc_reply(s, cur),
+                        _ => Err(SysError::UnknownSyscall),
+                    };
+                    s.procs[cur].frame.x[0] = encode_result(res);
+                    prefer_next = Some(cur);
+                }
             }
         }
-    }
 
-    let Some(next) = s.pick_next_ready(prefer_next) else {
-        s.root_outcome = Some(ProcessOutcome::Exited(255));
-        return 1;
-    };
+        let Some(next) = s.pick_next_ready(prefer_next) else {
+            s.root_outcome = Some(ProcessOutcome::Exited(255));
+            return 1;
+        };
 
-    if next != cur {
-        let next_pt = s.procs[next].page_table.unwrap();
-        mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
-        s.current = next;
-    }
-    *frame = s.procs[next].frame;
-    0
+        if next != cur {
+            let next_pt = s.procs[next].page_table.unwrap();
+            mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
+            s.current = next;
+        }
+        *frame = s.procs[next].frame;
+        0
+    })
 }
