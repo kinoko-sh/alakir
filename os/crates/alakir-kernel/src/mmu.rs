@@ -31,6 +31,8 @@ const BLOCK_2M: u64 = 2 * 1024 * 1024;
 
 /// QEMU `virt` PCIe ECAM Bus 0 base (2 MiB covers all 32 devices on Bus 0).
 pub const PCIE_ECAM_BASE: PhysAddr = PhysAddr(0x0040_1000_0000);
+/// QEMU `virt` 32-bit PCI MMIO BAR window mapped in EL1 (2 MiB covers 32 isolated 64 KiB BARs).
+pub const PCI_MMIO_EL1_BASE: PhysAddr = PhysAddr(0x1000_0000);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PagePerm {
@@ -176,6 +178,19 @@ impl PageTable {
         }
         Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
     }
+
+    /// Translate a writable EL0 Normal-RAM virtual address (`AP_EL0_RW` + `ATTR_NORMAL`).
+    /// Rejects kernel VAs, MMIO BARs, AND read-only `.text`/`.rodata` pages.
+    pub fn translate_user_ram_writable(&self, va: VirtAddr) -> Option<PhysAddr> {
+        let l3_e = self.lookup_l3_entry(va)?;
+        if (l3_e & (0b11 << 6)) != AP_EL0_RW {
+            return None;
+        }
+        if (l3_e & ATTR_MASK) != ATTR_NORMAL {
+            return None;
+        }
+        Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
+    }
 }
 
 unsafe extern "C" {
@@ -221,6 +236,14 @@ pub fn install_kernel_wx_tables() {
         PagePerm::KernelDevice,
     )
     .expect("map PCIe ECAM");
+
+    // QEMU `virt` PCI MMIO BAR window (2 MiB Device-nGnRnE) for EL1 VirtIO-RNG & MAC readback.
+    pt.map_2m_block(
+        VirtAddr(KERNEL_VMA_BASE + PCI_MMIO_EL1_BASE.as_u64()),
+        PCI_MMIO_EL1_BASE,
+        PagePerm::KernelDevice,
+    )
+    .expect("map PCI MMIO window");
 
     let text_start = VirtAddr((&raw const __text_start) as u64);
     let text_end = VirtAddr((&raw const __text_end) as u64);

@@ -101,6 +101,7 @@ class QemuNode:
             "-serial", "mon:stdio",
             "-drive", f"if=none,format=raw,file={self.disk_path},id=hd0",
             "-device", "virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off",
+            "-device", "virtio-rng-pci,disable-legacy=on,disable-modern=off",
             "-netdev", (
                 f"user,id=n0,"
                 f"hostfwd=tcp:127.0.0.1:{self.http_port}-:8080,"
@@ -286,8 +287,11 @@ try:
 
     for i, n in nodes.items():
         out = "".join(n.lines)
-        assert f"U| EL0[tlsd]: mTLS PKI loaded (node-{i}.alakir.internal, cluster=3)" in out, (
-            f"node {i} missing mTLS PKI load log"
+        assert f"EL1: trusted cluster identity derived from PCI NIC (node={i}, cluster=3)" in out, (
+            f"node {i} missing EL1 trusted identity log"
+        )
+        assert f"U| EL0[tlsd]: mTLS PKI loaded (node-{i}.alakir.internal, cluster=3, hw-rng=ok)" in out, (
+            f"node {i} missing mTLS PKI + hw-rng load log"
         )
         assert "FAIL" not in out and "rejected peer" not in out, (
             f"node {i} logged TLS/kernel error:\n{out[-1200:]}"

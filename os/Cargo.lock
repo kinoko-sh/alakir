@@ -96,7 +96,6 @@ dependencies = [
  "alakir-tls-crypto",
  "rustls",
  "rustls-pki-types",
- "sha2",
  "zeroize",
 ]
 

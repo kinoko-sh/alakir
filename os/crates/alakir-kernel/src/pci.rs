@@ -13,6 +13,7 @@ use crate::pmm::{PAGE_SIZE, checked_align_up, phys_to_virt};
 const PCI_VENDOR_VIRTIO: u16 = 0x1AF4;
 const PCI_DEV_VIRTIO_NET_MODERN: u16 = 0x1041;
 const PCI_DEV_VIRTIO_BLK_MODERN: u16 = 0x1042;
+const PCI_DEV_VIRTIO_RNG_MODERN: u16 = 0x1044;
 
 const PCI_CAP_ID_VENDOR: u8 = 0x09;
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
@@ -29,6 +30,7 @@ const MAX_MMIO_BAR_BYTES: u64 = 32 * PAGE_SIZE; // Matches proc::MAX_ALLOC_PAGES
 pub struct DiscoveredDevices {
     pub blk: Option<KernelCap>,
     pub net: Option<KernelCap>,
+    pub rng: Option<KernelCap>,
 }
 
 struct PciFunc {
@@ -64,7 +66,12 @@ impl PciFunc {
     }
 
     /// Walk PCI capability list for modern VirtIO-PCI caps and assign a page-isolated BAR.
-    fn configure_virtio_bar(&self, dev: u8, next_mmio_pa: &mut u64) -> Option<KernelCap> {
+    fn configure_virtio_bar(
+        &self,
+        dev: u8,
+        next_mmio_pa: &mut u64,
+        require_device_cfg: bool,
+    ) -> Option<KernelCap> {
         // Only handle standard Type-0 PCI endpoints.
         if (self.r8(0x0E) & 0x7F) != 0 {
             return None;
@@ -128,9 +135,13 @@ impl PciFunc {
         let (bar_idx, common_off, common_len) = common?;
         let (notify_bar, notify_off, notify_len, notify_mult) = notify?;
         let (isr_bar, isr_off, isr_len) = isr?;
-        let (device_bar, device_off, device_len) = device?;
+        let (device_bar, device_off, device_len) = match device {
+            Some(d) => d,
+            None if !require_device_cfg => (bar_idx, 0, 0),
+            None => return None,
+        };
 
-        // All four VirtIO capability windows must reside on the same BAR.
+        // All present VirtIO capability windows must reside on the same BAR.
         if notify_bar != bar_idx || isr_bar != bar_idx || device_bar != bar_idx {
             return None;
         }
@@ -190,7 +201,7 @@ impl PciFunc {
         if !cap_fits(common_off, common_len, 0x38)
             || !cap_fits(notify_off, notify_len, 2)
             || !cap_fits(isr_off, isr_len, 1)
-            || !cap_fits(device_off, device_len, 8)
+            || (require_device_cfg && !cap_fits(device_off, device_len, 8))
         {
             restore_and_fail();
             return None;
@@ -247,12 +258,29 @@ pub fn disable_bus_master(pci_dev: u8) {
     }
 }
 
-/// Scan PCIe Bus 0 for modern VirtIO-PCI Block and Net devices, assigning isolated BARs.
+/// Read the hardware MAC address directly from `virtio-net-pci`'s `device_cfg[0..6]` in EL1
+/// before handing the BAR to EL0 `netd`, deriving trusted `(node_id, cluster_size)`.
+pub fn read_trusted_cluster_cfg(net_cap: &KernelCap) -> (u64, u8) {
+    if let KernelCap::Mmio { paddr, layout, .. } = *net_cap {
+        let base = phys_to_virt(paddr.add(layout.device_off as u64));
+        let mut mac = [0u8; 6];
+        for (i, b) in mac.iter_mut().enumerate() {
+            *b = unsafe { core::ptr::read_volatile(base.add(i)) };
+        }
+        if mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0xA1 && (1..=3).contains(&mac[5]) {
+            return (mac[5] as u64, 3u8);
+        }
+    }
+    (1u64, 1u8)
+}
+
+/// Scan PCIe Bus 0 for modern VirtIO-PCI Block, Net, and RNG devices, assigning isolated BARs.
 pub fn probe_virtio_pci() -> DiscoveredDevices {
     let mut next_mmio_pa = PCI_MMIO_WINDOW_BASE;
     let mut found = DiscoveredDevices {
         blk: None,
         net: None,
+        rng: None,
     };
 
     for dev in 0..32u8 {
@@ -264,10 +292,13 @@ pub fn probe_virtio_pci() -> DiscoveredDevices {
         let device = f.r16(0x02);
         match device {
             PCI_DEV_VIRTIO_BLK_MODERN if found.blk.is_none() => {
-                found.blk = f.configure_virtio_bar(dev, &mut next_mmio_pa);
+                found.blk = f.configure_virtio_bar(dev, &mut next_mmio_pa, true);
             }
             PCI_DEV_VIRTIO_NET_MODERN if found.net.is_none() => {
-                found.net = f.configure_virtio_bar(dev, &mut next_mmio_pa);
+                found.net = f.configure_virtio_bar(dev, &mut next_mmio_pa, true);
+            }
+            PCI_DEV_VIRTIO_RNG_MODERN if found.rng.is_none() => {
+                found.rng = f.configure_virtio_bar(dev, &mut next_mmio_pa, false);
             }
             _ => {}
         }

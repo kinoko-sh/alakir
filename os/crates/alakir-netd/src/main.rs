@@ -14,9 +14,9 @@ use alakir_os_abi::{
 };
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetTlsChannel, NetWasmChannel,
-    Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_CLUSTER_CFG,
-    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
-    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
+    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
@@ -603,28 +603,17 @@ fn run() -> Result<(), SysError> {
             (1u64, 1u8, 0u16)
         };
 
-    // Inform isolated Ring-3 `tlsd` of `(node_id, cluster_size)`; `tlsd` loads this node's
-    // Ed25519 mTLS identity and forwards `ClusterCfg` to `core-raft` over `SHM_TLS_WASM`.
-    tls_sq
-        .try_push(TlsNetRec {
-            conn_id: node_id,
-            op: TLS_NET_CLUSTER_CFG,
-            arg: cluster_size as u32,
-            len: 0,
-            _pad: 0,
-            data: [0; TLS_CHUNK_BYTES],
-        })
-        .map_err(|_| SysError::Fault)?;
-    user::notify(NETD_CAP_TLS_EP)?;
-
     uprintln!(
         "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, node={}, cluster={})",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], node_id, cluster_size,
     );
 
-    // Mix clock + MAC bytes into TCP ISN seed (upgraded to virtio-rng in later slices).
-    let mac_mix = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0xA1, 0x05]);
-    let seed = mac_mix ^ user::clock_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // Seed TCP ISN generator strictly from EL1 hardware VirtIO-RNG (`SYS_GETRANDOM`).
+    let mut seed_bytes = [0u8; 8];
+    if user::getrandom(&mut seed_bytes)? != 8 {
+        return Err(SysError::Io);
+    }
+    let seed = u64::from_le_bytes(seed_bytes);
 
     let pool = POOL.take().ok_or(SysError::Fault)?;
     let bufs = NET_BUFS.take().ok_or(SysError::Fault)?;

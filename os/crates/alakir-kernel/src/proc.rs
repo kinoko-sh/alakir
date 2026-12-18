@@ -2,11 +2,11 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alakir_syscall::{
-    Badge, CapSlot, ELF_COUNT, ElfId, MAX_GRANT_BADGE, NOTIFY_BADGE, SUP_CAP_BLK_MMIO,
-    SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GRANT,
-    SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT,
-    SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD,
-    SysError, VirtAddr,
+    Badge, CapSlot, ELF_COUNT, ElfId, MAX_GETRANDOM_LEN, MAX_GRANT_BADGE, NOTIFY_BADGE,
+    SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT,
+    SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO,
+    SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START,
+    SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
@@ -15,6 +15,7 @@ use crate::gic::{self, IRQ_EL1_PHYS_TIMER};
 use crate::mmu::{self, PagePerm, PageTable};
 use crate::pci;
 use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
+use crate::rng;
 use crate::timer;
 use crate::uart::Uart;
 
@@ -343,16 +344,18 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
     with_sched(|s| s.root_outcome.expect("EL0 returned without outcome"))
 }
 
-/// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + PCIe MMIO BARs.
+/// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + PCIe MMIO BARs
+/// and trusted `(node_id, cluster_size)` packed into `boot_cfg_arg0`.
 pub fn run_system(
     elfs: [&'static [u8]; ELF_COUNT],
     blk_mmio: Option<KernelCap>,
     net_mmio: Option<KernelCap>,
+    boot_cfg_arg0: u64,
 ) -> ProcessOutcome {
     let (root_paddr, frame) = with_sched(|s| {
         s.reset(elfs);
         let sup_pid = s
-            .spawn(ElfId::Supervisor, 0, true)
+            .spawn(ElfId::Supervisor, boot_cfg_arg0, true)
             .expect("failed to spawn supervisor");
         assert_eq!(sup_pid, 1);
         s.procs[sup_pid]
@@ -446,6 +449,46 @@ fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64,
         Uart::write_user_bytes(slice);
         va = va.add(chunk as u64);
         remaining -= chunk;
+    }
+    Ok(len as u64)
+}
+
+fn handle_sys_getrandom(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64, SysError> {
+    let len = len as usize;
+    if len == 0 || len > MAX_GETRANDOM_LEN {
+        return Err(SysError::InvalidArg);
+    }
+    user_ptr.checked_add(len as u64).ok_or(SysError::Fault)?;
+
+    // Pass 1: Verify every spanned page is WRITABLE EL0 Normal RAM (rejects MMIO, .text, kernel VAs).
+    let mut check_rem = len;
+    let mut check_va = user_ptr;
+    while check_rem > 0 {
+        let _ = pt.translate_user_ram_writable(check_va).ok_or(SysError::Fault)?;
+        let page_rem = (PAGE_SIZE - (check_va.as_u64() & (PAGE_SIZE - 1))) as usize;
+        let chunk = check_rem.min(page_rem);
+        check_va = check_va.add(chunk as u64);
+        check_rem -= chunk;
+    }
+
+    let mut tmp = [0u8; MAX_GETRANDOM_LEN];
+    rng::fill_bytes(&mut tmp[..len])?;
+
+    // Pass 2: Copy validated random bytes into EL0 Normal RAM and scrub stack staging buffer.
+    let mut copied = 0usize;
+    let mut va = user_ptr;
+    while copied < len {
+        let pa = pt.translate_user_ram_writable(va).ok_or(SysError::Fault)?;
+        let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
+        let chunk = (len - copied).min(page_rem);
+        unsafe {
+            core::ptr::copy_nonoverlapping(tmp.as_ptr().add(copied), phys_to_virt(pa), chunk);
+        }
+        va = va.add(chunk as u64);
+        copied += chunk;
+    }
+    unsafe {
+        core::ptr::write_volatile(&raw mut tmp, [0u8; MAX_GETRANDOM_LEN]);
     }
     Ok(len as u64)
 }
@@ -1026,6 +1069,10 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                             handle_sys_write(&pt, VirtAddr(a0), a1)
                         }
                         SYS_CLOCK_MS => Ok(timer::uptime_ms()),
+                        SYS_GETRANDOM => {
+                            let pt = s.procs[cur].page_table.unwrap();
+                            handle_sys_getrandom(&pt, VirtAddr(a0), a1)
+                        }
                         SYS_SPAWN => {
                             if !s.procs[cur].caps.has_root() {
                                 Err(SysError::Perm)

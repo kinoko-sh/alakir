@@ -29,15 +29,14 @@ use alakir_os_abi::{
 };
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, Producer,
-    RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_CLUSTER_CFG,
-    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
-    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS,
-    TLS_WASM_CQE_PEER, TlsNetRec,
+    RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
+    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP,
-    TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WASM, TLSD_CAP_WASM_EP, VirtAddr, WASM_TLSD_BADGE, uprintln,
-    user,
+    TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WASM, TLSD_CAP_WASM_EP, VirtAddr, WASM_TLSD_BADGE,
+    unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
 use alakir_tls_crypto::{
@@ -49,7 +48,6 @@ use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncryptError, UnbufferedStatus};
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 const TAG: &str = "EL0[tlsd]";
@@ -703,7 +701,7 @@ fn push_net_cq_or_queue(
     }
 }
 
-fn run() -> Result<(), SysError> {
+fn run(boot_cfg: u64) -> Result<(), SysError> {
     // Full 32-slot zero-MMIO self-check, empty slots 4..32 check, + DMA/Root denial checks.
     for slot in 0..(MAX_CAPS as u64) {
         user::expect_err(
@@ -741,6 +739,32 @@ fn run() -> Result<(), SysError> {
         "new_shared",
     )?;
 
+    // Authoritative `(node_id, cluster_size)` comes strictly from EL1 -> supervisor `arg0`
+    // (untrusted `netd` can NEVER select or alter `tlsd` identity or Raft cluster topology).
+    let Some((self_node_id, cluster_size)) = unpack_boot_cluster_cfg(boot_cfg) else {
+        uprintln!("{TAG}: FAIL invalid boot_cfg={boot_cfg:#x} from supervisor");
+        return Err(SysError::InvalidArg);
+    };
+    let Some((cert_der, key_der)) = node_identity(self_node_id) else {
+        return Err(SysError::InvalidArg);
+    };
+
+    // Seed ChaCha20 CSPRNG strictly from EL1 hardware VirtIO-RNG (`SYS_GETRANDOM`, fail-closed).
+    // Never mixes static private keys or predictable uptime_ms as primary entropy!
+    let mut seed_a = [0u8; 32];
+    let mut seed_b = [0u8; 32];
+    if user::getrandom(&mut seed_a)? != 32 || user::getrandom(&mut seed_b)? != 32 {
+        return Err(SysError::Io);
+    }
+    seed_rng(seed_a);
+    seed_rng(seed_b);
+    seed_a.zeroize();
+    seed_b.zeroize();
+
+    let srv_cfg = build_mtls_server_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
+    let cli_cfg = build_mtls_client_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
+    let egress_cli_cfg = build_tls_client_config(CA_DER).map_err(|_| SysError::Fault)?;
+
     let shm_net = user::map_shared(TLSD_CAP_SHM_NET, SHM_NET_VA)?;
     if shm_net.len() < core::mem::size_of::<NetTlsChannel>() {
         return Err(SysError::InvalidArg);
@@ -757,19 +781,18 @@ fn run() -> Result<(), SysError> {
     let mut wasm_sq = unsafe { Producer::new(&raw const (*wasm_chan).sq) };
     let mut wasm_cq = unsafe { Consumer::new(&raw const (*wasm_chan).cq) };
 
-    let mut self_node_id = 0u64;
-    let mut srv_cfg: Option<Arc<ServerConfig>> = None;
-    let mut cli_cfg: Option<Arc<ClientConfig>> = None;
-    let mut egress_cli_cfg: Option<Arc<ClientConfig>> = None;
     let mut s3_endpoint: Option<([u8; 4], u16)> = None;
     let mut next_egress_seq = 1u64;
-    let mut pending_cluster_cfg: Option<(u64, u8)> = None;
+    let mut pending_cluster_cfg: Option<(u64, u8)> = Some((self_node_id, cluster_size));
     let mut pending_net_cq: VecDeque<TlsNetRec> = VecDeque::new();
     let mut pending_egress_replies: VecDeque<(u64, u16, Vec<u8>)> = VecDeque::new();
     let mut sessions: [Option<TlsSession>; MAX_TLS_SESSIONS] = [const { None }; MAX_TLS_SESSIONS];
     let mut scratch = [0u8; 4096];
 
     uprintln!("{TAG}: rustls 0.23 TLS 1.3 mTLS ready in ring 3 (zero MMIO, zero DMA, zero #blk)");
+    uprintln!(
+        "{TAG}: mTLS PKI loaded (node-{self_node_id}.alakir.internal, cluster={cluster_size}, hw-rng=ok)"
+    );
 
     loop {
         let mut did_work = false;
@@ -850,50 +873,6 @@ fn run() -> Result<(), SysError> {
             did_work = true;
 
             match rec.op {
-                TLS_NET_CLUSTER_CFG => {
-                    // Strict one-shot initialization: ignore any subsequent `ClusterCfg` attempts
-                    // and reject invalid node_id/cluster_size rather than clamping.
-                    if srv_cfg.is_some() {
-                        continue;
-                    }
-                    let Some((cert_der, key_der)) = node_identity(rec.conn_id) else {
-                        uprintln!("{TAG}: rejected invalid ClusterCfg node_id={}", rec.conn_id);
-                        continue;
-                    };
-                    if !(1..=3).contains(&rec.arg) {
-                        uprintln!("{TAG}: rejected invalid ClusterCfg cluster={}", rec.arg);
-                        continue;
-                    }
-                    self_node_id = rec.conn_id;
-                    let cluster_size = rec.arg as u8;
-
-                    let mut h = Sha256::new();
-                    h.update(b"ALAKIR-TLSD-RNG-V1");
-                    h.update(self_node_id.to_le_bytes());
-                    h.update([cluster_size]);
-                    h.update(now_ms.to_le_bytes());
-                    h.update(key_der);
-                    let mut seed = [0u8; 32];
-                    seed.copy_from_slice(&h.finalize());
-                    seed_rng(seed);
-                    seed.zeroize();
-
-                    srv_cfg = Some(
-                        build_mtls_server_config(CA_DER, cert_der, key_der)
-                            .map_err(|_| SysError::Fault)?,
-                    );
-                    cli_cfg = Some(
-                        build_mtls_client_config(CA_DER, cert_der, key_der)
-                            .map_err(|_| SysError::Fault)?,
-                    );
-                    egress_cli_cfg = Some(
-                        build_tls_client_config(CA_DER).map_err(|_| SysError::Fault)?,
-                    );
-                    pending_cluster_cfg = Some((self_node_id, cluster_size));
-                    uprintln!(
-                        "{TAG}: mTLS PKI loaded (node-{self_node_id}.alakir.internal, cluster={cluster_size})"
-                    );
-                }
                 TLS_NET_OPEN_SERVER_PEER | TLS_NET_OPEN_SERVER_ADMIN => {
                     let role = if rec.op == TLS_NET_OPEN_SERVER_PEER {
                         TlsRole::ServerPeer
@@ -905,9 +884,9 @@ fn run() -> Result<(), SysError> {
                             *s = None;
                         }
                     }
-                    let placed = if let Some(cfg) = srv_cfg.clone()
-                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
-                        && let Some(sess) = TlsSession::new_server(rec.conn_id, role, cfg, now_ms)
+                    let placed = if let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                        && let Some(sess) =
+                            TlsSession::new_server(rec.conn_id, role, srv_cfg.clone(), now_ms)
                     {
                         *dst = Some(sess);
                         true
@@ -941,10 +920,13 @@ fn run() -> Result<(), SysError> {
                             *s = None;
                         }
                     }
-                    let placed = if let Some(cfg) = cli_cfg.clone()
-                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
-                        && let Some(mut sess) =
-                            TlsSession::new_client_peer(rec.conn_id, remote_node, cfg, now_ms)
+                    let placed = if let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                        && let Some(mut sess) = TlsSession::new_client_peer(
+                            rec.conn_id,
+                            remote_node,
+                            cli_cfg.clone(),
+                            now_ms,
+                        )
                     {
                         sess.drive(self_node_id, &mut scratch);
                         *dst = Some(sess);
@@ -1054,7 +1036,6 @@ fn run() -> Result<(), SysError> {
                 let opened = if let Some(req) = decode_egress_wire(&cqe.data[..plen])
                     && req.target_id == EGRESS_TARGET_S3
                     && let Some((ip, port)) = s3_endpoint
-                    && let Some(cfg) = egress_cli_cfg.clone()
                     && let Ok(method) = core::str::from_utf8(req.method)
                     && matches!(method, "GET" | "PUT" | "DELETE")
                     && let Ok(path) = core::str::from_utf8(req.path)
@@ -1069,7 +1050,7 @@ fn run() -> Result<(), SysError> {
                         cid,
                         host_io_id,
                         S3_HOST_SNI,
-                        cfg,
+                        egress_cli_cfg.clone(),
                         http_req,
                         now_ms,
                     ) {
@@ -1448,8 +1429,8 @@ fn run() -> Result<(), SysError> {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(_arg0: u64) -> ! {
-    match run() {
+pub extern "C" fn _start(arg0: u64) -> ! {
+    match run(arg0) {
         Ok(()) => user::exit(0),
         Err(e) => {
             uprintln!("{TAG}: FAIL {e}");

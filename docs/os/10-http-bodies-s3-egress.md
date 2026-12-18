@@ -35,7 +35,9 @@ External S3 / HTTPS Object Store
 - **Control-plane RFC 9112 + CSRF hardening (Neon H1 / Fable M5):** `tlsd` uses the shared `alakir_os_abi::parse_http_request_head` and rejects cross-site `Origin` / `Sec-Fetch-Site` headers (`403`) on `:8443`.
 - **DoS & session-lifecycle hardening (Neon H2/H4/H5, Fable H2/M6/M7/M8):** `netd` retries deferred `TLS_NET_CLOSED` before accepting new data; `tlsd` evicts stale `ClientPeer` slots on reconnect, enforces a 5 s handshake timeout on unauthenticated sessions (defeating `:9000` slowloris), retries deferred `ClusterCfg` pushes, and fails loudly on `RingErr::CorruptPeer`. `core-raft` sets `max_entries_per_append = 1` (guaranteed `<= 960 B` frame) and binds `VoteReq.candidate_id` / `AppendReq.leader_id` to the mTLS-verified `from` `NodeId`. `wasm-sys` fails loudly on superblock write timeout.
 - **Cryptographic hygiene (Neon M1/M6/L2):** Enabled `"zeroize"` on `x25519-dalek` and `ed25519-dalek`, zeroized SigV4 signing keys and RNG seed temporaries, guarded `chacha20_xor` against 32-bit counter wrap, bumped `tlsd` heap to 4 MiB, removed shared `localhost`/`127.0.0.1` SANs from node certs, and restricted EKU (`ClientAuth`-only for `admin`, `ServerAuth`-only for `s3`).
-- *(Tracked for Slice 10b follow-up: hardware entropy via `virtio-rng-pci` + `SYS_GETRANDOM` and supervisor-provisioned per-node identity replacing embedded dev keys.)*
+- **Hardware entropy & trusted boot identity (Slice 10b — Neon C1/C2, Fable C2/C3/H1):**
+  - EL1 probes modern `virtio-rng-pci` (`0x1044`) via PCIe ECAM, fails closed if absent, and serves `SYS_GETRANDOM` (`18`, validated against writable EL0 Normal RAM via `translate_user_ram_writable`, scrubbing EL1 DMA/stack buffers immediately). `tlsd` seeds its ChaCha20 CSPRNG with 64 bytes of true host hardware randomness (never static keys or boot uptime) and `netd` seeds `xarxa`'s TCP ISN from `SYS_GETRANDOM`.
+  - EL1 reads the PCI NIC hardware MAC directly before starting EL0 and delivers authoritative `(node_id, cluster_size)` to `supervisor` → `tlsd` via `arg0`; `tlsd` completely ignores `ClusterCfg` from untrusted `netd`.
 
 ## Verification
 

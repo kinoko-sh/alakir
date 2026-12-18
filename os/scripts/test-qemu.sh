@@ -355,6 +355,7 @@ def run_boot(
         "-serial", "mon:stdio",
         "-drive", f"if=none,format=raw,file={disk_img},id=hd0",
         "-device", "virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off",
+        "-device", "virtio-rng-pci,disable-legacy=on,disable-modern=off",
         "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{admin_port}-:8443",
         "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
         "-kernel", kernel_elf,
@@ -711,8 +712,10 @@ def run_boot(
         out,
         re.M,
     )
+    assert re.search(r"^EL1: virtio-rng-pci hardware entropy ready \(SYS_GETRANDOM active\)$", out, re.M)
+    assert re.search(r"^EL1: trusted cluster identity derived from PCI NIC \(node=1, cluster=1\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
-    assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
@@ -729,7 +732,7 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 09 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 10 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 

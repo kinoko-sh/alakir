@@ -27,6 +27,26 @@ pub const SYS_WAIT_EXIT: u64 = 14;
 pub const SYS_YIELD: u64 = 15;
 pub const SYS_NOTIFY: u64 = 16;
 pub const SYS_START: u64 = 17;
+pub const SYS_GETRANDOM: u64 = 18;
+
+/// Maximum bytes returned by a single `SYS_GETRANDOM` call.
+pub const MAX_GETRANDOM_LEN: usize = 64;
+
+/// Pack trusted `(node_id, cluster_size)` passed from EL1 -> `supervisor` -> `tlsd` via `arg0`.
+pub const fn pack_boot_cluster_cfg(node_id: u64, cluster_size: u8) -> u64 {
+    (node_id << 8) | (cluster_size as u64)
+}
+
+/// Unpack and strictly validate `(node_id, cluster_size)` received via `arg0`.
+pub const fn unpack_boot_cluster_cfg(raw: u64) -> Option<(u64, u8)> {
+    let node_id = raw >> 8;
+    let cluster_size = (raw & 0xFF) as u8;
+    if node_id >= 1 && node_id <= 3 && cluster_size >= 1 && cluster_size <= 3 {
+        Some((node_id, cluster_size))
+    } else {
+        None
+    }
+}
 
 /// Maximum grantable `Endpoint` badge value (`0..=(1 << 62) - 1`).
 /// Bit 62 is reserved for `NOTIFY_BADGE` (unforgeable by `ipc_call`), bit 63 for `SysError`.
@@ -469,6 +489,23 @@ pub mod user {
             );
         }
         ret
+    }
+
+    /// Fill `dst` (`1..=MAX_GETRANDOM_LEN` bytes) with hardware entropy from EL1 (`virtio-rng-pci`).
+    /// Fails closed with `SysError::Io` if no hardware RNG is available.
+    #[inline(always)]
+    pub fn getrandom(dst: &mut [u8]) -> Result<usize, SysError> {
+        let ret: i64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_GETRANDOM,
+                inlateout("x0") dst.as_mut_ptr() as u64 => ret,
+                in("x1") dst.len() as u64,
+                options(nostack),
+            );
+        }
+        SysError::from_raw(ret).map(|n| n as usize)
     }
 
     #[inline(always)]

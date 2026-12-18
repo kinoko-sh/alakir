@@ -9,6 +9,7 @@ mod pci;
 mod pmm;
 mod proc;
 mod psci;
+mod rng;
 mod timer;
 mod uart;
 
@@ -17,7 +18,7 @@ use core::panic::PanicInfo;
 
 use alakir_syscall::{
     INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
-    VirtAddr,
+    VirtAddr, pack_boot_cluster_cfg,
 };
 
 use crate::cap::KernelCap;
@@ -104,7 +105,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("preempt spin unexpected outcome: {other:?}"),
     }
 
-    // Slice 03: Discover page-isolated VirtIO-PCI devices over PCIe ECAM Bus 0.
+    // Slice 03+10b: Discover page-isolated VirtIO-PCI devices (blk, net, rng) over PCIe ECAM Bus 0.
     let devs = pci::probe_virtio_pci();
     match devs.blk {
         Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
@@ -114,14 +115,29 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         ),
         _ => panic!("no modern virtio-blk-pci device found on PCIe bus 0"),
     }
-    match devs.net {
-        Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
-            "EL1: discovered virtio-net-pci BAR at {:#x} ({} pages)",
-            paddr.as_u64(),
-            pages
-        ),
+    let net_cap = match devs.net {
+        Some(cap @ KernelCap::Mmio { paddr, pages, .. }) => {
+            kprintln!(
+                "EL1: discovered virtio-net-pci BAR at {:#x} ({} pages)",
+                paddr.as_u64(),
+                pages
+            );
+            cap
+        }
         _ => panic!("no modern virtio-net-pci device found on PCIe bus 0"),
-    }
+    };
+    rng::init(devs.rng).expect("modern virtio-rng-pci required for hardware CSPRNG (fail-closed)");
+    let mut probe_entropy = [0u8; 8];
+    rng::fill_bytes(&mut probe_entropy).expect("virtio-rng-pci failed startup self-test");
+    kprintln!("EL1: virtio-rng-pci hardware entropy ready (SYS_GETRANDOM active)");
+
+    let (node_id, cluster_size) = pci::read_trusted_cluster_cfg(&net_cap);
+    let boot_cfg = pack_boot_cluster_cfg(node_id, cluster_size);
+    kprintln!(
+        "EL1: trusted cluster identity derived from PCI NIC (node={}, cluster={})",
+        node_id,
+        cluster_size
+    );
 
     let elfs = [
         INIT_ELF,
@@ -132,13 +148,14 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         WASM_SYS_ELF,
         TLSD_ELF,
     ];
-    match proc::run_system(elfs, devs.blk, devs.net) {
+    match proc::run_system(elfs, devs.blk, Some(net_cap), boot_cfg) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
+    rng::quiesce();
 
     kprintln!(
-        "EL1: ALL SLICE 09 CHECKS PASSED (total_preempt_irqs={})",
+        "EL1: ALL SLICE 10 CHECKS PASSED (total_preempt_irqs={})",
         proc::preempt_irq_count()
     );
     psci::system_off();

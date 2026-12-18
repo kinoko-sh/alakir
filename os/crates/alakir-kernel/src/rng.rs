@@ -1,0 +1,295 @@
+//! Minimal EL1 modern VirtIO-RNG PCI 1.0+ hardware entropy source (`SYS_GETRANDOM`).
+//!
+//! Uses a single 4 KiB DMA page and 1-slot split VirtQueue to pull genuine host CSPRNG
+//! entropy from QEMU's `virtio-rng-pci` device. Fails closed (`SysError::Io`) if absent
+//! or unresponsive—never silently falls back to predictable boot uptime.
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::mem::offset_of;
+
+use alakir_syscall::{MAX_GETRANDOM_LEN, PhysAddr, SysError};
+
+use crate::cap::KernelCap;
+use crate::pmm::{self, phys_to_virt};
+
+const QUEUE_SIZE: usize = 4;
+const STATUS_ACK: u8 = 1;
+const STATUS_DRIVER: u8 = 2;
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_F_VERSION_1_WORD1: u32 = 1 << 0;
+const VRING_DESC_F_WRITE: u16 = 2;
+const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct VirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+struct VirtqAvail {
+    flags: u16,
+    idx: u16,
+    ring: [u16; QUEUE_SIZE],
+    used_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+
+#[repr(C)]
+struct VirtqUsed {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; QUEUE_SIZE],
+    avail_event: u16,
+}
+
+#[repr(C, align(4096))]
+struct RngDmaPage {
+    descs: [VirtqDesc; QUEUE_SIZE],
+    avail: VirtqAvail,
+    _pad0: [u8; 64],
+    used: VirtqUsed,
+    _pad1: [u8; 64],
+    buf: [u8; MAX_GETRANDOM_LEN],
+}
+
+const _: () = assert!(core::mem::size_of::<RngDmaPage>() <= 4096);
+
+struct VirtioRng {
+    common_va: usize,
+    notify_va: usize,
+    dma: *mut RngDmaPage,
+    dma_pa: PhysAddr,
+    avail_idx: u16,
+    used_idx: u16,
+}
+
+struct SyncRng(UnsafeCell<Option<VirtioRng>>);
+unsafe impl Sync for SyncRng {}
+
+static RNG: SyncRng = SyncRng(UnsafeCell::new(None));
+
+#[inline(always)]
+fn dmb_sy() {
+    unsafe { asm!("dmb sy", options(nostack)) };
+}
+
+#[inline(always)]
+fn dsb_sy() {
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+#[inline]
+fn r8(addr: usize) -> u8 {
+    unsafe { core::ptr::read_volatile(addr as *const u8) }
+}
+#[inline]
+fn w8(addr: usize, v: u8) {
+    unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
+}
+#[inline]
+fn r16(addr: usize) -> u16 {
+    unsafe { core::ptr::read_volatile(addr as *const u16) }
+}
+#[inline]
+fn w16(addr: usize, v: u16) {
+    unsafe { core::ptr::write_volatile(addr as *mut u16, v) }
+}
+#[inline]
+fn r32(addr: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(addr as *const u32) }
+}
+#[inline]
+fn w32(addr: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+}
+
+/// Initialize EL1 `virtio-rng-pci` from the BAR discovered during PCIe ECAM scan.
+pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
+    let Some(KernelCap::Mmio {
+        paddr,
+        pages,
+        layout,
+        ..
+    }) = cap
+    else {
+        return Err(SysError::NotFound);
+    };
+    let bar_bytes = (pages as u64) * 4096;
+    if (layout.common_off as u64) + 0x38 > bar_bytes {
+        return Err(SysError::OutOfBounds);
+    }
+    let bar_va = phys_to_virt(paddr) as usize;
+    let common_va = bar_va + (layout.common_off as usize);
+
+    // Reset -> ACKNOWLEDGE -> DRIVER
+    w8(common_va + 0x14, 0);
+    let mut reset_ok = false;
+    for _ in 0..100_000 {
+        if r8(common_va + 0x14) == 0 {
+            reset_ok = true;
+            break;
+        }
+    }
+    if !reset_ok {
+        return Err(SysError::Io);
+    }
+    w8(common_va + 0x14, STATUS_ACK);
+    w8(common_va + 0x14, STATUS_ACK | STATUS_DRIVER);
+
+    // Negotiate mandatory VIRTIO_F_VERSION_1 (feature word 1 bit 0).
+    w32(common_va, 1);
+    if r32(common_va + 0x04) & VIRTIO_F_VERSION_1_WORD1 == 0 {
+        return Err(SysError::Io);
+    }
+    w32(common_va + 0x08, 0);
+    w32(common_va + 0x0C, 0);
+    w32(common_va + 0x08, 1);
+    w32(common_va + 0x0C, VIRTIO_F_VERSION_1_WORD1);
+
+    w8(common_va + 0x14, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
+    if r8(common_va + 0x14) & STATUS_FEATURES_OK == 0 {
+        return Err(SysError::Io);
+    }
+
+    let dma_pa = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
+    let dma = phys_to_virt(dma_pa).cast::<RngDmaPage>();
+
+    // Configure VirtQueue 0 (entropy requestq).
+    w16(common_va + 0x16, 0);
+    let max_size = r16(common_va + 0x18);
+    if max_size < QUEUE_SIZE as u16 {
+        return Err(SysError::Io);
+    }
+    w16(common_va + 0x18, QUEUE_SIZE as u16);
+    let notify_off = r16(common_va + 0x1E);
+    let notify_rel = (layout.notify_off as u64)
+        .checked_add((notify_off as u64).checked_mul(layout.notify_mult as u64).ok_or(SysError::OutOfBounds)?)
+        .ok_or(SysError::OutOfBounds)?;
+    if notify_rel + 2 > bar_bytes {
+        return Err(SysError::OutOfBounds);
+    }
+    let notify_va = bar_va + (notify_rel as usize);
+
+    let desc_pa = dma_pa.add(offset_of!(RngDmaPage, descs) as u64).as_u64();
+    let avail_pa = dma_pa.add(offset_of!(RngDmaPage, avail) as u64).as_u64();
+    let used_pa = dma_pa.add(offset_of!(RngDmaPage, used) as u64).as_u64();
+    w32(common_va + 0x20, desc_pa as u32);
+    w32(common_va + 0x24, (desc_pa >> 32) as u32);
+    w32(common_va + 0x28, avail_pa as u32);
+    w32(common_va + 0x2C, (avail_pa >> 32) as u32);
+    w32(common_va + 0x30, used_pa as u32);
+    w32(common_va + 0x34, (used_pa >> 32) as u32);
+    w16(common_va + 0x1C, 1);
+
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*dma).avail.flags, VIRTQ_AVAIL_F_NO_INTERRUPT);
+    }
+    w8(
+        common_va + 0x14,
+        STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+    );
+
+    unsafe {
+        *RNG.0.get() = Some(VirtioRng {
+            common_va,
+            notify_va,
+            dma,
+            dma_pa,
+            avail_idx: 0,
+            used_idx: 0,
+        });
+    }
+    Ok(())
+}
+
+/// Fill `out` (`1..=MAX_GETRANDOM_LEN` bytes) directly from `virtio-rng-pci`.
+/// Fails closed with `SysError::Io` if hardware RNG is uninitialized or stalls.
+pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
+    if out.is_empty() || out.len() > MAX_GETRANDOM_LEN {
+        return Err(SysError::InvalidArg);
+    }
+    // Safety: Single-core EL1 with interrupts masked during SVC handling.
+    let Some(dev) = (unsafe { &mut *RNG.0.get() }).as_mut() else {
+        return Err(SysError::Io);
+    };
+
+    let mut filled = 0usize;
+    let mut attempts = 0usize;
+    while filled < out.len() {
+        attempts += 1;
+        if attempts > 8 {
+            return Err(SysError::Io);
+        }
+        let want = out.len() - filled;
+        let buf_pa = dev.dma_pa.add(offset_of!(RngDmaPage, buf) as u64).as_u64();
+
+        unsafe {
+            let desc_ptr = &raw mut (*dev.dma).descs[0];
+            core::ptr::write_volatile(
+                desc_ptr,
+                VirtqDesc {
+                    addr: buf_pa,
+                    len: want as u32,
+                    flags: VRING_DESC_F_WRITE,
+                    next: 0,
+                },
+            );
+            let ring_idx = (dev.avail_idx as usize) % QUEUE_SIZE;
+            core::ptr::write_volatile(&raw mut (*dev.dma).avail.ring[ring_idx], 0u16);
+            dmb_sy();
+            dev.avail_idx = dev.avail_idx.wrapping_add(1);
+            core::ptr::write_volatile(&raw mut (*dev.dma).avail.idx, dev.avail_idx);
+        }
+        dsb_sy();
+        w16(dev.notify_va, 0);
+
+        let mut completed = false;
+        for _ in 0..500_000 {
+            let hw_used = unsafe { core::ptr::read_volatile(&raw const (*dev.dma).used.idx) };
+            if hw_used != dev.used_idx {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !completed {
+            return Err(SysError::Io);
+        }
+        dmb_sy();
+        let used_ring_idx = (dev.used_idx as usize) % QUEUE_SIZE;
+        let elem = unsafe { core::ptr::read_volatile(&raw const (*dev.dma).used.ring[used_ring_idx]) };
+        dev.used_idx = dev.used_idx.wrapping_add(1);
+
+        let got = (elem.len as usize).min(want);
+        if got == 0 {
+            return Err(SysError::Io);
+        }
+        unsafe {
+            let src = &raw mut (*dev.dma).buf[0];
+            core::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(filled), got);
+            // Scrub DMA staging buffer immediately after copying out.
+            core::ptr::write_bytes(src, 0, got);
+        }
+        filled += got;
+    }
+    Ok(())
+}
+
+/// Quiesce VirtIO-RNG DMA cleanly before system power-off.
+pub fn quiesce() {
+    if let Some(dev) = unsafe { &mut *RNG.0.get() }.as_mut() {
+        w8(dev.common_va + 0x14, 0);
+    }
+}

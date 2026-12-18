@@ -24,7 +24,7 @@ const SUP_CAP_TLS_EP: CapSlot = CapSlot(8);
 const SUP_CAP_SHM_NET_TLS: CapSlot = CapSlot(9);
 const SUP_CAP_SHM_TLS_WASM: CapSlot = CapSlot(10);
 
-fn run() -> Result<(), SysError> {
+fn run(boot_cfg: u64) -> Result<(), SysError> {
     uprintln!("EL0[supervisor]: booting isolated EL0 services");
 
     // 1. Spawn blkd with ONLY virtio-blk-pci BAR, #blk endpoint, and isolated per-client SHM pages.
@@ -72,8 +72,9 @@ fn run() -> Result<(), SysError> {
 
     // 3. Spawn wasm-sys (Ring 3 Wasmtime Pulley runtime) and tlsd (Ring 3 rustls mTLS) Suspended
     //    so both receive their mutual badged endpoints + SHM before either starts executing.
+    //    `tlsd` receives trusted `(node_id, cluster_size)` directly from EL1 -> supervisor via `arg0`.
     let wasm_sys = user::spawn(ElfId::WasmSys, 0)?;
-    let tlsd = user::spawn(ElfId::Tlsd, 0)?;
+    let tlsd = user::spawn(ElfId::Tlsd, boot_cfg)?;
 
     user::new_endpoint(wasm_sys, SUP_CAP_WASM_EP, WASM_CAP_EP)?;
     user::new_endpoint(tlsd, SUP_CAP_TLS_EP, TLSD_CAP_EP)?;
@@ -207,8 +208,8 @@ fn run() -> Result<(), SysError> {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(_arg0: u64) -> ! {
-    match run() {
+pub extern "C" fn _start(arg0: u64) -> ! {
+    match run(arg0) {
         Ok(()) => user::exit(0),
         Err(e) => {
             uprintln!("EL0[supervisor]: FAIL {e}");
