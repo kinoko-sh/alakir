@@ -1006,10 +1006,20 @@ impl Dispatcher {
     /// Step `actor` with `self.scratch.in_buf[..in_len]` and atomically validate + dispatch commands.
     /// Drains any synthetically rejected egress completions iteratively (zero stack recursion).
     fn step_and_dispatch(&mut self, actor: ActorId, initial_in_len: usize) {
+        self.step_and_dispatch_req(actor, initial_in_len, None);
+    }
+
+    fn step_and_dispatch_req(
+        &mut self,
+        actor: ActorId,
+        initial_in_len: usize,
+        trigger_req: Option<(u64, bool)>,
+    ) {
         let mut pending_rejected = [0u64; NET_RING_CAP];
         let mut pending_head = 0usize;
         let mut pending_tail = 0usize;
         let mut next_in_len = Some(initial_in_len);
+        let mut cur_trigger = trigger_req;
 
         while let Some(in_len) = next_in_len {
             let step_res = match actor {
@@ -1044,6 +1054,22 @@ impl Dispatcher {
                     self.abort_and_begin_reset(actor, name, b"wasm trap\n");
                     return;
                 }
+                Err(StepError::CopyOutOfFuel) => {
+                    self.abort_and_begin_reset(actor, "CopyOutOfFuel", b"copy fuel\n");
+                    return;
+                }
+                Err(StepError::InputTooLarge) => {
+                    if let Some((req_id, reply_to_tls)) = cur_trigger.take() {
+                        let _ = self.untrack_req(actor, req_id);
+                        self.push_reply_cqe(
+                            reply_to_tls,
+                            make_cqe(req_id, 413, b"payload too large\n"),
+                        );
+                    } else {
+                        self.abort_and_begin_reset(actor, "InputTooLarge", b"payload too large\n");
+                    }
+                    return;
+                }
                 Err(StepError::Bounds) => {
                     self.abort_and_begin_reset(actor, "Bounds", b"wasm bounds\n");
                     return;
@@ -1053,6 +1079,7 @@ impl Dispatcher {
                     return;
                 }
             };
+            cur_trigger = None;
 
             // Pass 1: Read-only semantic validation over the entire batch before ANY side effect
             // (zero partial block writes, zero cross-actor LBA escape, zero forged/duplicate replies).
@@ -1576,7 +1603,7 @@ impl Dispatcher {
                 self.push_net_cqe(make_cqe(req_id, 413, b"query too large\n"));
                 return;
             };
-            self.step_and_dispatch(ActorId::MiniNeon, in_len);
+            self.step_and_dispatch_req(ActorId::MiniNeon, in_len, Some((req_id, false)));
             return;
         }
         let Some((method, path, body)) = decode_http_wire(data) else {
@@ -1639,7 +1666,7 @@ impl Dispatcher {
             self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 413, b"payload too large\n"));
             return;
         };
-        self.step_and_dispatch(actor, in_len);
+        self.step_and_dispatch_req(actor, in_len, Some((req_id, reply_to_tls)));
     }
 }
 

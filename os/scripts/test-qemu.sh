@@ -19,8 +19,8 @@ CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 PKI_DIR="$BASE_TARGET_DIR/pki"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-app-manifest, alakir-ring, alakir-tls-crypto, core-raft, mini-neon, alakir-deploy)..."
-    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-app-manifest, alakir-ring, alakir-tls-crypto, alakir-wasm-host, core-raft, mini-neon, alakir-deploy)..."
+    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto -p alakir-wasm-host
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
     ALAKIR_CARGO_OFFLINE=1 cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
@@ -618,13 +618,18 @@ def run_boot(
             print("    HTTP 5x GET /loop -> 500 'wasm trap' (OutOfFuel)", flush=True)
 
             # 6. Hostile Wasm sandbox boundary probes: unreachable, OOM grow, bad cmd, turn cap, OOB ptr,
+            #    calibrated guest->host CopyOutOfFuel DoS guard (paired with /copy-dos-ok control!),
             #    reply flood (forged req_ids), superblock LBA-4 write denial, and S3 egress cap denial.
+            st, body = http_req(port, "GET", "/copy-dos-ok")
+            print(f"    HTTP GET /copy-dos-ok (control) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "copy-ok\n", f"/copy-dos-ok control failed: {st} {body!r}"
             for route, expected_body in [
                 ("/trap", "wasm trap\n"),
                 ("/oom", "oom denied\n"),
                 ("/bad-cmd", "bad actor cmd\n"),
                 ("/many-turns", "too many turns\n"),
                 ("/bad-ptr", "wasm bounds\n"),
+                ("/copy-dos", "copy fuel\n"),
                 ("/reply-flood", "bad req id\n"),
                 ("/bad-lba", "bad lba\n"),
                 ("/bad-egress", "bad actor cmd\n"),
@@ -821,13 +826,14 @@ def run_boot(
                 print(f"    S3 GET /alakir-os/snap1 (TLS 1.3 + AWS SigV4) -> {st} {body.strip()!r}", flush=True)
                 assert st == 200 and body == "alakir-wal-snapshot-v1", f"s3 get failed: {st} {body!r}"
 
-                # Slice 16b-1: >2 KiB S3 PUT+GET over chunked TLS 1.3 + `SHM_TLS_WASM` slab pools!
-                st, body = http_req(port, "PUT", "/raft/s3/slab1", body=b"A" * 2500)
-                print(f"    S3 PUT /alakir-os/slab1 (2500B TLS+SHM_TLS_WASM slab) -> {st} {body.strip()!r}", flush=True)
+                # Slice 16b-1 + 16b-2: 12 KiB S3 PUT+GET over chunked TLS 1.3 + `SHM_TLS_WASM` slab pools
+                # + `core-raft` dynamic `alakir_io_alloc`/`alakir_io_free` (>8 KiB)!
+                st, body = http_req(port, "PUT", "/raft/s3/slab1", body=b"A" * 12000)
+                print(f"    S3 PUT /alakir-os/slab1 (12000B TLS+SHM_TLS_WASM+dynamic-IO) -> {st} {body.strip()!r}", flush=True)
                 assert st == 200 and body == "stored\n", f"s3 slab put failed: {st} {body!r}"
                 st, body = http_req(port, "GET", "/raft/s3/slab1")
-                print(f"    S3 GET /alakir-os/slab1 (2500B TLS+SHM_TLS_WASM slab) -> {st} len={len(body)}", flush=True)
-                assert st == 200 and body == ("A" * 2500), f"s3 slab get failed: {st} len={len(body)}"
+                print(f"    S3 GET /alakir-os/slab1 (12000B TLS+SHM_TLS_WASM+dynamic-IO) -> {st} len={len(body)}", flush=True)
+                assert st == 200 and body == ("A" * 12000), f"s3 slab get failed: {st} len={len(body)}"
                 assert s3_srv.verified_requests == 4, f"expected 4 SigV4-verified S3 requests, got {s3_srv.verified_requests}"
 
                 # Negative S3 server-cert verification: rogue CA server MUST be rejected by tlsd!
@@ -969,24 +975,19 @@ def run_boot(
                 print(f"    PG :5432 SELECT * FROM users (main) -> {rows} ({tag})", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg select failed: {rows} {err}"
 
-                # Slice 16b-1: >1 KiB SQL query exercises the 32 KiB SlabPool path on `netd <-> wasm-sys`!
-                rows, tag, err = pg.query((" " * 2048) + "SELECT * FROM users")
-                print(f"    PG :5432 >2KiB slab-IPC SELECT -> {rows} ({tag})", flush=True)
+                # Slice 16b-1 + 16b-2: 8.1 KiB SQL query exercises 32 KiB SlabPool + `mini-neon` dynamic `alakir_io_alloc`/`alakir_io_free`!
+                rows, tag, err = pg.query((" " * 8080) + "SELECT * FROM users")
+                print(f"    PG :5432 8.1KiB slab-IPC+dynamic-IO SELECT -> {rows} ({tag})", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"pg slab select failed: {rows} {err}"
 
-                # Slice 16b-1: >2 KiB HTTP POST body (SQ slab) + 3 KiB reply (CQ slab) on `netd <-> wasm-worker`!
-                st, body = http_req(port, "POST", "/w/demo/len", body=b"x" * 2500)
-                print(f"    HTTP POST /w/demo/len (2500B SQ slab-IPC) -> {st} {body.strip()!r}", flush=True)
-                assert st == 200 and body == "len=2500\n", f"worker SQ slab POST failed: {st} {body!r}"
+                # Slice 16b-1 + 16b-2: 12 KiB HTTP POST body (SQ slab) + 12 KiB reply (CQ slab) on `netd <-> wasm-worker`!
+                st, body = http_req(port, "POST", "/w/demo/len", body=b"x" * 12000)
+                print(f"    HTTP POST /w/demo/len (12000B SQ slab-IPC+dynamic-IO) -> {st} {body.strip()!r}", flush=True)
+                assert st == 200 and body == "len=12000\n", f"worker SQ slab POST failed: {st} {body!r}"
 
-                st, body = http_req(port, "GET", "/w/demo/slab-reply")
-                print(f"    HTTP GET /w/demo/slab-reply (3000B CQ slab-IPC) -> {st} len={len(body)}", flush=True)
-                assert st == 200 and body == ("S" * 3000), f"worker CQ slab GET failed: {st} len={len(body)}"
-
-                # Slice 16b-1 boundary: 10 KiB HTTP POST returns 413 cleanly until Slice 16b-2 lifts guest I/O.
-                st, _ = http_req(port, "POST", "/w/demo/len", body=b"y" * 10240)
-                print(f"    HTTP POST /w/demo/len (10 KiB > 8 KiB guest buf) -> {st}", flush=True)
-                assert st == 413, f"expected 413 on 10 KiB body before 16b-2, got {st}"
+                st, body = http_req(port, "GET", "/w/demo/big-reply")
+                print(f"    HTTP GET /w/demo/big-reply (12000B CQ slab-IPC+dynamic-IO) -> {st} len={len(body)}", flush=True)
+                assert st == 200 and body == ("B" * 12000), f"worker CQ slab GET failed: {st} len={len(body)}"
 
                 # Untrusted :5432 client MUST be rejected (SQLSTATE 42501) on privileged control ops!
                 for priv_sql in ("FENCE 99", "BRANCH evil", "FLUSH S3", "EVICT CACHE"):
@@ -1163,6 +1164,16 @@ def run_boot(
                 after_edge.append(int(b.strip().split("=")[1]))
             print(f"    Sibling isolation: edge before={edge_counts} after restricted trap={after_edge}", flush=True)
             assert min(after_edge) >= 2, f"edge Store was reset by sibling trap! {after_edge}"
+
+            # Slice 16b-2: 10 KiB POST to `multi.edge` (GuestIoBufs<8192>) MUST return 413 cleanly
+            # WITHOUT resetting `edge`'s Store (bump counter stays >= 3)!
+            st, _ = http_req(port, "POST", "/w/multi/edge/hello", body=b"Z" * 10240)
+            print(f"    HTTP POST /w/multi/edge/hello (10 KiB > 8 KiB guest cap) -> {st}", flush=True)
+            assert st == 413, f"expected 413 on 10 KiB POST to 8 KiB guest, got {st}"
+            st, b = http_req(port, "GET", "/w/multi/edge/bump")
+            assert st == 200 and b.startswith("edge count="), f"post-413 edge bump failed: {st} {b!r}"
+            post_413_count = int(b.strip().split("=")[1])
+            assert post_413_count >= 3, f"edge Store was reset by 413 InputTooLarge! count={post_413_count}"
 
             # Proof (6): Per-object capability enforcement (NotImplemented vs CapDenied vs BlockRead 500)!
             cap_checks = [

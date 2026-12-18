@@ -1652,7 +1652,7 @@ impl CoreRaftActor {
         }
     }
 
-    fn handle_input(&mut self, input: ActorInput<'_>, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> usize {
+    fn handle_input(&mut self, input: ActorInput<'_>, out: &mut [u8]) -> usize {
         let mut batch = CmdBatchWriter::new(out);
 
         match input {
@@ -2070,13 +2070,12 @@ fn parse_cas_query(q: &str) -> Option<u64> {
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports {
     use super::*;
-    use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
-    use alakir_os_abi::{decode_input, export_guest_alloc, export_noop_snapshot_and_health};
+    use alakir_os_abi::guest::WasmCell;
+    use alakir_os_abi::{decode_input, define_dynamic_guest_io, export_noop_snapshot_and_health};
 
-    static IO: GuestIoBufs = GuestIoBufs::new();
+    define_dynamic_guest_io!(IO, MAX_ACTOR_IO_LEN);
     static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell::new(None);
 
-    export_guest_alloc!(IO);
     export_noop_snapshot_and_health!(IO);
 
     #[unsafe(no_mangle)]
@@ -2152,7 +2151,7 @@ mod tests {
 
         fn step(&mut self, input: ActorInput<'_>) {
             let mut queue: VecDeque<OwnedInput> = VecDeque::new();
-            let mut out = [0u8; MAX_ACTOR_IO_LEN];
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
             let n = self.actor.handle_input(input, &mut out);
             self.process_out(&out[..n], &mut queue);
             while let Some(next) = queue.pop_front() {
@@ -2576,7 +2575,7 @@ mod tests {
     #[test]
     fn review_neon1_overlapping_flush_does_not_promote_durable_snapshot() {
         let mut actor = CoreRaftActor::new();
-        let mut out = [0u8; MAX_ACTOR_IO_LEN];
+        let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
         let mut h = TestHarness::new(1);
         // Simulate an older flush in-flight (`snap_idx: 0`) while a snapshot barrier (`snap_idx: 24`)
         // is queued behind it in `pending_disk_io`.

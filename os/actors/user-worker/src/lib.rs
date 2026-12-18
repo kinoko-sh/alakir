@@ -10,9 +10,9 @@ use core::fmt::Write;
 use core::hint::black_box;
 
 use alakir_os_abi::guest::GuestIoBufs;
-use alakir_os_abi::{ActorInput, FmtBuf, export_guest_alloc, wasm_trap_panic_handler};
+use alakir_os_abi::{ActorInput, FmtBuf, MAX_ACTOR_IO_LEN, export_guest_alloc, wasm_trap_panic_handler};
 
-static IO: GuestIoBufs = GuestIoBufs::new();
+static IO: GuestIoBufs<MAX_ACTOR_IO_LEN> = GuestIoBufs::new();
 
 export_guest_alloc!(IO);
 wasm_trap_panic_handler!();
@@ -69,6 +69,10 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
                 // Deterministic 3,000-byte reply exercising CQ-direction (>1 KiB) slab IPC.
                 static REPLY: [u8; 3000] = [b'S'; 3000];
                 let _ = batch.push_reply_http(req_id, 200, &REPLY);
+            } else if method == b"GET" && path == b"/big-reply" {
+                // Deterministic 12,000-byte reply exercising >8 KiB dynamic guest I/O + CQ slab IPC.
+                static BIG_REPLY: [u8; 12_000] = [b'B'; 12_000];
+                let _ = batch.push_reply_http(req_id, 200, &BIG_REPLY);
             } else if method == b"GET"
                 && let Some(n_bytes) = path.strip_prefix(b"/cpu/")
                 && let Some(iters) = parse_usize(n_bytes)

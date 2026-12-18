@@ -15,7 +15,7 @@ use alakir_os_abi::{
 
 wasm_trap_panic_handler!();
 
-static IO: GuestIoBufs = GuestIoBufs::new();
+static IO: GuestIoBufs<8192> = GuestIoBufs::new();
 export_guest_alloc!(IO);
 
 const MAX_NOTES: usize = 8;

@@ -1570,7 +1570,7 @@ impl MiniNeonActor {
         let _ = batch.push_reply_http(req_id, 404, b"not found\n");
     }
 
-    fn step(&mut self, input: ActorInput<'_>, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> usize {
+    fn step(&mut self, input: ActorInput<'_>, out: &mut [u8]) -> usize {
         let mut batch = CmdBatchWriter::new(out);
 
         match input {
@@ -2002,13 +2002,12 @@ impl MiniNeonActor {
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports {
     use super::*;
-    use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
-    use alakir_os_abi::{decode_input, export_guest_alloc, export_noop_snapshot_and_health};
+    use alakir_os_abi::guest::WasmCell;
+    use alakir_os_abi::{decode_input, define_dynamic_guest_io, export_noop_snapshot_and_health};
 
-    static IO: GuestIoBufs = GuestIoBufs::new();
+    define_dynamic_guest_io!(IO, MAX_ACTOR_IO_LEN);
     static ACTOR: WasmCell<Option<MiniNeonActor>> = WasmCell::new(None);
 
-    export_guest_alloc!(IO);
     export_noop_snapshot_and_health!(IO);
 
     #[unsafe(no_mangle)]
@@ -2058,7 +2057,7 @@ mod tests {
             self.actor = MiniNeonActor::new();
         }
 
-        fn drive_until_reply(&mut self, req_id: u64, initial_n: usize, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> (u16, Vec<u8>) {
+        fn drive_until_reply(&mut self, req_id: u64, initial_n: usize, out: &mut [u8]) -> (u16, Vec<u8>) {
             let mut n = initial_n;
             for _ in 0..400 {
                 let mut cmds: Vec<(u8, u64, u64, Vec<u8>, String, String)> = Vec::new();
@@ -2162,7 +2161,7 @@ mod tests {
         fn sql(&mut self, branch: &str, query: &str) -> (u16, String) {
             let req_id = self.next_req;
             self.next_req += 1;
-            let mut out = [0u8; MAX_ACTOR_IO_LEN];
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
             let n = self.actor.step(
                 ActorInput::HttpReq {
                     req_id,
@@ -2179,7 +2178,7 @@ mod tests {
         fn pg_query(&mut self, branch: &str, query: &str) -> Vec<u8> {
             let req_id = self.next_req;
             self.next_req += 1;
-            let mut out = [0u8; MAX_ACTOR_IO_LEN];
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
             let n = self.actor.step(
                 ActorInput::PgQuery {
                     req_id,
@@ -2297,21 +2296,28 @@ mod tests {
         let (st, body) = h.sql("main", "INSERT INTO kv VALUES (13, 'ok13')");
         assert_eq!(st, 200, "post-oversize insert failed (bricked!): {body}");
 
-        // Add multi-row updates (5 rows per LSN x 22 LSNs > MAX_DELTA_LAYER_BYTES = 7168 B)
-        // while staying within WAL_SLOTS (62), forcing multi-chunk S3 flush!
-        for _ in 0..5 {
+        // Seed 6 rows, checkpoint to free WAL slots and exercise WAL wraparound, then write
+        // 60 x 6-row updates (~27 KiB > MAX_DELTA_LAYER_BYTES = 24 KiB) to force multi-chunk S3!
+        for _ in 0..6 {
             let (st, body) = h.sql("main", "INSERT INTO kv VALUES (99, 'seed')");
             assert_eq!(st, 200, "seed insert failed: {body}");
         }
-        for u in 1..=22 {
+        assert_eq!(h.sql("main", "FLUSH S3").0, 200);
+        let chunks_before = h.s3.len();
+        for u in 1..=60 {
             let (st, body) = h.sql("main", &format!("UPDATE kv SET v = 'u{u}' WHERE k = 99"));
             assert_eq!(st, 200, "multi-row update {u} failed: {body}");
         }
 
-        // Chunked FLUSH S3 MUST succeed cleanly across multiple DeltaLayer chunks!
+        // FLUSH S3 MUST succeed cleanly with a >20 KiB DeltaLayer (within 24 KiB S3 egress cap)!
         let (st, body) = h.sql("main", "FLUSH S3");
-        assert_eq!(st, 200, "chunked FLUSH S3 failed: {body}");
-        assert!(h.s3.len() >= 2, "expected multiple S3 chunks, got {}", h.s3.len());
+        assert_eq!(st, 200, "large FLUSH S3 failed: {body}");
+        assert!(h.s3.len() > chunks_before, "expected new S3 layer after flush");
+        let max_layer_bytes = h.s3.values().map(Vec::len).max().unwrap_or(0);
+        assert!(
+            max_layer_bytes > 20_000 && max_layer_bytes <= codec::MAX_DELTA_LAYER_BYTES,
+            "expected >20 KiB DeltaLayer, got {max_layer_bytes}"
+        );
 
         // Evict + cold reboot -> verify all rows hydrate cleanly from multi-chunk S3!
         h.reboot();

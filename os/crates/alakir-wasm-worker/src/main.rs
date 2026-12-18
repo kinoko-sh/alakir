@@ -22,7 +22,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -361,8 +360,8 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let mut last_deploy_seq = 0u64;
     let mut desynced = false;
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
-    let mut in_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
-    let mut out_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
+    let mut in_buf = alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice();
+    let mut out_buf = alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice();
     let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
@@ -921,8 +920,8 @@ fn dispatch_request(
     ack_ptr: *const WorkerAckShm,
     req_id: u64,
     wire: &[u8],
-    in_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-    out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
+    in_buf: &mut [u8],
+    out_buf: &mut [u8],
 ) -> WorkerReply {
     let Some((method, path, body)) = decode_http_wire(wire) else {
         return make_cqe(req_id, 400, b"bad ipc\n");
@@ -1023,8 +1022,8 @@ fn run_multi_turn(
     req_id: u64,
     max_turns: usize,
     first_in_len: usize,
-    in_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-    out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
+    in_buf: &mut [u8],
+    out_buf: &mut [u8],
 ) -> WorkerReply {
     let mut cmd_errs: VecDeque<(u64, u8)> = VecDeque::new();
     let mut cur_in_len = first_in_len;
@@ -1064,6 +1063,20 @@ fn run_multi_turn(
                 };
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, reason);
                 return make_cqe(req_id, 500, b"worker trap\n");
+            }
+            Err(StepError::CopyOutOfFuel) => {
+                reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "CopyOutOfFuel");
+                return make_cqe(req_id, 500, b"worker copy fuel\n");
+            }
+            Err(StepError::InputTooLarge) => {
+                if turn == 0 {
+                    // Input exceeded instance's dynamic I/O cap (or guest declined alloc):
+                    // return 413 cleanly WITHOUT resetting the object's Store.
+                    return make_cqe(req_id, 413, b"payload too large\n");
+                }
+                // On turn > 0 (tiny CmdErr input), declining alloc indicates dirty/OOM state.
+                reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "AllocFailed");
+                return make_cqe(req_id, 500, b"worker error\n");
             }
             Err(StepError::Bounds) => {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Bounds");

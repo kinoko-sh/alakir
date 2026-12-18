@@ -135,7 +135,7 @@ impl ActorState {
     }
 }
 
-static IO: GuestIoBufs = GuestIoBufs::new();
+static IO: GuestIoBufs<MAX_ACTOR_IO_LEN> = GuestIoBufs::new();
 static STATE: WasmCell<ActorState> = WasmCell::new(ActorState::new());
 
 export_guest_alloc!(IO);
@@ -157,7 +157,7 @@ enum StepOut {
     RawPacked(u64),
 }
 
-fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> StepOut {
+fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8]) -> StepOut {
     let mut batch = CmdBatchWriter::new(out);
 
     match input {
@@ -220,6 +220,28 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
                         }
                         b"/bad-ptr" => {
                             return StepOut::RawPacked((0xFFFF_0000u64 << 32) | 64);
+                        }
+                        b"/copy-dos-ok" => {
+                            // Calibrated control route: runs the EXACT same loop as `/copy-dos`
+                            // and returns a tiny reply, proving `step_fn` completes with positive
+                            // fuel (~200-800 remaining) and only the 24 KiB copy trips `CopyOutOfFuel`.
+                            let mut acc = 1u64;
+                            for i in 0..26_250u64 {
+                                acc = core::hint::black_box(acc.wrapping_add(i));
+                            }
+                            let _ = core::hint::black_box(acc);
+                            let _ = batch.push_reply_http(req_id, 200, b"copy-ok\n");
+                            return StepOut::BatchLen(batch.finish().unwrap_or(0));
+                        }
+                        b"/copy-dos" => {
+                            // Exact same loop as `/copy-dos-ok`, then returns 24 KiB `out_len`
+                            // (copy cost = 1536 fuel > remaining fuel) -> MUST trap `CopyOutOfFuel`!
+                            let mut acc = 1u64;
+                            for i in 0..26_250u64 {
+                                acc = core::hint::black_box(acc.wrapping_add(i));
+                            }
+                            let _ = core::hint::black_box(acc);
+                            return StepOut::BatchLen(24 * 1024);
                         }
                         b"/reply-flood" => {
                             for fake_id in 1..=17u64 {

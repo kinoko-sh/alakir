@@ -32,7 +32,15 @@ pub const MAX_EGRESS_PATH_LEN: usize = 256;
 pub const MAX_EGRESS_BODY_LEN: usize = 24 * 1024;
 pub const MAX_PG_BRANCH_LEN: usize = 32;
 pub const MAX_PG_QUERY_LEN: usize = 8 * 1024;
-pub const MAX_ACTOR_IO_LEN: usize = 8192;
+pub const MAX_ACTOR_IO_LEN: usize = 32 * 1024;
+
+// Compile-time guarantee that every advertised IPC limit fits cleanly inside `MAX_ACTOR_IO_LEN`
+// and `MAX_NET_IPC_REQ_LEN` (no unreachable dead-zone between slab IPC and Wasm guest I/O).
+const _: () = assert!(MAX_ACTOR_IO_LEN <= MAX_NET_IPC_REQ_LEN);
+const _: () = assert!(MAX_HTTP_REQ_BODY_LEN + 256 + 64 <= MAX_ACTOR_IO_LEN);
+const _: () = assert!(MAX_HTTP_BODY_LEN + 64 <= MAX_ACTOR_IO_LEN);
+const _: () = assert!(MAX_PG_QUERY_LEN + MAX_PG_BRANCH_LEN + 64 <= MAX_ACTOR_IO_LEN);
+const _: () = assert!(MAX_EGRESS_BODY_LEN + MAX_EGRESS_PATH_LEN + 64 <= MAX_ACTOR_IO_LEN);
 
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
 pub const EGRESS_TARGET_S3: u16 = 1;
@@ -577,5 +585,53 @@ mod tests {
         assert!(!is_valid_route_path_prefix(b"/__alakir"));
         assert!(!is_valid_route_path_prefix(b"/a/../b"));
         assert!(!is_valid_route_path_prefix(b"/a%2fb"));
+    }
+
+    #[test]
+    fn dynamic_guest_io_disjoint_borrows_and_lifecycle() {
+        mod dyn_io_test {
+            extern crate std;
+            use crate::define_dynamic_guest_io;
+            define_dynamic_guest_io!(TEST_IO, 16384);
+
+            pub fn run() {
+                // Over-cap allocation cleanly returns 0.
+                assert_eq!(alakir_io_alloc(16385), 0);
+                // Zero-length allocation returns non-null valid pointer and validates empty slice.
+                let p0 = alakir_io_alloc(0);
+                assert_ne!(p0, 0);
+                assert_eq!(unsafe { TEST_IO.validated_in(p0, 0) }, Some(&[][..]));
+                assert_eq!(unsafe { TEST_IO.validated_in(p0, 1) }, None);
+                assert_eq!(unsafe { TEST_IO.validated_in(p0.wrapping_add(1), 0) }, None);
+                alakir_io_free(p0, 0);
+                // Double-free and unknown-ptr free are harmless no-ops.
+                alakir_io_free(p0, 0);
+                alakir_io_free(0xDEAD_BEEF, 64);
+                assert_eq!(unsafe { TEST_IO.validated_in(p0, 0) }, None);
+
+                // Full-cap allocation + simultaneous disjoint borrow of `validated_in` & `with_out_mut`.
+                let p_big = alakir_io_alloc(16384);
+                assert_ne!(p_big, 0);
+                let out_len = unsafe {
+                    let inp = TEST_IO.validated_in(p_big, 16384).expect("valid in");
+                    assert_eq!(inp.len(), 16384);
+                    TEST_IO.with_out_mut(|out| {
+                        assert_eq!(out.len(), 16384);
+                        out[0] = inp[0] ^ 0x5A;
+                        1usize
+                    })
+                };
+                let packed = TEST_IO.pack_out(out_len);
+                assert_eq!((packed & 0xFFFF_FFFF) as usize, 1);
+                assert_ne!(packed >> 32, 0);
+
+                // Freeing oversized input shrinks `in_buf` while subsequent small alloc reuses cleanly.
+                alakir_io_free(p_big, 16384);
+                let p_small = alakir_alloc(128);
+                assert_ne!(p_small, 0);
+                assert_eq!(unsafe { TEST_IO.validated_in(p_small, 128) }.unwrap().len(), 128);
+            }
+        }
+        dyn_io_test::run();
     }
 }

@@ -143,12 +143,16 @@ ARMv8 Stage-1 L3 descriptor bit 55 (`PTE_SW_OWNED = 1 << 55`, within software-de
 
 ---
 
-## 6. Planned Subsequent Sub-Slices (`16b-2` – `16d`)
+## 6. Slice `16b-2` — Dynamic Wasm Guest I/O ABI & Fuel-Metered Copies (Landed)
 
-### `16b-2` — Dynamic Wasm Guest I/O ABI
-- Replace the 4.5 KiB fixed guest I/O buffer with guest-allocated dynamic I/O (`alakir_io_alloc` / `alakir_io_free`, capped at `<= max_memory / 4`).
-- Meter host-to-guest and guest-to-host copies against step fuel (preventing zero-fuel DoS via giant buffer copies).
-- Move `out_buf` off the EL0 stack onto heap/reusable scratch buffers so large responses never threaten the 128 KiB EL0 stack.
+- **Raised Guest I/O Envelope (`32 KiB`):** `MAX_ACTOR_IO_LEN` is raised to `32 * 1024` matching `NET_SLAB_BYTES`, with compile-time assertions guaranteeing every advertised limit (`16 KiB` HTTP req/resp, `8 KiB` PG query, `24 KiB` S3 egress) fits end-to-end with zero dead zone.
+- **Dynamic Guest I/O (`alakir_io_alloc` / `alakir_io_free`):** `alakir-wasm-host::GuestInstance` prefers `alakir_io_alloc` (falling back to static `alakir_alloc`) and reclaims oversized `in_buf` (`> 4 KiB`) via `alakir_io_free` when fuel headroom exists (and on the next `alloc` as fallback). `core-raft` and `mini-neon` use `define_dynamic_guest_io!` (two disjoint `WasmCell`s, reusable `out_buf`, fallible `try_reserve_exact` `in_buf` shrinking back to `<= 4096 B`, 64 KiB shadow stack via `build.rs`), while zero-`alloc` workers default to `GuestIoBufs<8192>` and opt in to `GuestIoBufs<MAX_ACTOR_IO_LEN>` (32 KiB) where needed.
+- **Per-Instance Cap & Fuel-Metered Copies:** `GuestInstance` caps single-step I/O at `min(MAX_ACTOR_IO_LEN, max_memory_bytes / 4)`, returns `StepError::InputTooLarge` (`413` without resetting the `Store` on Turn 0) when input exceeds the cap or `alloc` returns `0`, and charges `copy_fuel_cost(bytes) = ceil(bytes / 16)` immediately before both host->guest `memory.write` and guest->host `memory.read` (returning distinct `StepError::CopyOutOfFuel` -> `500 "copy fuel\n"`). Note: Wasmtime 42 charges 1 fuel per Wasm `bulk-memory` op regardless of length (signed `deploy.pub` modules are required; future EL1 timer-driven epoch interruption will bound untrusted Turn-1 bulk-memory CPU).
+- **Zero Stack Scratch:** Both `alakir-wasm-sys` and `alakir-wasm-worker` allocate `in_buf`/`out_buf` directly on the EL0 heap via `vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice()`.
+
+---
+
+## 7. Planned Subsequent Sub-Slices (`16c` – `16d`)
 
 ### `16c` — Mini-Neon Variable-Length 4 KiB Slotted Pages & Multi-Block WAL
 - Replace 64-byte fixed rows / 14 B `TEXT` caps with 4 KiB slotted pages (header + line-pointer array growing forward, variable-length tuples growing backward, up to ~3.5 KiB per row).
