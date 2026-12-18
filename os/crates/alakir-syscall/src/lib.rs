@@ -879,6 +879,72 @@ pub mod user {
         }
     }
 
+    /// Map a `SharedMem` capability at `target_va` and verify it is large and aligned enough for `T`.
+    #[inline]
+    pub fn map_shared_typed<T>(cap: CapSlot, target_va: VirtAddr) -> Result<*mut T, SysError> {
+        let shm = map_shared(cap, target_va)?;
+        if shm.len() < core::mem::size_of::<T>()
+            || !(shm.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>())
+        {
+            return Err(SysError::InvalidArg);
+        }
+        Ok(shm.as_ptr().cast::<T>())
+    }
+
+    /// Verify a `ReadOnly`-mapped shared region rejects kernel writes (`SYS_GETRANDOM` -> `Fault`).
+    #[inline]
+    pub fn verify_ro_shm(tag: &str, va: VirtAddr, label: &str) -> Result<(), SysError> {
+        expect_err(getrandom_raw(va, 1), SysError::Fault, tag, label)
+    }
+
+    /// Verify full 32-slot capability hygiene for an unprivileged EL0 service:
+    /// - Zero `Root` (`spawn` + `new_shared` rejected with `Perm`)
+    /// - Empty tail slots `first_empty_slot..MAX_CAPS` reject `map_shared`, `ipc_call`, `map_mmio`
+    /// - When `expect_zero_mmio` is true, ALL `0..MAX_CAPS` reject `map_mmio` and `alloc_dma` fails
+    pub fn verify_cap_hygiene(
+        tag: &str,
+        first_empty_slot: u64,
+        expect_zero_mmio: bool,
+        probe_mmio_va: VirtAddr,
+        probe_shm_va: VirtAddr,
+        probe_dma_va: VirtAddr,
+    ) -> Result<(), SysError> {
+        let mmio_start = if expect_zero_mmio { 0 } else { first_empty_slot };
+        for slot in mmio_start..(MAX_CAPS as u64) {
+            expect_err(
+                map_mmio(CapSlot(slot), probe_mmio_va),
+                SysError::Perm,
+                tag,
+                "map_mmio",
+            )?;
+        }
+        for slot in first_empty_slot..(MAX_CAPS as u64) {
+            expect_err(
+                map_shared(CapSlot(slot), probe_shm_va),
+                SysError::Perm,
+                tag,
+                "empty slot map_shared",
+            )?;
+            expect_err(
+                ipc_call(CapSlot(slot), [0; 4]),
+                SysError::Perm,
+                tag,
+                "empty slot ipc_call",
+            )?;
+        }
+        if expect_zero_mmio {
+            expect_err(alloc_dma(1, probe_dma_va), SysError::Perm, tag, "alloc_dma")?;
+        }
+        expect_err(spawn(ElfId::Init, 0), SysError::Perm, tag, "spawn")?;
+        expect_err(
+            new_shared(1, CapSlot(first_empty_slot)),
+            SysError::Perm,
+            tag,
+            "new_shared",
+        )?;
+        Ok(())
+    }
+
     pub fn print_args(args: fmt::Arguments<'_>) {
         let mut out = LogBuf::new();
         let _ = out.write_fmt(args);

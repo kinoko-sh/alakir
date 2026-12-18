@@ -12,7 +12,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -26,7 +26,6 @@ pub const BLK_RING_CAP: usize = 8;
 pub const BLK_PAYLOAD_BYTES: usize = 4096;
 
 /// Opcodes stored in `TlsNetRec::op` between `netd` (untrusted ciphertext TCP) and `tlsd`.
-pub const TLS_NET_CLUSTER_CFG: u32 = 1;
 pub const TLS_NET_OPEN_SERVER_PEER: u32 = 2;
 pub const TLS_NET_OPEN_CLIENT_PEER: u32 = 3;
 pub const TLS_NET_OPEN_SERVER_ADMIN: u32 = 4;
@@ -177,6 +176,18 @@ pub struct NetSqe {
     pub data: [u8; NET_PAYLOAD_BYTES],
 }
 
+impl NetSqe {
+    #[inline]
+    pub const fn zeroed(req_id: u64) -> Self {
+        Self {
+            req_id,
+            len: 0,
+            _pad: 0,
+            data: [0; NET_PAYLOAD_BYTES],
+        }
+    }
+}
+
 /// Completion record from `wasm-sys` -> `netd` (inline HTTP response body).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -188,11 +199,61 @@ pub struct NetCqe {
     pub data: [u8; NET_PAYLOAD_BYTES],
 }
 
+impl NetCqe {
+    #[inline]
+    pub fn from_slice(req_id: u64, status: u16, body: &[u8]) -> Self {
+        let len = body.len().min(NET_PAYLOAD_BYTES);
+        let mut cqe = Self {
+            req_id,
+            status,
+            len: len as u16,
+            _pad: 0,
+            data: [0; NET_PAYLOAD_BYTES],
+        };
+        cqe.data[..len].copy_from_slice(&body[..len]);
+        cqe
+    }
+}
+
 /// Bidirectional shared-memory channel between `netd` and `wasm-sys`.
 #[repr(C, align(4096))]
 pub struct NetWasmChannel {
     pub sq: RingBuf<NetSqe, NET_RING_CAP>,
     pub cq: RingBuf<NetCqe, NET_RING_CAP>,
+}
+
+impl NetWasmChannel {
+    /// Split into `(sq_producer, cq_consumer)` for the client side (`netd` / `tlsd`).
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `NetWasmChannel` with a single client/server pair.
+    #[inline]
+    pub unsafe fn split_client(
+        chan: *const Self,
+    ) -> (Producer<NetSqe, NET_RING_CAP>, Consumer<NetCqe, NET_RING_CAP>) {
+        unsafe {
+            (
+                Producer::new(&raw const (*chan).sq),
+                Consumer::new(&raw const (*chan).cq),
+            )
+        }
+    }
+
+    /// Split into `(sq_consumer, cq_producer)` for the server side (`wasm-sys` / `wasm-worker`).
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `NetWasmChannel` with a single client/server pair.
+    #[inline]
+    pub unsafe fn split_server(
+        chan: *const Self,
+    ) -> (Consumer<NetSqe, NET_RING_CAP>, Producer<NetCqe, NET_RING_CAP>) {
+        unsafe {
+            (
+                Consumer::new(&raw const (*chan).sq),
+                Producer::new(&raw const (*chan).cq),
+            )
+        }
+    }
 }
 
 /// Bidirectional shared-memory channel between `netd` (raw TCP ciphertext) and `tlsd`.
@@ -207,10 +268,67 @@ pub struct TlsNetRec {
     pub data: [u8; TLS_CHUNK_BYTES],
 }
 
+impl TlsNetRec {
+    #[inline]
+    pub const fn ctrl(conn_id: u64, op: u32, arg: u32) -> Self {
+        Self {
+            conn_id,
+            op,
+            arg,
+            len: 0,
+            _pad: 0,
+            data: [0; TLS_CHUNK_BYTES],
+        }
+    }
+
+    #[inline]
+    pub fn with_data(conn_id: u64, op: u32, arg: u32, payload: &[u8]) -> Self {
+        let len = payload.len().min(TLS_CHUNK_BYTES);
+        let mut rec = Self::ctrl(conn_id, op, arg);
+        rec.len = len as u32;
+        rec.data[..len].copy_from_slice(&payload[..len]);
+        rec
+    }
+}
+
 #[repr(C, align(4096))]
 pub struct NetTlsChannel {
     pub sq: RingBuf<TlsNetRec, TLS_RING_CAP>,
     pub cq: RingBuf<TlsNetRec, TLS_RING_CAP>,
+}
+
+impl NetTlsChannel {
+    /// Split into `(sq_producer, cq_consumer)` for `netd`.
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `NetTlsChannel`.
+    #[inline]
+    pub unsafe fn split_netd(
+        chan: *const Self,
+    ) -> (Producer<TlsNetRec, TLS_RING_CAP>, Consumer<TlsNetRec, TLS_RING_CAP>) {
+        unsafe {
+            (
+                Producer::new(&raw const (*chan).sq),
+                Consumer::new(&raw const (*chan).cq),
+            )
+        }
+    }
+
+    /// Split into `(sq_consumer, cq_producer)` for `tlsd`.
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `NetTlsChannel`.
+    #[inline]
+    pub unsafe fn split_tlsd(
+        chan: *const Self,
+    ) -> (Consumer<TlsNetRec, TLS_RING_CAP>, Producer<TlsNetRec, TLS_RING_CAP>) {
+        unsafe {
+            (
+                Consumer::new(&raw const (*chan).sq),
+                Producer::new(&raw const (*chan).cq),
+            )
+        }
+    }
 }
 
 /// Submission record from `wasm-sys` -> `blkd` (inline 4 KiB write payload).
@@ -224,6 +342,19 @@ pub struct BlkSqe {
     pub data: [u8; BLK_PAYLOAD_BYTES],
 }
 
+impl BlkSqe {
+    #[inline]
+    pub const fn new(io_id: u64, lba: u64, op: u32) -> Self {
+        Self {
+            io_id,
+            lba,
+            op,
+            _pad: 0,
+            data: [0; BLK_PAYLOAD_BYTES],
+        }
+    }
+}
+
 /// Completion record from `blkd` -> `wasm-sys` (inline 4 KiB read payload).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -235,11 +366,58 @@ pub struct BlkCqe {
     pub data: [u8; BLK_PAYLOAD_BYTES],
 }
 
+impl BlkCqe {
+    #[inline]
+    pub const fn new(io_id: u64, status: i64) -> Self {
+        Self {
+            io_id,
+            status,
+            _pad0: 0,
+            _pad1: 0,
+            data: [0; BLK_PAYLOAD_BYTES],
+        }
+    }
+}
+
 /// Bidirectional shared-memory channel between `wasm-sys` and `blkd` (queue depth 8).
 #[repr(C, align(4096))]
 pub struct WasmBlkChannel {
     pub sq: RingBuf<BlkSqe, BLK_RING_CAP>,
     pub cq: RingBuf<BlkCqe, BLK_RING_CAP>,
+}
+
+impl WasmBlkChannel {
+    /// Split into `(sq_producer, cq_consumer)` for `wasm-sys`.
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `WasmBlkChannel`.
+    #[inline]
+    pub unsafe fn split_client(
+        chan: *const Self,
+    ) -> (Producer<BlkSqe, BLK_RING_CAP>, Consumer<BlkCqe, BLK_RING_CAP>) {
+        unsafe {
+            (
+                Producer::new(&raw const (*chan).sq),
+                Consumer::new(&raw const (*chan).cq),
+            )
+        }
+    }
+
+    /// Split into `(sq_consumer, cq_producer)` for `blkd`.
+    ///
+    /// # Safety
+    /// `chan` must point to a mapped, zero-initialized `WasmBlkChannel`.
+    #[inline]
+    pub unsafe fn split_server(
+        chan: *const Self,
+    ) -> (Consumer<BlkSqe, BLK_RING_CAP>, Producer<BlkCqe, BLK_RING_CAP>) {
+        unsafe {
+            (
+                Consumer::new(&raw const (*chan).sq),
+                Producer::new(&raw const (*chan).cq),
+            )
+        }
+    }
 }
 
 unsafe impl RingRecord for NetSqe {}
@@ -342,6 +520,82 @@ pub struct WorkerAckShm {
     pub staged_version: AtomicU64,
     pub caps_denied_total: AtomicU64,
     pub apps: [AppSlotSummary; MAX_WORKER_ACK_APPS],
+}
+
+/// Volatile copy-once byte copy out of shared memory (never constructs `&[u8]` over SHM).
+///
+/// # Safety
+/// `src` must be valid for `dst.len()` volatile byte reads.
+#[inline]
+pub unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = unsafe { ptr::read_volatile(src.add(i)) };
+    }
+}
+
+/// Volatile copy-once byte copy into shared memory (never constructs `&mut [u8]` over SHM).
+///
+/// # Safety
+/// `dst` must be valid for `src.len()` volatile byte writes.
+#[inline]
+pub unsafe fn volatile_copy_to_shm(dst: *mut u8, src: &[u8]) {
+    for (i, &b) in src.iter().enumerate() {
+        unsafe { ptr::write_volatile(dst.add(i), b) };
+    }
+}
+
+/// Consistent snapshot read from an `AppSlotSummary` under its even/odd seqlock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSlotSnapshot {
+    pub name_buf: [u8; DEPLOY_SHM_APP_NAME_CAP],
+    pub name_len: usize,
+    pub format: u8,
+    pub object_count: u8,
+    pub version: u64,
+    pub reqs: u64,
+    pub traps: u64,
+}
+
+impl AppSlotSnapshot {
+    #[inline]
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name_buf[..self.name_len]
+    }
+}
+
+impl AppSlotSummary {
+    /// Read a tear-free active snapshot using the ARM64 even/odd per-slot seqlock.
+    pub fn read_seqlock(&self) -> Option<AppSlotSnapshot> {
+        for _ in 0..4 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 1 {
+                continue;
+            }
+            let active = self.active.load(Ordering::Relaxed);
+            let name_len =
+                (self.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
+            let mut name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
+            for (j, slot) in name_buf[..name_len].iter_mut().enumerate() {
+                *slot = self.app_name[j].load(Ordering::Relaxed);
+            }
+            let snap = AppSlotSnapshot {
+                name_buf,
+                name_len,
+                format: self.format.load(Ordering::Relaxed),
+                object_count: self.object_count.load(Ordering::Relaxed),
+                version: self.version.load(Ordering::Relaxed),
+                reqs: self.reqs.load(Ordering::Relaxed),
+                traps: self.traps.load(Ordering::Relaxed),
+            };
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 != s2 {
+                continue;
+            }
+            return (active == 1).then_some(snap);
+        }
+        None
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<AppSlotSummary>() == 64);
