@@ -74,8 +74,7 @@ impl ColType {
         }
     }
 
-    #[allow(dead_code)] // Used by Slice 16d `pg_catalog.pg_attribute` / `pg_type`
-    pub fn pg_type_oid(self) -> u32 {
+    pub const fn pg_type_oid(self) -> u32 {
         match self {
             Self::Int4 => 23,
             Self::Text => 25,
@@ -84,6 +83,44 @@ impl ColType {
             Self::Bytea => 17,
         }
     }
+
+    pub const fn pg_typname(self) -> &'static str {
+        match self {
+            Self::Int4 => "int4",
+            Self::Text => "text",
+            Self::Bool => "bool",
+            Self::Int8 => "int8",
+            Self::Bytea => "bytea",
+        }
+    }
+
+    pub const fn pg_format_type(self) -> &'static str {
+        match self {
+            Self::Int4 => "integer",
+            Self::Text => "text",
+            Self::Bool => "boolean",
+            Self::Int8 => "bigint",
+            Self::Bytea => "bytea",
+        }
+    }
+
+    pub const fn pg_typlen(self) -> i16 {
+        match self {
+            Self::Int4 => 4,
+            Self::Int8 => 8,
+            Self::Bool => 1,
+            Self::Text | Self::Bytea => -1,
+        }
+    }
+
+    pub const fn pg_attstorage(self) -> &'static str {
+        match self {
+            Self::Int4 | Self::Int8 | Self::Bool => "p",
+            Self::Text | Self::Bytea => "x",
+        }
+    }
+
+    pub const ALL: [Self; 5] = [Self::Bool, Self::Bytea, Self::Int8, Self::Int4, Self::Text];
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

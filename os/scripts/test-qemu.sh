@@ -193,6 +193,7 @@ python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" "$BASE_TARGET_DIR" "$HOST_TRIPLE"
 import concurrent.futures
 import http.client
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -488,7 +489,7 @@ class PgClient:
                     vlen = self.struct.unpack("!i", payload[pos : pos + 4])[0]
                     pos += 4
                     if vlen < 0:
-                        vals.append("")
+                        vals.append(None)
                     else:
                         vals.append(payload[pos : pos + vlen].decode("utf-8", errors="replace"))
                         pos += vlen
@@ -1065,6 +1066,103 @@ def run_boot(
                     ("3", long_note),
                 ], f"notes select failed: {note_rows} {err}"
 
+                # Slice 16d: `psql` pg_catalog introspection + 8 KiB fuel-safety + real NULL encoding!
+                # 8 KiB adversarial `:5432` SELECT MUST complete cleanly without OutOfFuel actor reset!
+                _, _, err = pg.query("SELECT * FROM notes WHERE body = '" + ("a" * 7900) + "'")
+                assert err is None, f"8 KiB SELECT must not trap/error: {err}"
+
+                psql_d_sql = (
+                    'SELECT n.nspname as "Schema", c.relname as "Name", '
+                    "CASE c.relkind WHEN 'r' THEN 'table' END as \"Type\", "
+                    'pg_catalog.pg_get_userbyid(c.relowner) as "Owner" '
+                    "FROM pg_catalog.pg_class c "
+                    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relkind IN ('r','p','v','m','S','f','') "
+                    "AND n.nspname <> 'pg_catalog' AND pg_catalog.pg_table_is_visible(c.oid) "
+                    "ORDER BY 1,2;"
+                )
+                cat_rows, _, err = pg.query(psql_d_sql)
+                print(f"    PG :5432 psql \\d (main) -> {cat_rows}", flush=True)
+                assert err is None and cat_rows == [
+                    ("public", "notes", "table", "alakir"),
+                    ("public", "users", "table", "alakir"),
+                ], f"psql \\d failed: {cat_rows} {err}"
+
+                oid_rows, _, err = pg.query(
+                    "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c "
+                    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relname OPERATOR(pg_catalog.~) '^(notes)$' COLLATE pg_catalog.default "
+                    "AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3;"
+                )
+                assert err is None and len(oid_rows) == 1 and oid_rows[0][2] == "notes", f"\\d notes oid failed: {oid_rows} {err}"
+                notes_oid = oid_rows[0][0]
+                attr_rows, _, err = pg.query(
+                    "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), "
+                    "(SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d "
+                    " WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), "
+                    "a.attnotnull, "
+                    "(SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t "
+                    " WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation, "
+                    "a.attidentity, a.attgenerated "
+                    f"FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{notes_oid}' "
+                    "AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;"
+                )
+                print(f"    PG :5432 psql \\d notes -> {[(r[0], r[1], r[2]) for r in attr_rows]}", flush=True)
+                # Verify real PG v3 SQL NULL (`None`, wire `-1`) on `adsrc` (index 2) and `attcollation` (index 4)!
+                assert err is None and [(r[0], r[1], r[2], r[4]) for r in attr_rows] == [
+                    ("id", "integer", None, None),
+                    ("body", "text", None, None),
+                ], f"\\d notes attrs failed: {attr_rows} {err}"
+
+                # Fail-closed checks over `:5432`: unsupported catalog projection, bad SET, branch privacy!
+                _, _, err = pg.query("SELECT count(*) FROM pg_catalog.pg_class")
+                assert err is not None and err.get("C") == "0A000", f"expected 0A000 on count(*): {err}"
+                _, _, err = pg.query("SET default_transaction_read_only = on")
+                assert err is not None and err.get("C") == "0A000", f"expected 0A000 on bad SET: {err}"
+
+                # If real `psql` CLI is installed on the host, verify EACH meta-command individually!
+                psql_bin = shutil.which("psql")
+                if psql_bin:
+                    dsn = f"postgresql://127.0.0.1:{pg_port}/main?sslmode=disable"
+                    def run_psql(cmd: str, expect_ok: bool = True):
+                        r = subprocess.run(
+                            [psql_bin, dsn, "-v", "ON_ERROR_STOP=1", "-c", cmd],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        if expect_ok:
+                            assert r.returncode == 0, f"psql {cmd!r} failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+                        else:
+                            assert r.returncode != 0, f"psql {cmd!r} unexpectedly succeeded: out={r.stdout!r}"
+                        return r.stdout, r.stderr
+
+                    out_d, _ = run_psql(r"\d")
+                    assert "public" in out_d and "notes" in out_d and "users" in out_d, f"bad \\d: {out_d!r}"
+                    out_dtp, _ = run_psql(r"\dt+")
+                    assert "permanent" in out_dtp and "heap" in out_dtp, f"bad \\dt+: {out_dtp!r}"
+                    out_dn_tbl, _ = run_psql(r"\d notes")
+                    assert "integer" in out_dn_tbl and "text" in out_dn_tbl, f"bad \\d notes: {out_dn_tbl!r}"
+                    out_dnp_tbl, _ = run_psql(r"\d+ notes")
+                    assert "plain" in out_dnp_tbl and "extended" in out_dnp_tbl and "Access method: heap" in out_dnp_tbl, f"bad \\d+ notes: {out_dnp_tbl!r}"
+                    _, err_ab = run_psql(r'\d "a.b"', expect_ok=False)
+                    assert "Did not find any relation" in err_ab, f"E'...' filter dropped on \\d \"a.b\": {err_ab!r}"
+                    out_l, _ = run_psql(r"\l")
+                    assert "main" in out_l and "dev" not in out_l, f"\\l must respect branch privacy: {out_l!r}"
+                    out_lp, _ = run_psql(r"\l+")
+                    assert "main" in out_lp and "pg_default" in out_lp, f"bad \\l+: {out_lp!r}"
+                    out_schp, _ = run_psql(r"\dn+")
+                    assert "public" in out_schp and "standard public schema" in out_schp, f"bad \\dn+: {out_schp!r}"
+                    out_du, _ = run_psql(r"\du")
+                    assert "alakir" in out_du and "Superuser" in out_du, f"bad \\du: {out_du!r}"
+                    out_dup, _ = run_psql(r"\du+")
+                    assert "alakir" in out_dup and "Bypass RLS" in out_dup, f"bad \\du+: {out_dup!r}"
+                    out_scs, _ = run_psql("SHOW standard_conforming_strings;")
+                    assert "on" in out_scs, f"bad SHOW standard_conforming_strings: {out_scs!r}"
+                    out_set, _ = run_psql("SET application_name = 'qemu;test';")
+                    assert "SET" in out_set, f"bad safe SET: {out_set!r}"
+                    _, err_bad_set = run_psql("SET default_transaction_read_only = on;", expect_ok=False)
+                    assert "not supported" in err_bad_set, f"expected not supported on bad SET: {err_bad_set!r}"
+                    print("    Real psql CLI (13 commands incl. \\l+, \\du+, \\dn+, \\d+ notes, E'...', fail-closed SET) PASS", flush=True)
+
                 # Real TLS 1.3 + AWS SigV4 S3 DeltaLayer upload (`FLUSH S3` via mTLS) + cache eviction + cold GET hydration!
                 st, ftag = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"FLUSH S3")
                 print(f"    mTLS :8443 FLUSH S3 (TLS 1.3 + SigV4 PUT) -> {st} {ftag.strip()!r}", flush=True)
@@ -1327,6 +1425,22 @@ def run_boot(
 
             pg_main = PgClient(pg_port, database="main")
             try:
+                # Slice 16d: run `\d` FIRST on cold reboot (empty cache) to prove S3 hydration of CATALOG_PAGE!
+                cat_rows, _, err = pg_main.query(
+                    'SELECT n.nspname as "Schema", c.relname as "Name", '
+                    "CASE c.relkind WHEN 'r' THEN 'table' END as \"Type\", "
+                    'pg_catalog.pg_get_userbyid(c.relowner) as "Owner" '
+                    "FROM pg_catalog.pg_class c "
+                    "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relkind IN ('r','p','v','m','S','f','') "
+                    "AND n.nspname <> 'pg_catalog' AND pg_catalog.pg_table_is_visible(c.oid) "
+                    "ORDER BY 1,2;"
+                )
+                print(f"    PG :5432 reboot psql \\d (main, cold S3 hydration) -> {cat_rows}", flush=True)
+                assert err is None and cat_rows == [
+                    ("public", "notes", "table", "alakir"),
+                    ("public", "users", "table", "alakir"),
+                ], f"reboot cold \\d failed: {cat_rows} {err}"
                 rows, _, err = pg_main.query("SELECT * FROM users")
                 print(f"    PG :5432 reboot SELECT (main, S3 cold hydration) -> {rows}", flush=True)
                 assert err is None and rows == [("1", "alice"), ("2", "bob")], f"reboot main lost data: {rows} {err}"

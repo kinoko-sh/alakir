@@ -160,7 +160,8 @@ ARMv8 Stage-1 L3 descriptor bit 55 (`PTE_SW_OWNED = 1 << 55`, within software-de
 
 ---
 
-## 8. Planned Subsequent Sub-Slice (`16d`)
+## 8. Slice `16d` — `psql` Catalog Compatibility (Landed)
 
-### `16d` — `psql` Catalog Compatibility
-- Serve `pg_catalog.pg_class`, `pg_namespace`, `pg_attribute`, `pg_type`, and `pg_roles` virtual views inside `mini-neon` so `psql` `\d`, `\dt`, and `\d <table>` work natively over `:5432`.
+- **Virtual `pg_catalog` & `information_schema` (`os/actors/mini-neon/src/catalog.rs`):** Serves `psql` meta-commands (`\d`, `\dt`, `\d+`, `\dt+`, `\d <table>`, `\d+ <table>`, `\dv`/`\ds`/`\di`, `\l`, `\l+`, `\l <pat>`, `\dn`, `\dn+`, `\du`, `\du+` for PG 15 & PG 16+) and direct `SELECT *` queries against `pg_catalog.{pg_class,pg_namespace,pg_attribute,pg_type,pg_roles,pg_database,pg_tables,pg_am}` + `information_schema.{tables,columns}` inside Ring-3 Wasm (`alakir-netd` remains 100% zero-SQL while advertising `standard_conforming_strings=on`, `server_encoding=UTF8`, `DateStyle`, `TimeZone`, and `integer_datetimes=on`), alongside `SELECT current_database()/current_schema()/current_user`, `SHOW <param>`, allowlist-only `SET <param>`, and optional `public.` table qualifiers.
+- **Live Cold-Hydrated Introspection & Branch Privacy:** User table OIDs map deterministically to `16384 + rel` (disjoint from virtual database OIDs `20000 + idx`), column types expose authentic PostgreSQL OIDs/names (`integer`, `bigint`, `boolean`, `bytea`, `text`), `PgWireBuf::push_data_row_opt` emits real PG v3 SQL `NULL` (`-1`), unprivileged `:5432` `\l` sees only its connected branch (while mTLS `/admin/pg/sql` enumerates all Copy-on-Write branches), and catalog queries needing `CATALOG_PAGE` flow through `read_page_cached` + `FetchS3ForReq` so `\d` hydrates seamlessly from S3 on cold reboot.
+- **Single-Pass Fail-Closed Safety:** A single-pass `O(N)` zero-allocation scanner skips single/escape (`E'...'`)/double quotes and SQL comments (`--`, `/* */`) with full UTF-8 preservation (blocking 8 KiB `:5432` fuel-exhaustion DoS and literal hijacking), rejects embedded `;` multi-statement smuggling, fails closed (`0A000`) on unsupported catalog relations/projections/`WHERE` clauses/`SET` parameters, and evaluates `psql` regex patterns with a bounded (`<= 128 B`) `O(N*M)` DP matcher immune to ReDoS.

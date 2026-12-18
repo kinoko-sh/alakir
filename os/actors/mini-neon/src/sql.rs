@@ -2,6 +2,7 @@
 
 use alakir_core::safekeeper::Lsn;
 
+use crate::catalog::{CatalogParse, CatalogQuery, parse_catalog_query};
 use crate::page_store::{ColType, MAX_COL_NAME, MAX_COLS, MAX_TABLE_NAME};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,7 +10,14 @@ pub enum Stmt {
     Empty,
     SelectOne,
     SelectVersion,
+    SelectCurrentDatabase,
+    SelectCurrentSchema,
+    SelectCurrentUser,
     ShowStatus,
+    ShowParam(String),
+    SetParam,
+    Catalog(CatalogQuery),
+    Unsupported(&'static str),
     CreateTable {
         table: String,
         cols: Vec<String>,
@@ -158,6 +166,78 @@ fn is_valid_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn has_semicolon_outside_quotes(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if in_sq && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_sq = !in_sq;
+        } else if !in_sq && bytes[i] == b';' {
+            return true;
+        }
+        i += 1;
+    }
+    in_sq // Treat unterminated quote as invalid.
+}
+
+/// Allowlist-only `SET <param> (=|TO) <val>` validator so security/encoding settings like
+/// `SET default_transaction_read_only = on` or `SET ROLE` fail closed with SQLSTATE `0A000`.
+fn parse_safe_set(rest: &str) -> Stmt {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || has_semicolon_outside_quotes(trimmed) {
+        return Stmt::Unsupported("SET statement not supported");
+    }
+    // Split `<param> = <val>` or `<param> TO <val>` (case-insensitive `TO`).
+    let (raw_param, raw_val) = if let Some((l, r)) = trimmed.split_once('=') {
+        (l.trim(), r.trim())
+    } else if let Some(idx) = find_keyword_ci(trimmed, " TO ") {
+        (trimmed[..idx].trim(), trimmed[idx + 4..].trim())
+    } else {
+        return Stmt::Unsupported("SET parameter not supported");
+    };
+    let param = raw_param.to_ascii_lowercase();
+    let val = match unquote(raw_val) {
+        Ok(v) => v,
+        Err(_) => return Stmt::Unsupported("invalid SET value"),
+    };
+    let val_upper = val.trim().to_ascii_uppercase();
+    let allowed = match param.as_str() {
+        "application_name"
+        | "extra_float_digits"
+        | "client_min_messages"
+        | "statement_timeout"
+        | "lock_timeout"
+        | "idle_in_transaction_session_timeout" => true,
+        "client_encoding" => matches!(val_upper.as_str(), "UTF8" | "UTF-8" | "UNICODE"),
+        "timezone" | "time_zone" => matches!(val_upper.as_str(), "UTC" | "GMT" | "DEFAULT"),
+        "datestyle" | "date_style" => {
+            matches!(val_upper.as_str(), "ISO" | "ISO, MDY" | "DEFAULT")
+        }
+        "search_path" => matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "public" | "\"$user\", public" | "$user, public" | "default"
+        ),
+        "standard_conforming_strings" => matches!(val_upper.as_str(), "ON" | "TRUE" | "DEFAULT"),
+        _ => false,
+    };
+    if allowed {
+        Stmt::SetParam
+    } else {
+        Stmt::Unsupported("SET parameter or value not supported")
+    }
+}
+
+/// Strip an optional leading `public.` schema qualifier from a lowercased table name.
+fn normalize_table_ident(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_prefix("public.").unwrap_or(&lower).to_string()
+}
+
 pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
     let mut s = input.trim();
     while let Some(stripped) = s.strip_suffix(';') {
@@ -194,11 +274,66 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             stmt: Stmt::SelectVersion,
         });
     }
-    if upper == "SHOW STATUS" {
+    if upper == "SELECT CURRENT_DATABASE()" {
         return Ok(ParsedSql {
             fence_override,
-            stmt: Stmt::ShowStatus,
+            stmt: Stmt::SelectCurrentDatabase,
         });
+    }
+    if upper == "SELECT CURRENT_SCHEMA()" {
+        return Ok(ParsedSql {
+            fence_override,
+            stmt: Stmt::SelectCurrentSchema,
+        });
+    }
+    if upper == "SELECT CURRENT_USER"
+        || upper == "SELECT SESSION_USER"
+        || upper == "SELECT USER"
+    {
+        return Ok(ParsedSql {
+            fence_override,
+            stmt: Stmt::SelectCurrentUser,
+        });
+    }
+    if upper.starts_with("SHOW ") {
+        let param = s[5..].trim().to_ascii_lowercase();
+        if param == "status" {
+            return Ok(ParsedSql {
+                fence_override,
+                stmt: Stmt::ShowStatus,
+            });
+        }
+        if !is_valid_ident(&param) {
+            return Err("invalid SHOW parameter");
+        }
+        return Ok(ParsedSql {
+            fence_override,
+            stmt: Stmt::ShowParam(param),
+        });
+    }
+    if upper.starts_with("SET ") {
+        if has_semicolon_outside_quotes(s) {
+            return Err("multi-statement SET not supported");
+        }
+        return Ok(ParsedSql {
+            fence_override,
+            stmt: parse_safe_set(&s[4..]),
+        });
+    }
+    match parse_catalog_query(s) {
+        CatalogParse::Parsed(cat) => {
+            return Ok(ParsedSql {
+                fence_override,
+                stmt: Stmt::Catalog(cat),
+            });
+        }
+        CatalogParse::Unsupported(msg) => {
+            return Ok(ParsedSql {
+                fence_override,
+                stmt: Stmt::Unsupported(msg),
+            });
+        }
+        CatalogParse::NotCatalog => {}
     }
     if upper == "FLUSH S3" {
         return Ok(ParsedSql {
@@ -243,7 +378,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         if close <= open {
             return Err("malformed column list");
         }
-        let table = rest[..open].trim().to_ascii_lowercase();
+        let table = normalize_table_ident(&rest[..open]);
         if !is_valid_ident(&table) || table.len() > MAX_TABLE_NAME {
             return Err("invalid table name");
         }
@@ -282,7 +417,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         if table_part.contains('(') {
             return Err("explicit column list in INSERT not supported");
         }
-        let table = table_part.to_ascii_lowercase();
+        let table = normalize_table_ident(table_part);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }
@@ -311,7 +446,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         } else {
             (head.trim(), None)
         };
-        let table = table_str.to_ascii_lowercase();
+        let table = normalize_table_ident(table_str);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }
@@ -327,7 +462,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
     if upper.starts_with("UPDATE ") {
         let rest = s[7..].trim();
         let set_idx = find_keyword_ci(rest, " SET ").ok_or("missing SET")?;
-        let table = rest[..set_idx].trim().to_ascii_lowercase();
+        let table = normalize_table_ident(&rest[..set_idx]);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }
@@ -358,7 +493,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         } else {
             (rest.trim(), None)
         };
-        let table = table_str.to_ascii_lowercase();
+        let table = normalize_table_ident(table_str);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }

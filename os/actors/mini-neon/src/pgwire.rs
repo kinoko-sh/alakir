@@ -78,6 +78,29 @@ impl PgWireBuf {
         self.push_msg(b'D', &p)
     }
 
+    pub fn push_data_row_opt(&mut self, values: &[Option<&str>]) -> bool {
+        let Ok(n) = i16::try_from(values.len()) else {
+            return false;
+        };
+        let mut p = Vec::with_capacity(2 + values.len() * 16);
+        p.extend_from_slice(&n.to_be_bytes());
+        for opt in values {
+            match opt {
+                Some(v) => {
+                    let Ok(vlen) = i32::try_from(v.len()) else {
+                        return false;
+                    };
+                    p.extend_from_slice(&vlen.to_be_bytes());
+                    p.extend_from_slice(v.as_bytes());
+                }
+                None => {
+                    p.extend_from_slice(&(-1i32).to_be_bytes());
+                }
+            }
+        }
+        self.push_msg(b'D', &p)
+    }
+
     pub fn push_cmd_complete(&mut self, tag: &str) -> bool {
         let mut p = Vec::with_capacity(tag.len() + 1);
         p.extend_from_slice(tag.as_bytes());

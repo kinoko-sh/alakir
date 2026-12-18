@@ -10,6 +10,7 @@
 //! - Real TLS 1.3 + AWS SigV4 S3 immutable `DeltaLayer` uploads (`FLUSH S3`) and cold layer hydration (`GET`)
 //! - Native PostgreSQL v3 wire protocol (`:5432`) and HTTP `/pg/*` control endpoints
 
+mod catalog;
 mod codec;
 mod page_store;
 mod pgwire;
@@ -659,6 +660,83 @@ impl MiniNeonActor {
         }
     }
 
+    fn reply_rows_opt(
+        &self,
+        req: &IncomingReq,
+        cols: &[&str],
+        rows: &[Vec<Option<String>>],
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
+        match req.kind {
+            ReplyKind::PgWire => {
+                let mut w = PgWireBuf::new();
+                let mut ok = w.push_row_desc(cols);
+                for row in rows {
+                    let refs: Vec<Option<&str>> = row.iter().map(|v| v.as_deref()).collect();
+                    if !w.push_data_row_opt(&refs) {
+                        ok = false;
+                        break;
+                    }
+                }
+                let mut tag = FmtBuf::<32>::new();
+                let _ = write!(tag, "SELECT {}", rows.len());
+                ok = ok && w.push_cmd_complete(tag.as_str()) && w.push_ready();
+                if ok {
+                    let _ = batch.push_reply_http(req.req_id, 200, &w.into_bytes());
+                } else {
+                    let err = PgWireBuf::finish_error("54000", "result too large");
+                    let _ = batch.push_reply_http(req.req_id, 200, &err);
+                }
+            }
+            ReplyKind::HttpText => {
+                let mut out = String::with_capacity(256);
+                let mut ok = true;
+                for (i, c) in cols.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\t');
+                    }
+                    out.push_str(c);
+                    if out.len() > pgwire::MAX_PG_WIRE_BYTES {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    out.push('\n');
+                    if out.len() > pgwire::MAX_PG_WIRE_BYTES {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    'rows: for row in rows {
+                        for (i, v) in row.iter().enumerate() {
+                            if i > 0 {
+                                out.push('\t');
+                            }
+                            if let Some(s) = v {
+                                out.push_str(s);
+                            }
+                            if out.len() > pgwire::MAX_PG_WIRE_BYTES {
+                                ok = false;
+                                break 'rows;
+                            }
+                        }
+                        out.push('\n');
+                        if out.len() > pgwire::MAX_PG_WIRE_BYTES {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let _ = batch.push_reply_http(req.req_id, 200, out.as_bytes());
+                } else {
+                    self.reply_error(req, "54000", "result too large", batch);
+                }
+            }
+        }
+    }
+
     fn reply_error(
         &self,
         req: &IncomingReq,
@@ -1169,9 +1247,115 @@ impl MiniNeonActor {
                 self.reply_rows(
                     &req,
                     &["version"],
-                    &[vec!["AlakirOS Mini-Neon PostgreSQL 15.0 (wasm32)".to_string()]],
+                    &[vec![
+                        "PostgreSQL 16.0-alakir-mini-neon (AlakirOS wasm32)".to_string(),
+                    ]],
                     batch,
                 );
+            }
+            Stmt::SelectCurrentDatabase => {
+                if !self.pageserver.timelines.contains_key(&req.branch) {
+                    self.reply_error(&req, "3D000", "unknown branch", batch);
+                    return;
+                }
+                self.reply_rows(
+                    &req,
+                    &["current_database"],
+                    &[vec![req.branch.clone()]],
+                    batch,
+                );
+            }
+            Stmt::SelectCurrentSchema => {
+                self.reply_rows(
+                    &req,
+                    &["current_schema"],
+                    &[vec!["public".to_string()]],
+                    batch,
+                );
+            }
+            Stmt::SelectCurrentUser => {
+                self.reply_rows(
+                    &req,
+                    &["current_user"],
+                    &[vec!["alakir".to_string()]],
+                    batch,
+                );
+            }
+            Stmt::ShowParam(param) => {
+                let (col, val) = match param.as_str() {
+                    "server_version" => ("server_version", "16.0-alakir-mini-neon"),
+                    "server_version_num" => ("server_version_num", "160000"),
+                    "server_encoding" => ("server_encoding", "UTF8"),
+                    "client_encoding" => ("client_encoding", "UTF8"),
+                    "standard_conforming_strings" => ("standard_conforming_strings", "on"),
+                    "search_path" => ("search_path", "\"$user\", public"),
+                    "transaction_isolation" => ("transaction_isolation", "read committed"),
+                    "datestyle" | "date_style" => ("DateStyle", "ISO, MDY"),
+                    "timezone" | "time_zone" => ("TimeZone", "UTC"),
+                    "integer_datetimes" => ("integer_datetimes", "on"),
+                    "default_transaction_read_only" => ("default_transaction_read_only", "off"),
+                    _ => {
+                        let mut msg = FmtBuf::<96>::new();
+                        let _ = write!(msg, "unrecognized configuration parameter \"{param}\"");
+                        self.reply_error(&req, "42704", msg.as_str(), batch);
+                        return;
+                    }
+                };
+                self.reply_rows(&req, &[col], &[vec![val.to_string()]], batch);
+            }
+            Stmt::SetParam => {
+                self.reply_cmd_ok(&req, "SET", batch);
+            }
+            Stmt::Unsupported(msg) => {
+                self.trim_cache();
+                self.reply_error(&req, "0A000", msg, batch);
+            }
+            Stmt::Catalog(cq) => {
+                let Some(tl) = self.pageserver.timelines.get(&req.branch) else {
+                    self.trim_cache();
+                    self.reply_error(&req, "3D000", "unknown branch", batch);
+                    return;
+                };
+                let tables = if cq.needs_catalog_page() {
+                    let lsn = tl.last_record_lsn;
+                    match self.read_page_cached(&req.branch, CATALOG_PAGE, lsn, &mut req_pages) {
+                        Ok(p) => decode_catalog(&p),
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            self.begin_s3_fetch_for_req(
+                                req,
+                                lid,
+                                fetches_done,
+                                req_pages,
+                                pinned_layers,
+                                batch,
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            if req.privileged {
+                                let mut msg = FmtBuf::<96>::new();
+                                let _ = write!(msg, "{e}");
+                                self.reply_error(&req, "58000", msg.as_str(), batch);
+                            } else {
+                                self.reply_error(&req, "58000", "storage read error", batch);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                // Branch privacy: unprivileged `:5432` clients only see their connected branch;
+                // mTLS-authenticated `/admin/pg/sql` sees all Copy-on-Write branches.
+                let branches: Vec<String> = if req.privileged {
+                    self.pageserver.timelines.keys().cloned().collect()
+                } else {
+                    vec![req.branch.clone()]
+                };
+                let res = catalog::eval_catalog_query(&cq, &tables, &branches, &req.branch);
+                self.trim_cache();
+                self.reply_rows_opt(&req, &res.cols, &res.rows, batch);
             }
             Stmt::ShowStatus => {
                 let Some(tl) = self.pageserver.timelines.get(&req.branch) else {
@@ -3262,5 +3446,301 @@ mod tests {
         let (st, tt) = h.sql("main", &format!("SELECT * FROM docs AT LSN {lsn_before_growth}"));
         assert_eq!(st, 200, "AT LSN before page_count growth failed: {tt}");
         assert_eq!(tt.lines().count(), 1, "expected 0 rows at creation LSN, got: {tt}");
+    }
+
+    /// Strict PG v3 backend wire decoder: verifies exact message lengths, parses `'T'`/`'D'`/`'C'`/`'E'`/`'I'`,
+    /// and asserts the final frame is ALWAYS `'Z'` (`ReadyForQuery('I')`).
+    fn decode_pg_wire(wire: &[u8]) -> (Vec<String>, Vec<Vec<Option<String>>>, Option<String>, Option<String>) {
+        let mut pos = 0usize;
+        let mut cols = Vec::new();
+        let mut rows = Vec::new();
+        let mut cmd_tag = None;
+        let mut err_code = None;
+        let mut saw_ready = false;
+        while pos < wire.len() {
+            assert!(!saw_ready, "trailing bytes after ReadyForQuery");
+            let tag = wire[pos];
+            assert!(pos + 5 <= wire.len(), "truncated PG frame header");
+            let mlen = u32::from_be_bytes(wire[pos + 1..pos + 5].try_into().unwrap()) as usize;
+            assert!(mlen >= 4 && pos + 1 + mlen <= wire.len(), "invalid PG frame len={mlen}");
+            let payload = &wire[pos + 5..pos + 1 + mlen];
+            pos += 1 + mlen;
+            match tag {
+                b'T' => {
+                    let ncols = i16::from_be_bytes(payload[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    for _ in 0..ncols {
+                        let nul = payload[p..].iter().position(|&b| b == 0).unwrap();
+                        cols.push(std::str::from_utf8(&payload[p..p + nul]).unwrap().to_string());
+                        p += nul + 1 + 18;
+                    }
+                    assert_eq!(p, payload.len());
+                }
+                b'D' => {
+                    let ncols = i16::from_be_bytes(payload[0..2].try_into().unwrap()) as usize;
+                    let mut p = 2usize;
+                    let mut row = Vec::with_capacity(ncols);
+                    for _ in 0..ncols {
+                        let vlen = i32::from_be_bytes(payload[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        if vlen == -1 {
+                            row.push(None);
+                        } else {
+                            let ul = vlen as usize;
+                            row.push(Some(
+                                std::str::from_utf8(&payload[p..p + ul]).unwrap().to_string(),
+                            ));
+                            p += ul;
+                        }
+                    }
+                    assert_eq!(p, payload.len());
+                    rows.push(row);
+                }
+                b'C' => {
+                    assert_eq!(payload.last().copied(), Some(0));
+                    cmd_tag = Some(
+                        std::str::from_utf8(&payload[..payload.len() - 1])
+                            .unwrap()
+                            .to_string(),
+                    );
+                }
+                b'I' => {
+                    assert!(payload.is_empty());
+                }
+                b'E' => {
+                    let mut p = 0usize;
+                    while p < payload.len() && payload[p] != 0 {
+                        let ftype = payload[p];
+                        p += 1;
+                        let nul = payload[p..].iter().position(|&b| b == 0).unwrap();
+                        if ftype == b'C' {
+                            err_code = Some(
+                                std::str::from_utf8(&payload[p..p + nul]).unwrap().to_string(),
+                            );
+                        }
+                        p += nul + 1;
+                    }
+                }
+                b'Z' => {
+                    assert_eq!(payload, b"I");
+                    saw_ready = true;
+                }
+                other => panic!("unexpected PG wire tag {other:#x}"),
+            }
+        }
+        assert!(saw_ready, "PG wire response missing ReadyForQuery ('Z')");
+        (cols, rows, cmd_tag, err_code)
+    }
+
+    #[test]
+    fn psql_catalog_pg_wire_branch_isolation_and_cold_s3_hydration() {
+        let mut h = Harness::new();
+        assert_eq!(
+            h.sql("main", "CREATE TABLE users (id INT, active BOOL, score BIGINT, name TEXT)").0,
+            200
+        );
+        assert_eq!(h.sql("main", "BRANCH dev").0, 200);
+        // Diverge schemas across branches: `notes` only on `main`, `dev_only` only on `dev`!
+        assert_eq!(
+            h.sql("main", "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)").0,
+            200
+        );
+        assert_eq!(
+            h.sql("dev", "CREATE TABLE dev_only (k INT, payload BYTEA)").0,
+            200
+        );
+        assert_eq!(
+            h.sql("main", "INSERT INTO public.notes VALUES (1, 'pg_catalog.pg_class')").0,
+            200
+        );
+
+        // Verify `SELECT * FROM public.notes WHERE body = 'pg_catalog.pg_class'` is NOT hijacked!
+        let (cols, rows, tag, err) = decode_pg_wire(&h.pg_query(
+            "main",
+            "SELECT * FROM public.notes WHERE body = 'pg_catalog.pg_class'",
+        ));
+        assert!(err.is_none());
+        assert_eq!(cols, vec!["id", "body"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].as_deref(), Some("pg_catalog.pg_class"));
+        assert_eq!(tag.as_deref(), Some("SELECT 1"));
+
+        // Flush `main` to S3 and simulate a FULL COLD REBOOT (empty RAM cache)!
+        assert_eq!(h.sql("main", "FLUSH S3").0, 200);
+        h.reboot();
+
+        // Immediately run verbatim psql `\d` BEFORE any SELECT -> must auto-hydrate CATALOG_PAGE from S3!
+        let q_d = r#"SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  CASE c.relkind WHEN 'r' THEN 'table' END as "Type",
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p','v','m','S','f','')
+  AND n.nspname <> 'pg_catalog'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1,2;"#;
+        let (cols, rows, tag, err) = decode_pg_wire(&h.pg_query("main", q_d));
+        assert!(err.is_none(), "cold \\d failed: {err:?}");
+        assert_eq!(cols, vec!["Schema", "Name", "Type", "Owner"]);
+        assert_eq!(tag.as_deref(), Some("SELECT 2"));
+        assert_eq!(rows[0][1].as_deref(), Some("notes"));
+        assert_eq!(rows[1][1].as_deref(), Some("users"));
+        assert!(h.actor.s3_gets >= 1, "cold \\d must hydrate CATALOG_PAGE from S3");
+
+        // Per-branch catalog isolation: `\d` on `dev` sees `dev_only` & `users` (NOT `notes`)!
+        let (_, dev_rows, _, err) = decode_pg_wire(&h.pg_query("dev", q_d));
+        assert!(err.is_none());
+        let dev_names: Vec<&str> = dev_rows.iter().map(|r| r[1].as_deref().unwrap()).collect();
+        assert_eq!(dev_names, vec!["dev_only", "users"]);
+
+        // Full `\d notes` 3-step lookup over PG wire (with real SQL NULL `-1` in `adsrc`/`attcollation`)!
+        let q_find = r#"SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c
+LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relname OPERATOR(pg_catalog.~) '^(notes)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3;"#;
+        let (_, find_rows, _, err) = decode_pg_wire(&h.pg_query("main", q_find));
+        assert!(err.is_none() && find_rows.len() == 1);
+        let notes_oid = find_rows[0][0].as_deref().unwrap();
+
+        let q_attrs = format!(
+            r#"SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+  a.attnotnull,
+  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+  a.attidentity, a.attgenerated
+FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{notes_oid}' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum;"#
+        );
+        let (_, attr_rows, _, err) = decode_pg_wire(&h.pg_query("main", &q_attrs));
+        assert!(err.is_none() && attr_rows.len() == 2);
+        assert_eq!(attr_rows[0][0].as_deref(), Some("id"));
+        assert_eq!(attr_rows[0][1].as_deref(), Some("integer"));
+        assert_eq!(attr_rows[0][2], None); // real PG v3 SQL NULL (-1)
+        assert_eq!(attr_rows[1][0].as_deref(), Some("body"));
+        assert_eq!(attr_rows[1][1].as_deref(), Some("text"));
+
+        // Session helpers (`SELECT current_database()`, `SHOW ...`, allowlisted `SET ...`, `\l` branch privacy!)
+        let (_, db_rows, _, err) = decode_pg_wire(&h.pg_query("dev", "SELECT current_database();"));
+        assert!(err.is_none() && db_rows[0][0].as_deref() == Some("dev"));
+        let (_, _, _, err) = decode_pg_wire(&h.pg_query("nonexistent", "SELECT current_database();"));
+        assert_eq!(err.as_deref(), Some("3D000"));
+        let (_, _, _, err) = decode_pg_wire(&h.pg_query("nonexistent", q_d));
+        assert_eq!(err.as_deref(), Some("3D000"));
+
+        let (_, ver_rows, _, err) = decode_pg_wire(&h.pg_query("main", "SHOW server_version;"));
+        assert!(err.is_none() && ver_rows[0][0].as_deref() == Some("16.0-alakir-mini-neon"));
+        let (_, _, set_tag, err) = decode_pg_wire(&h.pg_query("main", "SET client_encoding = 'UTF8';"));
+        assert!(err.is_none() && set_tag.as_deref() == Some("SET"));
+        let (_, _, set_app_tag, err) = decode_pg_wire(&h.pg_query("main", "SET application_name = 'a;b';"));
+        assert!(err.is_none() && set_app_tag.as_deref() == Some("SET"));
+        // Security/encoding-mutating `SET` MUST fail closed with `0A000`!
+        for bad_set in [
+            "SET default_transaction_read_only = on;",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;",
+            "SET client_encoding = 'LATIN1';",
+            "SET search_path = other;",
+            "SET ROLE admin;",
+        ] {
+            let (_, _, _, err) = decode_pg_wire(&h.pg_query("main", bad_set));
+            assert_eq!(err.as_deref(), Some("0A000"), "bad SET must fail closed: {bad_set}");
+        }
+
+        // Branch privacy: unprivileged `:5432` `\l` sees ONLY its connected branch (`main`),
+        // whereas mTLS-privileged `/admin/pg/sql` `\l` sees ALL branches (`dev` + `main`)!
+        let q_l = "SELECT d.datname as \"Name\", pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\" FROM pg_catalog.pg_database d ORDER BY 1;";
+        let (_, l_rows, _, err) = decode_pg_wire(&h.pg_query("main", q_l));
+        assert!(err.is_none());
+        let l_names: Vec<&str> = l_rows.iter().map(|r| r[0].as_deref().unwrap()).collect();
+        assert_eq!(l_names, vec!["main"]);
+        let (st, admin_l) = h.sql("main", q_l);
+        assert_eq!(st, 200);
+        assert!(admin_l.contains("dev\t") && admin_l.contains("main\t"), "admin \\l missing branches: {admin_l}");
+
+        // Cold S3 fetch failure on `\d` (missing S3 object) -> clean `58030` error with `'Z'` (zero hang)!
+        h.s3.clear();
+        assert_eq!(h.sql("main", "EVICT CACHE").0, 200);
+        let (_, _, _, err) = decode_pg_wire(&h.pg_query("main", q_d));
+        assert_eq!(err.as_deref(), Some("58030"));
+    }
+
+    #[test]
+    fn fuzz_pg_wire_catalog_always_emits_valid_ready_for_query() {
+        let mut h = Harness::new();
+        assert_eq!(h.sql("main", "CREATE TABLE t1 (id INT, body TEXT)").0, 200);
+        let pieces = [
+            "SELECT ",
+            "* FROM ",
+            "SHOW ",
+            "SET ",
+            "c.oid, n.nspname, c.relname ",
+            "c.relchecks, c.relkind ",
+            "a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) ",
+            "FROM pg_catalog.pg_class c ",
+            "FROM pg_catalog.pg_attribute a ",
+            "FROM pg_catalog.pg_namespace n ",
+            "FROM pg_catalog.pg_database d ",
+            "FROM pg_catalog.pg_roles r ",
+            "FROM pg_catalog.pg_type t ",
+            "FROM pg_catalog.pg_extension e ",
+            "FROM information_schema.tables ",
+            "FROM information_schema.columns ",
+            "WHERE c.oid = '16385' ",
+            "WHERE c.relname ~ '^(t.*)$' ",
+            "WHERE c.relname OPERATOR(pg_catalog.~) E'^(a\\.b)$' ",
+            "WHERE NOT relname = 't1' ",
+            "WHERE table_name LIKE 't%' ",
+            "/* pg_catalog.pg_class */ ",
+            "-- comment\n",
+            "server_version",
+            "unknown_param",
+            "client_encoding = 'UTF8'",
+            "default_transaction_read_only = on",
+            "; FENCE 999",
+            "''''",
+            "'unterminated",
+            "   ",
+        ];
+        let mut seed = 0xDEAD_BEEF_16D0u64;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..1_000 {
+            let n = 1 + (next() % 6);
+            let mut q = String::new();
+            for _ in 0..n {
+                q.push_str(pieces[next() % pieces.len()]);
+            }
+            let wire = h.pg_query("main", &q);
+            // Must ALWAYS decode as valid PG v3 frames terminating with ReadyForQuery('I')!
+            let _ = decode_pg_wire(&wire);
+        }
+        // Privileged smuggling attempts over `:5432` MUST all fail closed!
+        for (smuggle, expected_code) in [
+            ("FENCE 999", "42501"),
+            ("WITH FENCE 99 FENCE 99", "42501"),
+            ("SET application_name = 'x'; FENCE 99", "42601"),
+            ("SELECT * FROM pg_catalog.pg_class; BRANCH evil", "42601"),
+        ] {
+            let (_, _, _, err) = decode_pg_wire(&h.pg_query("main", smuggle));
+            assert_eq!(err.as_deref(), Some(expected_code), "smuggle {smuggle:?} got {err:?}");
+        }
+
+        // Verify `reply_rows_opt` `54000 result too large` overflow STILL emits valid `'Z'` ReadyForQuery!
+        let cols_16: String = (0..16)
+            .map(|i| format!("c{i:02}_abcdef TEXT"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for t in 0..15 {
+            assert_eq!(
+                h.sql("main", &format!("CREATE TABLE wide_{t:02} ({cols_16})")).0,
+                200
+            );
+        }
+        let wire_ovf = h.pg_query("main", "SELECT * FROM information_schema.columns");
+        let (_, _, _, err_ovf) = decode_pg_wire(&wire_ovf);
+        assert_eq!(err_ovf.as_deref(), Some("54000"), "expected 54000 overflow on giant catalog result");
     }
 }

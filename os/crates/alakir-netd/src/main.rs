@@ -455,20 +455,24 @@ struct PgConnSlot {
     deadline_ms: u64,
 }
 
-fn pg_startup_ok_bytes() -> FmtBuf<160> {
-    let mut out = FmtBuf::<160>::new();
+fn pg_startup_ok_bytes() -> FmtBuf<256> {
+    let mut out = FmtBuf::<256>::new();
     // AuthenticationOk ('R', len=8, 0)
     let _ = out.push_bytes(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
-    // ParameterStatus ('S'): server_version = 16.0-alakir-mini-neon
-    const P_VER: &[u8] = b"server_version\x0016.0-alakir-mini-neon\0";
-    let _ = out.push_bytes(b"S");
-    let _ = out.push_bytes(&((P_VER.len() + 4) as u32).to_be_bytes());
-    let _ = out.push_bytes(P_VER);
-    // ParameterStatus ('S'): client_encoding = UTF8
-    const P_ENC: &[u8] = b"client_encoding\0UTF8\0";
-    let _ = out.push_bytes(b"S");
-    let _ = out.push_bytes(&((P_ENC.len() + 4) as u32).to_be_bytes());
-    let _ = out.push_bytes(P_ENC);
+    const PARAMS: &[&[u8]] = &[
+        b"server_version\x0016.0-alakir-mini-neon\0",
+        b"client_encoding\0UTF8\0",
+        b"server_encoding\0UTF8\0",
+        b"standard_conforming_strings\0on\0",
+        b"DateStyle\0ISO, MDY\0",
+        b"TimeZone\0UTC\0",
+        b"integer_datetimes\0on\0",
+    ];
+    for p in PARAMS {
+        let _ = out.push_bytes(b"S");
+        let _ = out.push_bytes(&((p.len() + 4) as u32).to_be_bytes());
+        let _ = out.push_bytes(p);
+    }
     // ReadyForQuery ('Z', len=5, 'I')
     let _ = out.push_bytes(&[b'Z', 0, 0, 0, 5, b'I']);
     out
