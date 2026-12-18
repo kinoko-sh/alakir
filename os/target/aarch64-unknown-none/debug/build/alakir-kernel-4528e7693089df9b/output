@@ -14,3 +14,6 @@ cargo:rustc-env=ALAKIR_BLKD_ELF=/Users/marcecoll/proj/alakir/os/target/aarch64-u
 cargo:rerun-if-env-changed=ALAKIR_CLIENT_ELF
 cargo:rerun-if-changed=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-client
 cargo:rustc-env=ALAKIR_CLIENT_ELF=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-client
+cargo:rerun-if-env-changed=ALAKIR_NETD_ELF
+cargo:rerun-if-changed=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-netd
+cargo:rustc-env=ALAKIR_NETD_ELF=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-netd

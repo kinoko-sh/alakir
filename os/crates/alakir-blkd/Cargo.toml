@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 alakir-syscall = { path = "../alakir-syscall" }
+alakir-virtio = { path = "../alakir-virtio" }

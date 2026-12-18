@@ -4,6 +4,7 @@
 mod cap;
 mod elf;
 mod mmu;
+mod pci;
 mod pmm;
 mod proc;
 mod psci;
@@ -17,7 +18,7 @@ use alakir_syscall::{
     INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, VirtAddr,
 };
 
-use crate::cap::{KernelCap, VirtioDeviceId};
+use crate::cap::KernelCap;
 use crate::pmm::virt_to_phys;
 use crate::proc::ProcessOutcome;
 
@@ -28,6 +29,7 @@ static INIT_ELF: &[u8] = include_bytes!(env!("ALAKIR_INIT_ELF"));
 static SUPERVISOR_ELF: &[u8] = include_bytes!(env!("ALAKIR_SUPERVISOR_ELF"));
 static BLKD_ELF: &[u8] = include_bytes!(env!("ALAKIR_BLKD_ELF"));
 static CLIENT_ELF: &[u8] = include_bytes!(env!("ALAKIR_CLIENT_ELF"));
+static NETD_ELF: &[u8] = include_bytes!(env!("ALAKIR_NETD_ELF"));
 
 unsafe extern "C" {
     static __kernel_end: u8;
@@ -83,26 +85,32 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("process 3 expected EC=0x24 W^X fault, got: {other:?}"),
     }
 
-    // Slice 02: Probe virtio-blk MMIO and boot EL0 supervisor -> blkd + client.
-    let blk_mmio = cap::probe_virtio_mmio(VirtioDeviceId::Block);
-    if let Some(KernelCap::Mmio { paddr, offset, .. }) = blk_mmio {
-        kprintln!(
-            "EL1: discovered virtio-blk at {:#x} (page={:#x}, off={:#x})",
-            paddr.as_u64() + offset as u64,
+    // Slice 03: Discover page-isolated VirtIO-PCI devices over PCIe ECAM Bus 0.
+    let devs = pci::probe_virtio_pci();
+    match devs.blk {
+        Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
+            "EL1: discovered virtio-blk-pci BAR at {:#x} ({} pages)",
             paddr.as_u64(),
-            offset
-        );
-    } else {
-        panic!("no virtio-blk v2 device found on virtio-mmio bus");
+            pages
+        ),
+        _ => panic!("no modern virtio-blk-pci device found on PCIe bus 0"),
+    }
+    match devs.net {
+        Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
+            "EL1: discovered virtio-net-pci BAR at {:#x} ({} pages)",
+            paddr.as_u64(),
+            pages
+        ),
+        _ => panic!("no modern virtio-net-pci device found on PCIe bus 0"),
     }
 
-    let elfs = [INIT_ELF, SUPERVISOR_ELF, BLKD_ELF, CLIENT_ELF];
-    match proc::run_system(elfs, blk_mmio) {
+    let elfs = [INIT_ELF, SUPERVISOR_ELF, BLKD_ELF, CLIENT_ELF, NETD_ELF];
+    match proc::run_system(elfs, devs.blk, devs.net) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
 
-    kprintln!("EL1: ALL SLICE 02 CHECKS PASSED");
+    kprintln!("EL1: ALL SLICE 03 CHECKS PASSED");
     psci::system_off();
 }
 

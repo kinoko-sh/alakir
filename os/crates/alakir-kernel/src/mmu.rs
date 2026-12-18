@@ -28,8 +28,8 @@ const UXN: u64 = 1 << 54;
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
 
-pub const VIRTIO_MMIO_BASE: PhysAddr = PhysAddr(0x0A00_0000);
-pub const VIRTIO_MMIO_PAGES: u64 = 4; // 32 slots * 0x200 = 16 KiB
+/// QEMU `virt` PCIe ECAM Bus 0 base (2 MiB covers all 32 devices on Bus 0).
+pub const PCIE_ECAM_BASE: PhysAddr = PhysAddr(0x0040_1000_0000);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PagePerm {
@@ -197,15 +197,13 @@ pub fn install_kernel_wx_tables() {
     )
     .expect("map UART");
 
-    for i in 0..VIRTIO_MMIO_PAGES {
-        let pa = VIRTIO_MMIO_BASE.add(i * PAGE_SIZE);
-        pt.map_page(
-            VirtAddr(KERNEL_VMA_BASE + pa.as_u64()),
-            pa,
-            PagePerm::KernelDevice,
-        )
-        .expect("map virtio-mmio");
-    }
+    // QEMU `virt` PCIe ECAM Bus 0 (2 MiB Device-nGnRnE) for EL1 PCI discovery only.
+    pt.map_2m_block(
+        VirtAddr(KERNEL_VMA_BASE + PCIE_ECAM_BASE.as_u64()),
+        PCIE_ECAM_BASE,
+        PagePerm::KernelDevice,
+    )
+    .expect("map PCIe ECAM");
 
     let text_start = VirtAddr((&raw const __text_start) as u64);
     let text_end = VirtAddr((&raw const __text_end) as u64);

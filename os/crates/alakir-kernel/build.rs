@@ -17,6 +17,7 @@ fn main() {
         ("ALAKIR_SUPERVISOR_ELF", "alakir-supervisor"),
         ("ALAKIR_BLKD_ELF", "alakir-blkd"),
         ("ALAKIR_CLIENT_ELF", "alakir-client"),
+        ("ALAKIR_NETD_ELF", "alakir-netd"),
     ];
 
     for (env_key, bin_name) in bins {

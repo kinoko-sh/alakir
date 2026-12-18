@@ -24,6 +24,7 @@ pub const SYS_IPC_CALL: u64 = 11;
 pub const SYS_IPC_RECV: u64 = 12;
 pub const SYS_IPC_REPLY: u64 = 13;
 pub const SYS_WAIT_EXIT: u64 = 14;
+pub const SYS_YIELD: u64 = 15;
 
 /// Kernel virtual address base (`TTBR1_EL1`).
 pub const KERNEL_VMA_BASE: u64 = 0xFFFF_FF80_0000_0000;
@@ -146,6 +147,7 @@ pub enum ElfId {
     Supervisor = 1,
     Blkd = 2,
     Client = 3,
+    Netd = 4,
 }
 
 impl ElfId {
@@ -155,9 +157,46 @@ impl ElfId {
             1 => Ok(Self::Supervisor),
             2 => Ok(Self::Blkd),
             3 => Ok(Self::Client),
+            4 => Ok(Self::Netd),
             _ => Err(SysError::InvalidArg),
         }
     }
+}
+
+/// Modern VirtIO-PCI BAR capability offsets returned by `SYS_MAP_MMIO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioPciLayout {
+    pub common_off: u16,
+    pub notify_off: u16,
+    pub isr_off: u16,
+    pub device_off: u16,
+    pub notify_mult: u32,
+}
+
+impl VirtioPciLayout {
+    pub const fn pack_offsets(self) -> u64 {
+        (self.common_off as u64)
+            | ((self.notify_off as u64) << 16)
+            | ((self.isr_off as u64) << 32)
+            | ((self.device_off as u64) << 48)
+    }
+
+    pub const fn unpack(packed_offsets: u64, notify_mult: u32) -> Self {
+        Self {
+            common_off: (packed_offsets & 0xFFFF) as u16,
+            notify_off: ((packed_offsets >> 16) & 0xFFFF) as u16,
+            isr_off: ((packed_offsets >> 32) & 0xFFFF) as u16,
+            device_off: ((packed_offsets >> 48) & 0xFFFF) as u16,
+            notify_mult,
+        }
+    }
+}
+
+/// Mapped hardware MMIO BAR returned to a driver by `user::map_mmio`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedMmio {
+    pub base: VirtAddr,
+    pub layout: VirtioPciLayout,
 }
 
 /// Attenuation mode passed to `SYS_GRANT`.
@@ -188,15 +227,22 @@ pub const INIT_MODE_FAULT_WX_WRITE: u64 = 2;
 /// Well-known capability slots handed to PID 1 (`supervisor`) by EL1.
 pub const SUP_CAP_ROOT: CapSlot = CapSlot(0);
 pub const SUP_CAP_BLK_MMIO: CapSlot = CapSlot(1);
+pub const SUP_CAP_NET_MMIO: CapSlot = CapSlot(2);
 
 /// Well-known capability slots granted by `supervisor` to `blkd`.
 pub const BLKD_CAP_MMIO: CapSlot = CapSlot(0);
 pub const BLKD_CAP_EP: CapSlot = CapSlot(1);
-pub const BLKD_CAP_SHM: CapSlot = CapSlot(2);
+pub const BLKD_CAP_SHM_CLIENT: CapSlot = CapSlot(2);
+pub const BLKD_CAP_SHM_NETD: CapSlot = CapSlot(3);
 
 /// Well-known capability slots granted by `supervisor` to `client`.
 pub const CLIENT_CAP_BLK_EP: CapSlot = CapSlot(0);
 pub const CLIENT_CAP_SHM: CapSlot = CapSlot(1);
+
+/// Well-known capability slots granted by `supervisor` to `netd`.
+pub const NETD_CAP_MMIO: CapSlot = CapSlot(0);
+pub const NETD_CAP_BLK_EP: CapSlot = CapSlot(1);
+pub const NETD_CAP_SHM: CapSlot = CapSlot(2);
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,18 +452,36 @@ pub mod user {
     }
 
     #[inline(always)]
-    pub fn map_mmio(cap: CapSlot, target_va: VirtAddr) -> Result<VirtAddr, SysError> {
+    pub fn map_mmio(cap: CapSlot, target_va: VirtAddr) -> Result<MappedMmio, SysError> {
         let ret: i64;
+        let packed_offsets: u64;
+        let notify_mult: u64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_MAP_MMIO,
                 inlateout("x0") cap.0 => ret,
-                in("x1") target_va.0,
+                inlateout("x1") target_va.0 => packed_offsets,
+                lateout("x2") notify_mult,
                 options(nostack),
             );
         }
-        SysError::from_raw(ret).map(VirtAddr)
+        let base = VirtAddr(SysError::from_raw(ret)?);
+        Ok(MappedMmio {
+            base,
+            layout: VirtioPciLayout::unpack(packed_offsets, notify_mult as u32),
+        })
+    }
+
+    #[inline(always)]
+    pub fn yield_now() {
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_YIELD,
+                options(nostack),
+            );
+        }
     }
 
     #[inline(always)]

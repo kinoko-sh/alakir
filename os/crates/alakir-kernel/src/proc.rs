@@ -1,9 +1,10 @@
 use core::arch::asm;
 
 use alakir_syscall::{
-    Badge, CapSlot, ElfId, SUP_CAP_BLK_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT,
-    SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO, SYS_MAP_SHARED,
-    SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_SPAWN, SYS_WAIT_EXIT, SYS_WRITE, SysError, VirtAddr,
+    Badge, CapSlot, ElfId, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA,
+    SYS_CLOCK_MS, SYS_EXIT, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO,
+    SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_SPAWN, SYS_WAIT_EXIT, SYS_WRITE,
+    SYS_YIELD, SysError, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
@@ -16,12 +17,12 @@ use crate::uart::Uart;
 pub const MAX_PROCS: usize = 8;
 
 const USER_STACK_BASE: VirtAddr = VirtAddr(0x0000_0000_0080_0000);
-const USER_STACK_PAGES: u64 = 4; // 16 KiB EL0 stack
+const USER_STACK_PAGES: u64 = 16; // 64 KiB EL0 stack
 const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
 const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
-const MAX_ALLOC_PAGES: u64 = 16;
-const MAX_USER_MAPPED_PAGES: u64 = 256; // Hard per-process page-table & mapping cap
+const MAX_ALLOC_PAGES: u64 = 32;
+const MAX_USER_MAPPED_PAGES: u64 = 512; // Hard per-process page-table & mapping cap
 const MAX_BADGE: u64 = (1u64 << 63) - 1; // Bit 63 reserved for negative SysError encoding
 
 /// ESR_EL1 Exception Class (bits [31:26]).
@@ -108,7 +109,7 @@ struct Scheduler {
     current: usize,
     root_pid: usize,
     root_outcome: Option<ProcessOutcome>,
-    elfs: [&'static [u8]; 4],
+    elfs: [&'static [u8]; 5],
 }
 
 impl Scheduler {
@@ -118,11 +119,11 @@ impl Scheduler {
             current: 0,
             root_pid: 0,
             root_outcome: None,
-            elfs: [&[]; 4],
+            elfs: [&[]; 5],
         }
     }
 
-    fn reset(&mut self, elfs: [&'static [u8]; 4]) {
+    fn reset(&mut self, elfs: [&'static [u8]; 5]) {
         self.procs = [ProcSlot::empty(); MAX_PROCS];
         self.current = 0;
         self.root_pid = 0;
@@ -267,7 +268,7 @@ const fn encode_result(res: Result<u64, SysError>) -> u64 {
 /// Run a single standalone EL0 binary to completion (used by Slice 01 isolation checks).
 pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
     let (root_paddr, frame) = with_sched(|s| {
-        s.reset([elf_bytes, &[], &[], &[]]);
+        s.reset([elf_bytes, &[], &[], &[], &[]]);
         let pid = s
             .spawn(ElfId::Init, arg0)
             .expect("failed to spawn single ELF");
@@ -286,8 +287,12 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
     with_sched(|s| s.root_outcome.expect("EL0 returned without outcome"))
 }
 
-/// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + optional `blk_mmio`.
-pub fn run_system(elfs: [&'static [u8]; 4], blk_mmio: Option<KernelCap>) -> ProcessOutcome {
+/// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + PCIe MMIO BARs.
+pub fn run_system(
+    elfs: [&'static [u8]; 5],
+    blk_mmio: Option<KernelCap>,
+    net_mmio: Option<KernelCap>,
+) -> ProcessOutcome {
     let (root_paddr, frame) = with_sched(|s| {
         s.reset(elfs);
         let sup_pid = s
@@ -300,6 +305,9 @@ pub fn run_system(elfs: [&'static [u8]; 4], blk_mmio: Option<KernelCap>) -> Proc
             .unwrap();
         if let Some(mmio) = blk_mmio {
             s.procs[sup_pid].caps.set(SUP_CAP_BLK_MMIO, mmio).unwrap();
+        }
+        if let Some(mmio) = net_mmio {
+            s.procs[sup_pid].caps.set(SUP_CAP_NET_MMIO, mmio).unwrap();
         }
         s.root_pid = sup_pid;
         s.current = sup_pid;
@@ -424,11 +432,11 @@ fn handle_sys_grant(
         KernelCap::Mmio {
             paddr,
             pages,
-            offset,
+            layout,
         } => KernelCap::Mmio {
             paddr,
             pages,
-            offset,
+            layout,
         },
         KernelCap::SharedMem { paddr, pages, rw } => KernelCap::SharedMem {
             paddr,
@@ -503,11 +511,11 @@ fn handle_sys_map_mmio(
     cur: usize,
     cap_slot: CapSlot,
     target_va: VirtAddr,
-) -> Result<u64, SysError> {
+) -> Result<(u64, u64, u64), SysError> {
     let Some(KernelCap::Mmio {
         paddr,
         pages,
-        offset,
+        layout,
     }) = s.procs[cur].caps.get(cap_slot)
     else {
         return Err(SysError::Perm);
@@ -525,7 +533,11 @@ fn handle_sys_map_mmio(
     let root = pt.root_paddr();
     s.procs[cur].mapped_pages += pages as u64;
     mmu::switch_user_ttbr0(Some(root));
-    Ok(target_va.add(offset as u64).as_u64())
+    Ok((
+        target_va.as_u64(),
+        layout.pack_offsets(),
+        layout.notify_mult as u64,
+    ))
 }
 
 fn handle_sys_map_shared(
@@ -777,6 +789,23 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 SYS_IPC_CALL => prefer_next = handle_sys_ipc_call(s, cur),
                 SYS_IPC_RECV => prefer_next = handle_sys_ipc_recv(s, cur),
                 SYS_WAIT_EXIT => prefer_next = handle_sys_wait_exit(s, cur, a0),
+                SYS_YIELD => {
+                    s.procs[cur].frame.x[0] = 0;
+                    prefer_next = None;
+                }
+                SYS_MAP_MMIO => {
+                    match handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)) {
+                        Ok((va, packed, mult)) => {
+                            s.procs[cur].frame.x[0] = va;
+                            s.procs[cur].frame.x[1] = packed;
+                            s.procs[cur].frame.x[2] = mult;
+                        }
+                        Err(e) => {
+                            s.procs[cur].frame.x[0] = encode_result(Err(e));
+                        }
+                    }
+                    prefer_next = Some(cur);
+                }
                 _ => {
                     let res: Result<u64, SysError> = match nr {
                         SYS_WRITE => {
@@ -798,7 +827,6 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                             handle_sys_new_endpoint(s, cur, a0, CapSlot(a1), CapSlot(a2))
                         }
                         SYS_NEW_SHARED => handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
-                        SYS_MAP_MMIO => handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)),
                         SYS_MAP_SHARED => {
                             handle_sys_map_shared(s, cur, CapSlot(a0), VirtAddr(a1))
                         }
