@@ -13,6 +13,12 @@
 //! - `alakir_step` returns a framed batch of 0..N `ActorCmd`s (`CmdBatchWriter` / `CmdBatchIter`),
 //!   allowing concurrent requests and group-commit multi-reply batches in one step.
 
+#[cfg(any(feature = "alloc", test))]
+extern crate alloc;
+
+#[cfg(any(feature = "alloc", test))]
+pub mod manifest;
+
 use core::fmt;
 
 pub const BLOCK_SIZE: usize = 4096;
@@ -42,13 +48,256 @@ pub struct DeployBundle<'a> {
     pub cwasm: &'a [u8],
 }
 
-/// Strict user-app identifier validation (`1..=32` ASCII lowercase/digit/`-`/`_`).
+/// Canonical Wasmtime Pulley64 ABI specification string and its SHA-256 digest.
+/// Must stay in lockstep with `alakir_pulley_cfg::build_pulley_config()`.
+pub const PULLEY_ABI_SPEC: &[u8] = b"wasmtime=42.0.2;target=pulley64;fuel=1;signals=0;mem_res=0;mem_grow_res=0;mem_guard=0;mem_cow=0;mem_move=1;multi_mem=0;stack=65536";
+pub const PULLEY_ABI_HASH: [u8; 32] = [
+    0x63, 0x29, 0xf0, 0x64, 0x01, 0x6f, 0x38, 0xfb, 0xf7, 0x43, 0x9c, 0x62, 0x70, 0x46, 0x45, 0x10,
+    0xce, 0x03, 0xef, 0x09, 0x3d, 0x7e, 0xa1, 0xd9, 0xc3, 0x7d, 0xd0, 0x86, 0x68, 0xf2, 0x7a, 0x84,
+];
+
+/// Declarative multi-object signed app bundle format (`ALKRAP01`).
+pub const APP_BUNDLE_MAGIC: &[u8; 8] = b"ALKRAP01";
+pub const APP_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-APP-V1\0";
+pub const APP_ENVELOPE_HEADER_LEN: usize = 8 + 4 + 64; // magic + manifest_len + ed25519_sig
+pub const MAX_APP_MANIFEST_BYTES: usize = 8 * 1024;
+pub const MAX_APP_MODULES: usize = 4;
+pub const MAX_APP_TOTAL_CWASM_BYTES: usize = 232 * 1024;
+pub const MAX_APP_BUNDLE_BYTES: usize = 248 * 1024; // == DEPLOY_SHM_MAX_BUNDLE (<= 64 pages!)
+pub const MAX_OBJECTS_PER_APP: usize = 4;
+pub const MAX_DATABASES_PER_APP: usize = 4;
+pub const MAX_STREAMS_PER_APP: usize = 4;
+pub const MAX_SECRETS_PER_APP: usize = 16;
+pub const MAX_ROUTES_PER_OBJECT: usize = 4;
+pub const MAX_CRONS_PER_OBJECT: usize = 4;
+pub const MAX_CAP_ENTRIES: usize = 16;
+
+/// OS-enforced resource defaults & hard ceilings for `ALKRAP01` compute objects.
+pub const OS_DEFAULT_FUEL: u64 = 2_000_000;
+pub const OS_MAX_FUEL: u64 = 4_000_000;
+pub const OS_DEFAULT_OBJECT_MEM_KIB: u32 = 128;
+pub const OS_MAX_OBJECT_MEM_KIB: u32 = 512;
+pub const OS_MAX_APP_TOTAL_MEM_KIB: u32 = 512;
+pub const OS_DEFAULT_TURNS: u16 = 8;
+pub const OS_MAX_TURNS: u16 = 16;
+pub const OS_DEFAULT_REPLY_TIMEOUT_MS: u32 = 2_000;
+pub const OS_MAX_REPLY_TIMEOUT_MS: u32 = 3_500;
+
+/// Deployed app bundle format discriminators stored in `AppFloor` and `WorkerAckShm`.
+pub const APP_FORMAT_WM01: u8 = 1;
+pub const APP_FORMAT_AP01: u8 = 2;
+
+/// Capability operation bitmasks (`ObjectCaps`).
+pub const CAP_DO_CALL: u8 = 0x01;
+pub const CAP_DO_CAST: u8 = 0x02;
+pub const CAP_DB_RO: u8 = 0x01;
+pub const CAP_DB_RW: u8 = 0x02;
+pub const CAP_DB_BRANCH: u8 = 0x04;
+pub const CAP_STREAM_PRODUCE: u8 = 0x01;
+pub const CAP_STREAM_CONSUME: u8 = 0x02;
+pub const CAP_CAS_READ: u8 = 0x01;
+pub const CAP_CAS_WRITE: u8 = 0x02;
+
+/// User-capability command target & payload limits (`TAG_CMD_CALL_DO..=TAG_CMD_USER_EGRESS`).
+pub const MAX_USER_CMD_TARGET_LEN: usize = 128;
+pub const MAX_USER_CMD_PAYLOAD_LEN: usize = 512;
+
+/// Error codes returned via `ActorInput::CmdErr` (`TAG_IN_CMD_ERR = 16`).
+pub const CMD_ERR_CAP_DENIED: u8 = 1;
+pub const CMD_ERR_NOT_IMPLEMENTED: u8 = 2;
+
+/// Strict user-app / object / db / stream identifier validation:
+/// length `1..=32`, first byte `[a-z0-9]` (rejecting leading `_` and `-`),
+/// remaining bytes `[a-z0-9_-]`.
 pub fn is_valid_app_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_DEPLOY_APP_NAME_LEN
-        && name
+    if name.is_empty() || name.len() > MAX_DEPLOY_APP_NAME_LEN {
+        return false;
+    }
+    let first = name[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    name[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Strict export suffix grammar (`[a-z0-9][a-z0-9_]{0,31}`) for `alakir_step_<export>`.
+pub fn is_valid_export_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_DEPLOY_APP_NAME_LEN {
+        return false;
+    }
+    let first = name[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    name[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Strict secret identifier grammar (`[A-Z][A-Z0-9_]{0,31}`), forbidding reserved `ALAKIR_` prefix.
+pub fn is_valid_secret_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_DEPLOY_APP_NAME_LEN || name.starts_with(b"ALAKIR_") {
+        return false;
+    }
+    name[0].is_ascii_uppercase()
+        && name[1..]
             .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Validate a concrete lease key (`1..=64`, `[a-z0-9_-/]`, no leading/trailing `/`, no leading `_`,
+/// no `//`, no `..`, no `*`).
+pub fn is_valid_lease_key(key: &[u8]) -> bool {
+    if key.is_empty() || key.len() > 64 {
+        return false;
+    }
+    if key[0] == b'/' || key[0] == b'_' || key[key.len() - 1] == b'/' {
+        return false;
+    }
+    if !key
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'/'))
+    {
+        return false;
+    }
+    for w in key.windows(2) {
+        if w == b"//" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate a `caps.leases` pattern: concrete lease key OR `<valid-prefix>/*` (rejects bare `"*"`).
+pub fn is_valid_lease_pattern(pat: &[u8]) -> bool {
+    if pat.is_empty() || pat.len() > 64 || pat == b"*" {
+        return false;
+    }
+    if let Some(prefix) = pat.strip_suffix(b"/*") {
+        is_valid_lease_key(prefix)
+    } else {
+        is_valid_lease_key(pat)
+    }
+}
+
+/// Match a concrete lease key against a validated `caps.leases` pattern.
+pub fn lease_key_matches(pat: &[u8], key: &[u8]) -> bool {
+    if !is_valid_lease_pattern(pat) || !is_valid_lease_key(key) {
+        return false;
+    }
+    if let Some(prefix) = pat.strip_suffix(b"/*") {
+        key.len() > prefix.len() + 1
+            && key.starts_with(prefix)
+            && key[prefix.len()] == b'/'
+    } else {
+        pat == key
+    }
+}
+
+/// Strict lowercase ASCII LDH hostname validator (for routes and egress targets):
+/// `1..=128` bytes, >= 2 labels, no IP literals / numeric TLD, no `localhost` / `*.local` /
+/// `*.internal` / `*.alakir`, no trailing `.`, ports, schemes, or paths.
+pub fn is_valid_hostname(host: &[u8]) -> bool {
+    if host.is_empty() || host.len() > 128 || host[0] == b'.' || host[host.len() - 1] == b'.' {
+        return false;
+    }
+    let mut label_count = 0usize;
+    let mut last_label: &[u8] = b"";
+    for label in host.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let first = label[0];
+        let last = label[label.len() - 1];
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit())
+            || !(last.is_ascii_lowercase() || last.is_ascii_digit())
+        {
+            return false;
+        }
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if label_count < 2 {
+        return false;
+    }
+    // Reject IPv4 dotted-quads and numeric TLDs (RFC 1123 / SSRF hardening).
+    if last_label.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    if matches!(
+        last_label,
+        b"local" | b"internal" | b"alakir" | b"localhost"
+    ) {
+        return false;
+    }
+    true
+}
+
+/// Validate a `caps.egress` pattern: exact hostname OR `*.<valid-hostname>` (>= 2 labels after `*.`).
+pub fn is_valid_egress_pattern(pat: &[u8]) -> bool {
+    if pat.is_empty() || pat.len() > 128 || pat == b"*" {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix(b"*.") {
+        is_valid_hostname(suffix)
+    } else {
+        is_valid_hostname(pat)
+    }
+}
+
+/// Match a concrete hostname against a validated `caps.egress` pattern.
+pub fn egress_host_matches(pat: &[u8], host: &[u8]) -> bool {
+    if !is_valid_egress_pattern(pat) || !is_valid_hostname(host) {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix(b"*.") {
+        host.len() > suffix.len() + 1
+            && host.ends_with(suffix)
+            && host[host.len() - suffix.len() - 1] == b'.'
+    } else {
+        pat == host
+    }
+}
+
+/// Validate a `RouteSpec::path_prefix` (`1..=128`, starts with `/`, printable ASCII without
+/// `..`/`//`/`\`/`%`/`?`/`#`, no trailing `/` except `"/"`, and outside reserved system prefixes).
+pub fn is_valid_route_path_prefix(path: &[u8]) -> bool {
+    if path.is_empty() || path.len() > 128 || path[0] != b'/' {
+        return false;
+    }
+    if path.len() > 1 && path[path.len() - 1] == b'/' {
+        return false;
+    }
+    if !path
+        .iter()
+        .all(|&b| (0x21..=0x7E).contains(&b) && !matches!(b, b'\\' | b'%' | b'?' | b'#'))
+    {
+        return false;
+    }
+    for w in path.windows(2) {
+        if w == b"//" || w == b".." {
+            return false;
+        }
+    }
+    for reserved in [
+        b"/raft".as_slice(),
+        b"/admin".as_slice(),
+        b"/w".as_slice(),
+        b"/__alakir".as_slice(),
+    ] {
+        if path == reserved || (path.starts_with(reserved) && path[reserved.len()] == b'/') {
+            return false;
+        }
+    }
+    true
 }
 
 /// Strictly parse an Ed25519-signed Pulley64 `.cwasm` deploy bundle (exact length, non-empty).
@@ -171,6 +420,7 @@ pub const TAG_IN_CLUSTER_CFG: u8 = 6;
 pub const TAG_IN_PEER_MSG: u8 = 7;
 pub const TAG_IN_EGRESS_DONE: u8 = 8;
 pub const TAG_IN_PG_QUERY: u8 = 9;
+pub const TAG_IN_CMD_ERR: u8 = 16;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -179,6 +429,27 @@ pub const TAG_CMD_BLK_FLUSH: u8 = 3;
 pub const TAG_CMD_REPLY_HTTP: u8 = 4;
 pub const TAG_CMD_SEND_PEER: u8 = 5;
 pub const TAG_CMD_EGRESS_HTTP: u8 = 6;
+pub const TAG_CMD_CALL_DO: u8 = 16;
+pub const TAG_CMD_CAST_DO: u8 = 17;
+pub const TAG_CMD_QUERY_DB: u8 = 18;
+pub const TAG_CMD_STREAM_APPEND: u8 = 19;
+pub const TAG_CMD_CAS_OP: u8 = 20;
+pub const TAG_CMD_LEASE_OP: u8 = 21;
+pub const TAG_CMD_USER_EGRESS: u8 = 22;
+
+/// Returns `true` if `tag` is one of the 7 user-capability command tags (`16..=22`).
+pub const fn is_user_cap_cmd_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TAG_CMD_CALL_DO
+            | TAG_CMD_CAST_DO
+            | TAG_CMD_QUERY_DB
+            | TAG_CMD_STREAM_APPEND
+            | TAG_CMD_CAS_OP
+            | TAG_CMD_LEASE_OP
+            | TAG_CMD_USER_EGRESS
+    )
+}
 
 /// Decoded input event delivered to a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +494,10 @@ pub enum ActorInput<'a> {
         branch: &'a [u8],
         sql: &'a [u8],
     },
+    CmdErr {
+        io_id: u64,
+        code: u8,
+    },
 }
 
 /// Decoded command emitted by a Wasm actor's `alakir_step`.
@@ -255,6 +530,13 @@ pub enum ActorCmd<'a> {
         method: &'a [u8],
         path: &'a [u8],
         body: &'a [u8],
+    },
+    UserCap {
+        tag: u8,
+        io_id: u64,
+        op: u8,
+        target: &'a [u8],
+        payload: &'a [u8],
     },
 }
 
@@ -545,6 +827,16 @@ pub fn encode_peer_msg(buf: &mut [u8], from: u64, payload: &[u8]) -> Option<usiz
     Some(need)
 }
 
+pub fn encode_cmd_err_input(buf: &mut [u8], io_id: u64, code: u8) -> Option<usize> {
+    if buf.len() < 10 || !matches!(code, CMD_ERR_CAP_DENIED | CMD_ERR_NOT_IMPLEMENTED) {
+        return None;
+    }
+    buf[0] = TAG_IN_CMD_ERR;
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9] = code;
+    Some(10)
+}
+
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -678,6 +970,17 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
                 sql: &buf[q_start..expected],
             })
         }
+        TAG_IN_CMD_ERR => {
+            if buf.len() != 10 {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let code = buf[9];
+            if !matches!(code, CMD_ERR_CAP_DENIED | CMD_ERR_NOT_IMPLEMENTED) {
+                return None;
+            }
+            Some(ActorInput::CmdErr { io_id, code })
+        }
         _ => None,
     }
 }
@@ -788,6 +1091,39 @@ pub fn encode_cmd_egress_http(
     Some(need)
 }
 
+pub fn encode_cmd_user_cap(
+    buf: &mut [u8],
+    tag: u8,
+    io_id: u64,
+    op: u8,
+    target: &[u8],
+    payload: &[u8],
+) -> Option<usize> {
+    if !is_user_cap_cmd_tag(tag)
+        || target.len() > MAX_USER_CMD_TARGET_LEN
+        || payload.len() > MAX_USER_CMD_PAYLOAD_LEN
+    {
+        return None;
+    }
+    let tlen = u8::try_from(target.len()).ok()?;
+    let plen = u16::try_from(payload.len()).ok()?;
+    let need = 13usize
+        .checked_add(target.len())?
+        .checked_add(payload.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = tag;
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9] = op;
+    buf[10] = tlen;
+    let p_start = 11 + target.len();
+    buf[11..p_start].copy_from_slice(target);
+    buf[p_start..p_start + 2].copy_from_slice(&plen.to_le_bytes());
+    buf[p_start + 2..need].copy_from_slice(payload);
+    Some(need)
+}
+
 pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -874,6 +1210,37 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
                 method: &buf[17..p_start],
                 path: &buf[p_start..b_start],
                 body: &buf[b_start..expected],
+            })
+        }
+        t if is_user_cap_cmd_tag(t) => {
+            if buf.len() < 13 {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let op = buf[9];
+            let tlen = buf[10] as usize;
+            if tlen > MAX_USER_CMD_TARGET_LEN {
+                return None;
+            }
+            let p_len_off = 11usize.checked_add(tlen)?;
+            let p_start = p_len_off.checked_add(2)?;
+            if p_start > buf.len() {
+                return None;
+            }
+            let plen = u16::from_le_bytes([buf[p_len_off], buf[p_len_off + 1]]) as usize;
+            if plen > MAX_USER_CMD_PAYLOAD_LEN {
+                return None;
+            }
+            let expected = p_start.checked_add(plen)?;
+            if buf.len() != expected {
+                return None;
+            }
+            Some(ActorCmd::UserCap {
+                tag: t,
+                io_id,
+                op,
+                target: &buf[11..p_len_off],
+                payload: &buf[p_start..expected],
             })
         }
         _ => None,
@@ -968,6 +1335,18 @@ impl<'a> CmdBatchWriter<'a> {
         body: &[u8],
     ) -> bool {
         self.push_with(|b| encode_cmd_egress_http(b, io_id, target_id, method, path, body))
+    }
+
+    #[must_use]
+    pub fn push_user_cap(
+        &mut self,
+        tag: u8,
+        io_id: u64,
+        op: u8,
+        target: &[u8],
+        payload: &[u8],
+    ) -> bool {
+        self.push_with(|b| encode_cmd_user_cap(b, tag, io_id, op, target, payload))
     }
 
     pub fn remaining_bytes(&self) -> usize {
@@ -1790,5 +2169,325 @@ mod tests {
                 sql: b"SELECT * FROM t",
             })
         );
+    }
+
+    #[test]
+    fn user_cap_cmd_and_cmd_err_roundtrip() {
+        let mut inp = [0u8; 32];
+        let ilen = encode_cmd_err_input(&mut inp, 77, CMD_ERR_CAP_DENIED).unwrap();
+        assert_eq!(
+            decode_input(&inp[..ilen]),
+            Some(ActorInput::CmdErr {
+                io_id: 77,
+                code: CMD_ERR_CAP_DENIED,
+            })
+        );
+        assert_eq!(encode_cmd_err_input(&mut inp, 77, 0), None);
+        assert_eq!(encode_cmd_err_input(&mut inp, 77, 3), None);
+
+        let mut out = [0u8; 256];
+        let mut w = CmdBatchWriter::new(&mut out);
+        assert!(w.push_user_cap(TAG_CMD_QUERY_DB, 9, CAP_DB_RO, b"main", b"SELECT 1"));
+        assert!(w.push_user_cap(TAG_CMD_USER_EGRESS, 10, 1, b"api.stripe.com", b"GET /v1"));
+        let blen = w.finish().unwrap();
+        let cmds: alloc::vec::Vec<_> = CmdBatchIter::new(&out[..blen]).unwrap().collect();
+        assert_eq!(
+            cmds,
+            alloc::vec![
+                ActorCmd::UserCap {
+                    tag: TAG_CMD_QUERY_DB,
+                    io_id: 9,
+                    op: CAP_DB_RO,
+                    target: b"main",
+                    payload: b"SELECT 1",
+                },
+                ActorCmd::UserCap {
+                    tag: TAG_CMD_USER_EGRESS,
+                    io_id: 10,
+                    op: 1,
+                    target: b"api.stripe.com",
+                    payload: b"GET /v1",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tightened_grammars_and_matchers() {
+        // App names forbid leading `_` and `-`!
+        assert!(is_valid_app_name(b"demo"));
+        assert!(is_valid_app_name(b"0app_1-2"));
+        assert!(!is_valid_app_name(b"_sys"));
+        assert!(!is_valid_app_name(b"-bad"));
+        assert!(!is_valid_app_name(b""));
+
+        // Export names forbid `-` and leading `_`.
+        assert!(is_valid_export_name(b"edge_v1"));
+        assert!(!is_valid_export_name(b"edge-v1"));
+        assert!(!is_valid_export_name(b"_edge"));
+
+        // Secrets forbid lowercase, leading `_`, and reserved `ALAKIR_`.
+        assert!(is_valid_secret_name(b"STRIPE_KEY"));
+        assert!(!is_valid_secret_name(b"stripe_key"));
+        assert!(!is_valid_secret_name(b"_SECRET"));
+        assert!(!is_valid_secret_name(b"ALAKIR_INTERNAL"));
+
+        // Leases reject bare `*`, leading `/` or `_`, `..`, `//`.
+        assert!(is_valid_lease_pattern(b"billing/*"));
+        assert!(is_valid_lease_pattern(b"singleton"));
+        assert!(!is_valid_lease_pattern(b"*"));
+        assert!(!is_valid_lease_pattern(b"/*"));
+        assert!(!is_valid_lease_pattern(b"_sys/*"));
+        assert!(!is_valid_lease_pattern(b"a//b"));
+        assert!(!is_valid_lease_pattern(b"a/../b"));
+        assert!(lease_key_matches(b"billing/*", b"billing/acct-1"));
+        assert!(!lease_key_matches(b"billing/*", b"billing"));
+        assert!(!lease_key_matches(b"billing/*", b"billing2/acct-1"));
+
+        // Egress rejects bare `*`, IP literals, localhost, *.local, *.internal, *.alakir, ports, trailing dot.
+        assert!(is_valid_egress_pattern(b"api.stripe.com"));
+        assert!(is_valid_egress_pattern(b"*.openai.com"));
+        assert!(!is_valid_egress_pattern(b"*"));
+        assert!(!is_valid_egress_pattern(b"*.com"));
+        assert!(!is_valid_egress_pattern(b"127.0.0.1"));
+        assert!(!is_valid_egress_pattern(b"10.0.0.1"));
+        assert!(!is_valid_egress_pattern(b"[::1]"));
+        assert!(!is_valid_egress_pattern(b"localhost"));
+        assert!(!is_valid_egress_pattern(b"foo.localhost"));
+        assert!(!is_valid_egress_pattern(b"s3.alakir.internal"));
+        assert!(!is_valid_egress_pattern(b"node.local"));
+        assert!(!is_valid_egress_pattern(b"db.alakir"));
+        assert!(!is_valid_egress_pattern(b"api.stripe.com:443"));
+        assert!(!is_valid_egress_pattern(b"api.stripe.com."));
+        assert!(!is_valid_egress_pattern(b"API.stripe.com"));
+        assert!(egress_host_matches(b"*.openai.com", b"api.openai.com"));
+        assert!(egress_host_matches(b"*.openai.com", b"a.b.openai.com"));
+        assert!(!egress_host_matches(b"*.openai.com", b"openai.com"));
+        assert!(!egress_host_matches(b"*.openai.com", b"evilopenai.com"));
+
+        // Routes reject reserved prefixes and path traversal.
+        assert!(is_valid_route_path_prefix(b"/"));
+        assert!(is_valid_route_path_prefix(b"/api/v1"));
+        assert!(!is_valid_route_path_prefix(b"/api/"));
+        assert!(!is_valid_route_path_prefix(b"/raft"));
+        assert!(!is_valid_route_path_prefix(b"/raft/kv"));
+        assert!(!is_valid_route_path_prefix(b"/admin"));
+        assert!(!is_valid_route_path_prefix(b"/admin/deploy"));
+        assert!(!is_valid_route_path_prefix(b"/w"));
+        assert!(!is_valid_route_path_prefix(b"/w/demo"));
+        assert!(!is_valid_route_path_prefix(b"/__alakir"));
+        assert!(!is_valid_route_path_prefix(b"/a/../b"));
+        assert!(!is_valid_route_path_prefix(b"/a%2fb"));
+    }
+
+    #[test]
+    fn alkrap01_manifest_codec_validation_caps_and_fuzzer() {
+        use crate::manifest::*;
+        use alloc::string::String;
+        use alloc::vec;
+
+        let make_valid = || ManifestBody {
+            format_version: APP_MANIFEST_FORMAT_V1,
+            flags: 0,
+            app_name: String::from("katarineko"),
+            version: 1,
+            pulley_abi_hash: PULLEY_ABI_HASH,
+            modules: vec![
+                ModuleMeta {
+                    cwasm_sha256: [0x11; 32],
+                    cwasm_len: 12,
+                    wasm_sha256: [0xAA; 32],
+                },
+                ModuleMeta {
+                    cwasm_sha256: [0x22; 32],
+                    cwasm_len: 8,
+                    wasm_sha256: [0xBB; 32],
+                },
+            ],
+            databases: vec![DbSpec {
+                name: String::from("main"),
+                idle_suspend_ms: 60_000,
+            }],
+            streams: vec![StreamSpec {
+                name: String::from("events"),
+                retention_ms: 86_400_000,
+            }],
+            secrets: vec![String::from("STRIPE_KEY")],
+            objects: vec![
+                ObjectSpec {
+                    name: String::from("billing"),
+                    kind: ObjectKind::Do,
+                    module_idx: 1,
+                    export: String::from("billing"),
+                    idle_hibernate_ms: 30_000,
+                    limits: ObjectLimits {
+                        max_fuel: 2_000_000,
+                        max_memory_kib: 128,
+                        max_turns: 8,
+                        reply_timeout_ms: 2_000,
+                    },
+                    routes: vec![],
+                    crons: vec![],
+                    caps: ObjectCaps {
+                        cas_ops: CAP_CAS_READ,
+                        dos: vec![],
+                        dbs: vec![TargetOps {
+                            target: String::from("main"),
+                            ops: CAP_DB_RO | CAP_DB_RW,
+                        }],
+                        streams: vec![TargetOps {
+                            target: String::from("events"),
+                            ops: CAP_STREAM_PRODUCE,
+                        }],
+                        leases: vec![String::from("billing/*")],
+                        secrets: vec![String::from("STRIPE_KEY")],
+                        egress: vec![String::from("api.stripe.com")],
+                    },
+                },
+                ObjectSpec {
+                    name: String::from("edge"),
+                    kind: ObjectKind::Worker,
+                    module_idx: 0,
+                    export: String::new(),
+                    idle_hibernate_ms: 0,
+                    limits: ObjectLimits {
+                        max_fuel: 2_000_000,
+                        max_memory_kib: 256,
+                        max_turns: 8,
+                        reply_timeout_ms: 2_000,
+                    },
+                    routes: vec![RouteSpec {
+                        host: String::from("app.example.com"),
+                        path_prefix: String::from("/api"),
+                    }],
+                    crons: vec![],
+                    caps: ObjectCaps {
+                        cas_ops: CAP_CAS_READ,
+                        dos: vec![TargetOps {
+                            target: String::from("billing"),
+                            ops: CAP_DO_CALL,
+                        }],
+                        dbs: vec![TargetOps {
+                            target: String::from("main"),
+                            ops: CAP_DB_RO,
+                        }],
+                        streams: vec![],
+                        leases: vec![],
+                        secrets: vec![],
+                        egress: vec![],
+                    },
+                },
+            ],
+        };
+
+        let m = make_valid();
+        validate_manifest(&m).expect("valid manifest");
+        let mbytes = encode_manifest_body(&m).expect("encode");
+        assert_eq!(decode_manifest_body(&mbytes).unwrap(), m);
+
+        let sig = [0x42u8; 64];
+        let mod0 = [0xA1u8; 12];
+        let mod1 = [0xB2u8; 8];
+        let bundle = assemble_app_bundle(&mbytes, &sig, &[&mod0, &mod1]).expect("assemble");
+        let parsed = parse_app_bundle(&bundle).expect("parse bundle");
+        assert_eq!(parsed.sig, &sig);
+        assert_eq!(parsed.manifest, m);
+        assert_eq!(parsed.modules, vec![&mod0[..], &mod1[..]]);
+
+        // Capability authorization checks (deny-by-default).
+        let edge_caps = &m.objects[1].caps;
+        assert!(edge_caps.authorize(TAG_CMD_CALL_DO, CAP_DO_CALL, b"billing"));
+        assert!(!edge_caps.authorize(TAG_CMD_CAST_DO, CAP_DO_CAST, b"billing"));
+        assert!(edge_caps.authorize(TAG_CMD_QUERY_DB, CAP_DB_RO, b"main"));
+        assert!(!edge_caps.authorize(TAG_CMD_QUERY_DB, CAP_DB_RW, b"main"));
+        assert!(!edge_caps.authorize(TAG_CMD_QUERY_DB, CAP_DB_RO, b"other"));
+        let billing_caps = &m.objects[0].caps;
+        assert!(billing_caps.authorize(TAG_CMD_LEASE_OP, 1, b"billing/acct1"));
+        assert!(!billing_caps.authorize(TAG_CMD_LEASE_OP, 1, b"other/acct1"));
+        assert!(billing_caps.authorize(TAG_CMD_USER_EGRESS, 1, b"api.stripe.com"));
+        assert!(!billing_caps.authorize(TAG_CMD_USER_EGRESS, 1, b"evil.com"));
+
+        // Semantic rejection matrix.
+        let mut bad = make_valid();
+        bad.objects[0].caps.dbs[0].ops = CAP_DB_RW; // RW without RO
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::InvalidCapOps));
+
+        let mut bad = make_valid();
+        bad.objects[0].limits.max_memory_kib = 320; // 320 + 256 = 576 > 512
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::TotalMemoryExceeded));
+
+        let mut bad = make_valid();
+        bad.objects[0].routes.push(RouteSpec {
+            host: String::from("a.example.com"),
+            path_prefix: String::from("/"),
+        });
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::RouteOnNonWorker));
+
+        let mut bad = make_valid();
+        bad.objects[1].caps.dos[0].target = String::from("edge"); // targeting Worker
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::DoTargetIsWorker));
+
+        let mut bad = make_valid();
+        bad.objects[1].crons.push(String::from("* * * * *"));
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::CronsNotImplemented));
+
+        let mut bad = make_valid();
+        bad.modules[1].cwasm_sha256 = bad.modules[0].cwasm_sha256;
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::DuplicateModuleDigest));
+
+        let mut bad = make_valid();
+        bad.objects[0].module_idx = 0; // module 1 now unreferenced
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::UnreferencedModule));
+
+        let mut bad = make_valid();
+        bad.pulley_abi_hash[0] ^= 1;
+        assert_eq!(validate_manifest(&bad), Err(ManifestError::AbiMismatch));
+
+        let mut bad = make_valid();
+        bad.objects.reverse(); // unsorted objects
+        assert_eq!(encode_manifest_body(&bad), Err(ManifestError::UnsortedOrDuplicate));
+
+        // Trailing byte in bundle rejected.
+        let mut trailing = bundle.clone();
+        trailing.push(0);
+        assert_eq!(parse_app_bundle(&trailing), Err(ManifestError::TrailingBytes));
+
+        // 10,000-case deterministic seeded fuzzer on `parse_app_bundle` & `decode_manifest_body`.
+        let mut state = 0xD1CE_5EED_4242_9001u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..10_000usize {
+            let mut mutated = if i % 2 == 0 {
+                bundle.clone()
+            } else {
+                let len = (next_u64() as usize) % 256;
+                let mut v = alloc::vec![0u8; len];
+                for b in &mut v {
+                    *b = (next_u64() & 0xFF) as u8;
+                }
+                v
+            };
+            if i % 2 == 0 {
+                let flips = 1 + ((next_u64() as usize) % 4);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % mutated.len();
+                    mutated[idx] ^= (1u8 << ((next_u64() as usize) % 8)).max(1);
+                }
+                if i % 10 == 0 && mutated.len() > 1 {
+                    let new_len = (next_u64() as usize) % mutated.len();
+                    mutated.truncate(new_len);
+                }
+            }
+            if let Ok(parsed) = parse_app_bundle(&mutated) {
+                // Any successfully parsed bundle MUST re-encode to identical manifest bytes!
+                let reenc = encode_manifest_body(&parsed.manifest).unwrap();
+                assert_eq!(reenc.as_slice(), parsed.manifest_bytes);
+            }
+            let _ = decode_manifest_body(&mutated);
+        }
     }
 }

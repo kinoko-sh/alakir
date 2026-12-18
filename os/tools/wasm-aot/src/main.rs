@@ -10,23 +10,12 @@ use std::fs;
 use std::process;
 
 use alakir_os_abi::{DEPLOY_BUNDLE_MAGIC, is_valid_app_name, parse_deploy_bundle};
+use alakir_pulley_cfg::build_pulley_config;
 use alakir_tls_crypto::{sign_deploy_payload, verify_deploy_signature};
-use wasmtime::{Config, Engine};
+use wasmtime::Engine;
 
 fn precompile(wasm_bytes: &[u8]) -> Vec<u8> {
-    let mut cfg = Config::new();
-    cfg.target("pulley64").expect("pulley64 target");
-    cfg.consume_fuel(true);
-    cfg.signals_based_traps(false);
-    cfg.memory_reservation(0);
-    cfg.memory_reservation_for_growth(0);
-    cfg.memory_guard_size(0);
-    cfg.memory_init_cow(false);
-    cfg.memory_may_move(true);
-    cfg.wasm_multi_memory(false);
-    cfg.max_wasm_stack(64 * 1024);
-    cfg.macos_use_mach_ports(false);
-
+    let cfg = build_pulley_config().expect("pulley64 config");
     let engine = Engine::new(&cfg).expect("create pulley64 engine");
     engine
         .precompile_module(wasm_bytes)

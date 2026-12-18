@@ -42,8 +42,7 @@ use alakir_syscall::{
 };
 use alakir_tls_crypto::verify_deploy_signature;
 use wasmtime::{
-    Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc,
+    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
 };
 
 #[global_allocator]
@@ -73,17 +72,7 @@ const USER_STEP_FUEL: u64 = 2_000_000;
 const USER_MAX_MEM_BYTES: usize = 512 * 1024; // 8 Wasm pages per user app
 
 fn build_engine() -> Result<Engine, SysError> {
-    let mut cfg = Config::new();
-    cfg.target("pulley64").map_err(|_| SysError::Io)?;
-    cfg.consume_fuel(true);
-    cfg.signals_based_traps(false);
-    cfg.memory_reservation(0);
-    cfg.memory_reservation_for_growth(0);
-    cfg.memory_guard_size(0);
-    cfg.memory_init_cow(false);
-    cfg.memory_may_move(true);
-    cfg.wasm_multi_memory(false);
-    cfg.max_wasm_stack(64 * 1024);
+    let cfg = alakir_pulley_cfg::build_pulley_config().map_err(|_| SysError::Io)?;
     Engine::new(&cfg).map_err(|_| SysError::Io)
 }
 

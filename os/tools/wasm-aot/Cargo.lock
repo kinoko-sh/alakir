@@ -16,6 +16,13 @@ name = "alakir-os-abi"
 version = "0.1.0"
 
 [[package]]
+name = "alakir-pulley-cfg"
+version = "0.1.0"
+dependencies = [
+ "wasmtime",
+]
+
+[[package]]
 name = "alakir-tls-crypto"
 version = "0.1.0"
 dependencies = [
@@ -858,6 +865,7 @@ name = "wasm-aot"
 version = "0.1.0"
 dependencies = [
  "alakir-os-abi",
+ "alakir-pulley-cfg",
  "alakir-tls-crypto",
  "wasmtime",
 ]

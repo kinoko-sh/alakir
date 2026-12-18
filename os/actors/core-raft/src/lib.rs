@@ -1786,7 +1786,7 @@ impl CoreRaftActor {
                     _ => {}
                 }
             }
-            ActorInput::PgQuery { .. } => {}
+            ActorInput::PgQuery { .. } | ActorInput::CmdErr { .. } => {}
         }
 
         batch.finish().unwrap_or(0)
@@ -1992,7 +1992,7 @@ mod tests {
                     ActorCmd::SendPeer { to, payload } => {
                         self.sent_peers.push((to, payload.to_vec()));
                     }
-                    ActorCmd::EgressHttp { .. } => {}
+                    ActorCmd::EgressHttp { .. } | ActorCmd::UserCap { .. } => {}
                 }
             }
         }

@@ -31,8 +31,7 @@ use alakir_syscall::{
     uprintln, user,
 };
 use wasmtime::{
-    Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc,
+    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
 };
 
 const TAG: &str = "EL0[wasm-sys]";
@@ -492,22 +491,10 @@ impl ActorSlot {
 }
 
 fn build_engine() -> Result<Engine, SysError> {
-    // Must match `os/tools/wasm-aot/src/main.rs` Config verbatim.
-    let mut cfg = Config::new();
-    cfg.target("pulley64").map_err(|e| {
-        uprintln!("{TAG}: cfg.target err: {e}");
+    let cfg = alakir_pulley_cfg::build_pulley_config().map_err(|e| {
+        uprintln!("{TAG}: cfg err: {e}");
         SysError::Io
     })?;
-    cfg.consume_fuel(true);
-    cfg.signals_based_traps(false);
-    cfg.memory_reservation(0);
-    cfg.memory_reservation_for_growth(0);
-    cfg.memory_guard_size(0);
-    cfg.memory_init_cow(false);
-    cfg.memory_may_move(true);
-    cfg.wasm_multi_memory(false);
-    cfg.max_wasm_stack(64 * 1024);
-
     Engine::new(&cfg).map_err(|e| {
         uprintln!("{TAG}: Engine::new err: {e}");
         SysError::Io
@@ -1209,6 +1196,10 @@ impl Dispatcher {
                         // Transient egress saturation is handled fail-closed in Pass 2 by delivering
                         // `EgressDone(status=0)` instead of resetting stateful actors.
                     }
+                    ActorCmd::UserCap { .. } => {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                        return;
+                    }
                 }
             }
 
@@ -1323,6 +1314,10 @@ impl Dispatcher {
                             &self.scratch.egress_wire[..wlen],
                         );
                         self.push_tls_cqe(cqe);
+                    }
+                    ActorCmd::UserCap { .. } => {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                        return;
                     }
                 }
             }

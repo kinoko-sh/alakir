@@ -718,6 +718,47 @@ pub fn verify_deploy_signature(
     vk.verify_strict(&msg, &sig).is_ok()
 }
 
+/// Compute SHA-256 digest of `data` (used for `ALKRAP01` manifest & `.cwasm` module binding).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&out);
+    digest
+}
+
+const APP_MANIFEST_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-APP-V1\0";
+
+fn app_manifest_sign_message(manifest_body: &[u8]) -> [u8; 17 + 32] {
+    let digest = sha256_bytes(manifest_body);
+    let mut msg = [0u8; 17 + 32];
+    msg[..17].copy_from_slice(APP_MANIFEST_SIGN_DOMAIN);
+    msg[17..].copy_from_slice(&digest);
+    msg
+}
+
+/// Sign a canonical `ALKRAP01` `ManifestBody` with a 32-byte Ed25519 signing seed.
+pub fn sign_app_manifest(seed: &[u8; 32], manifest_body: &[u8]) -> [u8; 64] {
+    let sk = EdSigningKey::from_bytes(seed);
+    let msg = app_manifest_sign_message(manifest_body);
+    sk.sign(&msg).to_bytes()
+}
+
+/// Strictly verify an Ed25519 signature (`verify_strict`) over `ALKRAP01` `ManifestBody`
+/// (`"ALAKIR-OS-APP-V1\0" || SHA-256(ManifestBody)`).
+pub fn verify_app_manifest(pubkey: &[u8; 32], sig_bytes: &[u8; 64], manifest_body: &[u8]) -> bool {
+    if manifest_body.is_empty() {
+        return false;
+    }
+    let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    let msg = app_manifest_sign_message(manifest_body);
+    let sig = Signature::from_bytes(sig_bytes);
+    vk.verify_strict(&msg, &sig).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use rcgen::{
@@ -1069,5 +1110,40 @@ mod tests {
         let mut bad_pub = pubkey;
         bad_pub[0] ^= 1;
         assert!(!verify_deploy_signature(&bad_pub, b"demo", 1, &sig, cwasm));
+    }
+
+    #[test]
+    fn pulley_abi_hash_matches_spec() {
+        assert_eq!(
+            sha256_bytes(alakir_os_abi::PULLEY_ABI_SPEC),
+            alakir_os_abi::PULLEY_ABI_HASH
+        );
+    }
+
+    #[test]
+    fn ed25519_app_manifest_signature_and_1bit_tamper_rejection() {
+        let seed = [0x39u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pubkey = sk.verifying_key().to_bytes();
+        let body = b"canonical-alkrap01-manifest-body-bytes-0123456789";
+        let sig = sign_app_manifest(&seed, body);
+
+        assert!(verify_app_manifest(&pubkey, &sig, body));
+        assert!(!verify_app_manifest(&pubkey, &sig, b""));
+        // Domain separation: ALKRWM01 signature MUST NOT validate as ALKRAP01.
+        let wm_sig = sign_deploy_payload(&seed, b"demo", 1, body);
+        assert!(!verify_app_manifest(&pubkey, &wm_sig, body));
+
+        // 1-bit flip across EVERY single byte of manifest_body and sig MUST fail!
+        for i in 0..body.len() {
+            let mut tampered = body.to_vec();
+            tampered[i] ^= 0x01;
+            assert!(!verify_app_manifest(&pubkey, &sig, &tampered), "body bit {i}");
+        }
+        for i in 0..sig.len() {
+            let mut tampered = sig;
+            tampered[i] ^= 0x01;
+            assert!(!verify_app_manifest(&pubkey, &tampered, body), "sig bit {i}");
+        }
     }
 }

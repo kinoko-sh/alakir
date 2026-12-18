@@ -896,6 +896,9 @@ impl<'a> SimCluster<'a> {
                         self.on_http_reply(idx, req_id, status, &text)?;
                     }
                 }
+                ActorCmd::UserCap { .. } => {
+                    return Err("core-raft emitted unexpected UserCap cmd".into());
+                }
             }
         }
         Ok(())

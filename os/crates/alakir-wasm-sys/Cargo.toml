@@ -12,6 +12,7 @@ test-hooks = []
 [dependencies]
 alakir-heap = { path = "../alakir-heap" }
 alakir-os-abi = { path = "../alakir-os-abi" }
+alakir-pulley-cfg = { path = "../alakir-pulley-cfg" }
 alakir-ring = { path = "../alakir-ring" }
 alakir-syscall = { path = "../alakir-syscall" }
 wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

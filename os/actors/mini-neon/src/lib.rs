@@ -1983,7 +1983,9 @@ impl MiniNeonActor {
                 }
                 self.pump(&mut batch);
             }
-            ActorInput::ClusterCfg { .. } | ActorInput::PeerMsg { .. } => {}
+            ActorInput::ClusterCfg { .. }
+            | ActorInput::PeerMsg { .. }
+            | ActorInput::CmdErr { .. } => {}
         }
 
         batch.finish().unwrap_or(0)
@@ -2119,7 +2121,9 @@ mod tests {
                                 String::from_utf8(path.to_vec()).unwrap(),
                             ));
                         }
-                        ActorCmd::SendPeer { .. } => panic!("unexpected SendPeer"),
+                        ActorCmd::SendPeer { .. } | ActorCmd::UserCap { .. } => {
+                            panic!("unexpected cmd")
+                        }
                     }
                 }
                 assert!(!cmds.is_empty(), "actor stalled without replying");
