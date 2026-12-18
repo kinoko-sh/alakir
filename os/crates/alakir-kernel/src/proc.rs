@@ -1,14 +1,17 @@
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alakir_syscall::{
     Badge, CapSlot, ELF_COUNT, ElfId, MAX_GRANT_BADGE, NOTIFY_BADGE, SUP_CAP_BLK_MMIO,
     SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GRANT,
     SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT,
-    SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, VirtAddr,
+    SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD,
+    SysError, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
 use crate::elf;
+use crate::gic::{self, IRQ_EL1_PHYS_TIMER};
 use crate::mmu::{self, PagePerm, PageTable};
 use crate::pci;
 use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
@@ -25,6 +28,15 @@ const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
 const MAX_ELF_IMAGE_PAGES: u64 = 4096; // Per-process static ELF image quota (16 MiB)
 const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA mapping quota (2 MiB)
+
+const PREEMPT_QUANTUM_MS: u64 = 5;
+
+static PREEMPT_IRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Total hardware ARM Generic Timer preemption IRQs handled while running EL0.
+pub fn preempt_irq_count() -> u64 {
+    PREEMPT_IRQS.load(Ordering::Relaxed)
+}
 
 /// ESR_EL1 Exception Class (bits [31:26]).
 const EC_SVC_AARCH64: u64 = 0x15;
@@ -71,6 +83,7 @@ pub enum ProcessOutcome {
 #[derive(Clone, Copy)]
 enum ProcState {
     Free,
+    Suspended,
     Ready,
     BlockedRecv,
     BlockedCall { target_pid: usize, badge: Badge, msg: [u64; 4] },
@@ -174,7 +187,7 @@ impl Scheduler {
         Ok(pid)
     }
 
-    fn spawn(&mut self, elf: ElfId, arg0: u64) -> Result<usize, SysError> {
+    fn spawn(&mut self, elf: ElfId, arg0: u64, start_ready: bool) -> Result<usize, SysError> {
         let elf_bytes = self.elfs[elf as usize];
         if elf_bytes.is_empty() {
             return Err(SysError::NotFound);
@@ -211,7 +224,11 @@ impl Scheduler {
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.procs[pid] = ProcSlot {
-            state: ProcState::Ready,
+            state: if start_ready {
+                ProcState::Ready
+            } else {
+                ProcState::Suspended
+            },
             generation,
             page_table: Some(pt),
             frame,
@@ -304,7 +321,7 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
         elfs[ElfId::Init as usize] = elf_bytes;
         s.reset(elfs);
         let pid = s
-            .spawn(ElfId::Init, arg0)
+            .spawn(ElfId::Init, arg0, true)
             .expect("failed to spawn single ELF");
         s.root_pid = pid;
         s.current = pid;
@@ -315,7 +332,9 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
     });
 
     mmu::switch_user_ttbr0(Some(root_paddr));
+    timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
     let _ = unsafe { enter_el0(&frame) };
+    timer::disarm();
     mmu::switch_user_ttbr0(None);
 
     with_sched(|s| s.root_outcome.expect("EL0 returned without outcome"))
@@ -330,7 +349,7 @@ pub fn run_system(
     let (root_paddr, frame) = with_sched(|s| {
         s.reset(elfs);
         let sup_pid = s
-            .spawn(ElfId::Supervisor, 0)
+            .spawn(ElfId::Supervisor, 0, true)
             .expect("failed to spawn supervisor");
         assert_eq!(sup_pid, 1);
         s.procs[sup_pid]
@@ -352,7 +371,9 @@ pub fn run_system(
     });
 
     mmu::switch_user_ttbr0(Some(root_paddr));
+    timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
     let _ = unsafe { enter_el0(&frame) };
+    timer::disarm();
     mmu::switch_user_ttbr0(None);
 
     with_sched(|s| s.root_outcome.expect("supervisor returned without outcome"))
@@ -991,8 +1012,22 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                                 Err(SysError::Perm)
                             } else {
                                 ElfId::from_raw(a0)
-                                    .and_then(|elf| s.spawn(elf, a1))
+                                    .and_then(|elf| s.spawn(elf, a1, false))
                                     .map(|pid| pid as u64)
+                            }
+                        }
+                        SYS_START => {
+                            if !s.procs[cur].caps.has_root() {
+                                Err(SysError::Perm)
+                            } else {
+                                s.require_runnable_pid(a0).and_then(|tpid| {
+                                    if matches!(s.procs[tpid].state, ProcState::Suspended) {
+                                        s.procs[tpid].state = ProcState::Ready;
+                                        Ok(0)
+                                    } else {
+                                        Err(SysError::InvalidArg)
+                                    }
+                                })
                             }
                         }
                         SYS_GRANT => handle_sys_grant(s, cur, a0, CapSlot(a1), CapSlot(a2), a3),
@@ -1023,6 +1058,42 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
             s.current = next;
         }
         *frame = s.procs[next].frame;
+        0
+    })
+}
+
+/// Called from `vectors.S` on any IRQ taken while executing in EL0 (DAIF.I is hardware-masked in EL1).
+#[unsafe(no_mangle)]
+extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
+    let iar = gic::ack();
+    let intid = iar & 0x3FF;
+    if intid >= 1020 {
+        // Spurious interrupt: no EOI required.
+        return 0;
+    }
+
+    let is_timer = intid == IRQ_EL1_PHYS_TIMER;
+    if is_timer {
+        timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
+        PREEMPT_IRQS.fetch_add(1, Ordering::Relaxed);
+    }
+    gic::eoi(iar);
+
+    if !is_timer {
+        return 0;
+    }
+
+    with_sched(|s| {
+        let cur = s.current;
+        s.procs[cur].frame = *frame;
+        if let Some(next) = s.pick_next_ready(None)
+            && next != cur
+        {
+            let next_pt = s.procs[next].page_table.unwrap();
+            mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
+            s.current = next;
+            *frame = s.procs[next].frame;
+        }
         0
     })
 }

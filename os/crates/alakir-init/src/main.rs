@@ -4,8 +4,8 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, KERNEL_VMA_BASE,
-    SysError, VirtAddr, uprintln, user,
+    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
+    KERNEL_VMA_BASE, SysError, VirtAddr, uprintln, user,
 };
 
 fn run(mode: u64) -> Result<(), SysError> {
@@ -37,6 +37,25 @@ fn run(mode: u64) -> Result<(), SysError> {
             unsafe { core::ptr::write_volatile(ptr, 0xD503_201F) };
             uprintln!("EL0: FAIL wrote RX .text page!");
             Err(SysError::Fault)
+        }
+        INIT_MODE_PREEMPT_SPIN => {
+            // Pure CPU-bound zero-syscall loop: proves hardware GICv2 timer IRQs preempt EL0
+            // without corrupting GPRs, NZCV flags, or FP/SIMD registers.
+            let mut acc: u64 = 0x1234_5678_9ABC_DEF0;
+            let mut fp_acc: f64 = 1.0;
+            for i in 1..=15_000_000u64 {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
+                if i & 0xFFFF == 0 {
+                    fp_acc += 0.5;
+                }
+            }
+            core::hint::black_box(acc);
+            // 15_000_000 >> 16 == 228 increments of 0.5 -> exact 115.0 in IEEE-754 f64.
+            if fp_acc != 115.0 {
+                uprintln!("EL0: FAIL FP state corrupted across timer IRQ preemption");
+                return Err(SysError::Fault);
+            }
+            Ok(())
         }
         _ => Err(SysError::InvalidArg),
     }

@@ -3,6 +3,7 @@
 
 mod cap;
 mod elf;
+mod gic;
 mod mmu;
 mod pci;
 mod pmm;
@@ -15,7 +16,8 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, VirtAddr,
+    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
+    VirtAddr,
 };
 
 use crate::cap::KernelCap;
@@ -47,6 +49,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     let kernel_end_phys = virt_to_phys(VirtAddr((&raw const __kernel_end) as u64));
     pmm::init(kernel_end_phys);
     mmu::install_kernel_wx_tables();
+    gic::init();
     kprintln!(
         "EL1: strict 4 KiB W^X TTBR1_EL1 active (free_ram_start={:#x})",
         kernel_end_phys.as_u64()
@@ -86,6 +89,20 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("process 3 expected EC=0x24 W^X fault, got: {other:?}"),
     }
 
+    // Slice 06: Verify GICv2 + ARM Generic Timer preempts a zero-syscall EL0 CPU loop cleanly.
+    let before_irqs = proc::preempt_irq_count();
+    match proc::run_single_elf(INIT_ELF, INIT_MODE_PREEMPT_SPIN) {
+        ProcessOutcome::Exited(0) => {
+            let delta = proc::preempt_irq_count().saturating_sub(before_irqs);
+            assert!(delta >= 1, "expected >=1 timer preemption IRQ during spin loop");
+            kprintln!(
+                "EL1: GICv2 + ARM timer preemption verified (preempt_irqs={}, quantum_ms=5)",
+                delta
+            );
+        }
+        other => panic!("preempt spin unexpected outcome: {other:?}"),
+    }
+
     // Slice 03: Discover page-isolated VirtIO-PCI devices over PCIe ECAM Bus 0.
     let devs = pci::probe_virtio_pci();
     match devs.blk {
@@ -118,7 +135,10 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
 
-    kprintln!("EL1: ALL SLICE 05 CHECKS PASSED");
+    kprintln!(
+        "EL1: ALL SLICE 06 CHECKS PASSED (total_preempt_irqs={})",
+        proc::preempt_irq_count()
+    );
     psci::system_off();
 }
 

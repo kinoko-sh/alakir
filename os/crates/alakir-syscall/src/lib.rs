@@ -26,6 +26,7 @@ pub const SYS_IPC_REPLY: u64 = 13;
 pub const SYS_WAIT_EXIT: u64 = 14;
 pub const SYS_YIELD: u64 = 15;
 pub const SYS_NOTIFY: u64 = 16;
+pub const SYS_START: u64 = 17;
 
 /// Maximum grantable `Endpoint` badge value (`0..=(1 << 62) - 1`).
 /// Bit 62 is reserved for `NOTIFY_BADGE` (unforgeable by `ipc_call`), bit 63 for `SysError`.
@@ -256,6 +257,7 @@ impl GrantMode {
 pub const INIT_MODE_HELLO: u64 = 0;
 pub const INIT_MODE_FAULT_KERNEL_READ: u64 = 1;
 pub const INIT_MODE_FAULT_WX_WRITE: u64 = 2;
+pub const INIT_MODE_PREEMPT_SPIN: u64 = 3;
 
 /// Well-known capability slots handed to PID 1 (`supervisor`) by EL1.
 pub const SUP_CAP_ROOT: CapSlot = CapSlot(0);
@@ -469,6 +471,21 @@ pub mod user {
             );
         }
         SysError::from_raw(ret).map(Pid)
+    }
+
+    /// Transition a newly spawned `Suspended` child process to `Ready` after granting its caps.
+    #[inline(always)]
+    pub fn start(target: Pid) -> Result<(), SysError> {
+        let ret: i64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_START,
+                inlateout("x0") target.0 => ret,
+                options(nostack),
+            );
+        }
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]

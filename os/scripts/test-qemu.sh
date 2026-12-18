@@ -108,6 +108,18 @@ def raw_http(port: int, payload: bytes) -> str:
             chunks.append(data)
         return b"".join(chunks).decode("utf-8", errors="replace")
 
+def barrier_http_req(port: int, path: str, barrier: threading.Barrier) -> tuple[int, str]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.connect()
+        barrier.wait(timeout=5)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        return resp.status, body
+    finally:
+        conn.close()
+
 def run_boot(
     boot_num: int,
     client_prev: int,
@@ -219,10 +231,11 @@ def run_boot(
                 assert st == 500 and t_body == "wasm trap\n"
 
         if run_dos_checks:
-            # 7. Slice 05b: 8-way parallel GET / burst -> proves group-commit concurrency with
-            #    ZERO lost updates (exact set counter=3..10) across non-blocking netd/wasm/blkd!
+            # 7. Slice 05b: 8-way barrier-synchronized parallel GET / burst -> proves group-commit
+            #    concurrency with ZERO lost updates (exact set counter=3..10)!
+            b1 = threading.Barrier(8)
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                futs = [ex.submit(http_req, port, "GET", "/") for _ in range(8)]
+                futs = [ex.submit(barrier_http_req, port, "/", b1) for _ in range(8)]
                 results = [f.result() for f in futs]
             assert all(st == 200 for st, _ in results), f"parallel GET / failed: {results}"
             bodies = sorted(b.strip() for _, b in results)
@@ -230,11 +243,12 @@ def run_boot(
             print(f"    HTTP 8x parallel GET / -> {bodies}", flush=True)
             assert bodies == expected_bodies, f"lost/dup updates: got {bodies}, expected {expected_bodies}"
 
-            # 8. Slice 05b: 8-way parallel multi-LBA (/slot/1..3) + /health burst -> exercises
-            #    concurrent VirtIO-Blk DMA queue depth >= 2 and non-blocking /health replies!
+            # 8. Slice 05b: 8-way barrier-synchronized multi-LBA (/slot/1..3) + /health burst ->
+            #    exercises concurrent VirtIO-Blk DMA queue depth >= 2 and non-blocking /health!
             paths = ["/slot/1", "/slot/2", "/slot/3", "/health", "/slot/1", "/slot/2", "/slot/3", "/health"]
+            b2 = threading.Barrier(len(paths))
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                futs = [ex.submit(http_req, port, "GET", p) for p in paths]
+                futs = [ex.submit(barrier_http_req, port, p, b2) for p in paths]
                 mres = [f.result() for f in futs]
             assert all(st == 200 for st, _ in mres), f"parallel multi-LBA failed: {mres}"
             mbodies = sorted(b.strip() for _, b in mres)
@@ -264,6 +278,7 @@ def run_boot(
     assert re.search(r"^EL1: strict 4 KiB W\^X TTBR1_EL1 active", out, re.M)
     assert re.search(r"^EL1: trapped EL0 kernel-read fault \(pid=2, ec=0x24", out, re.M)
     assert re.search(r"^EL1: trapped EL0 W\^X violation \(pid=3, ec=0x24", out, re.M)
+    assert re.search(r"^EL1: GICv2 \+ ARM timer preemption verified \(preempt_irqs=[1-9]\d*, quantum_ms=5\)", out, re.M)
 
     blk_m = re.search(r"^EL1: discovered virtio-blk-pci BAR at (0x[0-9a-f]+)", out, re.M)
     net_m = re.search(r"^EL1: discovered virtio-net-pci BAR at (0x[0-9a-f]+)", out, re.M)
@@ -287,12 +302,12 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) — resetting Store", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 05 CHECKS PASSED$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 06 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
 run_boot(2, client_prev=1, client_next=2, expected_http_counts=[11], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01..05 (Async Ring IPC + Concurrent VirtIO-Blk + Group-Commit Wasm) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..06 (Async Ring IPC + GICv2 Timer Preemption) verified in QEMU!")
 PY

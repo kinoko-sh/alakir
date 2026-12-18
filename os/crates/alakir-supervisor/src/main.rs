@@ -39,6 +39,7 @@ fn run() -> Result<(), SysError> {
         BLKD_CAP_SHM_WASM,
         GrantMode::ReadWrite,
     )?;
+    user::start(blkd)?;
 
     // 2. Spawn client (Slice 02 regression) with ZERO MMIO caps: only badged #blk(badge=1) + its SHM.
     let client = user::spawn(ElfId::Client, 0)?;
@@ -54,6 +55,7 @@ fn run() -> Result<(), SysError> {
         CLIENT_CAP_SHM,
         GrantMode::ReadWrite,
     )?;
+    user::start(client)?;
 
     let client_code = user::wait_exit(client)?;
     if client_code != 0 {
@@ -92,6 +94,7 @@ fn run() -> Result<(), SysError> {
         WASM_CAP_SHM_BLK,
         GrantMode::ReadWrite,
     )?;
+    user::start(wasm_sys)?;
 
     // Verify wasm-sys enforces caller badge attenuation: supervisor's unbadged (Badge(0))
     // copy of #wasm must be rejected on both sync ipc_call (Perm) and async notify (InvalidArg).
@@ -121,6 +124,7 @@ fn run() -> Result<(), SysError> {
         NETD_CAP_SHM_WASM,
         GrantMode::ReadWrite,
     )?;
+    user::start(netd)?;
 
     let netd_code = user::wait_exit(netd)?;
     if netd_code != 0 {

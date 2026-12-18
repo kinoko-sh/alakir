@@ -21,3 +21,30 @@ pub fn uptime_ms() -> u64 {
     }
     ((ticks() as u128 * 1000) / f) as u64
 }
+
+/// Arm the ARM Generic EL1 Physical Timer (PPI INTID 30) to fire after `ms` milliseconds.
+pub fn arm_quantum_ms(ms: u64) {
+    let f = freq_hz();
+    let delta = ((f as u128 * ms as u128) / 1000).clamp(1, u32::MAX as u128) as u64;
+    unsafe {
+        asm!(
+            "msr cntp_tval_el0, {delta}",
+            "msr cntp_ctl_el0, {ctl}",
+            "isb",
+            delta = in(reg) delta,
+            ctl = in(reg) 1u64, // ENABLE=1, IMASK=0
+            options(nostack),
+        );
+    }
+}
+
+/// Disarm the EL1 Physical Timer so no timer IRQs fire outside EL0 execution.
+pub fn disarm() {
+    unsafe {
+        asm!(
+            "msr cntp_ctl_el0, xzr",
+            "isb",
+            options(nostack),
+        );
+    }
+}

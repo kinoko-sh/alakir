@@ -22,7 +22,7 @@ __exception_vectors:
 
     // Lower EL using AArch64 (EL0 -> EL1)
     VECTOR el0_sync_entry
-    VECTOR el1_unhandled
+    VECTOR el0_irq_entry
     VECTOR el1_unhandled
     VECTOR el1_unhandled
 
@@ -61,7 +61,7 @@ el1_unhandled:
 //   [296 .. 304)  _pad
 //   [304 .. 816)  q0 .. q31
 
-el0_sync_entry:
+.macro SAVE_EL0_FRAME
     sub sp, sp, #816
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
@@ -106,13 +106,23 @@ el0_sync_entry:
     stp q26, q27, [sp, #720]
     stp q28, q29, [sp, #752]
     stp q30, q31, [sp, #784]
+.endm
 
-    // Call Rust el0_sync_handler(frame: &mut TrapFrame) -> u64.
-    // Returns 0 to resume EL0, or non-zero to unwind back to enter_el0 caller.
+el0_sync_entry:
+    SAVE_EL0_FRAME
     mov x0, sp
     bl  el0_sync_handler
     cbnz x0, el0_exit_to_kernel
+    b   el0_restore_and_eret
 
+el0_irq_entry:
+    SAVE_EL0_FRAME
+    mov x0, sp
+    bl  el0_irq_handler
+    cbnz x0, el0_exit_to_kernel
+    b   el0_restore_and_eret
+
+el0_restore_and_eret:
     // Restore full EL0 state (SIMD + sysregs + GPRs) and return to EL0.
     ldp q0,  q1,  [sp, #304]
     ldp q2,  q3,  [sp, #336]

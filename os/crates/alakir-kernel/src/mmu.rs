@@ -2,6 +2,7 @@ use core::arch::asm;
 
 use alakir_syscall::{KERNEL_VMA_BASE, PhysAddr, SysError, VirtAddr};
 
+use crate::gic::{GICC_PHYS, GICD_PHYS};
 use crate::pmm::{
     self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys,
 };
@@ -196,6 +197,22 @@ pub fn install_kernel_wx_tables() {
         PagePerm::KernelDevice,
     )
     .expect("map UART");
+
+    // QEMU `virt` GICv2 Distributor (0x0800_0000) & CPU Interface (0x0801_0000), 8 KiB each.
+    for i in 0..2u64 {
+        pt.map_page(
+            VirtAddr(KERNEL_VMA_BASE + GICD_PHYS + i * PAGE_SIZE),
+            PhysAddr(GICD_PHYS + i * PAGE_SIZE),
+            PagePerm::KernelDevice,
+        )
+        .expect("map GICD");
+        pt.map_page(
+            VirtAddr(KERNEL_VMA_BASE + GICC_PHYS + i * PAGE_SIZE),
+            PhysAddr(GICC_PHYS + i * PAGE_SIZE),
+            PagePerm::KernelDevice,
+        )
+        .expect("map GICC");
+    }
 
     // QEMU `virt` PCIe ECAM Bus 0 (2 MiB Device-nGnRnE) for EL1 PCI discovery only.
     pt.map_2m_block(
