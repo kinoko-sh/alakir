@@ -89,6 +89,9 @@ el1_unhandled:
     stp x0, x1, [sp, #248]
     stp x2, x3, [sp, #264]
     stp x4, x5, [sp, #280]
+    // Initialize `TrapFrame._pad: u64` (avoid Rust UB on `*frame` copy) and reset EL1 FPCR.
+    str xzr,    [sp, #296]
+    msr fpcr,   xzr
 
     stp q0,  q1,  [sp, #304]
     stp q2,  q3,  [sp, #336]
@@ -171,7 +174,8 @@ el0_restore_and_eret:
     eret
 
 el0_exit_to_kernel:
-    // Restore EL1 callee-saved GPRs (x19..x30) + FP regs (d8..d15); x0 carries return status.
+    // Restore default EL1 FPCR + callee-saved GPRs (x19..x30) + FP regs (d8..d15).
+    msr fpcr, xzr
     ldr x1, =KERNEL_SAVED_SP
     ldr x1, [x1]
     mov sp, x1

@@ -23,8 +23,10 @@ _start:
     eret
 
 1:
-    // Mask all interrupts during early boot.
+    // Mask all interrupts during early boot and deny EL0 access to physical timer/counter.
     msr daifset, #0xf
+    msr cntkctl_el1, xzr
+    isb
 
     // Enable FP/SIMD in EL1 and EL0 (CPACR_EL1.FPEN = 0b11).
     mov x0, #(3 << 20)

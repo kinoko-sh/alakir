@@ -10,7 +10,15 @@ pub fn freq_hz() -> u64 {
 #[inline]
 pub fn ticks() -> u64 {
     let t: u64;
-    unsafe { asm!("mrs {}, cntpct_el0", out(reg) t, options(nomem, nostack)) };
+    // ARMv8 ARM D11.2.2: `isb` prevents speculative out-of-order reads of `cntpct_el0`.
+    unsafe {
+        asm!(
+            "isb",
+            "mrs {}, cntpct_el0",
+            out(reg) t,
+            options(nomem, nostack),
+        )
+    };
     t
 }
 
@@ -25,7 +33,12 @@ pub fn uptime_ms() -> u64 {
 /// Arm the ARM Generic EL1 Physical Timer (PPI INTID 30) to fire after `ms` milliseconds.
 pub fn arm_quantum_ms(ms: u64) {
     let f = freq_hz();
-    let delta = ((f as u128 * ms as u128) / 1000).clamp(1, u32::MAX as u128) as u64;
+    if f == 0 {
+        disarm();
+        return;
+    }
+    // `CNTP_TVAL_EL0` is signed 32-bit (sign-extended); clamp to `i32::MAX` so values never go negative.
+    let delta = ((f as u128 * ms as u128) / 1000).clamp(1, i32::MAX as u128) as u64;
     unsafe {
         asm!(
             "msr cntp_tval_el0, {delta}",

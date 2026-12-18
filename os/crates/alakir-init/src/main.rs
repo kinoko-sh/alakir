@@ -49,7 +49,11 @@ fn run(mode: u64) -> Result<(), SysError> {
                     fp_acc += 0.5;
                 }
             }
-            core::hint::black_box(acc);
+            const EXPECTED_ACC: u64 = 0x64fa_9db5_56d3_9150;
+            if core::hint::black_box(acc) != EXPECTED_ACC {
+                uprintln!("EL0: FAIL GPR/NZCV state corrupted across timer IRQ preemption");
+                return Err(SysError::Fault);
+            }
             // 15_000_000 >> 16 == 228 increments of 0.5 -> exact 115.0 in IEEE-754 f64.
             if fp_acc != 115.0 {
                 uprintln!("EL0: FAIL FP state corrupted across timer IRQ preemption");

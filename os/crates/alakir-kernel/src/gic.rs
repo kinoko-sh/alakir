@@ -1,6 +1,8 @@
 //! Minimal ARM GICv2 driver for QEMU `virt` (`GICD = 0x0800_0000`, `GICC = 0x0801_0000`).
 //! Enables PPI 30 (ARM Generic EL1 Physical Timer) for preemptive EL0 scheduling.
 
+use core::arch::asm;
+
 use alakir_syscall::KERNEL_VMA_BASE;
 
 pub const GICD_PHYS: u64 = 0x0800_0000;
@@ -45,6 +47,7 @@ pub fn init() {
         // Allow all interrupt priorities on CPU 0 and enable CPU interface.
         write_u32(GICC_VIRT + GICC_PMR, 0xFF);
         write_u32(GICC_VIRT + GICC_CTLR, 1);
+        asm!("dsb sy", options(nostack));
     }
 }
 
@@ -57,5 +60,8 @@ pub fn ack() -> u32 {
 /// Signal End-Of-Interrupt for a previously acknowledged `iar`.
 #[inline]
 pub fn eoi(iar: u32) {
-    unsafe { write_u32(GICC_VIRT + GICC_EOIR, iar) };
+    unsafe {
+        write_u32(GICC_VIRT + GICC_EOIR, iar);
+        asm!("dsb sy", options(nostack));
+    }
 }

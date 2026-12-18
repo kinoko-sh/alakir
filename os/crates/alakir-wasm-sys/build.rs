@@ -8,18 +8,20 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=../alakir-init/linker.ld");
 
-    let artifacts = [
+    let mut artifacts = vec![
         ("ALAKIR_COUNTER_CWASM", "../../target/counter_actor.cwasm"),
         (
             "ALAKIR_COUNTER_V2_CWASM",
             "../../target/counter_actor_v2.cwasm",
         ),
-        (
-            "ALAKIR_COUNTER_V3_CWASM",
-            "../../target/counter_actor_v3.cwasm",
-        ),
         ("ALAKIR_CORE_RAFT_CWASM", "../../target/core_raft.cwasm"),
     ];
+    if std::env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
+        artifacts.push((
+            "ALAKIR_COUNTER_V3_CWASM",
+            "../../target/counter_actor_v3.cwasm",
+        ));
+    }
 
     for (env_key, default_rel) in artifacts {
         println!("cargo:rerun-if-env-changed={env_key}");

@@ -34,15 +34,16 @@ impl Uart {
         }
     }
 
-    /// Emit EL0-originated bytes, unconditionally prefixing column 0 with `U| ` and sanitizing
-    /// ASCII control bytes (including bare `\r` and ESC) so EL0 cannot spoof `^EL1:` log lines.
+    /// Emit EL0-originated bytes, unconditionally prefixing column 0 with `U| ` and restricting
+    /// output to printable ASCII + `\n`/`\t` (blocking `\r`, ESC, C1 controls `0x80..=0x9F`, and
+    /// Unicode line separators) so EL0 cannot spoof `^EL1:` log lines or inject terminal escapes.
     pub fn write_user_bytes(bytes: &[u8]) {
         for &b in bytes {
             if AT_LINE_START.load(Ordering::Relaxed) {
                 Self::write_bytes(b"U| ");
             }
             let safe = match b {
-                b'\n' | b'\t' | 0x20..=0x7E | 0x80..=0xFF => b,
+                b'\n' | b'\t' | 0x20..=0x7E => b,
                 _ => b'?',
             };
             Self::put_byte(safe);

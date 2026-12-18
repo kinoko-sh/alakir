@@ -51,6 +51,7 @@ pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
 
 static COUNTER_V1_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"));
+#[cfg(feature = "test-hooks")]
 static COUNTER_V3_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V3_CWASM"));
 static CORE_RAFT_CWASM: &[u8] = include_bytes!(env!("ALAKIR_CORE_RAFT_CWASM"));
 
@@ -126,6 +127,7 @@ impl ActorId {
 enum Release {
     V1,
     V2,
+    #[cfg(feature = "test-hooks")]
     V3Broken,
 }
 
@@ -135,6 +137,7 @@ impl Release {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
+            #[cfg(feature = "test-hooks")]
             Self::V3Broken => 3,
         }
     }
@@ -143,6 +146,7 @@ impl Release {
         match self {
             Self::V1 => "v1",
             Self::V2 => "v2",
+            #[cfg(feature = "test-hooks")]
             Self::V3Broken => "v3",
         }
     }
@@ -151,6 +155,7 @@ impl Release {
         match self {
             Self::V1 => COUNTER_V1_CWASM,
             Self::V2 => COUNTER_V2_CWASM,
+            #[cfg(feature = "test-hooks")]
             Self::V3Broken => COUNTER_V3_CWASM,
         }
     }
@@ -430,7 +435,9 @@ impl ActorSlot {
         target: Release,
     ) -> Result<(Module, ActorInstance, u32), SysError> {
         let live = self.inst.as_mut().ok_or(SysError::Fault)?;
-        let snapshot = live.export_state()?;
+        let mut snapshot = live.export_state()?;
+        // Stamp host-authoritative `hot_swaps` so a guest cannot desynchronize superblock state.
+        snapshot[4..8].copy_from_slice(&self.hot_swaps.to_le_bytes());
 
         let cand_mod = deserialize_cwasm(engine, target.name(), target.cwasm())?;
         let mut cand_inst = ActorInstance::instantiate(
@@ -521,18 +528,19 @@ fn sync_blk_op(
     blk_sq.try_push(sqe).map_err(|_| SysError::Fault)?;
     user::notify(WASM_CAP_BLK_EP)?;
 
+    let deadline_ms = user::clock_ms().saturating_add(REQ_TIMEOUT_MS);
     loop {
         while let Some(cqe) = blk_cq.try_pop().map_err(|_| SysError::Fault)? {
             if cqe.io_id == io_id {
                 return Ok(cqe);
             }
         }
-        let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-        if badge != NOTIFY_BADGE {
-            let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
-        } else if words[0] & BLKD_WASM_BADGE.0 == 0 {
-            user::yield_now();
+        if user::clock_ms() >= deadline_ms {
+            return Err(SysError::Io);
         }
+        // Probe blkd liveness so peer death is caught immediately instead of spinning to timeout.
+        user::notify(WASM_CAP_BLK_EP)?;
+        user::yield_now();
     }
 }
 
@@ -575,7 +583,7 @@ impl Dispatcher {
 
     fn push_net_cqe(&mut self, cqe: NetCqe) {
         if self.net_cq.try_push(cqe).is_err() {
-            uprintln!("{TAG}: FAIL netd CQ ring full/corrupt — exiting loudly");
+            uprintln!("{TAG}: FAIL netd CQ ring full/corrupt -- exiting loudly");
             user::exit(1);
         }
     }
@@ -611,10 +619,6 @@ impl Dispatcher {
         self.active_reqs.iter().any(Option::is_some)
     }
 
-    fn inflight_ios_empty(&self) -> bool {
-        self.inflight_ios.iter().all(Option::is_none)
-    }
-
     fn actor_inflight_empty(&self, id: ActorId) -> bool {
         self.inflight_ios
             .iter()
@@ -634,7 +638,7 @@ impl Dispatcher {
             let slot = self.actor_slot(id);
             if slot.resetting && now_ms >= slot.reset_deadline_ms {
                 uprintln!(
-                    "{TAG}: FAIL {} reset quiesce timed out (blkd unresponsive) — exiting loudly",
+                    "{TAG}: FAIL {} reset quiesce timed out (blkd unresponsive) -- exiting loudly",
                     id.name()
                 );
                 user::exit(1);
@@ -672,7 +676,7 @@ impl Dispatcher {
     /// Abort one actor's Store, fail ONLY that actor's tracked HTTP requests with 500, and enter
     /// per-actor **reset quiesce** so the fresh Store never runs while orphaned Writes are in flight.
     fn abort_and_begin_reset(&mut self, actor: ActorId, reason: &str, body: &[u8]) {
-        uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
+        uprintln!("{TAG}: Wasm actor aborted ({reason}) -- resetting Store");
         self.actor_slot_mut(actor).inst = None;
 
         for i in 0..NET_RING_CAP {
@@ -716,7 +720,7 @@ impl Dispatcher {
                 ActorId::CoreRaft => self.core_raft.reinstantiate(&self.engine),
             };
             if res.is_err() {
-                uprintln!("{TAG}: FAIL {} actor reset after abort — exiting loudly", actor.name());
+                uprintln!("{TAG}: FAIL {} actor reset after abort -- exiting loudly", actor.name());
                 user::exit(1);
             }
             self.actor_slot_mut(actor).resetting = false;
@@ -762,7 +766,7 @@ impl Dispatcher {
             Ok(()) => {}
             Err(RingErr::Full) => return false,
             Err(RingErr::CorruptPeer) => {
-                uprintln!("{TAG}: FAIL blkd SQ ring corrupt — exiting loudly");
+                uprintln!("{TAG}: FAIL blkd SQ ring corrupt -- exiting loudly");
                 user::exit(1);
             }
         }
@@ -791,7 +795,10 @@ impl Dispatcher {
         match self.counter.prepare_upgrade(&self.engine, target) {
             Ok((cand_mod, cand_inst, new_swaps)) => {
                 // Commit A/B ping-pong superblock + Flush before swapping live actor.
-                let next_seq = self.superblock_seq.saturating_add(1);
+                let Some(next_seq) = self.superblock_seq.checked_add(1) else {
+                    self.push_net_cqe(make_cqe(req_id, 500, b"superblock seq overflow\n"));
+                    return;
+                };
                 let sb = ReleaseSuperblock {
                     seq: next_seq,
                     release_id: target.id(),
@@ -803,26 +810,50 @@ impl Dispatcher {
 
                 let w_id = self.next_io_id();
                 let f_id = self.next_io_id();
-                let persisted = sync_blk_op(
+                let write_cqe = match sync_blk_op(
                     &mut self.blk_sq,
                     blk_cq,
                     w_id,
                     BLK_OP_WRITE,
                     target_lba,
                     Some(&block),
-                )
-                .is_ok_and(|c| c.status == 0)
-                    && sync_blk_op(&mut self.blk_sq, blk_cq, f_id, BLK_OP_FLUSH, 0, None)
-                        .is_ok_and(|c| c.status == 0);
-
-                if !persisted {
+                ) {
+                    Ok(c) => c,
+                    Err(e @ (SysError::NotFound | SysError::Fault)) => {
+                        uprintln!("{TAG}: FAIL blkd fatal {e} during superblock write -- exiting loudly");
+                        user::exit(1);
+                    }
+                    Err(_) => {
+                        uprintln!(
+                            "{TAG}: hot-upgrade to {} rejected (superblock write timeout) -- rolled back to {}",
+                            target.name(),
+                            prev.name()
+                        );
+                        self.push_net_cqe(make_cqe(req_id, 500, b"superblock error\n"));
+                        return;
+                    }
+                };
+                if write_cqe.status != 0 {
                     uprintln!(
-                        "{TAG}: hot-upgrade to {} rejected (superblock write/flush error) — rolled back to {}",
+                        "{TAG}: hot-upgrade to {} rejected (superblock write error) -- rolled back to {}",
                         target.name(),
                         prev.name()
                     );
                     self.push_net_cqe(make_cqe(req_id, 500, b"superblock error\n"));
                     return;
+                }
+
+                // Write succeeded on the alternate slot; if Flush fails, do NOT claim a clean
+                // rollback while `next_seq` may sit on disk -- fail loudly instead.
+                let flush_ok = match sync_blk_op(&mut self.blk_sq, blk_cq, f_id, BLK_OP_FLUSH, 0, None) {
+                    Ok(c) => c.status == 0,
+                    Err(_) => false,
+                };
+                if !flush_ok {
+                    uprintln!(
+                        "{TAG}: FAIL superblock flush failed after write (seq={next_seq}) -- exiting loudly"
+                    );
+                    user::exit(1);
                 }
 
                 self.superblock_seq = next_seq;
@@ -838,19 +869,21 @@ impl Dispatcher {
                 let body: &[u8] = match target {
                     Release::V1 => b"upgraded to v1\n",
                     Release::V2 => b"upgraded to v2\n",
+                    #[cfg(feature = "test-hooks")]
                     Release::V3Broken => b"upgraded to v3\n",
                 };
                 self.push_net_cqe(make_cqe(req_id, 200, body));
             }
             Err(_) => {
                 uprintln!(
-                    "{TAG}: hot-upgrade to {} rejected — rolled back to {} (state preserved)",
+                    "{TAG}: hot-upgrade to {} rejected -- rolled back to {} (state preserved)",
                     target.name(),
                     prev.name()
                 );
                 let body: &[u8] = match prev {
                     Release::V1 => b"upgrade rolled back to v1\n",
                     Release::V2 => b"upgrade rolled back to v2\n",
+                    #[cfg(feature = "test-hooks")]
                     Release::V3Broken => b"upgrade rolled back to v3\n",
                 };
                 self.push_net_cqe(make_cqe(req_id, 500, body));
@@ -906,7 +939,7 @@ impl Dispatcher {
         let used_blk_sq = match self.blk_sq.used_slots() {
             Ok(u) => u,
             Err(_) => {
-                uprintln!("{TAG}: FAIL blkd SQ ring corrupt — exiting loudly");
+                uprintln!("{TAG}: FAIL blkd SQ ring corrupt -- exiting loudly");
                 user::exit(1);
             }
         };
@@ -1182,12 +1215,18 @@ fn init_storage_and_recover_release(
 
     let cqe_a = sync_blk_op(blk_sq, blk_cq, id, BLK_OP_READ, SUPERBLOCK_LBA_A, None)?;
     let cqe_b = sync_blk_op(blk_sq, blk_cq, id + 1, BLK_OP_READ, SUPERBLOCK_LBA_B, None)?;
+    if cqe_a.status != 0 && cqe_b.status != 0 {
+        uprintln!("{TAG}: FAIL both A/B superblock reads failed");
+        return Err(SysError::Io);
+    }
     let sb_a = (cqe_a.status == 0)
         .then(|| ReleaseSuperblock::decode(&cqe_a.data))
-        .flatten();
+        .flatten()
+        .filter(|sb| Release::from_id(sb.release_id).is_some());
     let sb_b = (cqe_b.status == 0)
         .then(|| ReleaseSuperblock::decode(&cqe_b.data))
-        .flatten();
+        .flatten()
+        .filter(|sb| Release::from_id(sb.release_id).is_some());
 
     if let Some(sb) = ReleaseSuperblock::pick_latest(sb_a, sb_b)
         && let Some(rel) = Release::from_id(sb.release_id)
@@ -1305,6 +1344,7 @@ fn run() -> Result<(), SysError> {
 
     loop {
         let mut did_work = false;
+        let mut backpressured = false;
         let now_ms = user::clock_ms();
         disp.reap_expired_reqs(now_ms);
 
@@ -1314,7 +1354,7 @@ fn run() -> Result<(), SysError> {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(_) => {
-                    uprintln!("{TAG}: FAIL blkd CQ ring corrupt — exiting loudly");
+                    uprintln!("{TAG}: FAIL blkd CQ ring corrupt -- exiting loudly");
                     return Err(SysError::Fault);
                 }
             };
@@ -1341,18 +1381,19 @@ fn run() -> Result<(), SysError> {
                 let has_room = match disp.can_accept_net_req() {
                     Ok(ok) => ok,
                     Err(_) => {
-                        uprintln!("{TAG}: FAIL netd CQ ring corrupt — exiting loudly");
+                        uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
                         return Err(SysError::Fault);
                     }
                 };
                 if !has_room {
+                    backpressured = true;
                     break;
                 }
                 let sqe = match net_sq.try_pop() {
                     Ok(Some(s)) => s,
                     Ok(None) => break,
                     Err(_) => {
-                        uprintln!("{TAG}: FAIL netd SQ ring corrupt — exiting loudly");
+                        uprintln!("{TAG}: FAIL netd SQ ring corrupt -- exiting loudly");
                         return Err(SysError::Fault);
                     }
                 };
@@ -1365,17 +1406,17 @@ fn run() -> Result<(), SysError> {
         if disp.blk_pushed {
             disp.blk_pushed = false;
             if let Err(e) = user::notify(WASM_CAP_BLK_EP) {
-                uprintln!("{TAG}: FAIL blkd notify error {e} — exiting loudly");
+                uprintln!("{TAG}: FAIL blkd notify error {e} -- exiting loudly");
                 return Err(e);
             }
         }
 
-        // 5. Sleep in `ipc_recv` when both rings are idle — EXCEPT while resetting (so quiesce
-        //    deadline & blkd liveness are enforced) or when requests are stranded with zero I/O.
+        // 5. Sleep in `ipc_recv` ONLY when completely idle (no active requests, no reset quiesce,
+        //    and not backpressured on `net_cq`), so `REQ_TIMEOUT_MS` and `net_cq` drains stay live.
         if !did_work {
-            if disp.any_resetting() || (disp.has_active_reqs() && disp.inflight_ios_empty()) {
+            if disp.any_resetting() || backpressured || disp.has_active_reqs() {
                 if disp.any_resetting() && let Err(e) = user::notify(WASM_CAP_BLK_EP) {
-                    uprintln!("{TAG}: FAIL blkd died during reset quiesce ({e}) — exiting loudly");
+                    uprintln!("{TAG}: FAIL blkd died during reset quiesce ({e}) -- exiting loudly");
                     return Err(e);
                 }
                 user::yield_now();

@@ -477,6 +477,7 @@ const fn reason_phrase(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -731,7 +732,7 @@ fn run() -> Result<(), SysError> {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(_) => {
-                    uprintln!("{TAG}: wasm-sys CQ ring corrupt — exiting loudly");
+                    uprintln!("{TAG}: wasm-sys CQ ring corrupt -- exiting loudly");
                     drop(stack);
                     pci_handle.reset();
                     return Err(SysError::Fault);
@@ -797,7 +798,7 @@ fn run() -> Result<(), SysError> {
                     ) {
                         Ok(o) => o,
                         Err(e) => {
-                            uprintln!("{TAG}: wasm-sys async ring fatal {e} — exiting loudly");
+                            uprintln!("{TAG}: wasm-sys async ring fatal {e} -- exiting loudly");
                             drop(stack);
                             pci_handle.reset();
                             return Err(e);

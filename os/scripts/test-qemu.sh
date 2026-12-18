@@ -32,7 +32,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/core_raft.wasm" \
         "$CARGO_TARGET_DIR/core_raft.cwasm"
 
-    echo "==> Verifying production (no test-hooks) actors (v1/v2/v3 + core-raft) + netd + kernel compile..."
+    echo "==> Verifying production (no test-hooks) actors (v1/v2 + core-raft) + netd + kernel compile..."
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --release
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
@@ -43,14 +43,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$CARGO_TARGET_DIR/counter_actor_v2.cwasm"
-    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
-        --target wasm32-unknown-unknown --features actor-v3-broken --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
-        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
-        "$CARGO_TARGET_DIR/counter_actor_v3.cwasm"
     ALAKIR_COUNTER_CWASM="$CARGO_TARGET_DIR/counter_actor.cwasm" \
     ALAKIR_COUNTER_V2_CWASM="$CARGO_TARGET_DIR/counter_actor_v2.cwasm" \
-    ALAKIR_COUNTER_V3_CWASM="$CARGO_TARGET_DIR/counter_actor_v3.cwasm" \
     ALAKIR_CORE_RAFT_CWASM="$CARGO_TARGET_DIR/core_raft.cwasm" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
     PROD_BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
@@ -336,11 +330,15 @@ def run_boot(
             assert st_trap == 500 and body_trap == "wasm trap\n", f"parallel trap got {st_trap} {body_trap!r}"
             assert st_slot in (200, 500), f"parallel /slot/3 got unexpected {st_slot} {body_slot!r}"
             st_after, body_after = http_req(port, "GET", "/slot/3")
-            expected_slot3 = "alakir-os wasm slot3=4\n" if st_slot == 200 else "alakir-os wasm slot3=3\n"
             print(f"    HTTP parallel /slot/3 + /trap -> ({st_slot}, {st_trap}), follow-up {body_after.strip()!r}", flush=True)
-            assert st_after == 200 and body_after in ("alakir-os wasm slot3=3\n", "alakir-os wasm slot3=4\n"), (
-                f"post-quiesce /slot/3 got {st_after} {body_after!r} (expected {expected_slot3!r})"
-            )
+            if st_slot == 200:
+                assert st_after == 200 and body_after == "alakir-os wasm slot3=4\n", (
+                    f"committed /slot/3 must advance to 4, got {st_after} {body_after!r}"
+                )
+            else:
+                assert st_after == 200 and body_after in ("alakir-os wasm slot3=3\n", "alakir-os wasm slot3=4\n"), (
+                    f"aborted /slot/3 post-quiesce got {st_after} {body_after!r}"
+                )
 
             # 9. Slice 07: Live Erlang hot code upgrade v1 -> v2 (migrates state + commits A/B superblock)
             st, body = http_req(port, "POST", "/admin/upgrade/v2")
@@ -453,15 +451,15 @@ def run_boot(
     assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadCmd\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(TooManyTurns\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadReqId\) — resetting Store", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadLba\) — resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadCmd\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(TooManyTurns\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadReqId\) -- resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadLba\) -- resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade committed \(v1 -> v2, seq=1, swaps=1\)$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade to v3 rejected — rolled back to v2 \(state preserved\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade to v3 rejected -- rolled back to v2 \(state preserved\)$", out, re.M)
     else:
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)

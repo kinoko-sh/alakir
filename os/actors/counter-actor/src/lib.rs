@@ -2,7 +2,8 @@
 
 //! Pure Elm-style WebAssembly actor for AlakirOS (`wasm32-unknown-unknown`, zero host imports).
 //!
-//! Exports only `memory`, `alakir_alloc`, and `alakir_step`.
+//! Exports only `memory`, `alakir_alloc`, `alakir_step`, `alakir_export_state`,
+//! `alakir_import_state`, and `alakir_healthcheck`.
 //! Zero ambient authority (no shutdown, no MMIO, no direct I/O).
 //!
 //! Concurrency & Durability (Slice 05b — Raft WAL group-commit shape):
@@ -422,6 +423,9 @@ pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
     let version = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     let prev_swaps = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let loaded_mask = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if (loaded_mask >> NUM_LBAS) != 0 {
+        return 0;
+    }
 
     let state = unsafe { &mut *STATE.0.get() };
     state.hot_swaps = match version {
@@ -434,6 +438,8 @@ pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
         state.lbas[i].loaded = (loaded_mask & (1u32 << i)) != 0;
         state.lbas[i].value = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
         state.lbas[i].phase = LbaPhase::Idle;
+        state.lbas[i].queued_len = 0;
+        state.lbas[i].inflight_len = 0;
     }
     1
 }
