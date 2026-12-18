@@ -19,8 +19,21 @@ pub const PAGE_SIZE: usize = 4096;
 pub const NET_RING_CAP: usize = 16;
 pub const NET_PAYLOAD_BYTES: usize = 1024;
 
+pub const TLS_RING_CAP: usize = 16;
+pub const TLS_CHUNK_BYTES: usize = 1024;
+
 pub const BLK_RING_CAP: usize = 8;
 pub const BLK_PAYLOAD_BYTES: usize = 4096;
+
+/// Opcodes stored in `TlsNetRec::op` between `netd` (untrusted ciphertext TCP) and `tlsd`.
+pub const TLS_NET_CLUSTER_CFG: u32 = 1;
+pub const TLS_NET_OPEN_SERVER_PEER: u32 = 2;
+pub const TLS_NET_OPEN_CLIENT_PEER: u32 = 3;
+pub const TLS_NET_OPEN_SERVER_ADMIN: u32 = 4;
+pub const TLS_NET_RX_DATA: u32 = 5;
+pub const TLS_NET_CLOSED: u32 = 6;
+pub const TLS_NET_TX_DATA: u32 = 7;
+pub const TLS_NET_CLOSE: u32 = 8;
 
 /// Opcodes stored in `BlkSqe::op` (plain integers — never Rust `enum`s in shared memory).
 pub const BLK_OP_READ: u32 = 1;
@@ -176,6 +189,24 @@ pub struct NetWasmChannel {
     pub cq: RingBuf<NetCqe, NET_RING_CAP>,
 }
 
+/// Bidirectional shared-memory channel between `netd` (raw TCP ciphertext) and `tlsd`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TlsNetRec {
+    pub conn_id: u64,
+    pub op: u32,
+    pub arg: u32,
+    pub len: u32,
+    pub _pad: u32,
+    pub data: [u8; TLS_CHUNK_BYTES],
+}
+
+#[repr(C, align(4096))]
+pub struct NetTlsChannel {
+    pub sq: RingBuf<TlsNetRec, TLS_RING_CAP>,
+    pub cq: RingBuf<TlsNetRec, TLS_RING_CAP>,
+}
+
 /// Submission record from `wasm-sys` -> `blkd` (inline 4 KiB write payload).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -207,21 +238,25 @@ pub struct WasmBlkChannel {
 
 unsafe impl RingRecord for NetSqe {}
 unsafe impl RingRecord for NetCqe {}
+unsafe impl RingRecord for TlsNetRec {}
 unsafe impl RingRecord for BlkSqe {}
 unsafe impl RingRecord for BlkCqe {}
 
 // Exact-size assertions prove zero implicit compiler padding on all shared-memory records.
 const _: () = assert!(core::mem::size_of::<NetSqe>() == 8 + 4 + 4 + NET_PAYLOAD_BYTES);
 const _: () = assert!(core::mem::size_of::<NetCqe>() == 8 + 2 + 2 + 4 + NET_PAYLOAD_BYTES);
+const _: () = assert!(core::mem::size_of::<TlsNetRec>() == 8 + 4 + 4 + 4 + 4 + TLS_CHUNK_BYTES);
 const _: () = assert!(core::mem::size_of::<BlkSqe>() == 8 + 8 + 4 + 4 + BLK_PAYLOAD_BYTES);
 const _: () = assert!(core::mem::size_of::<BlkCqe>() == 8 + 8 + 8 + 8 + BLK_PAYLOAD_BYTES);
 
 pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil(PAGE_SIZE)) as u64;
+pub const NET_TLS_PAGES: u64 = (core::mem::size_of::<NetTlsChannel>().div_ceil(PAGE_SIZE)) as u64;
 pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
 
 const _: () = assert!(NET_WASM_PAGES == 9);
+const _: () = assert!(NET_TLS_PAGES == 9);
 const _: () = assert!(WASM_BLK_PAGES == 17);
-const _: () = assert!(NET_WASM_PAGES <= 32 && WASM_BLK_PAGES <= 32);
+const _: () = assert!(NET_WASM_PAGES <= 32 && NET_TLS_PAGES <= 32 && WASM_BLK_PAGES <= 32);
 
 #[cfg(test)]
 mod tests {

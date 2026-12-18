@@ -33,6 +33,7 @@ static BLKD_ELF: &[u8] = include_bytes!(env!("ALAKIR_BLKD_ELF"));
 static CLIENT_ELF: &[u8] = include_bytes!(env!("ALAKIR_CLIENT_ELF"));
 static NETD_ELF: &[u8] = include_bytes!(env!("ALAKIR_NETD_ELF"));
 static WASM_SYS_ELF: &[u8] = include_bytes!(env!("ALAKIR_WASM_SYS_ELF"));
+static TLSD_ELF: &[u8] = include_bytes!(env!("ALAKIR_TLSD_ELF"));
 
 unsafe extern "C" {
     static __kernel_end: u8;
@@ -129,6 +130,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         CLIENT_ELF,
         NETD_ELF,
         WASM_SYS_ELF,
+        TLSD_ELF,
     ];
     match proc::run_system(elfs, devs.blk, devs.net) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),
@@ -136,7 +138,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     }
 
     kprintln!(
-        "EL1: ALL SLICE 08 CHECKS PASSED (total_preempt_irqs={})",
+        "EL1: ALL SLICE 09 CHECKS PASSED (total_preempt_irqs={})",
         proc::preempt_irq_count()
     );
     psci::system_off();

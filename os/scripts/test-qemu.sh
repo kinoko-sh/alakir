@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+BASE_TARGET_DIR="$CARGO_TARGET_DIR"
 PROFILE="${PROFILE:-release}"
 CARGO_FLAG=""
 if [ "$PROFILE" = "release" ]; then
@@ -12,14 +13,20 @@ if [ "$PROFILE" = "release" ]; then
 fi
 
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-TEST_TARGET_DIR="$CARGO_TARGET_DIR/test-hooks"
+TEST_TARGET_DIR="$BASE_TARGET_DIR/test-hooks"
 BIN_DIR="$TEST_TARGET_DIR/aarch64-unknown-none/$PROFILE"
 CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
+PKI_DIR="$BASE_TARGET_DIR/pki"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, core-raft)..."
-    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, alakir-tls-crypto, core-raft)..."
+    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring -p alakir-tls-crypto
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
+
+    echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."
+    cargo build --offline --manifest-path tools/gen-pki/Cargo.toml \
+        --target "$HOST_TRIPLE" --release
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/gen-pki" "$PKI_DIR"
 
     echo "==> Building wasm-aot host tool ($HOST_TRIPLE)..."
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
@@ -28,32 +35,34 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> Building core-raft Wasm actor (reusing alakir-core::raft + ClusterState)..."
     cargo build --offline --manifest-path actors/core-raft/Cargo.toml \
         --target wasm32-unknown-unknown --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
-        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/core_raft.wasm" \
-        "$CARGO_TARGET_DIR/core_raft.cwasm"
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/core_raft.wasm" \
+        "$BASE_TARGET_DIR/core_raft.cwasm"
 
-    echo "==> Verifying production (no test-hooks) actors (v1/v2 + core-raft) + netd + kernel compile..."
+    echo "==> Verifying production (no test-hooks) actors (v1/v2 + core-raft) + tlsd + netd + kernel compile..."
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
-        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
-        "$CARGO_TARGET_DIR/counter_actor.cwasm"
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$BASE_TARGET_DIR/counter_actor.cwasm"
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --features actor-v2 --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
-        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
-        "$CARGO_TARGET_DIR/counter_actor_v2.cwasm"
-    ALAKIR_COUNTER_CWASM="$CARGO_TARGET_DIR/counter_actor.cwasm" \
-    ALAKIR_COUNTER_V2_CWASM="$CARGO_TARGET_DIR/counter_actor_v2.cwasm" \
-    ALAKIR_CORE_RAFT_CWASM="$CARGO_TARGET_DIR/core_raft.cwasm" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
-    PROD_BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$BASE_TARGET_DIR/counter_actor_v2.cwasm"
+    ALAKIR_PKI_DIR="$PKI_DIR" \
+    ALAKIR_COUNTER_CWASM="$BASE_TARGET_DIR/counter_actor.cwasm" \
+    ALAKIR_COUNTER_V2_CWASM="$BASE_TARGET_DIR/counter_actor_v2.cwasm" \
+    ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd $CARGO_FLAG
+    PROD_BIN_DIR="$BASE_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
     ALAKIR_SUPERVISOR_ELF="$PROD_BIN_DIR/alakir-supervisor" \
     ALAKIR_BLKD_ELF="$PROD_BIN_DIR/alakir-blkd" \
     ALAKIR_CLIENT_ELF="$PROD_BIN_DIR/alakir-client" \
     ALAKIR_NETD_ELF="$PROD_BIN_DIR/alakir-netd" \
     ALAKIR_WASM_SYS_ELF="$PROD_BIN_DIR/alakir-wasm-sys" \
+    ALAKIR_TLSD_ELF="$PROD_BIN_DIR/alakir-tlsd" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 
     echo "==> Building isolated test-hooks artifacts ($TEST_TARGET_DIR)..."
@@ -61,31 +70,29 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --features test-hooks --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$CWASM_PATH"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --features test-hooks,actor-v2 --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --features test-hooks,actor-v3-broken --release
-    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+    "$BASE_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-    ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
-    ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
-    ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client $CARGO_FLAG
+    ALAKIR_PKI_DIR="$PKI_DIR" \
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-tlsd $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
     ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
-    ALAKIR_CORE_RAFT_CWASM="$CARGO_TARGET_DIR/core_raft.cwasm" \
+    ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
         cargo build --offline -p alakir-wasm-sys --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
@@ -96,6 +103,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_CLIENT_ELF="$BIN_DIR/alakir-client" \
     ALAKIR_NETD_ELF="$BIN_DIR/alakir-netd" \
     ALAKIR_WASM_SYS_ELF="$BIN_DIR/alakir-wasm-sys" \
+    ALAKIR_TLSD_ELF="$BIN_DIR/alakir-tlsd" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 fi
 
@@ -107,16 +115,17 @@ trap 'rm -f "$DISK_IMG"' EXIT
 # Create fresh 1 MiB raw block disk (zero filesystem).
 dd if=/dev/zero of="$DISK_IMG" bs=4096 count=256 status=none
 
-python3 - "$KERNEL_ELF" "$DISK_IMG" <<'PY'
+python3 - "$KERNEL_ELF" "$DISK_IMG" "$PKI_DIR" <<'PY'
 import concurrent.futures
 import http.client
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 
-kernel_elf, disk_img = sys.argv[1], sys.argv[2]
+kernel_elf, disk_img, pki_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -156,6 +165,39 @@ def barrier_http_req(port: int, path: str, barrier: threading.Barrier) -> tuple[
     finally:
         conn.close()
 
+def https_mtls_req(
+    port: int,
+    method: str,
+    path: str,
+    cert_pem: str | None = None,
+    key_pem: str | None = None,
+) -> tuple[int, str]:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+    if cert_pem and key_pem:
+        ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        with ctx.wrap_socket(raw, server_hostname="node-1.alakir.internal") as tls:
+            req = f"{method} {path} HTTP/1.1\r\nHost: node-1.alakir.internal\r\nConnection: close\r\n\r\n"
+            tls.sendall(req.encode("ascii"))
+            chunks = []
+            while True:
+                data = tls.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+        if "\r\n\r\n" not in raw_resp:
+            raise ssl.SSLError(f"incomplete TLS HTTP response: {raw_resp!r}")
+        head, body = raw_resp.split("\r\n\r\n", 1)
+        status = int(head.split(" ", 2)[1])
+        return status, body
+    finally:
+        raw.close()
+
 def run_boot(
     boot_num: int,
     client_prev: int,
@@ -164,7 +206,8 @@ def run_boot(
     run_dos_checks: bool = False,
 ):
     port = free_port()
-    print(f"==> QEMU Boot #{boot_num} (hostfwd 127.0.0.1:{port} -> :8080)...", flush=True)
+    admin_port = free_port()
+    print(f"==> QEMU Boot #{boot_num} (http :{port}->:8080, mTLS admin :{admin_port}->:8443)...", flush=True)
     cmd = [
         "qemu-system-aarch64",
         "-machine", "virt,gic-version=2",
@@ -174,7 +217,7 @@ def run_boot(
         "-serial", "mon:stdio",
         "-drive", f"if=none,format=raw,file={disk_img},id=hd0",
         "-device", "virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off",
-        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{admin_port}-:8443",
         "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
         "-kernel", kernel_elf,
     ]
@@ -340,18 +383,42 @@ def run_boot(
                     f"aborted /slot/3 post-quiesce got {st_after} {body_after!r}"
                 )
 
-            # 9. Slice 07: Live Erlang hot code upgrade v1 -> v2 (migrates state + commits A/B superblock)
-            st, body = http_req(port, "POST", "/admin/upgrade/v2")
-            print(f"    HTTP POST /admin/upgrade/v2 -> {st} {body.strip()!r}", flush=True)
+            # 9. Slice 09c: Admin control plane MUST reject unauthenticated HTTP (:8080),
+            #    missing client cert (:8443), and rogue-CA client cert (:8443)!
+            st, _ = http_req(port, "POST", "/admin/upgrade/v2")
+            print(f"    Plain HTTP POST /admin/upgrade/v2 -> {st} (must be 405/404)", flush=True)
+            assert st in (404, 405), f"plain HTTP must NOT expose /admin/upgrade, got {st}"
+
+            for label, cert, key in [
+                ("no client cert", None, None),
+                ("rogue CA cert", f"{pki_dir}/rogue.pem", f"{pki_dir}/rogue.key.pem"),
+            ]:
+                rejected = False
+                try:
+                    https_mtls_req(admin_port, "POST", "/admin/upgrade/v2", cert, key)
+                except (ssl.SSLError, OSError):
+                    rejected = True
+                print(f"    mTLS :8443 ({label}) -> rejected={rejected}", flush=True)
+                assert rejected, f"mTLS :8443 must reject {label}"
+
+            admin_cert = f"{pki_dir}/admin.pem"
+            admin_key = f"{pki_dir}/admin.key.pem"
+            st, body = https_mtls_req(admin_port, "GET", "/admin/status", admin_cert, admin_key)
+            print(f"    mTLS :8443 GET /admin/status -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "release=v1\n", f"admin status failed: {st} {body!r}"
+
+            # Live Erlang hot code upgrade v1 -> v2 over TLS 1.3 mTLS :8443!
+            st, body = https_mtls_req(admin_port, "POST", "/admin/upgrade/v2", admin_cert, admin_key)
+            print(f"    mTLS :8443 POST /admin/upgrade/v2 -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and body == "upgraded to v2\n", f"v2 upgrade failed: {st} {body!r}"
 
             st, body = http_req(port, "GET", "/")
             print(f"    HTTP GET / (after v2 live swap) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and body == "alakir-os wasm-v2 counter=11 (swaps=1)\n", f"post-v2 got {body!r}"
 
-            # 10. Slice 07: Broken v3 release traps in watchdog healthcheck -> automatic rollback to v2!
-            st, body = http_req(port, "POST", "/admin/upgrade/v3")
-            print(f"    HTTP POST /admin/upgrade/v3 -> {st} {body.strip()!r}", flush=True)
+            # 10. Slice 07+09c: Broken v3 release traps in watchdog healthcheck -> automatic rollback to v2!
+            st, body = https_mtls_req(admin_port, "POST", "/admin/upgrade/v3", admin_cert, admin_key)
+            print(f"    mTLS :8443 POST /admin/upgrade/v3 -> {st} {body.strip()!r}", flush=True)
             assert st == 500 and body == "upgrade rolled back to v2\n", f"v3 rollback failed: {st} {body!r}"
 
             st, body = http_req(port, "GET", "/")
@@ -448,7 +515,9 @@ def run_boot(
         out,
         re.M,
     )
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
+    assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) -- resetting Store", out, re.M)
@@ -464,12 +533,12 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 08 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 09 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
 run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01..08 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..09c (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS) verified in QEMU!")
 PY

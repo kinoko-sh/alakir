@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
 //! Resident `core-raft` WebAssembly actor for AlakirOS (`wasm32-unknown-unknown`, zero host imports).
 //!
 //! Runs the real, unmodified `alakir_core::raft::RaftNode` + `alakir_core::state::ClusterState`
@@ -7,6 +9,7 @@
 mod rpc;
 mod wal;
 
+#[cfg(target_arch = "wasm32")]
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -17,9 +20,10 @@ use alakir_core::raft::{
 };
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::NodeId;
+#[cfg(target_arch = "wasm32")]
+use alakir_os_abi::decode_input;
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN,
-    decode_input,
 };
 
 const MAX_QUEUED_REQS: usize = 16;
@@ -61,6 +65,7 @@ enum ProposalKind {
 
 struct PendingProposal {
     req_id: u64,
+    term: u64,
     kind: ProposalKind,
 }
 
@@ -377,7 +382,11 @@ impl CoreRaftActor {
                         self.last_applied = entry.index;
                     }
                     if let Some(prop) = self.pending_proposals.remove(&entry.index) {
-                        reply_proposal(prop, entry.index, outcome, batch);
+                        if prop.term == entry.term {
+                            reply_proposal(prop, entry.index, outcome, batch);
+                        } else {
+                            let _ = batch.push_reply_http(prop.req_id, 503, b"proposal overwritten\n");
+                        }
                     }
                 }
             }
@@ -525,14 +534,21 @@ impl CoreRaftActor {
             let _ = batch.push_reply_http(req_id, 507, b"wal full\n");
             return;
         }
+        let proposed_term = raft.current_term();
         let effs = raft.step(RaftEvent::Propose(cmd));
         let proposed_idx = raft.last_log_index();
         if proposed_idx != next_idx {
             let _ = batch.push_reply_http(req_id, 503, b"propose rejected\n");
             return;
         }
-        self.pending_proposals
-            .insert(proposed_idx, PendingProposal { req_id, kind });
+        self.pending_proposals.insert(
+            proposed_idx,
+            PendingProposal {
+                req_id,
+                term: proposed_term,
+                kind,
+            },
+        );
         if !self.ingest_raft_effects(effs) {
             self.fail_all_pending(b"wal encode error\n", batch);
         }
@@ -824,7 +840,12 @@ impl CoreRaftActor {
                 let Some((exp_id, op)) = self.io_inflight else {
                     return batch.finish().unwrap_or(0);
                 };
-                if exp_id != io_id {
+                if exp_id != io_id
+                    || !matches!(
+                        op,
+                        IoOp::ReadHardA | IoOp::ReadHardB | IoOp::ScanLog { .. }
+                    )
+                {
                     return batch.finish().unwrap_or(0);
                 }
                 self.io_inflight = None;
@@ -993,68 +1014,74 @@ fn reply_proposal(
     }
 }
 
-struct WasmCell<T>(UnsafeCell<T>);
-// Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
-unsafe impl<T> Sync for WasmCell<T> {}
+#[cfg(target_arch = "wasm32")]
+mod wasm_exports {
+    use super::*;
 
-static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> = WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-    WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell(UnsafeCell::new(None));
+    struct WasmCell<T>(UnsafeCell<T>);
+    // Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
+    unsafe impl<T> Sync for WasmCell<T> {}
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_alloc(len: u32) -> u32 {
-    if (len as usize) > MAX_ACTOR_IO_LEN {
-        return 0;
-    }
-    IN_BUF.0.get() as u32
-}
+    static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
+        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
+    static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
+        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
+    static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell(UnsafeCell::new(None));
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
-    let expected_ptr = IN_BUF.0.get() as u32;
-    let len_usize = len as usize;
-    let out = unsafe { &mut *OUT_BUF.0.get() };
-
-    if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
-        let batch = CmdBatchWriter::new(out);
-        let n = batch.finish().unwrap_or(0);
-        return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
-    }
-
-    let input_bytes = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
-    let actor_slot = unsafe { &mut *ACTOR.0.get() };
-    let actor = actor_slot.get_or_insert_with(CoreRaftActor::new);
-
-    let out_len = match decode_input(input_bytes) {
-        Some(ev) => actor.handle_input(ev, out),
-        None => {
-            let batch = CmdBatchWriter::new(out);
-            batch.finish().unwrap_or(0)
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_alloc(len: u32) -> u32 {
+        if (len as usize) > MAX_ACTOR_IO_LEN {
+            return 0;
         }
-    };
-    ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64)
-}
-
-/// Export minimal 48-byte snapshot (durable state lives on the Raft WAL and replays on start).
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_export_state() -> u64 {
-    let out = unsafe { &mut *OUT_BUF.0.get() };
-    out[0..48].fill(0);
-    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-    ((out.as_ptr() as u32 as u64) << 32) | 48u64
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
-    let expected_ptr = IN_BUF.0.get() as u32;
-    if ptr != expected_ptr || len != 48 {
-        return 0;
+        IN_BUF.0.get() as u32
     }
-    1
-}
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_healthcheck() -> u32 {
-    1
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
+        let expected_ptr = IN_BUF.0.get() as u32;
+        let len_usize = len as usize;
+        let out = unsafe { &mut *OUT_BUF.0.get() };
+
+        if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
+            let batch = CmdBatchWriter::new(out);
+            let n = batch.finish().unwrap_or(0);
+            return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
+        }
+
+        let input_bytes = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
+        let actor_slot = unsafe { &mut *ACTOR.0.get() };
+        let actor = actor_slot.get_or_insert_with(CoreRaftActor::new);
+
+        let out_len = match decode_input(input_bytes) {
+            Some(ev) => actor.handle_input(ev, out),
+            None => {
+                let batch = CmdBatchWriter::new(out);
+                batch.finish().unwrap_or(0)
+            }
+        };
+        ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64)
+    }
+
+    /// Export minimal 48-byte snapshot (durable state lives on the Raft WAL and replays on start).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_export_state() -> u64 {
+        let out = unsafe { &mut *OUT_BUF.0.get() };
+        out[0..48].fill(0);
+        out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ((out.as_ptr() as u32 as u64) << 32) | 48u64
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
+        let expected_ptr = IN_BUF.0.get() as u32;
+        if ptr != expected_ptr || len != 48 {
+            return 0;
+        }
+        1
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_healthcheck() -> u32 {
+        1
+    }
 }

@@ -8,16 +8,16 @@ use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_PEER_MSG_LEN, encode_cluster_cfg, encode_http_wire,
-    encode_peer_msg,
-};
+use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_wire};
 use alakir_ring::{
-    Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
+    Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetTlsChannel, NetWasmChannel,
+    Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_CLUSTER_CFG,
+    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
-    CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP,
-    PhysAddr, SysError, VirtAddr, uprintln, user,
+    CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
+    NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, PhysAddr, SysError, VirtAddr, uprintln, user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -34,6 +34,7 @@ use xarxa_driver::{
 
 const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
 const SHM_VA: VirtAddr = VirtAddr(0x0060_0000);
+const SHM_TLS_VA: VirtAddr = VirtAddr(0x0064_0000);
 const DMA_VA: VirtAddr = VirtAddr(0x0070_0000);
 
 const QUEUE_SIZE: usize = 16;
@@ -43,14 +44,17 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
+const ADMIN_TLS_PORT: u16 = 8443;
 const PEER_PORT: u16 = 9000;
 const MAX_CONNS: usize = 8;
-const MAX_PEER_IN_CONNS: usize = 4;
+const MAX_ADMIN_TLS_CONNS: usize = 2;
+const MAX_PEER_IN_CONNS: usize = 3;
 const MAX_PEER_OUT_CONNS: usize = 3;
-const PEER_FRAME_HDR: usize = 5; // [b'A', b'R', from_node:u8, len_lo, len_hi]
+const MAX_TLS_SOCKS: usize = MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS + MAX_PEER_OUT_CONNS;
 const PEER_TICK_NOTIFY_MS: u64 = 50;
 const PEER_RECONNECT_MS: u64 = 200;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
+const ADMIN_TLS_TIMEOUT_MS: u64 = 8_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const HTTP_RESP_BUF_LEN: usize = 1024;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
@@ -368,7 +372,20 @@ impl<T> TakeOnce<T> {
     }
 }
 
+struct NetBufs {
+    http_rx: [[u8; 1024]; MAX_CONNS],
+    http_tx: [[u8; 1024]; MAX_CONNS],
+    tls_rx: [[u8; 4096]; MAX_TLS_SOCKS],
+    tls_tx: [[u8; 8192]; MAX_TLS_SOCKS],
+}
+
 static POOL: TakeOnce<StaticPool<1536, 32, 16>> = TakeOnce::new(StaticPool::new());
+static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
+    http_rx: [[0; 1024]; MAX_CONNS],
+    http_tx: [[0; 1024]; MAX_CONNS],
+    tls_rx: [[0; 4096]; MAX_TLS_SOCKS],
+    tls_tx: [[0; 8192]; MAX_TLS_SOCKS],
+});
 
 struct ConnSlot {
     handle: TcpHandle,
@@ -381,16 +398,21 @@ struct ConnSlot {
     deadline_ms: u64,
 }
 
-struct PeerInSlot {
-    handle: TcpHandle,
-    active: bool,
-    buf: [u8; 2048],
-    len: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlsSockKind {
+    Admin,
+    PeerIn,
+    PeerOut { remote_node: u64 },
 }
 
-struct PeerOutSlot {
+struct TlsSock {
     handle: TcpHandle,
+    kind: TlsSockKind,
+    busy: bool,
+    conn_id: u64,
+    closing: bool,
     next_connect_ms: u64,
+    deadline_ms: u64,
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -622,15 +644,23 @@ fn run() -> Result<(), SysError> {
     let mut net_sq = unsafe { Producer::new(&raw const (*chan).sq) };
     let mut net_cq = unsafe { Consumer::new(&raw const (*chan).cq) };
 
-    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, and ZERO extra caps (slots 3..32 empty).
+    let shm_tls = user::map_shared(NETD_CAP_SHM_TLS, SHM_TLS_VA)?;
+    if shm_tls.len() < core::mem::size_of::<NetTlsChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let tls_chan = shm_tls.as_ptr().cast::<NetTlsChannel>();
+    let mut tls_sq = unsafe { Producer::new(&raw const (*tls_chan).sq) };
+    let mut tls_cq = unsafe { Consumer::new(&raw const (*tls_chan).cq) };
+
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 5..32 empty).
     user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
     user::expect_err(
-        user::new_shared(1, CapSlot(3)),
+        user::new_shared(1, CapSlot(5)),
         SysError::Perm,
         TAG,
         "new_shared",
     )?;
-    for slot in 3..(MAX_CAPS as u64) {
+    for slot in 5..(MAX_CAPS as u64) {
         user::expect_err(
             user::ipc_call(CapSlot(slot), [0; 4]),
             SysError::Perm,
@@ -665,20 +695,19 @@ fn run() -> Result<(), SysError> {
             (1u64, 1u8, 0u16)
         };
 
-    // Immediately inform `core-raft` of `(node_id, cluster_size)` so WAL recovery starts cleanly.
-    {
-        let mut cfg_sqe = NetSqe {
-            req_id: 0,
+    // Inform isolated Ring-3 `tlsd` of `(node_id, cluster_size)`; `tlsd` loads this node's
+    // Ed25519 mTLS identity and forwards `ClusterCfg` to `core-raft` over `SHM_TLS_WASM`.
+    tls_sq
+        .try_push(TlsNetRec {
+            conn_id: node_id,
+            op: TLS_NET_CLUSTER_CFG,
+            arg: cluster_size as u32,
             len: 0,
             _pad: 0,
-            data: [0; NET_PAYLOAD_BYTES],
-        };
-        let n = encode_cluster_cfg(&mut cfg_sqe.data, node_id, cluster_size)
-            .ok_or(SysError::InvalidArg)?;
-        cfg_sqe.len = n as u32;
-        net_sq.try_push(cfg_sqe).map_err(|_| SysError::Fault)?;
-        user::notify(NETD_CAP_WASM_EP)?;
-    }
+            data: [0; TLS_CHUNK_BYTES],
+        })
+        .map_err(|_| SysError::Fault)?;
+    user::notify(NETD_CAP_TLS_EP)?;
 
     uprintln!(
         "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, node={}, cluster={})",
@@ -689,15 +718,8 @@ fn run() -> Result<(), SysError> {
     let mac_mix = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0xA1, 0x05]);
     let seed = mac_mix ^ user::clock_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
-    // Stack-owned TCP buffers borrowed once into pre-allocated sockets (zero static aliasing UB).
-    let mut rx_bufs = [[0u8; 1024]; MAX_CONNS];
-    let mut tx_bufs = [[0u8; 1024]; MAX_CONNS];
-    let mut peer_in_rx = [[0u8; 2048]; MAX_PEER_IN_CONNS];
-    let mut peer_in_tx = [[0u8; 128]; MAX_PEER_IN_CONNS];
-    let mut peer_out_rx = [[0u8; 128]; MAX_PEER_OUT_CONNS];
-    let mut peer_out_tx = [[0u8; 2048]; MAX_PEER_OUT_CONNS];
-
     let pool = POOL.take().ok_or(SysError::Fault)?;
+    let bufs = NET_BUFS.take().ok_or(SysError::Fault)?;
     let mut stack = Stack::new(pool, seed);
     let iface = stack
         .add_iface_borrowed(&mut driver)
@@ -711,6 +733,12 @@ fn run() -> Result<(), SysError> {
     stack
         .tcp_listener(listener)
         .listen(HTTP_PORT)
+        .map_err(|_| SysError::Io)?;
+
+    let admin_listener = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
+    stack
+        .tcp_listener(admin_listener)
+        .listen(ADMIN_TLS_PORT)
         .map_err(|_| SysError::Io)?;
 
     let peer_listener = if cluster_size > 1 {
@@ -727,7 +755,7 @@ fn run() -> Result<(), SysError> {
     let mut handles = [None; MAX_CONNS];
     for (slot, (rx, tx)) in handles
         .iter_mut()
-        .zip(rx_bufs.iter_mut().zip(tx_bufs.iter_mut()))
+        .zip(bufs.http_rx.iter_mut().zip(bufs.http_tx.iter_mut()))
     {
         *slot = Some(
             stack
@@ -746,10 +774,10 @@ fn run() -> Result<(), SysError> {
         deadline_ms: 0,
     });
 
-    let mut peer_in_handles = [None; MAX_PEER_IN_CONNS];
-    for (slot, (rx, tx)) in peer_in_handles
+    let mut tls_handles = [None; MAX_TLS_SOCKS];
+    for (slot, (rx, tx)) in tls_handles
         .iter_mut()
-        .zip(peer_in_rx.iter_mut().zip(peer_in_tx.iter_mut()))
+        .zip(bufs.tls_rx.iter_mut().zip(bufs.tls_tx.iter_mut()))
     {
         *slot = Some(
             stack
@@ -757,29 +785,29 @@ fn run() -> Result<(), SysError> {
                 .map_err(|_| SysError::NoMem)?,
         );
     }
-    let mut peer_ins = peer_in_handles.map(|h| PeerInSlot {
-        handle: h.unwrap(),
-        active: false,
-        buf: [0; 2048],
-        len: 0,
+    let mut tls_socks: [TlsSock; MAX_TLS_SOCKS] = core::array::from_fn(|i| {
+        let kind = if i < MAX_ADMIN_TLS_CONNS {
+            TlsSockKind::Admin
+        } else if i < MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS {
+            TlsSockKind::PeerIn
+        } else {
+            let peer_idx = i - (MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS);
+            TlsSockKind::PeerOut {
+                remote_node: (peer_idx + 1) as u64,
+            }
+        };
+        TlsSock {
+            handle: tls_handles[i].unwrap(),
+            kind,
+            busy: false,
+            conn_id: 0,
+            closing: false,
+            next_connect_ms: 0,
+            deadline_ms: 0,
+        }
     });
 
-    let mut peer_out_handles = [None; MAX_PEER_OUT_CONNS];
-    for (slot, (rx, tx)) in peer_out_handles
-        .iter_mut()
-        .zip(peer_out_rx.iter_mut().zip(peer_out_tx.iter_mut()))
-    {
-        *slot = Some(
-            stack
-                .add_tcp_socket_with_bufs(rx, tx)
-                .map_err(|_| SysError::NoMem)?,
-        );
-    }
-    let mut peer_outs = peer_out_handles.map(|h| PeerOutSlot {
-        handle: h.unwrap(),
-        next_connect_ms: 0,
-    });
-
+    let mut next_tls_conn_id = 1u64;
     let mut ip_logged = false;
     let mut last_tick_notify_ms = 0u64;
     let mut shutdown_deadline_ms: Option<u64> = None;
@@ -794,15 +822,16 @@ fn run() -> Result<(), SysError> {
         {
             let o = v4.octets();
             uprintln!(
-                "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{}",
+                "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http) and :{} (mTLS admin)",
                 o[0], o[1], o[2], o[3],
                 entry.cidr.prefix_len(),
-                HTTP_PORT
+                HTTP_PORT,
+                ADMIN_TLS_PORT
             );
             ip_logged = true;
         }
 
-        // Accept queued connections into free pre-allocated sockets (stop once shutting down).
+        // Accept queued plain HTTP (:8080) connections (stop once shutting down).
         if shutdown_deadline_ms.is_none() {
             for conn in &mut conns {
                 if conn.active {
@@ -823,122 +852,281 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // Maintain Raft peer TCP mesh in 3-node cluster mode (after DHCPv4 is up).
-        if cluster_size > 1 && ip_logged && shutdown_deadline_ms.is_none() {
-            // 1. Accept inbound peer connections on :9000.
-            if let Some(pl) = peer_listener {
-                for slot in &mut peer_ins {
-                    if slot.active {
-                        continue;
-                    }
-                    let Some(token) = stack.tcp_listener(pl).accept() else {
-                        break;
-                    };
-                    let mut sock = stack.tcp_socket(slot.handle);
-                    if sock.accept(token).is_ok() {
-                        sock.set_timeout(Some(Duration::from_secs(10)));
-                        slot.active = true;
-                        slot.len = 0;
-                    }
-                }
-            }
-
-            // 2. Keep persistent outbound TCP sockets connected to remote peers via SLIRP 10.0.2.2.
-            for (idx, pout) in peer_outs.iter_mut().enumerate() {
-                let peer_id = (idx + 1) as u64;
-                if peer_id == node_id {
+        // Bridge opaque TLS ciphertext sockets (:8443 admin mTLS + :9000 Raft peer mTLS) <-> `tlsd`.
+        let mut notify_tlsd = false;
+        if shutdown_deadline_ms.is_none() {
+            // 1. Accept inbound :8443 Admin mTLS connections.
+            for slot in &mut tls_socks {
+                if slot.kind != TlsSockKind::Admin || slot.busy {
                     continue;
                 }
-                let mut sock = stack.tcp_socket(pout.handle);
-                if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
-                    sock.abort();
-                }
-                if !sock.is_open() && now_ms >= pout.next_connect_ms {
-                    let remote_port = peer_base_port.wrapping_add(peer_id as u16);
-                    let _ = sock.connect((IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)), remote_port), 0u16);
-                    sock.set_timeout(Some(Duration::from_secs(10)));
-                    pout.next_connect_ms = now_ms.saturating_add(PEER_RECONNECT_MS);
-                }
-            }
-
-            // 3. Drain inbound framed Raft peer RPCs -> `wasm-sys` SQ ring.
-            let mut pushed_peer = false;
-            for slot in &mut peer_ins {
-                if !slot.active {
-                    continue;
-                }
+                let Some(token) = stack.tcp_listener(admin_listener).accept() else {
+                    break;
+                };
                 let mut sock = stack.tcp_socket(slot.handle);
-                if sock.can_recv()
-                    && slot.len < slot.buf.len()
-                    && let Ok(n) = sock.recv_slice(&mut slot.buf[slot.len..])
-                {
-                    slot.len += n;
-                }
-                while slot.len >= PEER_FRAME_HDR {
-                    let magic_ok = slot.buf[0] == b'A' && slot.buf[1] == b'R';
-                    let from_node = slot.buf[2] as u64;
-                    let plen = u16::from_le_bytes([slot.buf[3], slot.buf[4]]) as usize;
-                    if !magic_ok || !(1..=3).contains(&from_node) || plen > MAX_PEER_MSG_LEN {
-                        sock.abort();
-                        slot.len = 0;
-                        break;
-                    }
-                    let total = PEER_FRAME_HDR + plen;
-                    if slot.len < total {
-                        break;
-                    }
-                    let mut sqe = NetSqe {
-                        req_id: 0,
+                if sock.accept(token).is_ok() {
+                    sock.set_timeout(Some(Duration::from_secs(8)));
+                    let cid = next_tls_conn_id;
+                    next_tls_conn_id = next_tls_conn_id.wrapping_add(1).max(1);
+                    let open_rec = TlsNetRec {
+                        conn_id: cid,
+                        op: TLS_NET_OPEN_SERVER_ADMIN,
+                        arg: 0,
                         len: 0,
                         _pad: 0,
-                        data: [0; NET_PAYLOAD_BYTES],
+                        data: [0; TLS_CHUNK_BYTES],
                     };
-                    if let Some(n) =
-                        encode_peer_msg(&mut sqe.data, from_node, &slot.buf[PEER_FRAME_HDR..total])
-                    {
-                        sqe.len = n as u32;
-                        match net_sq.try_push(sqe) {
-                            Ok(()) => pushed_peer = true,
-                            Err(RingErr::Full) => {} // Raft retries dropped RPCs cleanly.
-                            Err(RingErr::CorruptPeer) => {
-                                uprintln!("{TAG}: wasm-sys SQ ring corrupt -- exiting loudly");
-                                drop(stack);
-                                pci_handle.reset();
-                                return Err(SysError::Fault);
+                    match tls_sq.try_push(open_rec) {
+                        Ok(()) => {
+                            slot.busy = true;
+                            slot.conn_id = cid;
+                            slot.closing = false;
+                            slot.deadline_ms = now_ms.saturating_add(ADMIN_TLS_TIMEOUT_MS);
+                            notify_tlsd = true;
+                        }
+                        Err(RingErr::Full) => sock.abort(),
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(SysError::Fault);
+                        }
+                    }
+                }
+            }
+
+            // 2. Maintain :9000 Raft peer mTLS mesh in 3-node cluster mode (after DHCPv4 is up).
+            if cluster_size > 1 && ip_logged {
+                if let Some(pl) = peer_listener {
+                    for slot in &mut tls_socks {
+                        if slot.kind != TlsSockKind::PeerIn || slot.busy {
+                            continue;
+                        }
+                        let Some(token) = stack.tcp_listener(pl).accept() else {
+                            break;
+                        };
+                        let mut sock = stack.tcp_socket(slot.handle);
+                        if sock.accept(token).is_ok() {
+                            sock.set_timeout(Some(Duration::from_secs(10)));
+                            let cid = next_tls_conn_id;
+                            next_tls_conn_id = next_tls_conn_id.wrapping_add(1).max(1);
+                            let open_rec = TlsNetRec {
+                                conn_id: cid,
+                                op: TLS_NET_OPEN_SERVER_PEER,
+                                arg: 0,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; TLS_CHUNK_BYTES],
+                            };
+                            match tls_sq.try_push(open_rec) {
+                                Ok(()) => {
+                                    slot.busy = true;
+                                    slot.conn_id = cid;
+                                    slot.closing = false;
+                                    notify_tlsd = true;
+                                }
+                                Err(RingErr::Full) => sock.abort(),
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    drop(stack);
+                                    pci_handle.reset();
+                                    return Err(SysError::Fault);
+                                }
                             }
                         }
                     }
-                    slot.buf.copy_within(total..slot.len, 0);
-                    slot.len -= total;
                 }
-                if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
-                    sock.abort();
-                }
-                if !sock.is_open() {
-                    slot.active = false;
-                    slot.len = 0;
-                }
-            }
-            if pushed_peer && let Err(e) = user::notify(NETD_CAP_WASM_EP) {
-                uprintln!("{TAG}: wasm-sys peer notify fatal {e} -- exiting loudly");
-                drop(stack);
-                pci_handle.reset();
-                return Err(e);
-            }
 
-            // 4. Periodic 50 ms Raft tick wakeup so `core-raft` drives heartbeats/elections when idle.
-            if now_ms >= last_tick_notify_ms.saturating_add(PEER_TICK_NOTIFY_MS) {
-                last_tick_notify_ms = now_ms;
-                if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
-                    uprintln!("{TAG}: wasm-sys tick notify fatal {e} -- exiting loudly");
-                    drop(stack);
-                    pci_handle.reset();
-                    return Err(e);
+                // Keep persistent outbound peer TCP sockets connected & hand off to `tlsd` once Established.
+                for slot in &mut tls_socks {
+                    let TlsSockKind::PeerOut { remote_node } = slot.kind else {
+                        continue;
+                    };
+                    if remote_node == node_id {
+                        continue;
+                    }
+                    let mut sock = stack.tcp_socket(slot.handle);
+                    if !slot.busy {
+                        if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
+                            sock.abort();
+                        }
+                        if !sock.is_open() && now_ms >= slot.next_connect_ms {
+                            let remote_port = peer_base_port.wrapping_add(remote_node as u16);
+                            let _ = sock.connect(
+                                (IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)), remote_port),
+                                0u16,
+                            );
+                            sock.set_timeout(Some(Duration::from_secs(10)));
+                            slot.next_connect_ms = now_ms.saturating_add(PEER_RECONNECT_MS);
+                        } else if sock.state() == TcpState::Established {
+                            let cid = next_tls_conn_id;
+                            next_tls_conn_id = next_tls_conn_id.wrapping_add(1).max(1);
+                            let open_rec = TlsNetRec {
+                                conn_id: cid,
+                                op: TLS_NET_OPEN_CLIENT_PEER,
+                                arg: remote_node as u32,
+                                len: 0,
+                                _pad: 0,
+                                data: [0; TLS_CHUNK_BYTES],
+                            };
+                            match tls_sq.try_push(open_rec) {
+                                Ok(()) => {
+                                    slot.busy = true;
+                                    slot.conn_id = cid;
+                                    slot.closing = false;
+                                    notify_tlsd = true;
+                                }
+                                Err(RingErr::Full) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    drop(stack);
+                                    pci_handle.reset();
+                                    return Err(SysError::Fault);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Periodic 50 ms Raft tick wakeup so `core-raft` drives heartbeats/elections when idle.
+                if now_ms >= last_tick_notify_ms.saturating_add(PEER_TICK_NOTIFY_MS) {
+                    last_tick_notify_ms = now_ms;
+                    if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
+                        uprintln!("{TAG}: wasm-sys tick notify fatal {e} -- exiting loudly");
+                        drop(stack);
+                        pci_handle.reset();
+                        return Err(e);
+                    }
                 }
             }
         }
 
-        // Drain completed HTTP responses and outbound Raft peer RPCs from wasm-sys CQ ring.
+        // 3. Drain encrypted TX ciphertext & close commands from `tlsd` (`SHM_NET_TLS` CQ).
+        for _ in 0..TLS_RING_CAP {
+            let rec = match tls_cq.try_pop() {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(_) => {
+                    uprintln!("{TAG}: tlsd CQ ring corrupt -- exiting loudly");
+                    drop(stack);
+                    pci_handle.reset();
+                    return Err(SysError::Fault);
+                }
+            };
+            let Some(slot) = tls_socks
+                .iter_mut()
+                .find(|s| s.busy && !s.closing && s.conn_id == rec.conn_id)
+            else {
+                continue;
+            };
+            let mut sock = stack.tcp_socket(slot.handle);
+            match rec.op {
+                TLS_NET_TX_DATA => {
+                    let len = (rec.len as usize).min(TLS_CHUNK_BYTES);
+                    if len > 0 && sock.send_slice(&rec.data[..len]) != Ok(len) {
+                        // Never silently drop ciphertext (corrupts TLS record stream): abort cleanly.
+                        let cid = slot.conn_id;
+                        slot.conn_id = 0;
+                        slot.closing = true;
+                        slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                        sock.abort();
+                        let _ = tls_sq.try_push(TlsNetRec {
+                            conn_id: cid,
+                            op: TLS_NET_CLOSED,
+                            arg: 0,
+                            len: 0,
+                            _pad: 0,
+                            data: [0; TLS_CHUNK_BYTES],
+                        });
+                        notify_tlsd = true;
+                    }
+                }
+                TLS_NET_CLOSE => {
+                    slot.conn_id = 0;
+                    slot.closing = true;
+                    slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                    sock.close();
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Pump inbound ciphertext from active TLS TCP sockets -> `tlsd` (`SHM_NET_TLS` SQ)
+        //    and reap closed / timed-out TLS sockets cleanly.
+        for slot in &mut tls_socks {
+            if !slot.busy {
+                continue;
+            }
+            let mut sock = stack.tcp_socket(slot.handle);
+            if !slot.closing && slot.conn_id != 0 {
+                while sock.can_recv() {
+                    let used = match tls_sq.used_slots() {
+                        Ok(u) => u,
+                        Err(_) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(SysError::Fault);
+                        }
+                    };
+                    if used >= TLS_RING_CAP {
+                        break;
+                    }
+                    let mut rx_rec = TlsNetRec {
+                        conn_id: slot.conn_id,
+                        op: TLS_NET_RX_DATA,
+                        arg: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    };
+                    match sock.recv_slice(&mut rx_rec.data) {
+                        Ok(n) if n > 0 => {
+                            rx_rec.len = n as u32;
+                            if tls_sq.try_push(rx_rec).is_ok() {
+                                notify_tlsd = true;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if slot.kind == TlsSockKind::Admin && now_ms >= slot.deadline_ms {
+                    sock.abort();
+                }
+            } else if slot.closing && now_ms >= slot.deadline_ms {
+                sock.abort();
+            }
+
+            if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
+                sock.abort();
+            }
+            if !sock.is_open() {
+                let old_cid = slot.conn_id;
+                slot.busy = false;
+                slot.conn_id = 0;
+                slot.closing = false;
+                if old_cid != 0 {
+                    let _ = tls_sq.try_push(TlsNetRec {
+                        conn_id: old_cid,
+                        op: TLS_NET_CLOSED,
+                        arg: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; TLS_CHUNK_BYTES],
+                    });
+                    notify_tlsd = true;
+                }
+            }
+        }
+
+        if notify_tlsd && let Err(e) = user::notify(NETD_CAP_TLS_EP) {
+            uprintln!("{TAG}: tlsd notify fatal {e} -- exiting loudly");
+            drop(stack);
+            pci_handle.reset();
+            return Err(e);
+        }
+
+        // Drain completed plain HTTP responses from `wasm-sys` CQ ring (`SHM_NET_WASM`).
         for _ in 0..NET_RING_CAP {
             let cqe = match net_cq.try_pop() {
                 Ok(Some(c)) => c,
@@ -950,32 +1138,6 @@ fn run() -> Result<(), SysError> {
                     return Err(SysError::Fault);
                 }
             };
-            // `status == 0` encodes an outbound Raft peer RPC (`req_id = target node_id`).
-            if cqe.status == 0 {
-                let to_idx = (cqe.req_id as usize).wrapping_sub(1);
-                let plen = cqe.len as usize;
-                if cluster_size > 1
-                    && ip_logged
-                    && to_idx < MAX_PEER_OUT_CONNS
-                    && cqe.req_id != node_id
-                    && plen <= MAX_PEER_MSG_LEN
-                {
-                    let mut sock = stack.tcp_socket(peer_outs[to_idx].handle);
-                    let total = PEER_FRAME_HDR + plen;
-                    if sock.state() == TcpState::Established
-                        && sock.send_capacity().saturating_sub(sock.send_queue()) >= total
-                    {
-                        let mut frame = [0u8; PEER_FRAME_HDR + MAX_PEER_MSG_LEN];
-                        frame[0] = b'A';
-                        frame[1] = b'R';
-                        frame[2] = node_id as u8;
-                        frame[3..5].copy_from_slice(&(plen as u16).to_le_bytes());
-                        frame[PEER_FRAME_HDR..total].copy_from_slice(&cqe.data[..plen]);
-                        let _ = sock.send_slice(&frame[..total]);
-                    }
-                }
-                continue;
-            }
             let idx = (cqe.req_id >> 32) as usize;
             if let Some(conn) = conns.get_mut(idx)
                 && conn.active

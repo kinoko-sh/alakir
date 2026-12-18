@@ -22,9 +22,10 @@ use alakir_ring::{
     WasmBlkChannel,
 };
 use alakir_syscall::{
-    BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, VirtAddr,
-    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CORE_RAFT_BLOCKS,
-    WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS, WASM_TOTAL_BLOCKS, uprintln, user,
+    BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError,
+    TLSD_WASM_BADGE, VirtAddr, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET,
+    WASM_CAP_SHM_TLS, WASM_CAP_TLS_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE,
+    WASM_COUNTER_BLOCKS, WASM_TOTAL_BLOCKS, uprintln, user,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
@@ -60,6 +61,7 @@ static CORE_RAFT_CWASM: &[u8] = include_bytes!(env!("ALAKIR_CORE_RAFT_CWASM"));
 // embedded `.cwasm` artifacts have ample headroom below stack with zero VA overlap.
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_BLK_VA: VirtAddr = VirtAddr(0x0310_0000);
+const SHM_TLS_VA: VirtAddr = VirtAddr(0x0320_0000);
 
 const COUNTER_STEP_FUEL: u64 = 500_000;
 const COUNTER_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
@@ -124,7 +126,6 @@ impl ActorId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 enum Release {
     V1,
     V2,
@@ -133,7 +134,6 @@ enum Release {
 }
 
 impl Release {
-    #[allow(dead_code)]
     const fn id(self) -> u32 {
         match self {
             Self::V1 => 1,
@@ -237,7 +237,6 @@ impl ActorInstance {
         })
     }
 
-    #[allow(dead_code)]
     fn export_state(&mut self) -> Result<[u8; STATE_SNAPSHOT_LEN], SysError> {
         self.store
             .set_fuel(self.step_fuel)
@@ -279,7 +278,6 @@ impl ActorInstance {
         if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
     }
 
-    #[allow(dead_code)]
     fn healthcheck(&mut self) -> Result<(), SysError> {
         self.store
             .set_fuel(self.step_fuel)
@@ -364,7 +362,6 @@ struct InFlightIo {
 
 struct ActorSlot {
     id: ActorId,
-    #[allow(dead_code)]
     release: Release,
     module: Module,
     inst: Option<ActorInstance>,
@@ -433,7 +430,6 @@ impl ActorSlot {
 
     /// Erlang live upgrade preparation: export state from live Store, instantiate candidate in
     /// parallel, migrate state, and run watchdog healthcheck. Leaves live Store 100% untouched on error!
-    #[allow(dead_code)]
     fn prepare_upgrade(
         &mut self,
         engine: &Engine,
@@ -457,7 +453,6 @@ impl ActorSlot {
         Ok((cand_mod, cand_inst, self.hot_swaps.saturating_add(1)))
     }
 
-    #[allow(dead_code)]
     fn commit_upgrade(&mut self, target: Release, module: Module, inst: ActorInstance, swaps: u32) {
         self.inst = Some(inst);
         self.module = module;
@@ -557,13 +552,14 @@ struct Dispatcher {
     core_raft: ActorSlot,
     scratch: Box<Scratch>,
     net_cq: Producer<NetCqe, NET_RING_CAP>,
+    tls_cq: Producer<NetCqe, NET_RING_CAP>,
     blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
     active_reqs: [Option<TrackedReq>; NET_RING_CAP],
     inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
     next_host_io_id: u64,
     blk_pushed: bool,
+    tls_pushed: bool,
     last_raft_tick_ms: u64,
-    #[allow(dead_code)]
     superblock_seq: u64,
 }
 
@@ -593,22 +589,34 @@ impl Dispatcher {
         }
     }
 
-    /// Best-effort peer RPC transmit over `net_cq` (`status == 0`), strictly preserving
-    /// reserved `net_cq` headroom for all tracked HTTP `active_reqs` (Raft retries lost RPCs).
+    fn push_tls_cqe(&mut self, cqe: NetCqe) {
+        if self.tls_cq.try_push(cqe).is_err() {
+            uprintln!("{TAG}: FAIL tlsd CQ ring full/corrupt -- exiting loudly");
+            user::exit(1);
+        }
+        self.tls_pushed = true;
+    }
+
+    /// Best-effort peer RPC transmit over authenticated `tls_cq` (`status == 0`), reserving
+    /// headroom for admin mTLS HTTP responses (Raft retries dropped RPCs cleanly).
     fn try_push_peer_cqe(&mut self, cqe: NetCqe) {
-        let used = match self.net_cq.used_slots() {
+        let used = match self.tls_cq.used_slots() {
             Ok(u) => u,
             Err(_) => {
-                uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
                 user::exit(1);
             }
         };
-        if used + self.active_req_count() >= NET_RING_CAP {
+        if used + 2 >= NET_RING_CAP {
             return;
         }
-        if let Err(RingErr::CorruptPeer) = self.net_cq.try_push(cqe) {
-            uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
-            user::exit(1);
+        match self.tls_cq.try_push(cqe) {
+            Ok(()) => self.tls_pushed = true,
+            Err(RingErr::Full) => {}
+            Err(RingErr::CorruptPeer) => {
+                uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                user::exit(1);
+            }
         }
     }
 
@@ -680,7 +688,6 @@ impl Dispatcher {
         }
     }
 
-    #[allow(dead_code)]
     fn is_quiesced_for_upgrade(&self) -> bool {
         self.active_reqs
             .iter()
@@ -810,7 +817,6 @@ impl Dispatcher {
         true
     }
 
-    #[allow(dead_code)]
     fn handle_admin_upgrade(
         &mut self,
         req_id: u64,
@@ -818,7 +824,7 @@ impl Dispatcher {
         blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
     ) {
         if !self.is_quiesced_for_upgrade() {
-            self.push_net_cqe(make_cqe(req_id, 409, b"upgrade busy\n"));
+            self.push_tls_cqe(make_cqe(req_id, 409, b"upgrade busy\n"));
             return;
         }
         let prev = self.counter.release;
@@ -826,7 +832,7 @@ impl Dispatcher {
             Ok((cand_mod, cand_inst, new_swaps)) => {
                 // Commit A/B ping-pong superblock + Flush before swapping live actor.
                 let Some(next_seq) = self.superblock_seq.checked_add(1) else {
-                    self.push_net_cqe(make_cqe(req_id, 500, b"superblock seq overflow\n"));
+                    self.push_tls_cqe(make_cqe(req_id, 500, b"superblock seq overflow\n"));
                     return;
                 };
                 let sb = ReleaseSuperblock {
@@ -859,7 +865,7 @@ impl Dispatcher {
                             target.name(),
                             prev.name()
                         );
-                        self.push_net_cqe(make_cqe(req_id, 500, b"superblock error\n"));
+                        self.push_tls_cqe(make_cqe(req_id, 500, b"superblock error\n"));
                         return;
                     }
                 };
@@ -869,7 +875,7 @@ impl Dispatcher {
                         target.name(),
                         prev.name()
                     );
-                    self.push_net_cqe(make_cqe(req_id, 500, b"superblock error\n"));
+                    self.push_tls_cqe(make_cqe(req_id, 500, b"superblock error\n"));
                     return;
                 }
 
@@ -902,7 +908,7 @@ impl Dispatcher {
                     #[cfg(feature = "test-hooks")]
                     Release::V3Broken => b"upgraded to v3\n",
                 };
-                self.push_net_cqe(make_cqe(req_id, 200, body));
+                self.push_tls_cqe(make_cqe(req_id, 200, body));
             }
             Err(_) => {
                 uprintln!(
@@ -916,7 +922,7 @@ impl Dispatcher {
                     #[cfg(feature = "test-hooks")]
                     Release::V3Broken => b"upgrade rolled back to v3\n",
                 };
-                self.push_net_cqe(make_cqe(req_id, 500, body));
+                self.push_tls_cqe(make_cqe(req_id, 500, body));
             }
         }
     }
@@ -1173,21 +1179,22 @@ impl Dispatcher {
         self.step_and_dispatch(actor, in_len);
     }
 
-    fn on_net_sqe(
+    /// Handle mTLS-authenticated control/peer frames arriving strictly over `SHM_TLS_WASM` from `tlsd`.
+    /// `netd` has ZERO capability to map `SHM_TLS_WASM`, enforcing a hardware MMU trust boundary.
+    fn on_tls_sqe(
         &mut self,
         sqe: &NetSqe,
-        now_ms: u64,
-        _blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
+        blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
     ) {
         let req_len = sqe.len as usize;
         if !(1..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
             if sqe.req_id != 0 {
-                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+                self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             }
             return;
         }
 
-        // Control/peer frames from `netd` routed directly to `core-raft` (no HTTP reply).
+        // Peer Raft RPCs and ClusterCfg arrive exclusively over `SHM_TLS_WASM`.
         if sqe.data[0] == TAG_IN_CLUSTER_CFG || sqe.data[0] == TAG_IN_PEER_MSG {
             if !self.core_raft.resetting {
                 self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
@@ -1197,26 +1204,61 @@ impl Dispatcher {
         }
 
         if req_len < 5 {
-            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            return;
+        }
+        let Some((method, path)) = decode_http_wire(&sqe.data[..req_len]) else {
+            self.push_tls_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            return;
+        };
+
+        // Authenticated mTLS Admin control plane (`admin.alakir.internal` verified by `tlsd`).
+        if method == b"POST" && path == b"/admin/upgrade/v2" {
+            self.handle_admin_upgrade(sqe.req_id, Release::V2, blk_cq);
+            return;
+        }
+        if method == b"POST" && path == b"/admin/upgrade/v1" {
+            self.handle_admin_upgrade(sqe.req_id, Release::V1, blk_cq);
+            return;
+        }
+        #[cfg(feature = "test-hooks")]
+        if method == b"POST" && path == b"/admin/upgrade/v3" {
+            self.handle_admin_upgrade(sqe.req_id, Release::V3Broken, blk_cq);
+            return;
+        }
+        if method == b"GET" && path == b"/admin/status" {
+            let body: &[u8] = match self.counter.release {
+                Release::V1 => b"release=v1\n",
+                Release::V2 => b"release=v2\n",
+                #[cfg(feature = "test-hooks")]
+                Release::V3Broken => b"release=v3\n",
+            };
+            self.push_tls_cqe(make_cqe(sqe.req_id, 200, body));
+            return;
+        }
+        self.push_tls_cqe(make_cqe(sqe.req_id, 404, b"not found\n"));
+    }
+
+    /// Handle untrusted public HTTP frames arriving over `SHM_NET_WASM` from `netd`.
+    /// Structurally rejects `ClusterCfg`, `PeerMsg`, and all `/admin/upgrade/*` control routes.
+    fn on_net_sqe(&mut self, sqe: &NetSqe, now_ms: u64) {
+        let req_len = sqe.len as usize;
+        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+            if sqe.req_id != 0 {
+                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            }
+            return;
+        }
+        if sqe.data[0] == TAG_IN_CLUSTER_CFG || sqe.data[0] == TAG_IN_PEER_MSG {
+            if sqe.req_id != 0 {
+                self.push_net_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+            }
             return;
         }
         let Some((method, path)) = decode_http_wire(&sqe.data[..req_len]) else {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
-
-        // Control-plane hot-upgrade HTTP triggers gated behind `test-hooks` until Slice 09
-        // (`tlsd` mTLS / signed control-plane authentication) replaces unauthenticated HTTP.
-        #[cfg(feature = "test-hooks")]
-        if method == b"POST" && path == b"/admin/upgrade/v2" {
-            self.handle_admin_upgrade(sqe.req_id, Release::V2, _blk_cq);
-            return;
-        }
-        #[cfg(feature = "test-hooks")]
-        if method == b"POST" && path == b"/admin/upgrade/v3" {
-            self.handle_admin_upgrade(sqe.req_id, Release::V3Broken, _blk_cq);
-            return;
-        }
 
         let target = if path.starts_with(b"/raft/") {
             ActorId::CoreRaft
@@ -1293,7 +1335,7 @@ fn init_storage_and_recover_release(
 }
 
 fn run() -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 4..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 6..32 check, + DMA/Root denial checks.
     for slot in 0..(MAX_CAPS as u64) {
         user::expect_err(
             user::map_mmio(CapSlot(slot), VirtAddr(0x0050_0000)),
@@ -1301,9 +1343,9 @@ fn run() -> Result<(), SysError> {
             TAG,
             "map_mmio",
         )?;
-        if slot >= 4 {
+        if slot >= 6 {
             user::expect_err(
-                user::map_shared(CapSlot(slot), VirtAddr(0x0320_0000)),
+                user::map_shared(CapSlot(slot), VirtAddr(0x0330_0000)),
                 SysError::Perm,
                 TAG,
                 "empty slot map_shared",
@@ -1324,7 +1366,7 @@ fn run() -> Result<(), SysError> {
     )?;
     user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
     user::expect_err(
-        user::new_shared(1, CapSlot(5)),
+        user::new_shared(1, CapSlot(6)),
         SysError::Perm,
         TAG,
         "new_shared",
@@ -1337,6 +1379,14 @@ fn run() -> Result<(), SysError> {
     let net_chan = shm_net.as_ptr().cast::<NetWasmChannel>();
     let mut net_sq = unsafe { Consumer::new(&raw const (*net_chan).sq) };
     let net_cq = unsafe { Producer::new(&raw const (*net_chan).cq) };
+
+    let shm_tls = user::map_shared(WASM_CAP_SHM_TLS, SHM_TLS_VA)?;
+    if shm_tls.len() < core::mem::size_of::<NetWasmChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let tls_chan = shm_tls.as_ptr().cast::<NetWasmChannel>();
+    let mut tls_sq = unsafe { Consumer::new(&raw const (*tls_chan).sq) };
+    let tls_cq = unsafe { Producer::new(&raw const (*tls_chan).cq) };
 
     let shm_blk = user::map_shared(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
     if shm_blk.len() < core::mem::size_of::<WasmBlkChannel>() {
@@ -1375,17 +1425,19 @@ fn run() -> Result<(), SysError> {
         core_raft,
         scratch,
         net_cq,
+        tls_cq,
         blk_sq,
         active_reqs: [None; NET_RING_CAP],
         inflight_ios: [None; BLK_RING_CAP],
         next_host_io_id: 100,
         blk_pushed: false,
+        tls_pushed: false,
         last_raft_tick_ms: 0,
         superblock_seq: boot_seq,
     };
 
     uprintln!(
-        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft, zero MMIO, cap_checks=ok, async-rings)",
+        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft, zero MMIO, cap_checks=ok, async-rings+mtls)",
         boot_release.name(),
         boot_seq,
         boot_swaps
@@ -1411,7 +1463,7 @@ fn run() -> Result<(), SysError> {
             disp.on_blk_cqe(&cqe);
         }
 
-        // 2. Periodic Raft tick (every 100 ms when core-raft has no block I/O in flight).
+        // 2. Periodic Raft tick (every 50 ms when core-raft has no block I/O in flight).
         if now_ms >= disp.last_raft_tick_ms.saturating_add(RAFT_TICK_INTERVAL_MS)
             && !disp.core_raft.resetting
             && disp.actor_inflight_empty(ActorId::CoreRaft)
@@ -1420,8 +1472,38 @@ fn run() -> Result<(), SysError> {
             disp.deliver_raft_tick(now_ms);
         }
 
-        // 3. If no actor is quiescing after a reset, drain incoming HTTP requests from `netd` SQ
-        //    only while `net_cq` has guaranteed reserved room for every active request + 1.
+        // 3a. Drain mTLS-authenticated control & peer Raft frames from `tlsd` (`SHM_TLS_WASM`).
+        if !disp.any_resetting() {
+            for _ in 0..NET_RING_CAP {
+                if disp.any_resetting() {
+                    break;
+                }
+                let used_tls_cq = match disp.tls_cq.used_slots() {
+                    Ok(u) => u,
+                    Err(_) => {
+                        uprintln!("{TAG}: FAIL tlsd CQ ring corrupt -- exiting loudly");
+                        return Err(SysError::Fault);
+                    }
+                };
+                if used_tls_cq >= NET_RING_CAP {
+                    backpressured = true;
+                    break;
+                }
+                let sqe = match tls_sq.try_pop() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break,
+                    Err(_) => {
+                        uprintln!("{TAG}: FAIL tlsd SQ ring corrupt -- exiting loudly");
+                        return Err(SysError::Fault);
+                    }
+                };
+                did_work = true;
+                disp.on_tls_sqe(&sqe, &mut blk_cq);
+            }
+        }
+
+        // 3b. Drain untrusted public HTTP requests from `netd` (`SHM_NET_WASM`)
+        //     only while `net_cq` has guaranteed reserved room for every active request + 1.
         if !disp.any_resetting() {
             for _ in 0..NET_RING_CAP {
                 if disp.any_resetting() {
@@ -1447,11 +1529,11 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 did_work = true;
-                disp.on_net_sqe(&sqe, now_ms, &mut blk_cq);
+                disp.on_net_sqe(&sqe, now_ms);
             }
         }
 
-        // 4. Batch-notify `blkd` once if any block SQEs were enqueued this tick.
+        // 4. Batch-notify `blkd` and `tlsd` once if any SQEs/CQEs were enqueued this tick.
         if disp.blk_pushed {
             disp.blk_pushed = false;
             if let Err(e) = user::notify(WASM_CAP_BLK_EP) {
@@ -1459,9 +1541,16 @@ fn run() -> Result<(), SysError> {
                 return Err(e);
             }
         }
+        if disp.tls_pushed {
+            disp.tls_pushed = false;
+            if let Err(e) = user::notify(WASM_CAP_TLS_EP) {
+                uprintln!("{TAG}: FAIL tlsd notify error {e} -- exiting loudly");
+                return Err(e);
+            }
+        }
 
         // 5. Sleep in `ipc_recv` ONLY when completely idle (no active requests, no reset quiesce,
-        //    and not backpressured on `net_cq`), so `REQ_TIMEOUT_MS` and `net_cq` drains stay live.
+        //    and not backpressured on CQ), so `REQ_TIMEOUT_MS` and CQ drains stay live.
         if !did_work {
             if disp.any_resetting() || backpressured || disp.has_active_reqs() {
                 if disp.any_resetting() && let Err(e) = user::notify(WASM_CAP_BLK_EP) {
@@ -1473,7 +1562,8 @@ fn run() -> Result<(), SysError> {
             }
             let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
             if badge == NOTIFY_BADGE {
-                let _mask = words[0] & (NETD_WASM_BADGE.0 | BLKD_WASM_BADGE.0);
+                let _mask =
+                    words[0] & (NETD_WASM_BADGE.0 | BLKD_WASM_BADGE.0 | TLSD_WASM_BADGE.0);
             } else {
                 // Sync IPC on #wasm is disabled (only supervisor's negative Badge(0) probe reaches here).
                 let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);

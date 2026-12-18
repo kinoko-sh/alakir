@@ -1,0 +1,10 @@
+[package]
+name = "gen-pki"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+rcgen = "0.13.2"

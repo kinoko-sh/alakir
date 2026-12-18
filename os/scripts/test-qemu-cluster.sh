@@ -284,7 +284,16 @@ try:
         time.sleep(0.15)
     assert caught_up, f"old leader failed to rejoin & catch up: {nodes[leader_id].status()}"
 
-    print("==> PASS: 3-node AlakirOS QEMU Raft quorum, SIGKILL leader failover, and log catch-up verified!", flush=True)
+    for i, n in nodes.items():
+        out = "".join(n.lines)
+        assert f"U| EL0[tlsd]: mTLS PKI loaded (node-{i}.alakir.internal, cluster=3)" in out, (
+            f"node {i} missing mTLS PKI load log"
+        )
+        assert "FAIL" not in out and "rejected peer" not in out, (
+            f"node {i} logged TLS/kernel error:\n{out[-1200:]}"
+        )
+
+    print("==> PASS: 3-node AlakirOS QEMU Raft quorum over Ring-3 TLS 1.3 mTLS, SIGKILL leader failover, and log catch-up verified!", flush=True)
 finally:
     for n in nodes.values():
         n.shutdown()

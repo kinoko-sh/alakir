@@ -1,0 +1,105 @@
+//! Generates Ed25519 X.509 mTLS PKI artifacts for AlakirOS Ring-3 `tlsd`:
+//! - Cluster CA (`ca.der`, `ca.pem`)
+//! - Node certs (`node{1,2,3}.der`, `node{1,2,3}.key.der`) with SANs `node-{1,2,3}.alakir.internal` + `localhost` + `127.0.0.1`
+//! - Admin client cert (`admin.pem`, `admin.key.pem`) with SAN `admin.alakir.internal`
+//! - Untrusted rogue client cert (`rogue.pem`, `rogue.key.pem`) signed by a separate CA for negative mTLS tests
+
+use std::env;
+use std::fs;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ED25519, SanType, date_time_ymd,
+};
+
+fn make_ca(cn: &str) -> (rcgen::Certificate, KeyPair) {
+    let key = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 ca key");
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.not_before = date_time_ymd(2025, 1, 1);
+    params.not_after = date_time_ymd(2035, 1, 1);
+    params.distinguished_name.push(DnType::CommonName, cn);
+    let cert = params.self_signed(&key).expect("self-signed ca");
+    (cert, key)
+}
+
+fn sign_leaf(
+    ca_cert: &rcgen::Certificate,
+    ca_key: &KeyPair,
+    cn: &str,
+    dns_sans: &[&str],
+    include_loopback_ip: bool,
+) -> (rcgen::Certificate, KeyPair) {
+    let key = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 leaf key");
+    let mut params = CertificateParams::new(
+        dns_sans.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    if include_loopback_ip {
+        params
+            .subject_alt_names
+            .push(SanType::IpAddress(IpAddr::from([127, 0, 0, 1])));
+    }
+    params.not_before = date_time_ymd(2025, 1, 1);
+    params.not_after = date_time_ymd(2035, 1, 1);
+    params.distinguished_name.push(DnType::CommonName, cn);
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let cert = params.signed_by(&key, ca_cert, ca_key).expect("sign leaf");
+    (cert, key)
+}
+
+fn main() {
+    let out_dir = PathBuf::from(env::args().nth(1).expect("usage: gen-pki <out_dir>"));
+    fs::create_dir_all(&out_dir).expect("create pki dir");
+
+    // Idempotent: if CA + all certs already exist, skip regeneration so cargo rebuilds stay cached.
+    if out_dir.join("ca.der").is_file()
+        && out_dir.join("node3.key.der").is_file()
+        && out_dir.join("admin.pem").is_file()
+        && out_dir.join("rogue.pem").is_file()
+    {
+        return;
+    }
+
+    let (ca_cert, ca_key) = make_ca("AlakirOS Cluster CA");
+    fs::write(out_dir.join("ca.der"), ca_cert.der().as_ref()).unwrap();
+    fs::write(out_dir.join("ca.pem"), ca_cert.pem()).unwrap();
+
+    for i in 1..=3 {
+        let cn = format!("node-{i}");
+        let san = format!("node-{i}.alakir.internal");
+        let (cert, key) = sign_leaf(&ca_cert, &ca_key, &cn, &[&san, "localhost"], true);
+        fs::write(out_dir.join(format!("node{i}.der")), cert.der().as_ref()).unwrap();
+        fs::write(out_dir.join(format!("node{i}.key.der")), key.serialize_der()).unwrap();
+    }
+
+    let (admin_cert, admin_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "admin",
+        &["admin.alakir.internal"],
+        false,
+    );
+    fs::write(out_dir.join("admin.der"), admin_cert.der().as_ref()).unwrap();
+    fs::write(out_dir.join("admin.pem"), admin_cert.pem()).unwrap();
+    fs::write(out_dir.join("admin.key.pem"), admin_key.serialize_pem()).unwrap();
+
+    let (rogue_ca, rogue_ca_key) = make_ca("Untrusted Rogue CA");
+    let (rogue_cert, rogue_key) = sign_leaf(
+        &rogue_ca,
+        &rogue_ca_key,
+        "admin",
+        &["admin.alakir.internal"],
+        false,
+    );
+    fs::write(out_dir.join("rogue.pem"), rogue_cert.pem()).unwrap();
+    fs::write(out_dir.join("rogue.key.pem"), rogue_key.serialize_pem()).unwrap();
+
+    println!("gen-pki: generated Ed25519 mTLS PKI in {}", out_dir.display());
+}
