@@ -49,6 +49,7 @@ pub fn load_elf_into_user_pt(
     user_va_max: u64,
     stack_start: u64,
     stack_end: u64,
+    max_pages: u64,
 ) -> Result<(VirtAddr, u64), ElfError> {
     if bytes.len() < 64 {
         return Err(ElfError::Truncated);
@@ -121,6 +122,9 @@ pub fn load_elf_into_user_pt(
 
         let mut raw_va = seg_start;
         while raw_va < seg_end {
+            if mapped_pages >= max_pages {
+                return Err(ElfError::OutOfMemory);
+            }
             let va = VirtAddr(raw_va);
             if pt.is_user_mapped(va) {
                 return Err(ElfError::OverlappingSegment);

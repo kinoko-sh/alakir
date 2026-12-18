@@ -4,9 +4,12 @@
 //!
 //! - Zero external dependencies; usable in both bare-metal `aarch64-unknown-none` EL0 binaries
 //!   and host `cargo test` suites.
-//! - Strict-provenance pointer arithmetic (`base.add(off)` / `offset_from`) with zero `usize -> ptr` casts.
-//! - Guarded by an `AtomicBool` re-entrancy lock so re-entrant calls can never alias `&mut FreeListState`.
-//! - Splits both leading alignment padding and trailing slack (`>= size_of::<FreeNode>()`) back onto the free list.
+//! - Offset-based free list (`usize`, `NONE = usize::MAX`): zero self-referential pointers,
+//!   completely safe to move by value.
+//! - Strict-provenance pointer derivation: `dealloc` re-derives `AllocHeader` from
+//!   `self.arena_base()` via `.addr()` (never stepping outside caller-narrowed `Unique<T>` provenance)
+//!   and bounds-checks the pointer against the arena.
+//! - Guarded by an `AtomicBool` re-entrancy lock so re-entrant calls never alias `&mut FreeListState`.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -14,11 +17,12 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const HEADER_ALIGN: usize = 16;
+const NONE: usize = usize::MAX;
 
 #[repr(C, align(16))]
 struct FreeNode {
     size: usize, // Total block size in bytes, including this FreeNode header
-    next: *mut FreeNode,
+    next: usize, // Arena byte offset of next FreeNode, or `NONE`
 }
 
 #[repr(C, align(16))]
@@ -32,7 +36,7 @@ struct Arena<const N: usize>([u8; N]);
 
 struct FreeListState {
     initialized: bool,
-    head: *mut FreeNode,
+    head: usize, // Arena byte offset of first FreeNode, or `NONE`
 }
 
 /// Static first-fit coalescing free-list allocator backed by an `N`-byte page-aligned arena.
@@ -75,7 +79,7 @@ impl<const N: usize> El0Heap<N> {
             in_use: AtomicBool::new(false),
             state: UnsafeCell::new(FreeListState {
                 initialized: false,
-                head: ptr::null_mut(),
+                head: NONE,
             }),
             arena: UnsafeCell::new(Arena([0; N])),
         }
@@ -91,19 +95,14 @@ impl<const N: usize> El0Heap<N> {
         unsafe { self.arena_base().add(offset).cast::<FreeNode>() }
     }
 
-    #[inline]
-    unsafe fn node_offset(&self, node: *mut FreeNode) -> usize {
-        unsafe { node.cast::<u8>().offset_from(self.arena_base()) as usize }
-    }
-
     unsafe fn ensure_init(&self, state: &mut FreeListState) {
         if !state.initialized {
             let start = unsafe { self.node_at(0) };
             unsafe {
                 (*start).size = N;
-                (*start).next = ptr::null_mut();
+                (*start).next = NONE;
             }
-            state.head = start;
+            state.head = 0;
             state.initialized = true;
         }
     }
@@ -115,39 +114,41 @@ impl<const N: usize> El0Heap<N> {
         let node = unsafe { self.node_at(start_off) };
         unsafe {
             (*node).size = size;
-            (*node).next = ptr::null_mut();
+            (*node).next = NONE;
         }
 
         // Insert sorted by arena offset and coalesce adjacent free blocks.
-        let mut prev: *mut FreeNode = ptr::null_mut();
+        let mut prev = NONE;
         let mut cur = state.head;
-        while !cur.is_null() && unsafe { self.node_offset(cur) } < start_off {
+        while cur != NONE && cur < start_off {
             prev = cur;
-            cur = unsafe { (*cur).next };
+            cur = unsafe { (*self.node_at(cur)).next };
         }
 
         unsafe { (*node).next = cur };
-        if prev.is_null() {
-            state.head = node;
+        if prev == NONE {
+            state.head = start_off;
         } else {
-            unsafe { (*prev).next = node };
+            unsafe { (*self.node_at(prev)).next = start_off };
         }
 
         // Coalesce with next block.
-        if !cur.is_null() && start_off + size == unsafe { self.node_offset(cur) } {
+        if cur != NONE && start_off + size == cur {
+            let cur_node = unsafe { self.node_at(cur) };
             unsafe {
-                (*node).size += (*cur).size;
-                (*node).next = (*cur).next;
+                (*node).size += (*cur_node).size;
+                (*node).next = (*cur_node).next;
             }
         }
 
         // Coalesce with previous block.
-        if !prev.is_null() {
-            let prev_end = unsafe { self.node_offset(prev) + (*prev).size };
+        if prev != NONE {
+            let prev_node = unsafe { self.node_at(prev) };
+            let prev_end = prev + unsafe { (*prev_node).size };
             if prev_end == start_off {
                 unsafe {
-                    (*prev).size += (*node).size;
-                    (*prev).next = (*node).next;
+                    (*prev_node).size += (*node).size;
+                    (*prev_node).next = (*node).next;
                 }
             }
         }
@@ -169,14 +170,15 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
         let size = layout.size().max(1);
         let hdr_size = core::mem::size_of::<AllocHeader>();
         let min_free = core::mem::size_of::<FreeNode>();
-        let base_addr = self.arena_base() as usize;
+        let base_addr = self.arena_base().addr();
 
-        let mut prev: *mut FreeNode = ptr::null_mut();
+        let mut prev = NONE;
         let mut cur = state.head;
 
-        while !cur.is_null() {
-            let blk_off = unsafe { self.node_offset(cur) };
-            let blk_size = unsafe { (*cur).size };
+        while cur != NONE {
+            let cur_node = unsafe { self.node_at(cur) };
+            let blk_off = cur;
+            let blk_size = unsafe { (*cur_node).size };
             let blk_end_off = blk_off + blk_size;
 
             // Compute payload alignment against the real base address, then translate back to offset.
@@ -198,11 +200,10 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
             };
 
             if payload_end_off <= blk_end_off {
-                let next = unsafe { (*cur).next };
+                let next = unsafe { (*cur_node).next };
                 let hdr_off = payload_off - hdr_size;
                 let lead_pad = hdr_off - blk_off;
 
-                // Split leading alignment padding back onto the free list if large enough.
                 let (own_start_off, lead_free) = if lead_pad >= min_free {
                     (hdr_off, Some((blk_off, lead_pad)))
                 } else {
@@ -217,10 +218,10 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
                 };
 
                 // Unlink `cur` from free list before re-inserting split fragments.
-                if prev.is_null() {
+                if prev == NONE {
                     state.head = next;
                 } else {
-                    unsafe { (*prev).next = next };
+                    unsafe { (*self.node_at(prev)).next = next };
                 }
 
                 if let Some((lo, ls)) = lead_free {
@@ -239,7 +240,7 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
             }
 
             prev = cur;
-            cur = unsafe { (*cur).next };
+            cur = unsafe { (*cur_node).next };
         }
 
         ptr::null_mut()
@@ -257,7 +258,17 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
 
         let state = unsafe { &mut *self.state.get() };
         let hdr_size = core::mem::size_of::<AllocHeader>();
-        let hdr = unsafe { ptr.sub(hdr_size).cast::<AllocHeader>() };
+        let base = self.arena_base();
+        let payload_off = ptr
+            .addr()
+            .checked_sub(base.addr())
+            .expect("El0Heap::dealloc pointer below arena");
+        assert!(
+            payload_off >= hdr_size && payload_off <= N,
+            "El0Heap::dealloc pointer out of arena bounds"
+        );
+        // Re-derive AllocHeader from arena base provenance (never step backward off caller's narrowed ptr).
+        let hdr = unsafe { base.add(payload_off - hdr_size).cast::<AllocHeader>() };
         let (blk_off, blk_size) = unsafe { ((*hdr).block_offset, (*hdr).block_size) };
         unsafe { self.insert_free(state, blk_off, blk_size) };
     }
@@ -277,10 +288,11 @@ mod tests {
         let mut blocks = 0usize;
         let mut total = 0usize;
         let mut cur = state.head;
-        while !cur.is_null() {
+        while cur != NONE {
             blocks += 1;
-            total += unsafe { (*cur).size };
-            cur = unsafe { (*cur).next };
+            let node = unsafe { heap.node_at(cur) };
+            total += unsafe { (*node).size };
+            cur = unsafe { (*node).next };
         }
         (blocks, total)
     }
@@ -296,13 +308,35 @@ mod tests {
         let p3 = unsafe { heap.alloc(l) };
         assert!(!p1.is_null() && !p2.is_null() && !p3.is_null());
 
-        // Free middle (neither), then left (coalesce next), then right (coalesce both -> 1 block).
+        // Exercise narrowed `&mut [u8]` retagging before dealloc (Stacked/Tree Borrows).
         unsafe {
+            core::slice::from_raw_parts_mut(p1, 1024).fill(0xAA);
+            core::slice::from_raw_parts_mut(p2, 1024).fill(0xBB);
+            core::slice::from_raw_parts_mut(p3, 1024).fill(0xCC);
             heap.dealloc(p2, l);
             heap.dealloc(p1, l);
             heap.dealloc(p3, l);
         }
         assert_eq!(free_stats(&heap), (1, N));
+    }
+
+    #[test]
+    fn movable_heap_stays_valid_after_move() {
+        const N: usize = 16 * 1024;
+        let heap = El0Heap::<N>::new();
+        let l = Layout::from_size_align(64, 16).unwrap();
+        let p = unsafe { heap.alloc(l) };
+        unsafe { heap.dealloc(p, l) };
+
+        // Move initialized heap into a Box (different address) and allocate again.
+        let moved = std::boxed::Box::new(heap);
+        let q = unsafe { moved.alloc(l) };
+        assert!(!q.is_null());
+        unsafe {
+            core::slice::from_raw_parts_mut(q, 64).fill(0x55);
+            moved.dealloc(q, l);
+        }
+        assert_eq!(free_stats(&moved), (1, N));
     }
 
     #[test]
@@ -315,12 +349,12 @@ mod tests {
         let a = unsafe { heap.alloc(small) };
         let b = unsafe { heap.alloc(page) };
         assert!(!a.is_null() && !b.is_null());
-        assert_eq!((b as usize) % 4096, 0);
+        assert_eq!(b.addr() % 4096, 0);
 
         // Leading gap between `a` and `b` should be usable for small allocations.
         let c = unsafe { heap.alloc(small) };
         assert!(!c.is_null());
-        assert!((c as usize) > (a as usize) && (c as usize) < (b as usize));
+        assert!(c.addr() > a.addr() && c.addr() < b.addr());
 
         unsafe {
             heap.dealloc(c, small);
@@ -371,30 +405,36 @@ mod tests {
                 let layout = Layout::from_size_align(size, align).unwrap();
                 let ptr = unsafe { heap.alloc(layout) };
                 if !ptr.is_null() {
-                    assert_eq!((ptr as usize) % align, 0);
-                    let start = ptr as usize;
+                    assert_eq!(ptr.addr() % align, 0);
+                    let start = ptr.addr();
                     let end = start + size.max(1);
                     for &(op, ol, _) in &live {
-                        let os = op as usize;
+                        let os = op.addr();
                         let oe = os + ol.size().max(1);
                         assert!(end <= os || oe <= start, "overlap detected");
                     }
                     let tag = (step & 0xFF) as u8;
-                    unsafe { core::ptr::write_bytes(ptr, tag, size) };
+                    if size > 0 {
+                        unsafe { core::slice::from_raw_parts_mut(ptr, size).fill(tag) };
+                    }
                     live.push((ptr, layout, tag));
                 }
             } else {
                 let idx = (next_rng() as usize) % live.len();
                 let (ptr, layout, tag) = live.swap_remove(idx);
-                let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
-                assert!(slice.iter().all(|&b| b == tag), "memory corruption");
+                if layout.size() > 0 {
+                    let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
+                    assert!(slice.iter().all(|&b| b == tag), "memory corruption");
+                }
                 unsafe { heap.dealloc(ptr, layout) };
             }
         }
 
         for (ptr, layout, tag) in live.drain(..) {
-            let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
-            assert!(slice.iter().all(|&b| b == tag));
+            if layout.size() > 0 {
+                let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
+                assert!(slice.iter().all(|&b| b == tag));
+            }
             unsafe { heap.dealloc(ptr, layout) };
         }
         assert_eq!(free_stats(&heap), (1, N));

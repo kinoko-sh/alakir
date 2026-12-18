@@ -200,6 +200,7 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
     let out = unsafe { &mut *OUT_BUF.0.get() };
 
     if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
+        unsafe { *PHASE.0.get() = Phase::Idle };
         let n = encode_cmd_reply_http(out, 400, b"bad input ptr").unwrap_or(0);
         return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
     }

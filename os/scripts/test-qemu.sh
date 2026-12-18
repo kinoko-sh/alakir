@@ -12,30 +12,48 @@ if [ "$PROFILE" = "release" ]; then
 fi
 
 HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
-CWASM_PATH="$CARGO_TARGET_DIR/counter_actor.cwasm"
+TEST_TARGET_DIR="$CARGO_TARGET_DIR/test-hooks"
+BIN_DIR="$TEST_TARGET_DIR/aarch64-unknown-none/$PROFILE"
+CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> Running host unit tests (alakir-heap, alakir-os-abi)..."
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi
 
-    echo "==> Building counter-actor.wasm (wasm32-unknown-unknown, test-hooks)..."
-    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
-        --target wasm32-unknown-unknown --features test-hooks --release
-
-    echo "==> Building wasm-aot host tool ($HOST_TRIPLE) & precompiling pulley64 .cwasm..."
+    echo "==> Building wasm-aot host tool ($HOST_TRIPLE)..."
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
         --target "$HOST_TRIPLE" --release
+
+    echo "==> Verifying production (no test-hooks) actor + netd + kernel compile..."
+    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --release
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$CARGO_TARGET_DIR/counter_actor.cwasm"
+    ALAKIR_COUNTER_CWASM="$CARGO_TARGET_DIR/counter_actor.cwasm" \
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
+    PROD_BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
+    ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
+    ALAKIR_SUPERVISOR_ELF="$PROD_BIN_DIR/alakir-supervisor" \
+    ALAKIR_BLKD_ELF="$PROD_BIN_DIR/alakir-blkd" \
+    ALAKIR_CLIENT_ELF="$PROD_BIN_DIR/alakir-client" \
+    ALAKIR_NETD_ELF="$PROD_BIN_DIR/alakir-netd" \
+    ALAKIR_WASM_SYS_ELF="$PROD_BIN_DIR/alakir-wasm-sys" \
+        cargo build --offline -p alakir-kernel $CARGO_FLAG
+
+    echo "==> Building isolated test-hooks artifacts ($TEST_TARGET_DIR)..."
+    mkdir -p "$TEST_TARGET_DIR"
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+        cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --features test-hooks --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$CWASM_PATH"
-
-    echo "==> Building EL0 binaries (init, supervisor, blkd, client, netd[test-hooks], wasm-sys)..."
-    ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-sys $CARGO_FLAG
-    cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
-
-    echo "==> Building EL1 microkernel (alakir-kernel)..."
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+        cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_INIT_ELF="$BIN_DIR/alakir-init" \
     ALAKIR_SUPERVISOR_ELF="$BIN_DIR/alakir-supervisor" \
     ALAKIR_BLKD_ELF="$BIN_DIR/alakir-blkd" \
@@ -145,12 +163,18 @@ def run_boot(
             print(f"    HTTP oversize header -> {st}", flush=True)
             assert st == 431, f"expected 431 on >1 KiB header, got {st}"
 
-            # 3. Malformed HTTP requests (bad version + forbidden Content-Length) -> 400.
-            bad_ver = raw_http(port, b"GET / HTTP/2.0\r\nHost: x\r\n\r\n")
-            assert bad_ver.startswith("HTTP/1.1 400 "), f"expected 400 on HTTP/2.0, got {bad_ver!r}"
-            bad_cl = raw_http(port, b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n")
-            assert bad_cl.startswith("HTTP/1.1 400 "), f"expected 400 on Content-Length, got {bad_cl!r}"
-            print("    HTTP malformed requests -> 400", flush=True)
+            # 3. Malformed HTTP requests (bad version, Content-Length, whitespace before :, TE, bare LF) -> 400.
+            for label, payload in [
+                ("HTTP/2.0", b"GET / HTTP/2.0\r\nHost: x\r\n\r\n"),
+                ("Content-Length: 5", b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n"),
+                ("Content-Length : 5", b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\n"),
+                ("Transfer-Encoding", b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                ("bare LF", b"GET / HTTP/1.1\r\nHost: x\nContent-Length: 5\r\n\r\n"),
+                ("missing colon", b"GET / HTTP/1.1\r\nHost: x\r\nBadHeaderLine\r\n\r\n"),
+            ]:
+                r = raw_http(port, payload)
+                assert r.startswith("HTTP/1.1 400 "), f"expected 400 on {label}, got {r!r}"
+            print("    HTTP malformed requests (6 RFC 9112 variants) -> 400", flush=True)
 
             # 4. Unknown path -> 404, unsupported method -> 405 without mutating counter.
             st, _ = http_req(port, "GET", "/favicon.ico")

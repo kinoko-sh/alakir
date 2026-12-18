@@ -91,7 +91,6 @@ struct ProcSlot {
     reply_to: Option<usize>,
     dynamic_mapped_pages: u64,
     ipc_scan_cursor: usize,
-    at_line_start: bool,
 }
 
 impl ProcSlot {
@@ -105,7 +104,6 @@ impl ProcSlot {
             reply_to: None,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
-            at_line_start: true,
         }
     }
 }
@@ -187,18 +185,16 @@ impl Scheduler {
         let mut pt = PageTable::new()?;
         let stack_start = USER_STACK_BASE.as_u64();
         let stack_end = stack_start + USER_STACK_PAGES * PAGE_SIZE;
-        let (entry, elf_pages) = elf::load_elf_into_user_pt(
+        let (entry, _elf_pages) = elf::load_elf_into_user_pt(
             elf_bytes,
             &mut pt,
             USER_VA_MIN,
             USER_VA_MAX,
             stack_start,
             stack_end,
+            MAX_ELF_IMAGE_PAGES,
         )
         .map_err(|_| SysError::NoMem)?;
-        if elf_pages > MAX_ELF_IMAGE_PAGES {
-            return Err(SysError::NoMem);
-        }
 
         for i in 0..USER_STACK_PAGES {
             let pa = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
@@ -222,7 +218,6 @@ impl Scheduler {
             reply_to: None,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
-            at_line_start: true,
         };
         Ok(pid)
     }
@@ -391,12 +386,7 @@ fn validate_free_user_va_range(
     Ok(())
 }
 
-fn handle_sys_write(
-    pt: &PageTable,
-    at_line_start: &mut bool,
-    user_ptr: VirtAddr,
-    len: u64,
-) -> Result<u64, SysError> {
+fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64, SysError> {
     let len = len as usize;
     if len == 0 {
         return Ok(0);
@@ -419,7 +409,7 @@ fn handle_sys_write(
         check_rem -= chunk;
     }
 
-    // Pass 2: Emit validated bytes to UART with unforgeable `U|` prefix on each EL0 line.
+    // Pass 2: Emit validated bytes to UART with global column-0 `U| ` prefix.
     let mut remaining = len;
     let mut va = user_ptr;
     while remaining > 0 {
@@ -427,16 +417,7 @@ fn handle_sys_write(
         let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
         let chunk = remaining.min(page_rem);
         let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
-        for &b in slice {
-            if *at_line_start {
-                Uart::write_bytes(b"U| ");
-                *at_line_start = false;
-            }
-            Uart::put_byte(b);
-            if b == b'\n' {
-                *at_line_start = true;
-            }
-        }
+        Uart::write_user_bytes(slice);
         va = va.add(chunk as u64);
         remaining -= chunk;
     }
@@ -886,6 +867,10 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 s.root_outcome = Some(outcome);
                 return 1;
             }
+            crate::kprintln!(
+                "EL1: EL0 process faulted (pid={}, ec={:#x}, esr={:#x}, far={:#x}, elr={:#x})",
+                cur, ec, esr, far, frame.elr_el1
+            );
             prefer_next = None;
         } else {
             let nr = s.procs[cur].frame.x[8];
@@ -933,7 +918,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     let res: Result<u64, SysError> = match nr {
                         SYS_WRITE => {
                             let pt = s.procs[cur].page_table.unwrap();
-                            handle_sys_write(&pt, &mut s.procs[cur].at_line_start, VirtAddr(a0), a1)
+                            handle_sys_write(&pt, VirtAddr(a0), a1)
                         }
                         SYS_CLOCK_MS => Ok(timer::uptime_ms()),
                         SYS_SPAWN => {

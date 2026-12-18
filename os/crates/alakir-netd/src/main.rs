@@ -398,8 +398,9 @@ fn trim_ows(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// Reject any `Transfer-Encoding` or non-zero/duplicate `Content-Length` header since Slice 04
-/// does not read request bodies (allows standard bodyless `Content-Length: 0`).
+/// Strictly validate RFC 9112 §5.1 header lines (reject bare CR/LF, missing `:`, empty/non-token
+/// header names including whitespace before `:` or obs-fold) and reject `Transfer-Encoding` or
+/// non-zero/duplicate `Content-Length` (allows standard bodyless `Content-Length: 0`).
 fn has_body_framing_header(headers_raw: &[u8]) -> bool {
     let mut seen_cl = false;
     let mut rest = headers_raw;
@@ -407,23 +408,30 @@ fn has_body_framing_header(headers_raw: &[u8]) -> bool {
         let line = &rest[..pos];
         rest = &rest[pos + 2..];
         if line.is_empty() {
-            break;
+            return false;
         }
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            let name = &line[..colon];
-            let val = trim_ows(&line[colon + 1..]);
-            if name.eq_ignore_ascii_case(b"transfer-encoding") {
+        if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return true;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return true;
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+            return true;
+        }
+        let val = trim_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            return true;
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if seen_cl || val != b"0" {
                 return true;
             }
-            if name.eq_ignore_ascii_case(b"content-length") {
-                if seen_cl || val != b"0" {
-                    return true;
-                }
-                seen_cl = true;
-            }
+            seen_cl = true;
         }
     }
-    false
+    true
 }
 
 /// Strictly parse an HTTP/1.x request head (`\r\n` delimiters, exact HTTP/1.0 or HTTP/1.1,
@@ -573,6 +581,12 @@ fn run() -> Result<(), SysError> {
             SysError::Perm,
             TAG,
             "empty slot map_mmio",
+        )?;
+        user::expect_err(
+            user::map_shared(CapSlot(slot), VirtAddr(0x0061_0000)),
+            SysError::Perm,
+            TAG,
+            "empty slot map_shared",
         )?;
     }
 

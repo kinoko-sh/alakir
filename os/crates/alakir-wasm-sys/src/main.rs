@@ -218,9 +218,21 @@ fn abort_and_reset(
 ) -> [u64; 4] {
     uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
     if actor.reset().is_err() {
-        uprintln!("{TAG}: FAIL actor reset after abort");
+        uprintln!("{TAG}: FAIL actor reset after abort — exiting loudly");
+        user::exit(1);
     }
     reply_bytes(shm_net, 500, body)
+}
+
+fn blk_call_or_die(req: BlkReq) -> bool {
+    match user::blk_call(WASM_CAP_BLK_EP, req) {
+        Ok(()) => true,
+        Err(SysError::NotFound | SysError::Fault) => {
+            uprintln!("{TAG}: FAIL blkd died — exiting loudly");
+            user::exit(1);
+        }
+        Err(_) => false,
+    }
 }
 
 /// Drive the Wasm actor multi-turn state machine for one HTTP request from `netd`.
@@ -242,19 +254,13 @@ fn handle_http_ipc(
     for _ in 0..MAX_TURNS_PER_REQ {
         let out_len = match actor.step(in_len) {
             Ok(n) => n,
-            Err(StepError::Trap(Some(Trap::OutOfFuel))) => {
-                return abort_and_reset(actor, shm_net, "OutOfFuel", b"wasm trap\n");
-            }
-            Err(StepError::Trap(Some(Trap::UnreachableCodeReached))) => {
-                return abort_and_reset(
-                    actor,
-                    shm_net,
-                    "UnreachableCodeReached",
-                    b"wasm trap\n",
-                );
-            }
-            Err(StepError::Trap(_)) => {
-                return abort_and_reset(actor, shm_net, "Trap", b"wasm trap\n");
+            Err(StepError::Trap(trap)) => {
+                let name = match trap {
+                    Some(Trap::OutOfFuel) => "OutOfFuel",
+                    Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
+                    _ => "Trap",
+                };
+                return abort_and_reset(actor, shm_net, name, b"wasm trap\n");
             }
             Err(StepError::Bounds) => {
                 return abort_and_reset(actor, shm_net, "Bounds", b"wasm bounds\n");
@@ -266,7 +272,7 @@ fn handle_http_ipc(
 
         let next_in_len = match decode_cmd(&actor.scratch.out_buf[..out_len]) {
             Some(ActorCmd::BlockRead { lba }) => {
-                let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Read { lba }).is_ok();
+                let ok = blk_call_or_die(BlkReq::Read { lba });
                 if ok {
                     shm_blk.read_into(0, &mut actor.scratch.blk_buf);
                 } else {
@@ -276,14 +282,19 @@ fn handle_http_ipc(
             }
             Some(ActorCmd::BlockWrite { lba, data }) => {
                 shm_blk.write_from(0, data);
-                let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Write { lba }).is_ok();
+                let ok = blk_call_or_die(BlkReq::Write { lba });
                 encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_WRITE_DONE, ok)
             }
             Some(ActorCmd::BlockFlush) => {
-                let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Flush).is_ok();
+                let ok = blk_call_or_die(BlkReq::Flush);
                 encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_FLUSH_DONE, ok)
             }
             Some(ActorCmd::ReplyHttp { status, body }) => {
+                if !(200..=599).contains(&status)
+                    || ((status == 204 || status == 304) && !body.is_empty())
+                {
+                    return abort_and_reset(actor, shm_net, "BadStatus", b"bad status\n");
+                }
                 if body.len() > MAX_HTTP_BODY_LEN {
                     return abort_and_reset(actor, shm_net, "BodyTooLarge", b"body too large\n");
                 }
@@ -304,7 +315,7 @@ fn handle_http_ipc(
 }
 
 fn run() -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check + DMA/Root capability denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 4..32 check, + DMA/Root denial checks.
     for slot in 0..(MAX_CAPS as u64) {
         user::expect_err(
             user::map_mmio(CapSlot(slot), VirtAddr(0x0050_0000)),
@@ -312,6 +323,20 @@ fn run() -> Result<(), SysError> {
             TAG,
             "map_mmio",
         )?;
+        if slot >= 4 {
+            user::expect_err(
+                user::map_shared(CapSlot(slot), VirtAddr(0x0101_0000)),
+                SysError::Perm,
+                TAG,
+                "empty slot map_shared",
+            )?;
+            user::expect_err(
+                user::ipc_call(CapSlot(slot), [0; 4]),
+                SysError::Perm,
+                TAG,
+                "empty slot ipc_call",
+            )?;
+        }
     }
     user::expect_err(
         user::alloc_dma(1, VirtAddr(0x0070_0000)),
@@ -349,12 +374,12 @@ fn run() -> Result<(), SysError> {
 
     loop {
         let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-        let reply = match (badge, words[0]) {
-            (b, WASM_OP_HTTP) if b == NETD_WASM_BADGE => {
-                handle_http_ipc(&mut actor, shm_net, shm_blk, words[1] as usize)
-            }
-            (b, _) if b != NETD_WASM_BADGE => [SysError::Perm.to_raw() as u64, 0, 0, 0],
-            _ => [400, 0, 0, 0],
+        let reply = if badge != NETD_WASM_BADGE {
+            [SysError::Perm.to_raw() as u64, 0, 0, 0]
+        } else if words[0] == WASM_OP_HTTP {
+            handle_http_ipc(&mut actor, shm_net, shm_blk, words[1] as usize)
+        } else {
+            [400, 0, 0, 0]
         };
         let _ = user::ipc_reply(reply);
     }
@@ -373,7 +398,7 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    uprintln!("{TAG}: panic");
+fn panic(info: &PanicInfo) -> ! {
+    uprintln!("{TAG}: panic: {info}");
     user::exit(101);
 }
