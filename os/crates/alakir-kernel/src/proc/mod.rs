@@ -18,7 +18,7 @@ use alakir_syscall::{
 use crate::cap::{CapTable, KernelCap, RIGHT_SEND};
 use crate::elf;
 use crate::gic::{self, IRQ_EL1_VIRT_TIMER, IRQ_SGI_RESCHED};
-use crate::mmu::{self, PagePerm, PageTable};
+use crate::mmu::{self, PagePerm, PageTable, PageTableView};
 use crate::pci;
 use crate::percpu::{self, PerCpu};
 use crate::pmm::{self, PAGE_SIZE};
@@ -33,11 +33,10 @@ pub(super) const MAX_ALLOC_PAGES: u64 = 32;
 pub(super) const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
 const MAX_ELF_IMAGE_PAGES: u64 = 5120; // Per-process static ELF image quota (20 MiB)
 pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA quota (2 MiB)
-pub(super) const MAX_MAP_ANON_PAGES: u64 = 4096; // Max 16 MiB per single SYS_MAP_ANON / SYS_UNMAP_ANON
 
 /// Committed no-overcommit anonymous memory quota per EL0 binary:
 /// production sum = `wasm-sys` (24 MiB) + 2x `wasm-worker` (48 MiB) + `tlsd` (16 MiB) = 88 MiB,
-/// strictly bounded below the ~113 MiB physical 4 KiB PMM zone.
+/// strictly bounded below the ~113 MiB physical 4 KiB PMM zone (enforced globally at `SYS_SPAWN`).
 /// Heapless services (`supervisor`, `blkd`, `client`, `netd`) receive zero anonymous quota.
 const fn anon_quota_pages_for(elf: ElfId) -> u64 {
     match elf {
@@ -46,6 +45,14 @@ const fn anon_quota_pages_for(elf: ElfId) -> u64 {
         ElfId::Tlsd => 4096,       // 16 MiB
         ElfId::Init => 512,        // 2 MiB (EL1/EL0 self-tests)
         ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd => 0,
+    }
+}
+
+/// Hard per-process page-table frame ceiling (L1 + L2 + L3) preventing VA-spray PMM exhaustion.
+const fn pt_quota_pages_for(elf: ElfId) -> u64 {
+    match elf {
+        ElfId::WasmSys | ElfId::WasmWorker | ElfId::Tlsd => 128, // <= 512 KiB PT frames each
+        ElfId::Init | ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd => 32,
     }
 }
 
@@ -116,7 +123,6 @@ pub(super) enum ProcState {
     Faulted,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct ProcSlot {
     pub(super) state: ProcState,
     pub(super) generation: u64,
@@ -130,6 +136,7 @@ pub(super) struct ProcSlot {
     pub(super) anon_mapped_pages: u64,
     pub(super) anon_quota_pages: u64,
     pub(super) anon_next_va: u64,
+    pub(super) reserved_4k_pages: u64,
     pub(super) ipc_scan_cursor: usize,
 }
 
@@ -148,6 +155,7 @@ impl ProcSlot {
             anon_mapped_pages: 0,
             anon_quota_pages: 0,
             anon_next_va: USER_ANON_LARGE_BASE,
+            reserved_4k_pages: 0,
             ipc_scan_cursor: 1,
         }
     }
@@ -157,6 +165,7 @@ pub(super) struct Scheduler {
     pub(super) procs: [ProcSlot; MAX_PROCS],
     root_pid: usize,
     next_gen: u64,
+    committed_4k_pages: u64,
     root_outcome: Option<ProcessOutcome>,
     shutdown: bool,
     elfs: [&'static [u8]; ELF_COUNT],
@@ -165,9 +174,10 @@ pub(super) struct Scheduler {
 impl Scheduler {
     const fn new() -> Self {
         Self {
-            procs: [ProcSlot::empty(); MAX_PROCS],
+            procs: [const { ProcSlot::empty() }; MAX_PROCS],
             root_pid: 0,
             next_gen: 1,
+            committed_4k_pages: 0,
             root_outcome: None,
             shutdown: false,
             elfs: [&[]; ELF_COUNT],
@@ -181,9 +191,10 @@ impl Scheduler {
                 "Scheduler::reset called with unreclaimed EL0 PageTable"
             );
         }
-        self.procs = [ProcSlot::empty(); MAX_PROCS];
+        self.procs = [const { ProcSlot::empty() }; MAX_PROCS];
         self.root_pid = 0;
         self.next_gen = 1;
+        self.committed_4k_pages = 0;
         self.root_outcome = None;
         self.shutdown = false;
         self.elfs = elfs;
@@ -198,6 +209,7 @@ impl Scheduler {
             }
             self.procs[i] = ProcSlot::empty();
         }
+        self.committed_4k_pages = 0;
     }
 
     pub(super) fn has_other_active(&self, exclude: usize) -> bool {
@@ -290,7 +302,9 @@ impl Scheduler {
             .find(|&i| matches!(self.procs[i].state, ProcState::Free))
             .ok_or(SysError::NoMem)?;
 
-        let mut pt = PageTable::new_user(pid as u16)?;
+        let anon_quota = anon_quota_pages_for(elf);
+        let pt_quota = pt_quota_pages_for(elf);
+        let mut pt = PageTable::new_user(pid as u16, pt_quota)?;
         let load_res = elf::load_elf_into_user_pt(
             elf_bytes,
             &mut pt,
@@ -300,13 +314,28 @@ impl Scheduler {
             USER_STACK_END,
             MAX_ELF_IMAGE_PAGES,
         );
-        let (entry, _elf_pages) = match load_res {
+        let (entry, elf_pages) = match load_res {
             Ok(v) => v,
             Err(_) => {
                 pt.reclaim_user_address_space();
                 return Err(SysError::NoMem);
             }
         };
+
+        // Global no-overcommit admission: reserve ELF + stack + anon quota + PT quota against
+        // total physical 4 KiB PMM frames before admitting the new process.
+        let reserved_4k = elf_pages
+            .saturating_add(USER_STACK_PAGES)
+            .saturating_add(anon_quota)
+            .saturating_add(pt_quota);
+        let Some(new_committed) = self.committed_4k_pages.checked_add(reserved_4k) else {
+            pt.reclaim_user_address_space();
+            return Err(SysError::NoMem);
+        };
+        if new_committed > (pmm::total_4k_frames() as u64) {
+            pt.reclaim_user_address_space();
+            return Err(SysError::NoMem);
+        }
 
         let stack_base = VirtAddr(USER_STACK_BASE);
         for i in 0..USER_STACK_PAGES {
@@ -320,6 +349,8 @@ impl Scheduler {
                 return Err(e);
             }
         }
+
+        self.committed_4k_pages = new_committed;
 
         let mut frame = TrapFrame::zeroed();
         frame.sp_el0 = USER_STACK_END;
@@ -344,8 +375,9 @@ impl Scheduler {
             prefer_sync_ipc: false,
             dynamic_mapped_pages: 0,
             anon_mapped_pages: 0,
-            anon_quota_pages: anon_quota_pages_for(elf),
+            anon_quota_pages: anon_quota,
             anon_next_va: USER_ANON_LARGE_BASE,
+            reserved_4k_pages: reserved_4k,
             ipc_scan_cursor: 1,
         };
         Ok(pid)
@@ -422,6 +454,12 @@ impl Scheduler {
     ) -> bool {
         self.quiesce_mmio(cur);
         let dead_pt = self.procs[cur].page_table.take();
+        let released = self.procs[cur].reserved_4k_pages;
+        self.procs[cur].reserved_4k_pages = 0;
+        self.committed_4k_pages = self
+            .committed_4k_pages
+            .checked_sub(released)
+            .expect("committed_4k_pages underflow");
         self.procs[cur].caps = CapTable::empty();
         self.procs[cur].state = terminal_state;
         let woke = self.wake_waiters_on_termination(cur, exit_result);
@@ -444,6 +482,7 @@ impl Scheduler {
         }
         me.current_pid.store(0, Ordering::Relaxed);
         me.current_pt_root.store(0, Ordering::Relaxed);
+        mmu::switch_user_ttbr0(None);
     }
 
     fn wake_idle_if_ready(&self, cpu: usize, should_wake: bool) -> WakeAction {
@@ -526,7 +565,7 @@ fn run_cpu_loop() {
             }
             if let Some(pid) = s.pick_next_ready(cpu, None) {
                 s.procs[pid].state = ProcState::Running { _cpu: cpu };
-                let root_paddr = s.procs[pid].page_table.unwrap().root_paddr();
+                let root_paddr = s.procs[pid].page_table.as_ref().unwrap().root_paddr();
                 let frame = s.procs[pid].frame;
                 me.current_pid.store(pid as u32, Ordering::Relaxed);
                 me.current_pt_root
@@ -742,16 +781,16 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 return 0;
             }
             SYS_WRITE => {
-                let pt = PageTable::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
-                let res = mem_sys::handle_sys_write(&pt, VirtAddr(frame.x[0]), frame.x[1]);
+                let pt = PageTableView::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
+                let res = mem_sys::handle_sys_write(pt, VirtAddr(frame.x[0]), frame.x[1]);
                 frame.x[0] = encode_result(res);
                 if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
                     return 0;
                 }
             }
             SYS_GETRANDOM => {
-                let pt = PageTable::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
-                let res = mem_sys::handle_sys_getrandom(&pt, VirtAddr(frame.x[0]), frame.x[1]);
+                let pt = PageTableView::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
+                let res = mem_sys::handle_sys_getrandom(pt, VirtAddr(frame.x[0]), frame.x[1]);
                 frame.x[0] = encode_result(res);
                 if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
                     return 0;
@@ -852,13 +891,13 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 _ => {
                     let res: Result<u64, SysError> = match nr {
                         SYS_WRITE => {
-                            let pt = s.procs[cur].page_table.unwrap();
-                            mem_sys::handle_sys_write(&pt, VirtAddr(a0), a1)
+                            let pt = s.procs[cur].page_table.as_ref().unwrap().view();
+                            mem_sys::handle_sys_write(pt, VirtAddr(a0), a1)
                         }
                         SYS_CLOCK_MS => Ok(timer::uptime_ms()),
                         SYS_GETRANDOM => {
-                            let pt = s.procs[cur].page_table.unwrap();
-                            mem_sys::handle_sys_getrandom(&pt, VirtAddr(a0), a1)
+                            let pt = s.procs[cur].page_table.as_ref().unwrap().view();
+                            mem_sys::handle_sys_getrandom(pt, VirtAddr(a0), a1)
                         }
                         SYS_SPAWN => {
                             if !s.procs[cur].caps.has_root() {
@@ -926,8 +965,14 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         }
 
         let Some(next) = s.pick_next_ready(cpu, prefer_next) else {
+            // CRITICAL SMP invariant: disable TTBR0_EL1 BEFORE releasing `SCHED_LOCK` so another
+            // core cannot wake, exit, and reclaim `cur`'s page tables while our speculative walker
+            // still points at `cur.root` with `EPD0 == 0`.
             me.current_pid.store(0, Ordering::Relaxed);
             me.current_pt_root.store(0, Ordering::Relaxed);
+            if !ttbr0_cleared {
+                mmu::switch_user_ttbr0(None);
+            }
             if !s.any_active() {
                 if s.root_outcome.is_none() {
                     s.root_outcome = Some(ProcessOutcome::Exited(255));
@@ -941,7 +986,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
 
         s.procs[next].state = ProcState::Running { _cpu: cpu };
         if next != cur || ttbr0_cleared {
-            let next_root = s.procs[next].page_table.unwrap().root_paddr();
+            let next_root = s.procs[next].page_table.as_ref().unwrap().root_paddr();
             mmu::switch_user_ttbr0(Some(next_root));
             me.current_pid.store(next as u32, Ordering::Relaxed);
             me.current_pt_root
@@ -1000,7 +1045,7 @@ extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
         let next = s.pick_next_ready(cpu, None).unwrap_or(cur);
         s.procs[next].state = ProcState::Running { _cpu: cpu };
         if next != cur {
-            let next_root = s.procs[next].page_table.unwrap().root_paddr();
+            let next_root = s.procs[next].page_table.as_ref().unwrap().root_paddr();
             mmu::switch_user_ttbr0(Some(next_root));
             me.current_pid.store(next as u32, Ordering::Relaxed);
             me.current_pt_root

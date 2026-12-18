@@ -188,7 +188,7 @@ fn try_read_deploy_seqlock(
     shm: *const DeployShm,
     last_seq: u64,
     name_buf: &mut [u8; DEPLOY_SHM_APP_NAME_CAP],
-    bundle_buf: &mut [u8; DEPLOY_SHM_MAX_BUNDLE],
+    bundle_buf: &mut [u8],
 ) -> Option<CapturedDeploy> {
     for _ in 0..4 {
         let s1 = unsafe { (*shm).seq.load(Ordering::Acquire) };
@@ -257,7 +257,7 @@ fn publish_app_summaries(ack_ptr: *const WorkerAckShm, apps: &BTreeMap<String, A
         let odd = cur.wrapping_add(1) | 1;
         let even = odd.wrapping_add(1);
         entry.seq.store(odd, Ordering::Release);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
         let bytes = name.as_bytes();
         let copy_len = bytes.len().min(DEPLOY_SHM_APP_NAME_CAP);
         for (i, b) in bytes[..copy_len].iter().enumerate() {
@@ -284,7 +284,7 @@ fn publish_app_summaries(ack_ptr: *const WorkerAckShm, apps: &BTreeMap<String, A
         let odd = cur.wrapping_add(1) | 1;
         let even = odd.wrapping_add(1);
         entry.seq.store(odd, Ordering::Release);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
         entry.active.store(0, Ordering::Relaxed);
         entry.app_len.store(0, Ordering::Relaxed);
         entry.format.store(0, Ordering::Relaxed);
@@ -353,9 +353,9 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
     let mut in_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
     let mut out_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
-    // Pre-allocated private deploy staging buffer (zero per-deploy 248 KiB heap allocation/fragmentation).
+    // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
-    let mut deploy_bundle_buf = Box::new([0u8; DEPLOY_SHM_MAX_BUNDLE]);
+    let mut deploy_bundle_buf = alloc::vec![0u8; DEPLOY_SHM_MAX_BUNDLE].into_boxed_slice();
     let mut pending_cqes: VecDeque<NetCqe> = VecDeque::new();
 
     uprintln!(

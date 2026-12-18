@@ -4,20 +4,19 @@
 use core::arch::asm;
 
 use alakir_syscall::{
-    ANON_PROT_RO, ANON_PROT_RW, CapSlot, MAX_GETRANDOM_LEN, PhysAddr, SysError,
+    ANON_PROT_RO, ANON_PROT_RW, CapSlot, MAX_GETRANDOM_LEN, MAX_MAP_ANON_PAGES, PhysAddr, SysError,
     USER_ANON_HEAP_BASE, USER_ANON_HEAP_END, USER_ANON_LARGE_BASE, USER_STACK_END,
-    USER_STACK_GUARD_VA, USER_VA_MAX, USER_VA_MIN, VirtAddr,
+    USER_STACK_GUARD_VA, USER_VA_MIN, VirtAddr,
 };
 
 use crate::cap::KernelCap;
-use crate::mmu::{self, PagePerm, PageTable};
+use crate::mmu::{self, PagePerm, PageTable, PageTableView};
 use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
 use crate::rng;
 use crate::uart::Uart;
 
 use super::{
-    MAX_ALLOC_PAGES, MAX_DYNAMIC_MAPPED_PAGES, MAX_MAP_ANON_PAGES, MAX_SHARED_PAGES, MAX_WRITE_LEN,
-    Scheduler,
+    MAX_ALLOC_PAGES, MAX_DYNAMIC_MAPPED_PAGES, MAX_SHARED_PAGES, MAX_WRITE_LEN, Scheduler,
 };
 
 /// Upper bound of the `va_hint == 0` auto-allocation wrap window (`128 MiB`, 64 L3 tables max =
@@ -45,14 +44,12 @@ pub(super) fn validate_free_user_va_range(
     let end = start
         .checked_add(pages * PAGE_SIZE)
         .ok_or(SysError::InvalidArg)?;
-    if end > USER_VA_MAX {
+    // Enforce disjoint VA layout: MMIO/SHM/DMA must live strictly below the anonymous heap window
+    // (`< 0x1000_0000`, preventing 512 GiB L1/L2 page-table spray) and outside stack + guard page.
+    if end > USER_ANON_HEAP_BASE {
         return Err(SysError::InvalidArg);
     }
-    // Enforce disjoint VA layout: reject stack + guard page and reserved anonymous heap window.
     if start < USER_STACK_END && end > USER_STACK_GUARD_VA {
-        return Err(SysError::InvalidArg);
-    }
-    if start < USER_ANON_HEAP_END && end > USER_ANON_HEAP_BASE {
         return Err(SysError::InvalidArg);
     }
     for i in 0..pages {
@@ -119,7 +116,7 @@ fn for_each_user_chunk(
 }
 
 pub(super) fn handle_sys_write(
-    pt: &PageTable,
+    pt: PageTableView,
     user_ptr: VirtAddr,
     len: u64,
 ) -> Result<u64, SysError> {
@@ -135,15 +132,15 @@ pub(super) fn handle_sys_write(
     // Pass 1: Validate every spanned page is EL0-accessible Normal RAM (rejects MMIO & kernel VAs).
     for_each_user_chunk(user_ptr, len, |va| pt.translate_user_ram(va), |_, _, _| {})?;
 
-    // Pass 2: Emit all validated page chunks atomically under one `UART_LOCK` acquisition.
+    // Pass 2: Emit all validated page chunks atomically under one `UART_LOCK` acquisition,
+    // using volatile byte reads so concurrent SharedMem/DMA mutations never trigger `&[u8]` UB.
     Uart::with_user_writer(|writer| {
         for_each_user_chunk(
             user_ptr,
             len,
             |va| pt.translate_user_ram(va),
-            |pa, _, chunk| {
-                let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
-                writer.write_user_bytes(slice);
+            |pa, _, chunk| unsafe {
+                writer.write_user_raw(phys_to_virt(pa), chunk);
             },
         )?;
         Ok(len as u64)
@@ -151,7 +148,7 @@ pub(super) fn handle_sys_write(
 }
 
 pub(super) fn handle_sys_getrandom(
-    pt: &PageTable,
+    pt: PageTableView,
     user_ptr: VirtAddr,
     len: u64,
 ) -> Result<u64, SysError> {
@@ -177,7 +174,10 @@ pub(super) fn handle_sys_getrandom(
             len,
             |va| pt.translate_user_ram_writable(va),
             |pa, copied, chunk| unsafe {
-                core::ptr::copy_nonoverlapping(tmp.as_ptr().add(copied), phys_to_virt(pa), chunk);
+                let dst = phys_to_virt(pa);
+                for i in 0..chunk {
+                    core::ptr::write_volatile(dst.add(i), tmp[copied + i]);
+                }
             },
         ),
         Err(e) => Err(e),
@@ -245,6 +245,12 @@ pub(super) fn handle_sys_alloc_dma(
     let mapped = s.procs[cur].dynamic_mapped_pages;
     let pt = s.procs[cur].page_table.as_ref().unwrap();
     validate_free_user_va_range(pt, mapped, target_va, pages, MAX_ALLOC_PAGES)?;
+    // Pre-check worst-case L2+L3 page-table budget before allocating non-recyclable DMA frames.
+    let worst_pt_frames = pages.div_ceil(512).saturating_add(2);
+    if pt.remaining_pt_quota() < worst_pt_frames || pmm::free_4k_frames() < worst_pt_frames as usize
+    {
+        return Err(SysError::NoMem);
+    }
     let paddr = pmm::alloc_contiguous_dma_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     map_contiguous_user_range(s, cur, target_va, paddr, pages, PagePerm::UserRw)?;
     Ok(paddr.as_u64())
@@ -314,8 +320,11 @@ pub(super) fn handle_sys_map_anon(
                 .anon_next_va
                 .clamp(USER_ANON_LARGE_BASE, ANON_AUTO_WINDOW_END);
             let start_idx = ((cur_va - USER_ANON_LARGE_BASE) / PAGE_SIZE) % window_pages;
+            let wrap_end = start_idx
+                .saturating_add(pages.saturating_sub(1))
+                .min(window_pages);
             scan_unmapped_anon_run(pt, start_idx, window_pages, pages)
-                .or_else(|| scan_unmapped_anon_run(pt, 0, start_idx, pages))
+                .or_else(|| scan_unmapped_anon_run(pt, 0, wrap_end, pages))
                 .ok_or(SysError::NoMem)?
         } else {
             let start = va_hint.as_u64();

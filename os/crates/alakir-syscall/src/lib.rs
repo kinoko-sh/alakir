@@ -35,6 +35,10 @@ pub const SYS_UNMAP_ANON: u64 = 20;
 pub const ANON_PROT_RO: u64 = 1;
 pub const ANON_PROT_RW: u64 = 2;
 
+/// Maximum 4 KiB pages accepted by a single `SYS_MAP_ANON` or `SYS_UNMAP_ANON` syscall (16 MiB).
+/// Larger allocations/unmaps are chunked in `alakir-heap`.
+pub const MAX_MAP_ANON_PAGES: u64 = 4096;
+
 /// Maximum bytes returned by a single `SYS_GETRANDOM` call.
 pub const MAX_GETRANDOM_LEN: usize = 64;
 

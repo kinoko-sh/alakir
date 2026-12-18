@@ -71,27 +71,114 @@ impl PagePerm {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Non-`Copy` owning handle to an ARMv8 Stage-1 page-table hierarchy.
+/// Consumed by `reclaim_user_address_space(self)` so freed tables can never be reused.
 pub struct PageTable {
     root: PhysAddr,
     owner_pid: u16,
+    pt_frames: u64,
+    pt_quota: u64,
+}
+
+/// Lightweight read-only view over a live `TTBR0` root (used on lock-free `SYS_WRITE`/`SYS_GETRANDOM`
+/// fast paths; exposes zero mutation or page-table allocation methods).
+#[derive(Clone, Copy)]
+pub struct PageTableView {
+    root: PhysAddr,
+}
+
+#[inline]
+fn read_pte(table_pa: PhysAddr, index: usize) -> u64 {
+    unsafe { core::ptr::read_volatile((phys_to_virt(table_pa) as *const u64).add(index)) }
+}
+
+#[inline]
+fn write_pte(table_pa: PhysAddr, index: usize, val: u64) {
+    unsafe { core::ptr::write_volatile((phys_to_virt(table_pa) as *mut u64).add(index), val) }
+}
+
+fn lookup_l3_entry_raw(root: PhysAddr, va: VirtAddr) -> Option<u64> {
+    let raw_va = va.as_u64();
+    if raw_va >= (1u64 << 39) {
+        return None;
+    }
+    let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+    let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
+    let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
+
+    let l1_e = read_pte(root, l1_idx);
+    if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+        return None;
+    }
+    let l2_e = read_pte(PhysAddr(l1_e & ADDR_MASK), l2_idx);
+    if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+        return None;
+    }
+    let l3_e = read_pte(PhysAddr(l2_e & ADDR_MASK), l3_idx);
+    if l3_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+        return None;
+    }
+    Some(l3_e)
+}
+
+impl PageTableView {
+    #[inline]
+    pub const fn from_root(root: PhysAddr) -> Self {
+        Self { root }
+    }
+
+    /// Translate an EL0 Normal-RAM virtual address to its physical address.
+    /// Rejects unmapped addresses, kernel VAs, EL1-only pages, AND `UserDevice` MMIO pages.
+    pub fn translate_user_ram(&self, va: VirtAddr) -> Option<PhysAddr> {
+        let l3_e = lookup_l3_entry_raw(self.root, va)?;
+        if l3_e & AP_EL0_BIT == 0 {
+            return None;
+        }
+        if (l3_e & ATTR_MASK) != ATTR_NORMAL {
+            return None;
+        }
+        Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
+    }
+
+    /// Translate a writable EL0 Normal-RAM virtual address (`AP_EL0_RW` + `ATTR_NORMAL`).
+    /// Rejects kernel VAs, MMIO BARs, AND read-only `.text`/`.rodata` pages.
+    pub fn translate_user_ram_writable(&self, va: VirtAddr) -> Option<PhysAddr> {
+        let l3_e = lookup_l3_entry_raw(self.root, va)?;
+        if (l3_e & (0b11 << 6)) != AP_EL0_RW {
+            return None;
+        }
+        if (l3_e & ATTR_MASK) != ATTR_NORMAL {
+            return None;
+        }
+        Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
+    }
 }
 
 impl PageTable {
     pub fn new_kernel() -> Result<Self, SysError> {
         let root = pmm::alloc_kernel_zeroed().ok_or(SysError::NoMem)?;
-        Ok(Self { root, owner_pid: 0 })
+        Ok(Self {
+            root,
+            owner_pid: 0,
+            pt_frames: 1,
+            pt_quota: u64::MAX,
+        })
     }
 
-    pub fn new_user(owner_pid: u16) -> Result<Self, SysError> {
+    pub fn new_user(owner_pid: u16, pt_quota: u64) -> Result<Self, SysError> {
         assert!(owner_pid != 0, "user PageTable requires non-zero owner_pid");
+        assert!(pt_quota >= 1, "user PageTable requires pt_quota >= 1");
         let root = pmm::alloc_pt_zeroed(owner_pid).ok_or(SysError::NoMem)?;
-        Ok(Self { root, owner_pid })
+        Ok(Self {
+            root,
+            owner_pid,
+            pt_frames: 1,
+            pt_quota,
+        })
     }
 
-    /// Read-only handle to an already-installed `TTBR0` root (used on lock-free syscall fast paths).
-    pub const fn from_root(root: PhysAddr) -> Self {
-        Self { root, owner_pid: 0 }
+    pub const fn view(&self) -> PageTableView {
+        PageTableView::from_root(self.root)
     }
 
     pub const fn root_paddr(&self) -> PhysAddr {
@@ -102,28 +189,30 @@ impl PageTable {
         self.owner_pid
     }
 
-    fn table_ref(&self, pa: PhysAddr) -> &[u64; 512] {
-        unsafe { &*(phys_to_virt(pa) as *const [u64; 512]) }
-    }
-
-    fn table_mut(&mut self, pa: PhysAddr) -> &mut [u64; 512] {
-        unsafe { &mut *(phys_to_virt(pa) as *mut [u64; 512]) }
+    pub const fn remaining_pt_quota(&self) -> u64 {
+        self.pt_quota.saturating_sub(self.pt_frames)
     }
 
     fn next_table(&mut self, parent: PhysAddr, index: usize) -> Result<PhysAddr, SysError> {
-        let entry = self.table_ref(parent)[index];
+        let entry = read_pte(parent, index);
         if entry & DESC_VALID != 0 {
             if entry & DESC_TABLE == 0 {
                 return Err(SysError::InvalidArg);
             }
             return Ok(PhysAddr(entry & ADDR_MASK));
         }
+        if self.pt_frames >= self.pt_quota {
+            return Err(SysError::NoMem);
+        }
         let child = if self.owner_pid == 0 {
             pmm::alloc_kernel_zeroed().ok_or(SysError::NoMem)?
         } else {
             pmm::alloc_pt_zeroed(self.owner_pid).ok_or(SysError::NoMem)?
         };
-        self.table_mut(parent)[index] = (child.as_u64() & ADDR_MASK) | DESC_TABLE | DESC_VALID;
+        self.pt_frames += 1;
+        // Publish zeroing stores to `child` BEFORE linking it into a potentially live TTBR0 tree.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        write_pte(parent, index, (child.as_u64() & ADDR_MASK) | DESC_TABLE | DESC_VALID);
         Ok(child)
     }
 
@@ -144,8 +233,14 @@ impl PageTable {
 
         let l2 = self.next_table(self.root, l1_idx)?;
         let l3 = self.next_table(l2, l2_idx)?;
-        self.table_mut(l3)[l3_idx] =
-            (pa.as_u64() & ADDR_MASK) | perm.attrs() | sw_bits | DESC_TABLE | DESC_VALID;
+        if self.owner_pid != 0 && (read_pte(l3, l3_idx) & DESC_VALID) != 0 {
+            return Err(SysError::InvalidArg);
+        }
+        write_pte(
+            l3,
+            l3_idx,
+            (pa.as_u64() & ADDR_MASK) | perm.attrs() | sw_bits | DESC_TABLE | DESC_VALID,
+        );
         Ok(())
     }
 
@@ -202,22 +297,22 @@ impl PageTable {
         let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
         let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
 
-        let l1_e = self.table_ref(self.root)[l1_idx];
+        let l1_e = read_pte(self.root, l1_idx);
         if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
-        let l2_e = self.table_ref(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
+        let l2_e = read_pte(PhysAddr(l1_e & ADDR_MASK), l2_idx);
         if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
         let l3_pa = PhysAddr(l2_e & ADDR_MASK);
-        let old = self.table_ref(l3_pa)[l3_idx];
+        let old = read_pte(l3_pa, l3_idx);
         if old & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE)
             || (old & (PTE_SW_OWNED | PTE_SW_ANON)) != (PTE_SW_OWNED | PTE_SW_ANON)
         {
             return None;
         }
-        self.table_mut(l3_pa)[l3_idx] = 0;
+        write_pte(l3_pa, l3_idx, 0);
         Some(old)
     }
 
@@ -279,20 +374,20 @@ impl PageTable {
         let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
         let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
 
-        let l1_e = self.table_ref(self.root)[l1_idx];
+        let l1_e = read_pte(self.root, l1_idx);
         if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
-        let l2_e = self.table_ref(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
+        let l2_e = read_pte(PhysAddr(l1_e & ADDR_MASK), l2_idx);
         if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
         let l3_pa = PhysAddr(l2_e & ADDR_MASK);
-        let old = self.table_ref(l3_pa)[l3_idx];
+        let old = read_pte(l3_pa, l3_idx);
         if old & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
-        self.table_mut(l3_pa)[l3_idx] = 0;
+        write_pte(l3_pa, l3_idx, 0);
         let va_operand = (raw_va >> 12) & 0x0FFF_FFFF_FFFF;
         unsafe {
             asm!(
@@ -317,39 +412,37 @@ impl PageTable {
         let owner_pid = self.owner_pid;
         assert!(owner_pid != 0, "cannot reclaim kernel or non-owned PageTable");
 
-        // Broadcast full Inner-Shareable TLB + walk-cache flush BEFORE freeing any table or data frame.
+        // Broadcast full Inner-Shareable TLB + walk-cache + I-cache invalidation BEFORE freeing
+        // any table or executable data frame back to PMM.
         unsafe {
             asm!(
                 "dsb ishst",
                 "tlbi vmalle1is",
+                "ic ialluis",
                 "dsb ish",
                 "isb",
                 options(nostack),
             );
         }
 
-        let mut freed_exec = false;
         for l1_idx in 0..512 {
-            let l1_e = self.table_ref(self.root)[l1_idx];
+            let l1_e = read_pte(self.root, l1_idx);
             if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
                 continue;
             }
             let l2_pa = PhysAddr(l1_e & ADDR_MASK);
             for l2_idx in 0..512 {
-                let l2_e = self.table_ref(l2_pa)[l2_idx];
+                let l2_e = read_pte(l2_pa, l2_idx);
                 if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
                     continue;
                 }
                 let l3_pa = PhysAddr(l2_e & ADDR_MASK);
                 for l3_idx in 0..512 {
-                    let l3_e = self.table_ref(l3_pa)[l3_idx];
+                    let l3_e = read_pte(l3_pa, l3_idx);
                     if l3_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
                         continue;
                     }
                     if (l3_e & PTE_SW_OWNED) != 0 {
-                        if (l3_e & UXN) == 0 {
-                            freed_exec = true;
-                        }
                         pmm::free_owned_or_pt(PhysAddr(l3_e & ADDR_MASK), owner_pid);
                     }
                 }
@@ -358,13 +451,6 @@ impl PageTable {
             pmm::free_owned_or_pt(l2_pa, owner_pid);
         }
         pmm::free_owned_or_pt(self.root, owner_pid);
-
-        // Ensure no stale VIPT/PIPT I-cache lines survive before recycled frames are reused.
-        if freed_exec {
-            unsafe {
-                asm!("ic ialluis", "dsb ish", "isb", options(nostack));
-            }
-        }
     }
 
     /// Map a 2 MiB-aligned region using an L2 block descriptor.
@@ -382,63 +468,17 @@ impl PageTable {
         let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
 
         let l2 = self.next_table(self.root, l1_idx)?;
-        self.table_mut(l2)[l2_idx] = (pa.as_u64() & ADDR_MASK) | perm.attrs() | DESC_VALID;
+        write_pte(l2, l2_idx, (pa.as_u64() & ADDR_MASK) | perm.attrs() | DESC_VALID);
         Ok(())
     }
 
     fn lookup_l3_entry(&self, va: VirtAddr) -> Option<u64> {
-        let raw_va = va.as_u64();
-        if raw_va >= (1u64 << 39) {
-            return None;
-        }
-        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
-        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
-        let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
-
-        let l1_e = self.table_ref(self.root)[l1_idx];
-        if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
-            return None;
-        }
-        let l2_e = self.table_ref(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
-        if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
-            return None;
-        }
-        let l3_e = self.table_ref(PhysAddr(l2_e & ADDR_MASK))[l3_idx];
-        if l3_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
-            return None;
-        }
-        Some(l3_e)
+        lookup_l3_entry_raw(self.root, va)
     }
 
     /// Returns true if any 4 KiB page (RAM or Device MMIO) is mapped at `va` in `TTBR0`.
     pub fn is_user_mapped(&self, va: VirtAddr) -> bool {
         self.lookup_l3_entry(va).is_some()
-    }
-
-    /// Translate an EL0 Normal-RAM virtual address to its physical address.
-    /// Rejects unmapped addresses, kernel VAs, EL1-only pages, AND `UserDevice` MMIO pages.
-    pub fn translate_user_ram(&self, va: VirtAddr) -> Option<PhysAddr> {
-        let l3_e = self.lookup_l3_entry(va)?;
-        if l3_e & AP_EL0_BIT == 0 {
-            return None;
-        }
-        if (l3_e & ATTR_MASK) != ATTR_NORMAL {
-            return None;
-        }
-        Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
-    }
-
-    /// Translate a writable EL0 Normal-RAM virtual address (`AP_EL0_RW` + `ATTR_NORMAL`).
-    /// Rejects kernel VAs, MMIO BARs, AND read-only `.text`/`.rodata` pages.
-    pub fn translate_user_ram_writable(&self, va: VirtAddr) -> Option<PhysAddr> {
-        let l3_e = self.lookup_l3_entry(va)?;
-        if (l3_e & (0b11 << 6)) != AP_EL0_RW {
-            return None;
-        }
-        if (l3_e & ATTR_MASK) != ATTR_NORMAL {
-            return None;
-        }
-        Some(PhysAddr((l3_e & ADDR_MASK) | (va.as_u64() & (PAGE_SIZE - 1))))
     }
 }
 
@@ -608,19 +648,23 @@ pub fn switch_user_ttbr0(root: Option<PhysAddr>) {
                 );
             }
             Some(pa) => {
-                // Publish table writes, load TTBR0_EL1, then clear EPD0=0.
-                tcr &= !(1 << 7);
+                // ARMv8 ASID-0 Break-Before-Make: disable TTBR0 walks (EPD0=1) and flush local
+                // ASID-0 TLB entries BEFORE loading the new TTBR0_EL1 root, then re-enable EPD0=0.
+                let tcr_off = tcr | (1 << 7);
+                let tcr_on = tcr & !(1 << 7);
                 asm!(
                     "dsb ishst",
-                    "msr ttbr0_el1, {root}",
-                    "isb",
-                    "msr tcr_el1, {tcr}",
+                    "msr tcr_el1, {tcr_off}",
                     "isb",
                     "tlbi vmalle1",
                     "dsb ish",
+                    "msr ttbr0_el1, {root}",
                     "isb",
+                    "msr tcr_el1, {tcr_on}",
+                    "isb",
+                    tcr_off = in(reg) tcr_off,
                     root = in(reg) pa.as_u64(),
-                    tcr = in(reg) tcr,
+                    tcr_on = in(reg) tcr_on,
                     options(nostack),
                 );
             }

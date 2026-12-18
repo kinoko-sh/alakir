@@ -41,7 +41,10 @@ pub trait PageSource: Sync {
     /// - `va_hint != 0`: map strictly at `va_hint`, or return null if unavailable/over-quota.
     ///
     /// # Safety
-    /// Caller guarantees `pages > 0` and any non-zero `va_hint` is `PAGE_SIZE`-aligned.
+    /// - Caller guarantees `pages > 0` and any non-zero `va_hint` is `PAGE_SIZE`-aligned.
+    /// - Implementations MUST guarantee that contiguous `map_pages(va_hint, ...)` calls extending
+    ///   an existing mapping remain provenance-compatible with pointers derived from the base
+    ///   pointer (trivially satisfied on bare-metal virtual memory and monolithic mock backing buffers).
     unsafe fn map_pages(&self, va_hint: usize, pages: usize) -> *mut u8;
 
     /// Unmap `pages` 4 KiB pages previously returned by `map_pages` starting at `ptr`.
@@ -570,9 +573,11 @@ unsafe impl<P: PageSource> GlobalAlloc for DynamicEl0Heap<P> {
 mod os_backend {
     use core::ptr;
 
-    use alakir_syscall::{ANON_PROT_RW, USER_ANON_HEAP_BASE, VirtAddr, user};
+    use alakir_syscall::{
+        ANON_PROT_RW, MAX_MAP_ANON_PAGES, USER_ANON_HEAP_BASE, VirtAddr, user,
+    };
 
-    use super::{DynamicEl0Heap, PageSource};
+    use super::{DynamicEl0Heap, PAGE_SIZE, PageSource};
 
     /// Bare-metal AlakirOS EL0 page source backed by `SYS_MAP_ANON` / `SYS_UNMAP_ANON`.
     pub struct SyscallPageSource;
@@ -593,7 +598,18 @@ mod os_backend {
 
         #[inline]
         unsafe fn unmap_pages(&self, ptr: *mut u8, pages: usize) {
-            let _ = user::unmap_anon(VirtAddr(ptr.addr() as u64), pages as u64);
+            // Chunk unmaps strictly at `MAX_MAP_ANON_PAGES` (16 MiB) so shrinking a >16 MiB
+            // small arena or freeing a >16 MiB realloc-extended large mapping never fails EL1
+            // bounds checks or desyncs allocator state from EL1 PTEs.
+            let max_chunk = MAX_MAP_ANON_PAGES as usize;
+            let mut offset = 0usize;
+            while offset < pages {
+                let chunk = (pages - offset).min(max_chunk);
+                let va = VirtAddr((ptr.addr() + offset * PAGE_SIZE) as u64);
+                user::unmap_anon(va, chunk as u64)
+                    .expect("SyscallPageSource::unmap_pages failed");
+                offset += chunk;
+            }
         }
     }
 
@@ -634,6 +650,7 @@ mod tests {
         arena_pages: usize,
         large_pages: usize,
         quota_pages: usize,
+        max_call_pages: usize,
         inner: Mutex<MockInner>,
     }
 
@@ -650,6 +667,15 @@ mod tests {
 
     impl MockPageSource {
         fn new(arena_pages: usize, large_pages: usize, quota_pages: usize) -> Self {
+            Self::with_max_call(arena_pages, large_pages, quota_pages, 4096)
+        }
+
+        fn with_max_call(
+            arena_pages: usize,
+            large_pages: usize,
+            quota_pages: usize,
+            max_call_pages: usize,
+        ) -> Self {
             // Over-allocate by 1 page so we can align base strictly to `PAGE_SIZE`.
             let arena_mem = vec![0u8; (arena_pages + 1) * PAGE_SIZE].into_boxed_slice();
             let large_mem = vec![0u8; (large_pages + 1) * PAGE_SIZE].into_boxed_slice();
@@ -663,6 +689,7 @@ mod tests {
                 arena_pages,
                 large_pages,
                 quota_pages,
+                max_call_pages,
                 inner: Mutex::new(MockInner {
                     arena_mapped: vec![false; arena_pages],
                     large_mapped: vec![false; large_pages],
@@ -701,18 +728,26 @@ mod tests {
 
         unsafe fn map_pages(&self, va_hint: usize, pages: usize) -> *mut u8 {
             assert!(pages > 0);
+            if pages > self.max_call_pages {
+                return ptr::null_mut();
+            }
             let mut g = self.inner.lock().unwrap();
             if g.mapped_total + pages > self.quota_pages {
                 return ptr::null_mut();
             }
             if va_hint == 0 {
-                // Scan large window with wrap-around, leaving 1 guard page after allocation.
+                // Scan large window with wrap-around (including runs straddling `large_cursor`),
+                // leaving 1 guard page after allocation.
                 let mut found = None;
+                let wrap_end = g
+                    .large_cursor
+                    .saturating_add(pages.saturating_sub(1))
+                    .min(self.large_pages);
                 for pass in 0..2 {
                     let (start, end) = if pass == 0 {
                         (g.large_cursor, self.large_pages)
                     } else {
-                        (0, g.large_cursor)
+                        (0, wrap_end)
                     };
                     let mut i = start;
                     while i + pages <= end {
@@ -785,31 +820,39 @@ mod tests {
 
         unsafe fn unmap_pages(&self, ptr: *mut u8, pages: usize) {
             assert!(pages > 0 && ptr.addr().is_multiple_of(PAGE_SIZE));
-            let mut g = self.inner.lock().unwrap();
-            let addr = ptr.addr();
-            if addr >= self.arena_base && addr < self.arena_base + self.arena_pages * PAGE_SIZE {
-                let idx = (addr - self.arena_base) / PAGE_SIZE;
-                assert!(idx + pages <= self.arena_pages);
-                for m in &mut g.arena_mapped[idx..idx + pages] {
-                    assert!(*m, "double unmap in arena");
-                    *m = false;
+            // Mirror `SyscallPageSource`: chunk unmaps at `max_call_pages` just like EL1 `MAX_MAP_ANON_PAGES`.
+            let mut offset = 0usize;
+            while offset < pages {
+                let chunk = (pages - offset).min(self.max_call_pages);
+                assert!(chunk <= self.max_call_pages);
+                let mut g = self.inner.lock().unwrap();
+                let addr = ptr.addr() + offset * PAGE_SIZE;
+                if addr >= self.arena_base && addr < self.arena_base + self.arena_pages * PAGE_SIZE
+                {
+                    let idx = (addr - self.arena_base) / PAGE_SIZE;
+                    assert!(idx + chunk <= self.arena_pages);
+                    for m in &mut g.arena_mapped[idx..idx + chunk] {
+                        assert!(*m, "double unmap in arena");
+                        *m = false;
+                    }
+                    unsafe { ptr::write_bytes(self.ptr_for_arena(idx), 0xFE, chunk * PAGE_SIZE) };
+                } else if addr >= self.large_base
+                    && addr < self.large_base + self.large_pages * PAGE_SIZE
+                {
+                    let idx = (addr - self.large_base) / PAGE_SIZE;
+                    assert!(idx + chunk <= self.large_pages);
+                    for m in &mut g.large_mapped[idx..idx + chunk] {
+                        assert!(*m, "double unmap in large region");
+                        *m = false;
+                    }
+                    unsafe { ptr::write_bytes(self.ptr_for_large(idx), 0xFE, chunk * PAGE_SIZE) };
+                } else {
+                    panic!("unmap_pages out of range: {addr:#x}");
                 }
-                unsafe { ptr::write_bytes(self.ptr_for_arena(idx), 0xFE, pages * PAGE_SIZE) };
-            } else if addr >= self.large_base
-                && addr < self.large_base + self.large_pages * PAGE_SIZE
-            {
-                let idx = (addr - self.large_base) / PAGE_SIZE;
-                assert!(idx + pages <= self.large_pages);
-                for m in &mut g.large_mapped[idx..idx + pages] {
-                    assert!(*m, "double unmap in large region");
-                    *m = false;
-                }
-                unsafe { ptr::write_bytes(self.ptr_for_large(idx), 0xFE, pages * PAGE_SIZE) };
-            } else {
-                panic!("unmap_pages out of range: {addr:#x}");
+                g.mapped_total = g.mapped_total.checked_sub(chunk).unwrap();
+                g.unmap_calls += 1;
+                offset += chunk;
             }
-            g.mapped_total = g.mapped_total.checked_sub(pages).unwrap();
-            g.unmap_calls += 1;
         }
     }
 
@@ -1029,5 +1072,47 @@ mod tests {
             committed < ARENA_KEEP_MIN_BYTES + ARENA_SHRINK_MIN_BYTES,
             "arena tail must stay bounded by shrink hysteresis (got {committed})"
         );
+    }
+
+    #[test]
+    fn chunked_unmap_above_max_call_and_straddling_wraparound() {
+        // 1. Small arena grows past `max_call_pages` (32 pages = 128 KiB), then shrinks in chunks.
+        let heap = DynamicEl0Heap::new(MockPageSource::with_max_call(128, 128, 128, 32));
+        let l = Layout::from_size_align(32 * 1024, 16).unwrap();
+        let mut ptrs = Vec::new();
+        for _ in 0..8 {
+            let p = unsafe { heap.alloc(l) };
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        assert!(heap.source.mapped_pages() > 64);
+        for p in ptrs {
+            unsafe { heap.dealloc(p, l) };
+        }
+        assert_eq!(heap.source.mapped_pages(), ARENA_KEEP_MIN_BYTES / PAGE_SIZE);
+
+        // 2. Large allocation extended past `max_call_pages` (32 -> 48 pages) unmaps cleanly.
+        let l_big = Layout::from_size_align(128 * 1024, 4096).unwrap();
+        let p = unsafe { heap.alloc(l_big) };
+        assert!(!p.is_null());
+        let p2 = unsafe { heap.realloc(p, l_big, 192 * 1024) };
+        assert_eq!(p2, p);
+        unsafe { heap.dealloc(p2, Layout::from_size_align(192 * 1024, 4096).unwrap()) };
+        assert_eq!(heap.source.mapped_pages(), ARENA_KEEP_MIN_BYTES / PAGE_SIZE);
+
+        // 3. Straddling wrap-around: window = 40 pages, cursor at 20, free hole at [1..39) (len 38).
+        let src = MockPageSource::new(16, 40, 64);
+        let a = unsafe { src.map_pages(src.large_base, 1) };
+        let b = unsafe { src.map_pages(src.large_base + 39 * PAGE_SIZE, 1) };
+        assert!(!a.is_null() && !b.is_null());
+        src.inner.lock().unwrap().large_cursor = 20;
+        let run = unsafe { src.map_pages(0, 38) };
+        assert_eq!(run.addr(), src.large_base + PAGE_SIZE);
+        unsafe {
+            src.unmap_pages(run, 38);
+            src.unmap_pages(b, 1);
+            src.unmap_pages(a, 1);
+        }
+        assert_eq!(src.mapped_pages(), 0);
     }
 }

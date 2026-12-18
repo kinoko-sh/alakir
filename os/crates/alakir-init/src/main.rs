@@ -158,6 +158,26 @@ fn run(mode: u64) -> Result<(), SysError> {
             user::unmap_anon(reuse_va, 64)?;
             user::unmap_anon(ro_va, 1)?;
             user::unmap_anon(auto_va, 32)?;
+
+            // 6. Adversarial L3 page-table spray: mapping+unmapping 1 page every 2 MiB across
+            //    64 distinct L3 slots must hit `ElfId::Init`'s 32-frame PT quota with `NoMem`
+            //    instead of pinning unbounded uncharged L3 tables in PMM!
+            let mut hit_pt_cap = false;
+            for k in 1..64u64 {
+                let va = VirtAddr(USER_ANON_HEAP_BASE + k * (2 * 1024 * 1024));
+                match user::map_anon(va, 1, ANON_PROT_RW) {
+                    Ok(_) => user::unmap_anon(va, 1)?,
+                    Err(SysError::NoMem) => {
+                        hit_pt_cap = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !hit_pt_cap {
+                uprintln!("EL0: FAIL L3 page-table spray was not capped by PT quota!");
+                return Err(SysError::Fault);
+            }
             // Leave `base` (16 pages) intentionally mapped on exit to prove exit reclamation frees it!
             Ok(())
         }

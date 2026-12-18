@@ -96,8 +96,14 @@ impl Uart {
 pub struct UserUartWriter<'a>(RawUart<'a>);
 
 impl UserUartWriter<'_> {
-    pub fn write_user_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+    /// Emit `len` bytes read via `read_volatile` from EL0 Normal RAM (avoids constructing `&[u8]`
+    /// over `SharedMem` or DMA-accessible RAM that another core or PCI device may concurrently mutate).
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must point to validated, readable kernel-alias Normal RAM.
+    pub unsafe fn write_user_raw(&mut self, ptr: *const u8, len: usize) {
+        for i in 0..len {
+            let b = unsafe { core::ptr::read_volatile(ptr.add(i)) };
             if self.0.0.at_line_start {
                 self.0.write_bytes(b"U| ");
             }
