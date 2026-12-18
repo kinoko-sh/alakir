@@ -1,0 +1,11 @@
+[package]
+name = "os-dst"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+alakir-os-abi = { path = "../../crates/alakir-os-abi" }
+wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley", "std"] }

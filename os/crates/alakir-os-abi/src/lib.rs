@@ -1434,4 +1434,146 @@ mod tests {
         let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok";
         assert_eq!(parse_http_response(dup_cl, true), HttpRespParse::Invalid);
     }
+
+    #[test]
+    fn cmd_batch_writer_is_transactional_on_overflow() {
+        let mut buf = [0u8; 64];
+        let mut w = CmdBatchWriter::new(&mut buf);
+        assert!(w.push_reply_http(1, 200, b"first"));
+        // Oversize write fails cleanly WITHOUT poisoning earlier commands.
+        let big = [0xABu8; BLOCK_SIZE];
+        assert!(!w.push_blk_write(2, 0, &big));
+        assert!(w.push_reply_http(3, 200, b"second"));
+        let n = w.finish().expect("batch must remain valid after failed push");
+        let mut it = CmdBatchIter::new(&buf[..n]).unwrap();
+        assert_eq!(
+            it.next(),
+            Some(ActorCmd::ReplyHttp {
+                req_id: 1,
+                status: 200,
+                body: b"first"
+            })
+        );
+        assert_eq!(
+            it.next(),
+            Some(ActorCmd::ReplyHttp {
+                req_id: 3,
+                status: 200,
+                body: b"second"
+            })
+        );
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn seeded_fuzz_abi_decoders_and_sector_torn_superblocks() {
+        let mut rng = 0x5EED_AB10_1234_5678u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // 1. Fuzz all wire decoders & HTTP response parser across 10,000 arbitrary/mutated inputs.
+        let mut scratch = [0u8; 600];
+        for i in 0..10_000u64 {
+            let len = (next_u64(&mut rng) as usize) % scratch.len();
+            for b in &mut scratch[..len] {
+                *b = (next_u64(&mut rng) & 0xFF) as u8;
+            }
+            let slice = &scratch[..len];
+            let _ = decode_http_wire(slice);
+            let _ = decode_egress_wire(slice);
+            let _ = decode_input(slice);
+            let _ = decode_cmd(slice);
+            let _ = validate_cmd_batch(slice);
+            let _ = parse_http_response(slice, (i & 1) == 1);
+        }
+
+        // 2. Mutate valid HTTP responses (truncation, single-byte flip, header injection).
+        let templates: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nerr",
+        ];
+        for _ in 0..2_000 {
+            let tpl = templates[(next_u64(&mut rng) as usize) % templates.len()];
+            let mut mutated = [0u8; 128];
+            mutated[..tpl.len()].copy_from_slice(tpl);
+            let mut len = tpl.len();
+            match next_u64(&mut rng) % 3 {
+                0 => {
+                    let pos = (next_u64(&mut rng) as usize) % len;
+                    mutated[pos] ^= (1 + (next_u64(&mut rng) % 255)) as u8;
+                }
+                1 => {
+                    len = (next_u64(&mut rng) as usize) % (len + 1);
+                }
+                _ => {
+                    let pos = (next_u64(&mut rng) as usize) % len;
+                    mutated[pos] = b'\n';
+                }
+            }
+            if let HttpRespParse::Complete { status, body } =
+                parse_http_response(&mutated[..len], true)
+            {
+                assert!((200..=599).contains(&status));
+                assert!(body.len() <= MAX_EGRESS_BODY_LEN);
+            }
+        }
+
+        // 3. 512 B sector-granular torn writes across A/B ReleaseSuperblock.
+        let mut slot_a = [0u8; BLOCK_SIZE];
+        let mut slot_b = [0u8; BLOCK_SIZE];
+        let mut committed = ReleaseSuperblock {
+            seq: 1,
+            release_id: 1,
+            hot_swaps: 0,
+        };
+        committed.encode(&mut slot_a);
+        for seq in 2..=200u64 {
+            let next_sb = ReleaseSuperblock {
+                seq,
+                release_id: if seq & 1 == 0 { 2 } else { 1 },
+                hot_swaps: (seq - 1) as u32,
+            };
+            let mut full_new = [0u8; BLOCK_SIZE];
+            next_sb.encode(&mut full_new);
+            let target = if ReleaseSuperblock::target_lba_for_seq(seq) == SUPERBLOCK_LBA_A {
+                &mut slot_a
+            } else {
+                &mut slot_b
+            };
+            let prev_target = *target;
+            // Tear random subset of 8x512B sectors into `target` and verify pick_latest NEVER
+            // returns garbage or regresses before `committed`.
+            let sector_mask = (next_u64(&mut rng) & 0xFF) as u8;
+            for sec in 0..8usize {
+                if (sector_mask & (1 << sec)) != 0 {
+                    target[sec * 512..(sec + 1) * 512]
+                        .copy_from_slice(&full_new[sec * 512..(sec + 1) * 512]);
+                }
+            }
+            let picked = ReleaseSuperblock::pick_latest(
+                ReleaseSuperblock::decode(&slot_a),
+                ReleaseSuperblock::decode(&slot_b),
+            )
+            .expect("A/B superblock must always have >=1 intact slot");
+            assert!(
+                picked == committed || picked == next_sb,
+                "unexpected torn superblock: {picked:?}"
+            );
+            // Finish write cleanly before next round.
+            let target = if ReleaseSuperblock::target_lba_for_seq(seq) == SUPERBLOCK_LBA_A {
+                &mut slot_a
+            } else {
+                &mut slot_b
+            };
+            let _ = prev_target;
+            *target = full_new;
+            committed = next_sb;
+        }
+    }
 }

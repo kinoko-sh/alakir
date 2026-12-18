@@ -391,4 +391,91 @@ mod tests {
         }
         assert_eq!(cons.try_pop(), Ok(None));
     }
+
+    #[test]
+    fn real_arm64_multithreaded_spsc_weak_memory_stress() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(C)]
+        struct TaggedMsg {
+            seq: u64,
+            checksum: u64,
+            payload: [u64; 4],
+        }
+        unsafe impl RingRecord for TaggedMsg {}
+
+        let ring = zeroed_ring::<TaggedMsg, 16>();
+        let addr = (&*ring as *const RingBuf<TaggedMsg, 16>) as usize;
+        const COUNT: u64 = 200_000;
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut prod = unsafe { Producer::new(addr as *const RingBuf<TaggedMsg, 16>) };
+                for seq in 1..=COUNT {
+                    let msg = TaggedMsg {
+                        seq,
+                        checksum: seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_CAFE_BABE,
+                        payload: [seq, !seq, seq.rotate_left(17), seq.wrapping_add(42)],
+                    };
+                    loop {
+                        match prod.try_push(msg) {
+                            Ok(()) => break,
+                            Err(RingErr::Full) => core::hint::spin_loop(),
+                            Err(RingErr::CorruptPeer) => panic!("producer saw CorruptPeer"),
+                        }
+                    }
+                }
+            });
+
+            s.spawn(move || {
+                let mut cons = unsafe { Consumer::new(addr as *const RingBuf<TaggedMsg, 16>) };
+                for expected in 1..=COUNT {
+                    let msg = loop {
+                        match cons.try_pop() {
+                            Ok(Some(m)) => break m,
+                            Ok(None) => core::hint::spin_loop(),
+                            Err(RingErr::CorruptPeer) => panic!("consumer saw CorruptPeer"),
+                            Err(RingErr::Full) => unreachable!(),
+                        }
+                    };
+                    assert_eq!(msg.seq, expected, "FIFO ordering violation");
+                    assert_eq!(
+                        msg.checksum,
+                        expected.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_CAFE_BABE,
+                        "torn payload detected under real weak memory"
+                    );
+                    assert_eq!(
+                        msg.payload,
+                        [
+                            expected,
+                            !expected,
+                            expected.rotate_left(17),
+                            expected.wrapping_add(42)
+                        ]
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn fuzzed_adversarial_peer_indices_never_oob_or_panic() {
+        let mut rng = 0xDEAD_BEEF_1234_5678u64;
+        for _ in 0..10_000 {
+            let ring = zeroed_ring::<u64, 8>();
+            let ptr = &*ring as *const RingBuf<u64, 8>;
+            let mut prod = unsafe { Producer::new(ptr) };
+            let mut cons = unsafe { Consumer::new(ptr) };
+            let _ = prod.try_push(1);
+            let _ = prod.try_push(2);
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let bogus_head = rng as u32;
+            let bogus_tail = (rng >> 32) as u32;
+            ring.head.store(bogus_head, Ordering::Relaxed);
+            ring.tail.store(bogus_tail, Ordering::Relaxed);
+            let _ = prod.try_push(3);
+            let _ = cons.try_pop();
+        }
+    }
 }

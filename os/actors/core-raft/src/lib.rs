@@ -1987,4 +1987,70 @@ mod tests {
         h.step(ActorInput::Tick { now_ms: 150 });
         assert!(h.actor.now_ms >= 50_050);
     }
+
+    /// Layer 1 PBT: Fuzz WAL recovery over 200 corrupted, sector-torn, and gapped raw disk images.
+    #[test]
+    fn fuzzed_wal_recovery_never_panics_and_scrubs_orphans() {
+        let mut rng = 0xF00D_CAFE_BABE_1234u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // Start from a valid compacted 40-write disk image, then apply random sector tears & gaps.
+        let mut base = TestHarness::new(1);
+        for i in 1u64..=40 {
+            let path = format!("/raft/kv/k{}/v{i}", i % 5);
+            let (st, _) = base.http(i, "POST", &path, b"");
+            assert_eq!(st, 200);
+        }
+
+        for _ in 0..200 {
+            let mut disk = base.disk.clone();
+            let mutations = 1 + (next_u64(&mut rng) % 6);
+            for _ in 0..mutations {
+                let lba = (next_u64(&mut rng) % 64) as usize;
+                let sector = ((next_u64(&mut rng) % 8) as usize) * 512;
+                match next_u64(&mut rng) % 3 {
+                    0 => disk[lba][sector..sector + 512].fill(0),
+                    1 => {
+                        for b in &mut disk[lba][sector..sector + 512] {
+                            *b ^= 0xA5;
+                        }
+                    }
+                    _ => {
+                        // Drop a random WAL entry in-place to create a gap before higher entries.
+                        if lba >= wal::LOG_BASE_LBA as usize {
+                            disk[lba].fill(0);
+                        }
+                    }
+                }
+            }
+
+            let h = TestHarness::with_disk(1, 1, disk);
+            assert!(
+                matches!(h.actor.phase, BootPhase::Running),
+                "recovery must always succeed cleanly from any corrupt/torn disk"
+            );
+            let last_idx = h.actor.raft.as_ref().unwrap().last_log_index();
+            // After recovery + scrub, NO WAL slot on disk may hold a valid entry with index > last_idx!
+            for lba in wal::LOG_BASE_LBA..(wal::LOG_BASE_LBA + wal::WAL_SLOTS) {
+                if let Some(e) = wal::decode_entry(&h.disk[lba as usize])
+                    && wal::entry_lba(e.index) == Some(lba)
+                    && e.term <= h.actor.raft.as_ref().unwrap().current_term()
+                {
+                    assert!(
+                        e.index <= last_idx,
+                        "unscrubbed orphan entry index={} > last_idx={} at lba={}",
+                        e.index,
+                        last_idx,
+                        lba
+                    );
+                }
+            }
+        }
+    }
 }
