@@ -18,17 +18,19 @@ use alakir_core::raft::{
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::NodeId;
 use alakir_os_abi::{
-    ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, decode_input,
+    ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN,
+    decode_input,
 };
 
 const MAX_QUEUED_REQS: usize = 16;
 const MAX_PENDING_SENDS: usize = 32;
+const RAFT_TICK_MIN_INTERVAL_MS: u64 = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IoOp {
     ReadHardA,
     ReadHardB,
-    ScanLog { next_idx: u64 },
+    ScanLog { next_idx: u64, prev_term: u64 },
     Write,
     Flush,
 }
@@ -46,7 +48,7 @@ enum BootPhase {
 
 struct PendingWrite {
     lba: u64,
-    block: [u8; BLOCK_SIZE],
+    block: Box<[u8; BLOCK_SIZE]>,
 }
 
 enum ProposalKind {
@@ -79,8 +81,11 @@ struct CoreRaftActor {
     raft: Option<RaftNode<Command, ()>>,
     state: ClusterState,
     hard_state_seq: u64,
+    max_wal_index: u64,
     last_applied: u64,
+    clock_offset_ms: u64,
     now_ms: u64,
+    last_raft_tick_ms: u64,
     next_io_id: u64,
     next_read_id: u64,
     io_inflight: Option<(u64, IoOp)>,
@@ -103,8 +108,11 @@ impl CoreRaftActor {
             raft: None,
             state: ClusterState::new(),
             hard_state_seq: 0,
+            max_wal_index: 0,
             last_applied: 0,
+            clock_offset_ms: 0,
             now_ms: 0,
+            last_raft_tick_ms: 0,
             next_io_id: 1,
             next_read_id: 1,
             io_inflight: None,
@@ -146,7 +154,32 @@ impl CoreRaftActor {
         let _ = batch.push_blk_read(io_id, wal::HARD_STATE_LBA_A);
     }
 
-    fn finish_boot_recovery(&mut self, hard_state: HardState, entries: Vec<LogEntry<Command>>) {
+    fn finish_boot_recovery(
+        &mut self,
+        hard_state: HardState,
+        entries: Vec<LogEntry<Command>>,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
+        self.max_wal_index = entries.last().map_or(0, |e| e.index);
+        // Preserve logical lease clock monotonicity across cold reboots by seeding
+        // `clock_offset_ms` from the highest timestamp committed in the recovered WAL.
+        let mut max_ts = 0u64;
+        for e in &entries {
+            if let LogPayload::Command(cmd) = &e.payload {
+                let ts = match cmd {
+                    Command::KvCas { now_ms, .. }
+                    | Command::AcquireLease { now_ms, .. }
+                    | Command::RenewLease { now_ms, .. } => *now_ms,
+                    _ => 0,
+                };
+                if ts > max_ts {
+                    max_ts = ts;
+                }
+            }
+        }
+        self.clock_offset_ms = self.clock_offset_ms.max(max_ts);
+        self.now_ms = self.now_ms.max(self.clock_offset_ms);
+
         let cfg = RaftConfig {
             heartbeat_interval: 2,
             election_timeout_min: if self.cluster_size > 1 { 6 } else { 4 },
@@ -182,15 +215,20 @@ impl CoreRaftActor {
         }
         self.raft = Some(node);
         self.phase = BootPhase::Running;
-        self.ingest_raft_effects(all_effects);
+        if !self.ingest_raft_effects(all_effects) {
+            self.fail_all_pending(b"wal full or encode error\n", batch);
+        }
     }
 
-    fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, ()>>) {
+    /// Translate `RaftEffect`s into WAL writes, buffered sends, and buffered applies.
+    /// Returns `false` (fail-closed) if any `PersistEffect` cannot be encoded or exceeds WAL capacity.
+    #[must_use]
+    fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, ()>>) -> bool {
         for eff in effects {
             match eff {
                 RaftEffect::Persist(PersistEffect::HardState(hs)) => {
                     self.hard_state_seq = self.hard_state_seq.saturating_add(1);
-                    let mut block = [0u8; BLOCK_SIZE];
+                    let mut block = Box::new([0u8; BLOCK_SIZE]);
                     wal::encode_hard_state(self.hard_state_seq, &hs, &mut block);
                     self.pending_writes.push_back(PendingWrite {
                         lba: wal::hard_state_lba_for_seq(self.hard_state_seq),
@@ -200,22 +238,35 @@ impl CoreRaftActor {
                 }
                 RaftEffect::Persist(PersistEffect::Entries(entries)) => {
                     for entry in entries {
-                        if let Some(lba) = wal::entry_lba(entry.index) {
-                            let mut block = [0u8; BLOCK_SIZE];
-                            if wal::encode_entry(&entry, &mut block).is_some() {
-                                self.pending_writes.push_back(PendingWrite { lba, block });
-                                self.needs_flush = true;
-                            }
+                        let Some(lba) = wal::entry_lba(entry.index) else {
+                            return false;
+                        };
+                        let mut block = Box::new([0u8; BLOCK_SIZE]);
+                        if wal::encode_entry(&entry, &mut block).is_none() {
+                            return false;
                         }
+                        if entry.index > self.max_wal_index {
+                            self.max_wal_index = entry.index;
+                        }
+                        self.pending_writes.push_back(PendingWrite { lba, block });
+                        self.needs_flush = true;
                     }
                 }
                 RaftEffect::Persist(PersistEffect::TruncateEntriesFrom(from_idx)) => {
-                    if let Some(lba) = wal::entry_lba(from_idx) {
-                        self.pending_writes.push_back(PendingWrite {
-                            lba,
-                            block: [0u8; BLOCK_SIZE],
-                        });
-                        self.needs_flush = true;
+                    // Zero tail blocks high-to-low so a crash mid-truncate never leaves a hole
+                    // before valid entries and replacement writes cannot resurrect truncated tail entries.
+                    if from_idx > 0 && self.max_wal_index >= from_idx {
+                        let top = self.max_wal_index.min(wal::MAX_WAL_ENTRIES);
+                        for idx in (from_idx..=top).rev() {
+                            if let Some(lba) = wal::entry_lba(idx) {
+                                self.pending_writes.push_back(PendingWrite {
+                                    lba,
+                                    block: Box::new([0u8; BLOCK_SIZE]),
+                                });
+                                self.needs_flush = true;
+                            }
+                        }
+                        self.max_wal_index = from_idx.saturating_sub(1);
                     }
                 }
                 RaftEffect::Persist(PersistEffect::Snapshot(_)) => {}
@@ -238,9 +289,19 @@ impl CoreRaftActor {
                 RaftEffect::ApplySnapshot(_) | RaftEffect::BecameLeader { .. } => {}
             }
         }
+        true
     }
 
+    /// Fail all pending work and reset strictly back to cold WAL recovery so a disk error can
+    /// never leave split-brain in-memory `RaftNode`/`ClusterState` or reissue fencing tokens.
     fn fail_all_pending(&mut self, msg: &[u8], batch: &mut CmdBatchWriter<'_>) {
+        self.phase = BootPhase::Uninitialized;
+        self.raft = None;
+        self.state = ClusterState::new();
+        self.last_applied = 0;
+        self.hard_state_seq = 0;
+        self.max_wal_index = 0;
+        self.io_inflight = None;
         self.pending_writes.clear();
         self.needs_flush = false;
         self.pending_sends.clear();
@@ -273,12 +334,19 @@ impl CoreRaftActor {
                 return;
             }
             if let Some(w) = self.pending_writes.pop_front() {
+                if batch.remaining_bytes() < BLOCK_SIZE + 32 {
+                    self.pending_writes.push_front(w);
+                    return;
+                }
                 let io_id = self.alloc_io_id();
                 self.io_inflight = Some((io_id, IoOp::Write));
                 let _ = batch.push_blk_write(io_id, w.lba, &w.block);
                 return;
             }
             if self.needs_flush {
+                if batch.remaining_bytes() < 32 {
+                    return;
+                }
                 self.needs_flush = false;
                 let io_id = self.alloc_io_id();
                 self.io_inflight = Some((io_id, IoOp::Flush));
@@ -347,7 +415,11 @@ impl CoreRaftActor {
                 self.ready_reads = still_waiting;
             }
 
-            // Dequeue next HTTP request if any.
+            // Dequeue next HTTP request ONLY while `OUT_BUF` still has guaranteed room for a
+            // full 4 KiB BlockWrite + HTTP reply (prevents `CmdBatchWriter` overflow).
+            if batch.remaining_bytes() < BLOCK_SIZE + 64 + MAX_HTTP_BODY_LEN {
+                return;
+            }
             let Some((req_id, method, path)) = self.queued_reqs.pop_front() else {
                 return;
             };
@@ -383,7 +455,7 @@ impl CoreRaftActor {
     }
 
     fn reply_read(&self, pr: PendingRead, batch: &mut CmdBatchWriter<'_>) {
-        let mut buf = FmtBuf::<256>::new();
+        let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
         match pr.kind {
             ReadKind::KvGet { key } => {
                 if let Some(entry) = self.state.kv.get(&key) {
@@ -411,7 +483,8 @@ impl CoreRaftActor {
     }
 
     fn start_read_index(&mut self, req_id: u64, kind: ReadKind, batch: &mut CmdBatchWriter<'_>) {
-        let Some(raft) = self.raft.as_ref() else {
+        let read_id = self.alloc_read_id();
+        let Some(raft) = self.raft.as_mut() else {
             let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
             return;
         };
@@ -419,15 +492,12 @@ impl CoreRaftActor {
             let _ = batch.push_reply_http(req_id, 503, b"not leader\n");
             return;
         }
-        let read_id = self.alloc_read_id();
+        let effs = raft.step(RaftEvent::ReadIndex(read_id));
         self.pending_reads
             .insert(read_id, PendingRead { req_id, kind });
-        let effs = self
-            .raft
-            .as_mut()
-            .unwrap()
-            .step(RaftEvent::ReadIndex(read_id));
-        self.ingest_raft_effects(effs);
+        if !self.ingest_raft_effects(effs) {
+            self.fail_all_pending(b"wal error\n", batch);
+        }
     }
 
     fn propose_cmd(
@@ -437,6 +507,10 @@ impl CoreRaftActor {
         kind: ProposalKind,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        if !wal::validate_command(&cmd) {
+            let _ = batch.push_reply_http(req_id, 400, b"invalid command args\n");
+            return;
+        }
         let Some(raft) = self.raft.as_mut() else {
             let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
             return;
@@ -446,7 +520,8 @@ impl CoreRaftActor {
             return;
         }
         let next_idx = raft.last_log_index().saturating_add(1);
-        if wal::entry_lba(next_idx).is_none() {
+        // Reserve the final WAL slot so a post-reboot leader election Noop always fits.
+        if next_idx >= wal::MAX_WAL_ENTRIES || wal::entry_lba(next_idx).is_none() {
             let _ = batch.push_reply_http(req_id, 507, b"wal full\n");
             return;
         }
@@ -458,7 +533,9 @@ impl CoreRaftActor {
         }
         self.pending_proposals
             .insert(proposed_idx, PendingProposal { req_id, kind });
-        self.ingest_raft_effects(effs);
+        if !self.ingest_raft_effects(effs) {
+            self.fail_all_pending(b"wal encode error\n", batch);
+        }
     }
 
     fn dispatch_http(
@@ -478,6 +555,10 @@ impl CoreRaftActor {
         };
 
         if method == "GET" && path == "/raft/status" {
+            if query.is_some() {
+                let _ = batch.push_reply_http(req_id, 400, b"unexpected query\n");
+                return;
+            }
             self.reply_status(req_id, batch);
             return;
         }
@@ -485,7 +566,7 @@ impl CoreRaftActor {
         if let Some(rest) = path.strip_prefix("/raft/kv/") {
             match method {
                 "GET" => {
-                    if rest.is_empty() || rest.contains('/') {
+                    if query.is_some() || rest.is_empty() || rest.contains('/') {
                         let _ = batch.push_reply_http(req_id, 400, b"bad key\n");
                         return;
                     }
@@ -551,6 +632,10 @@ impl CoreRaftActor {
         }
 
         if let Some(rest) = path.strip_prefix("/raft/lease/") {
+            if query.is_some() {
+                let _ = batch.push_reply_http(req_id, 400, b"unexpected query\n");
+                return;
+            }
             if method == "GET" {
                 if rest.is_empty() || rest.contains('/') {
                     let _ = batch.push_reply_http(req_id, 400, b"bad lease name\n");
@@ -682,20 +767,32 @@ impl CoreRaftActor {
                         from: NodeId(from),
                         msg,
                     });
-                    self.ingest_raft_effects(effs);
-                    self.pump(&mut batch);
+                    if !self.ingest_raft_effects(effs) {
+                        self.fail_all_pending(b"wal error\n", &mut batch);
+                    } else {
+                        self.pump(&mut batch);
+                    }
                 }
             }
             ActorInput::Tick { now_ms } => {
-                if now_ms > self.now_ms {
-                    self.now_ms = now_ms;
+                let adjusted = self.clock_offset_ms.saturating_add(now_ms);
+                if adjusted > self.now_ms {
+                    self.now_ms = adjusted;
                 }
                 match self.phase {
                     BootPhase::Uninitialized | BootPhase::Recovering { .. } => {}
                     BootPhase::Running => {
-                        if let Some(raft) = self.raft.as_mut() {
+                        // Rate-limit `RaftEvent::Tick` to >= 50 ms so high-rate HTTP clock syncs
+                        // never accelerate Raft election/heartbeat ticks.
+                        if self.now_ms >= self.last_raft_tick_ms.saturating_add(RAFT_TICK_MIN_INTERVAL_MS)
+                            && let Some(raft) = self.raft.as_mut()
+                        {
+                            self.last_raft_tick_ms = self.now_ms;
                             let effs = raft.step(RaftEvent::Tick);
-                            self.ingest_raft_effects(effs);
+                            if !self.ingest_raft_effects(effs) {
+                                self.fail_all_pending(b"wal error\n", &mut batch);
+                                return batch.finish().unwrap_or(0);
+                            }
                         }
                         self.pump(&mut batch);
                     }
@@ -761,10 +858,19 @@ impl CoreRaftActor {
                             *hard_state = hs;
                         }
                         let next_id = self.alloc_io_id();
-                        self.io_inflight = Some((next_id, IoOp::ScanLog { next_idx: 1 }));
+                        self.io_inflight = Some((
+                            next_id,
+                            IoOp::ScanLog {
+                                next_idx: 1,
+                                prev_term: 0,
+                            },
+                        ));
                         let _ = batch.push_blk_read(next_id, wal::LOG_BASE_LBA);
                     }
-                    IoOp::ScanLog { next_idx } => {
+                    IoOp::ScanLog {
+                        next_idx,
+                        prev_term,
+                    } => {
                         let done = if let BootPhase::Recovering {
                             hard_state,
                             entries,
@@ -774,8 +880,11 @@ impl CoreRaftActor {
                             match wal::decode_entry(data) {
                                 Some(e)
                                     if e.index == next_idx
+                                        && e.term > 0
+                                        && e.term >= prev_term
                                         && e.term <= hard_state.current_term =>
                                 {
+                                    let next_prev_term = e.term;
                                     entries.push(e);
                                     if let Some(next_lba) = wal::entry_lba(next_idx + 1) {
                                         let next_id = self.alloc_io_id();
@@ -783,6 +892,7 @@ impl CoreRaftActor {
                                             next_id,
                                             IoOp::ScanLog {
                                                 next_idx: next_idx + 1,
+                                                prev_term: next_prev_term,
                                             },
                                         ));
                                         let _ = batch.push_blk_read(next_id, next_lba);
@@ -801,7 +911,7 @@ impl CoreRaftActor {
                         };
 
                         if let Some((hs, entries)) = done {
-                            self.finish_boot_recovery(hs, entries);
+                            self.finish_boot_recovery(hs, entries, &mut batch);
                             self.pump(&mut batch);
                         }
                     }
@@ -847,7 +957,7 @@ fn reply_proposal(
     outcome: CommandOutcome,
     batch: &mut CmdBatchWriter<'_>,
 ) {
-    let mut buf = FmtBuf::<256>::new();
+    let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
     match (prop.kind, outcome) {
         (ProposalKind::KvCas { key }, CommandOutcome::Kv(entry)) => {
             let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");

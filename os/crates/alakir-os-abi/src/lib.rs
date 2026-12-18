@@ -35,9 +35,9 @@ pub struct ReleaseSuperblock {
     pub hot_swaps: u32,
 }
 
-/// Pure `no_std` Castagnoli CRC32C (polynomial `0x82F63B78`, check value `0xE3069283`).
-pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
+/// Pure `no_std` Castagnoli CRC32C step over `bytes` starting from an inverted running state
+/// (`init = !0u32`; finalize with `!crc`). Allows streaming over non-contiguous slices with zero copies.
+pub fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
         crc ^= b as u32;
         for _ in 0..8 {
@@ -45,7 +45,12 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
         }
     }
-    !crc
+    crc
+}
+
+/// Pure `no_std` Castagnoli CRC32C (polynomial `0x82F63B78`, check value `0xE3069283`).
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    !crc32c_update(!0u32, bytes)
 }
 
 impl ReleaseSuperblock {
@@ -591,6 +596,14 @@ impl<'a> CmdBatchWriter<'a> {
         self.push_with(|b| encode_cmd_send_peer(b, to, payload))
     }
 
+    pub fn remaining_bytes(&self) -> usize {
+        if self.overflowed {
+            0
+        } else {
+            self.buf.len().saturating_sub(self.pos)
+        }
+    }
+
     pub fn finish(self) -> Option<usize> {
         if self.overflowed {
             return None;
@@ -768,6 +781,7 @@ mod tests {
         let t = encode_tick_input(&mut buf, 12345).unwrap();
         assert_eq!(decode_input(&buf[..t]), Some(ActorInput::Tick { now_ms: 12345 }));
         assert_eq!(decode_input(&buf[..t + 1]), None);
+        assert_eq!(decode_input(&buf[..t - 1]), None);
 
         let c = encode_cluster_cfg(&mut buf, 2, 3).unwrap();
         assert_eq!(

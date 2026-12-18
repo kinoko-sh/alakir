@@ -409,6 +409,10 @@ impl ActorSlot {
         })
     }
 
+    fn orphaned_io_count(&self) -> usize {
+        self.orphaned_io_ids.iter().filter(|s| s.is_some()).count()
+    }
+
     fn reinstantiate(&mut self, engine: &Engine) -> Result<(), SysError> {
         self.inst = None;
         let mut inst = ActorInstance::instantiate(
@@ -747,6 +751,12 @@ impl Dispatcher {
         }
     }
 
+    fn free_blk_slots(&self) -> usize {
+        let inflight = self.inflight_ios.iter().filter(|s| s.is_some()).count();
+        let orphaned = self.counter.orphaned_io_count() + self.core_raft.orphaned_io_count();
+        BLK_RING_CAP.saturating_sub(inflight + orphaned)
+    }
+
     fn submit_blk(
         &mut self,
         actor: ActorId,
@@ -755,7 +765,7 @@ impl Dispatcher {
         rel_lba: u64,
         data: Option<&[u8; BLOCK_SIZE]>,
     ) -> bool {
-        if kind != BlkIoKind::Flush && rel_lba >= actor.lba_len() {
+        if (kind != BlkIoKind::Flush && rel_lba >= actor.lba_len()) || self.free_blk_slots() == 0 {
             return false;
         }
         let blkd_lba = if kind == BlkIoKind::Flush {
@@ -955,7 +965,7 @@ impl Dispatcher {
             self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
             return;
         };
-        let free_blk_slots = self.inflight_ios.iter().filter(|s| s.is_none()).count();
+        let free_blk_slots = self.free_blk_slots();
         let used_blk_sq = match self.blk_sq.used_slots() {
             Ok(u) => u,
             Err(_) => {

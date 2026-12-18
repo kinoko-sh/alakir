@@ -7,7 +7,7 @@
 use alakir_core::raft::{ConfigChange, HardState, LogEntry, LogPayload};
 use alakir_core::state::Command;
 use alakir_core::types::NodeId;
-use alakir_os_abi::{BLOCK_SIZE, crc32c};
+use alakir_os_abi::{BLOCK_SIZE, crc32c, crc32c_update};
 
 pub const HARD_STATE_LBA_A: u64 = 0;
 pub const HARD_STATE_LBA_B: u64 = 1;
@@ -25,8 +25,44 @@ const PAYLOAD_ACQUIRE_LEASE: u8 = 4;
 const PAYLOAD_RENEW_LEASE: u8 = 5;
 const PAYLOAD_RELEASE_LEASE: u8 = 6;
 
-const MAX_STR_LEN: usize = 256;
-const MAX_VAL_LEN: usize = 1024;
+pub const MAX_STR_LEN: usize = 128;
+pub const MAX_VAL_LEN: usize = 512;
+
+/// Validate that `cmd` is supported by the WAL codec, has non-empty identifiers, and fits
+/// strictly inside both the 4 KiB WAL block and `MAX_HTTP_BODY_LEN` (768 B) formatted replies.
+pub fn validate_command(cmd: &Command) -> bool {
+    match cmd {
+        Command::KvCas { key, value, .. } => {
+            !key.is_empty() && key.len() <= MAX_STR_LEN && value.len() <= MAX_VAL_LEN
+        }
+        Command::KvDelete { key, .. } => !key.is_empty() && key.len() <= MAX_STR_LEN,
+        Command::AcquireLease {
+            name,
+            holder,
+            ttl_ms,
+            ..
+        }
+        | Command::RenewLease {
+            name,
+            holder,
+            ttl_ms,
+            ..
+        } => {
+            !name.is_empty()
+                && !holder.is_empty()
+                && name.len() <= MAX_STR_LEN
+                && holder.len() <= MAX_STR_LEN
+                && *ttl_ms > 0
+        }
+        Command::ReleaseLease { name, holder, .. } => {
+            !name.is_empty()
+                && !holder.is_empty()
+                && name.len() <= MAX_STR_LEN
+                && holder.len() <= MAX_STR_LEN
+        }
+        _ => false,
+    }
+}
 
 pub const fn hard_state_lba_for_seq(seq: u64) -> u64 {
     if seq & 1 == 1 {
@@ -416,16 +452,17 @@ pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
     let term = u64::from_le_bytes(block[16..24].try_into().ok()?);
     let payload_len = u16::from_le_bytes(block[24..26].try_into().ok()?) as usize;
     let end = 32usize.checked_add(payload_len)?;
-    if index == 0 || end > BLOCK_SIZE {
+    if index == 0 || term == 0 || end > BLOCK_SIZE {
         return None;
     }
     let expected_crc = u32::from_le_bytes(block[28..32].try_into().ok()?);
 
-    // Compute CRC with zeroed CRC slot [28..32].
-    let mut tmp = [0u8; BLOCK_SIZE];
-    tmp[..end].copy_from_slice(&block[..end]);
-    tmp[28..32].fill(0);
-    if crc32c(&tmp[..end]) != expected_crc {
+    // Streaming CRC32C over [0..28] + zeroed CRC slot [28..32] + payload [32..end] (zero 4 KiB stack copy).
+    let mut crc = !0u32;
+    crc = crc32c_update(crc, &block[..28]);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[32..end]);
+    if !crc != expected_crc {
         return None;
     }
 
@@ -505,6 +542,30 @@ mod tests {
                     fence_token: 1,
                 }),
             },
+            LogEntry {
+                index: 5,
+                term: 2,
+                payload: LogPayload::Command(Command::RenewLease {
+                    name: "pg/main".into(),
+                    holder: "node-1".into(),
+                    fence_token: 1,
+                    ttl_ms: 8000,
+                    now_ms: 200,
+                }),
+            },
+            LogEntry {
+                index: 6,
+                term: 2,
+                payload: LogPayload::Command(Command::KvDelete {
+                    key: "hello".into(),
+                    expected_version: Some(1),
+                }),
+            },
+            LogEntry {
+                index: 7,
+                term: 3,
+                payload: LogPayload::Config(ConfigChange::AddVoter(NodeId(2))),
+            },
         ];
 
         for e in entries {
@@ -514,5 +575,18 @@ mod tests {
             blk[32] ^= 0xFF;
             assert_eq!(decode_entry(&blk), None);
         }
+
+        // term == 0 must be rejected.
+        let mut bad = [0u8; BLOCK_SIZE];
+        encode_entry(
+            &LogEntry {
+                index: 1,
+                term: 0,
+                payload: LogPayload::Noop,
+            },
+            &mut bad,
+        )
+        .unwrap();
+        assert_eq!(decode_entry(&bad), None);
     }
 }
