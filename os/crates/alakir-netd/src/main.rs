@@ -7,13 +7,13 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN, WASM_OP_HTTP, encode_http_input,
+use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_input};
+use alakir_ring::{
+    Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP,
-    PhysAddr, SysError, VirtAddr, uprintln,
-    user::{self, SharedPage},
+    PhysAddr, SysError, VirtAddr, uprintln, user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -39,8 +39,8 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
-const MAX_CONNS: usize = 4;
-const CONN_IDLE_TIMEOUT_MS: u64 = 2_000;
+const MAX_CONNS: usize = 8;
+const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
 const HTTP_RESP_BUF_LEN: usize = 1024;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
 
@@ -357,11 +357,13 @@ impl<T> TakeOnce<T> {
     }
 }
 
-static POOL: TakeOnce<StaticPool<1536, 16, 8>> = TakeOnce::new(StaticPool::new());
+static POOL: TakeOnce<StaticPool<1536, 32, 16>> = TakeOnce::new(StaticPool::new());
 
 struct ConnSlot {
     handle: TcpHandle,
     active: bool,
+    generation: u32,
+    in_flight_req_id: Option<u64>,
     req_buf: [u8; 1024],
     req_len: usize,
     replied: bool,
@@ -467,8 +469,11 @@ const fn reason_phrase(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
 }
@@ -486,55 +491,14 @@ fn write_static_response(status: u16, body: &str) -> FmtBuf<HTTP_RESP_BUF_LEN> {
     resp
 }
 
-/// Forward parsed HTTP request `(method, path)` to isolated EL0 `alakir-wasm-sys` over `#wasm`.
-/// `netd` holds ZERO disk / `#blk` capabilities, and Wasm actors hold ZERO shutdown authority.
-/// Returns `Err(SysError)` if `wasm-sys` itself is gone so the node fails loudly.
-fn dispatch_to_wasm(
-    req: &[u8],
-    shm: SharedPage,
-    _now_ms: u64,
-    _shutdown_deadline_ms: &mut Option<u64>,
-) -> Result<FmtBuf<HTTP_RESP_BUF_LEN>, SysError> {
-    let Some((method, path)) = parse_request_line(req) else {
-        return Ok(write_static_response(400, "bad request"));
-    };
-
-    #[cfg(feature = "test-hooks")]
-    if method == b"POST" && path == b"/shutdown" {
-        *_shutdown_deadline_ms = Some(_now_ms.saturating_add(150));
-        return Ok(write_static_response(200, "bye\n"));
-    }
-
-    let mut frame = [0u8; MAX_NET_IPC_REQ_LEN];
-    let Some(frame_len) = encode_http_input(&mut frame, method, path) else {
-        let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
-        let _ = write!(
-            resp,
-            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        return Ok(resp);
-    };
-
-    shm.zero();
-    shm.write_from(0, &frame[..frame_len]);
-
-    let reply = user::ipc_call(NETD_CAP_WASM_EP, [WASM_OP_HTTP, frame_len as u64, 0, 0])?;
-    let Some(status) = u16::try_from(reply[0])
-        .ok()
-        .filter(|s| (200..=599).contains(s))
-    else {
-        return Ok(write_static_response(502, "bad gateway\n"));
-    };
-    let Ok(body_len) = usize::try_from(reply[1]) else {
-        return Ok(write_static_response(502, "bad gateway\n"));
-    };
-    if body_len > MAX_HTTP_BODY_LEN || ((status == 204 || status == 304) && body_len > 0) {
-        return Ok(write_static_response(502, "bad gateway\n"));
-    }
-
-    let mut body = [0u8; MAX_HTTP_BODY_LEN];
-    if body_len > 0 {
-        shm.read_into(0, &mut body[..body_len]);
+fn format_cqe_response(cqe: &NetCqe) -> FmtBuf<HTTP_RESP_BUF_LEN> {
+    let status = cqe.status;
+    let body_len = cqe.len as usize;
+    if !(200..=599).contains(&status)
+        || body_len > MAX_HTTP_BODY_LEN
+        || ((status == 204 || status == 304) && body_len > 0)
+    {
+        return write_static_response(502, "bad gateway\n");
     }
 
     let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
@@ -546,10 +510,57 @@ fn dispatch_to_wasm(
         body_len
     )
     .is_ok();
-    if !hdr_ok || !resp.push_bytes(&body[..body_len]) {
-        return Ok(write_static_response(502, "bad gateway\n"));
+    if !hdr_ok || !resp.push_bytes(&cqe.data[..body_len]) {
+        return write_static_response(502, "bad gateway\n");
     }
-    Ok(resp)
+    resp
+}
+
+enum SubmitOutcome {
+    Enqueued(u64),
+    Immediate(u16, &'static str),
+}
+
+/// Non-blocking enqueue of a parsed HTTP request onto the lock-free `SHM_NET_WASM` SQ ring.
+/// Returns `Err(SysError)` if `wasm-sys` exited or corrupted the ring so the node fails loudly.
+fn enqueue_http_request(
+    req: &[u8],
+    conn_idx: usize,
+    generation: u32,
+    sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    _now_ms: u64,
+    _shutdown_deadline_ms: &mut Option<u64>,
+) -> Result<SubmitOutcome, SysError> {
+    let Some((method, path)) = parse_request_line(req) else {
+        return Ok(SubmitOutcome::Immediate(400, "bad request"));
+    };
+
+    #[cfg(feature = "test-hooks")]
+    if method == b"POST" && path == b"/shutdown" {
+        *_shutdown_deadline_ms = Some(_now_ms.saturating_add(150));
+        return Ok(SubmitOutcome::Immediate(200, "bye\n"));
+    }
+
+    let req_id = ((conn_idx as u64) << 32) | (generation as u64);
+    let mut sqe = NetSqe {
+        req_id,
+        len: 0,
+        _pad: 0,
+        data: [0; NET_PAYLOAD_BYTES],
+    };
+    let Some(frame_len) = encode_http_input(&mut sqe.data, method, path) else {
+        return Ok(SubmitOutcome::Immediate(431, ""));
+    };
+    sqe.len = frame_len as u32;
+
+    match sq.try_push(sqe) {
+        Ok(()) => {
+            user::notify(NETD_CAP_WASM_EP)?;
+            Ok(SubmitOutcome::Enqueued(req_id))
+        }
+        Err(RingErr::Full) => Ok(SubmitOutcome::Immediate(503, "busy\n")),
+        Err(RingErr::CorruptPeer) => Err(SysError::Fault),
+    }
 }
 
 fn run() -> Result<(), SysError> {
@@ -561,6 +572,15 @@ fn run() -> Result<(), SysError> {
     }
 
     let shm = user::map_shared(NETD_CAP_SHM_WASM, SHM_VA)?;
+    if shm.len() < core::mem::size_of::<NetWasmChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let chan = shm.as_ptr().cast::<NetWasmChannel>();
+    // Safety: kernel mapped a zero-initialized page-aligned region >= size_of::<NetWasmChannel>();
+    // netd is the sole SQ producer and sole CQ consumer.
+    let mut net_sq = unsafe { Producer::new(&raw const (*chan).sq) };
+    let mut net_cq = unsafe { Consumer::new(&raw const (*chan).cq) };
+
     // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, and ZERO extra caps (slots 3..32 empty).
     user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
     user::expect_err(
@@ -583,7 +603,7 @@ fn run() -> Result<(), SysError> {
             "empty slot map_mmio",
         )?;
         user::expect_err(
-            user::map_shared(CapSlot(slot), VirtAddr(0x0061_0000)),
+            user::map_shared(CapSlot(slot), VirtAddr(0x0068_0000)),
             SysError::Perm,
             TAG,
             "empty slot map_shared",
@@ -637,6 +657,8 @@ fn run() -> Result<(), SysError> {
     let mut conns = handles.map(|h| ConnSlot {
         handle: h.unwrap(),
         active: false,
+        generation: 0,
+        in_flight_req_id: None,
         req_buf: [0; 1024],
         req_len: 0,
         replied: false,
@@ -675,8 +697,9 @@ fn run() -> Result<(), SysError> {
                 };
                 let mut sock = stack.tcp_socket(conn.handle);
                 if sock.accept(token).is_ok() {
-                    sock.set_timeout(Some(Duration::from_secs(2)));
+                    sock.set_timeout(Some(Duration::from_secs(4)));
                     conn.active = true;
+                    conn.in_flight_req_id = None;
                     conn.req_len = 0;
                     conn.replied = false;
                     conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
@@ -684,13 +707,44 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        for conn in &mut conns {
+        // Drain completed HTTP responses from wasm-sys CQ ring (non-blocking).
+        for _ in 0..NET_RING_CAP {
+            let cqe = match net_cq.try_pop() {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    uprintln!("{TAG}: wasm-sys CQ ring corrupt — exiting loudly");
+                    drop(stack);
+                    pci_handle.reset();
+                    return Err(SysError::Fault);
+                }
+            };
+            let idx = (cqe.req_id >> 32) as usize;
+            if let Some(conn) = conns.get_mut(idx)
+                && conn.active
+                && conn.in_flight_req_id == Some(cqe.req_id)
+            {
+                conn.in_flight_req_id = None;
+                let resp = format_cqe_response(&cqe);
+                let bytes = resp.as_bytes();
+                let mut sock = stack.tcp_socket(conn.handle);
+                if sock.send_slice(bytes) == Ok(bytes.len()) {
+                    sock.close();
+                } else {
+                    sock.abort();
+                }
+                conn.replied = true;
+            }
+        }
+
+        for (conn_idx, conn) in conns.iter_mut().enumerate() {
             if !conn.active {
                 continue;
             }
             let mut sock = stack.tcp_socket(conn.handle);
 
             if !conn.replied
+                && conn.in_flight_req_id.is_none()
                 && sock.can_recv()
                 && conn.req_len < conn.req_buf.len()
                 && let Ok(n) = sock.recv_slice(&mut conn.req_buf[conn.req_len..])
@@ -699,28 +753,52 @@ fn run() -> Result<(), SysError> {
             }
 
             if !conn.replied {
-                if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
-                    let resp = match dispatch_to_wasm(
+                if let Some(_req_id) = conn.in_flight_req_id {
+                    if now_ms >= conn.deadline_ms {
+                        conn.in_flight_req_id = None;
+                        let resp = write_static_response(504, "gateway timeout\n");
+                        let bytes = resp.as_bytes();
+                        if sock.send_slice(bytes) == Ok(bytes.len()) {
+                            sock.close();
+                        } else {
+                            sock.abort();
+                        }
+                        conn.replied = true;
+                    }
+                } else if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
+                    conn.generation = conn.generation.wrapping_add(1).max(1);
+                    let outcome = match enqueue_http_request(
                         &conn.req_buf[..conn.req_len],
-                        shm,
+                        conn_idx,
+                        conn.generation,
+                        &mut net_sq,
                         now_ms,
                         &mut shutdown_deadline_ms,
                     ) {
-                        Ok(r) => r,
+                        Ok(o) => o,
                         Err(e) => {
-                            uprintln!("{TAG}: wasm-sys IPC fatal {e} — exiting loudly");
+                            uprintln!("{TAG}: wasm-sys async ring fatal {e} — exiting loudly");
                             drop(stack);
                             pci_handle.reset();
                             return Err(e);
                         }
                     };
-                    let bytes = resp.as_bytes();
-                    if sock.send_slice(bytes) == Ok(bytes.len()) {
-                        sock.close();
-                    } else {
-                        sock.abort();
+                    match outcome {
+                        SubmitOutcome::Enqueued(req_id) => {
+                            conn.in_flight_req_id = Some(req_id);
+                            conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+                        }
+                        SubmitOutcome::Immediate(status, body) => {
+                            let resp = write_static_response(status, body);
+                            let bytes = resp.as_bytes();
+                            if sock.send_slice(bytes) == Ok(bytes.len()) {
+                                sock.close();
+                            } else {
+                                sock.abort();
+                            }
+                            conn.replied = true;
+                        }
                     }
-                    conn.replied = true;
                 } else if conn.req_len == conn.req_buf.len() {
                     let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     if sock.send_slice(msg) == Ok(msg.len()) {
@@ -743,6 +821,7 @@ fn run() -> Result<(), SysError> {
             // before reusing this socket slot for `accept()`.
             if !sock.is_open() {
                 conn.active = false;
+                conn.in_flight_req_id = None;
             }
         }
 

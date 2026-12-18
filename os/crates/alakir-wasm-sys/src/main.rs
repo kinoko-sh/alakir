@@ -11,12 +11,15 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
     ActorCmd, BLOCK_SIZE, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
-    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, WASM_OP_HTTP, decode_cmd, decode_http_input,
+    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, decode_cmd, decode_http_input,
     encode_blk_read_done, encode_blk_status_done,
 };
+use alakir_ring::{
+    Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer,
+};
 use alakir_syscall::{
-    BlkReq, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, SysError, VirtAddr, WASM_CAP_BLK_EP,
-    WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
+    BlkReq, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, VirtAddr,
+    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
     user::{self, SharedPage},
 };
 use wasmtime::{
@@ -45,9 +48,10 @@ pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
 
 static COUNTER_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 
-// Placed well above the 4 MiB `.bss` arena (~0x0086_0000) and below `USER_STACK_BASE` (0x0200_0000).
+// Spaced 1 MiB apart so multi-page NetWasmChannel (9 pages) and WasmBlkChannel (17 pages)
+// never overlap each other, the 4 MiB `.bss` arena (~0x0086_0000), or USER_STACK_BASE (0x0200_0000).
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0100_0000);
-const SHM_BLK_VA: VirtAddr = VirtAddr(0x0100_1000);
+const SHM_BLK_VA: VirtAddr = VirtAddr(0x0110_0000);
 
 const STEP_FUEL: u64 = 500_000;
 const ACTOR_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
@@ -204,24 +208,25 @@ impl ActorRuntime {
     }
 }
 
-fn reply_bytes(shm_net: SharedPage, status: u16, body: &[u8]) -> [u64; 4] {
-    shm_net.zero();
-    shm_net.write_from(0, body);
-    [status as u64, body.len() as u64, 0, 0]
+fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
+    let mut cqe = NetCqe {
+        req_id,
+        status,
+        len: body.len() as u16,
+        _pad: 0,
+        data: [0; NET_PAYLOAD_BYTES],
+    };
+    cqe.data[..body.len()].copy_from_slice(body);
+    cqe
 }
 
-fn abort_and_reset(
-    actor: &mut ActorRuntime,
-    shm_net: SharedPage,
-    reason: &str,
-    body: &[u8],
-) -> [u64; 4] {
+fn abort_and_reset(actor: &mut ActorRuntime, req_id: u64, reason: &str, body: &[u8]) -> NetCqe {
     uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
     if actor.reset().is_err() {
         uprintln!("{TAG}: FAIL actor reset after abort — exiting loudly");
         user::exit(1);
     }
-    reply_bytes(shm_net, 500, body)
+    make_cqe(req_id, 500, body)
 }
 
 fn blk_call_or_die(req: BlkReq) -> bool {
@@ -235,20 +240,16 @@ fn blk_call_or_die(req: BlkReq) -> bool {
     }
 }
 
-/// Drive the Wasm actor multi-turn state machine for one HTTP request from `netd`.
-fn handle_http_ipc(
-    actor: &mut ActorRuntime,
-    shm_net: SharedPage,
-    shm_blk: SharedPage,
-    req_len: usize,
-) -> [u64; 4] {
-    if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) {
-        return reply_bytes(shm_net, 400, b"bad ipc\n");
+/// Drive the Wasm actor multi-turn state machine for one HTTP request dequeued from `NetWasmChannel`.
+fn handle_http_sqe(actor: &mut ActorRuntime, shm_blk: SharedPage, sqe: &NetSqe) -> NetCqe {
+    let req_len = sqe.len as usize;
+    if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+        return make_cqe(sqe.req_id, 400, b"bad ipc\n");
     }
-    shm_net.read_into(0, &mut actor.scratch.in_buf[..req_len]);
-    if decode_http_input(&actor.scratch.in_buf[..req_len]).is_none() {
-        return reply_bytes(shm_net, 400, b"bad ipc\n");
+    if decode_http_input(&sqe.data[..req_len]).is_none() {
+        return make_cqe(sqe.req_id, 400, b"bad ipc\n");
     }
+    actor.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
     let mut in_len = req_len;
 
     for _ in 0..MAX_TURNS_PER_REQ {
@@ -260,13 +261,13 @@ fn handle_http_ipc(
                     Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
                     _ => "Trap",
                 };
-                return abort_and_reset(actor, shm_net, name, b"wasm trap\n");
+                return abort_and_reset(actor, sqe.req_id, name, b"wasm trap\n");
             }
             Err(StepError::Bounds) => {
-                return abort_and_reset(actor, shm_net, "Bounds", b"wasm bounds\n");
+                return abort_and_reset(actor, sqe.req_id, "Bounds", b"wasm bounds\n");
             }
             Err(StepError::Host) => {
-                return abort_and_reset(actor, shm_net, "HostErr", b"wasm host err\n");
+                return abort_and_reset(actor, sqe.req_id, "HostErr", b"wasm host err\n");
             }
         };
 
@@ -293,25 +294,25 @@ fn handle_http_ipc(
                 if !(200..=599).contains(&status)
                     || ((status == 204 || status == 304) && !body.is_empty())
                 {
-                    return abort_and_reset(actor, shm_net, "BadStatus", b"bad status\n");
+                    return abort_and_reset(actor, sqe.req_id, "BadStatus", b"bad status\n");
                 }
                 if body.len() > MAX_HTTP_BODY_LEN {
-                    return abort_and_reset(actor, shm_net, "BodyTooLarge", b"body too large\n");
+                    return abort_and_reset(actor, sqe.req_id, "BodyTooLarge", b"body too large\n");
                 }
-                return reply_bytes(shm_net, status, body);
+                return make_cqe(sqe.req_id, status, body);
             }
             None => {
-                return abort_and_reset(actor, shm_net, "BadCmd", b"bad actor cmd\n");
+                return abort_and_reset(actor, sqe.req_id, "BadCmd", b"bad actor cmd\n");
             }
         };
 
         let Some(n) = next_in_len else {
-            return abort_and_reset(actor, shm_net, "EncodeErr", b"encode err\n");
+            return abort_and_reset(actor, sqe.req_id, "EncodeErr", b"encode err\n");
         };
         in_len = n;
     }
 
-    abort_and_reset(actor, shm_net, "TooManyTurns", b"too many turns\n")
+    abort_and_reset(actor, sqe.req_id, "TooManyTurns", b"too many turns\n")
 }
 
 fn run() -> Result<(), SysError> {
@@ -325,7 +326,7 @@ fn run() -> Result<(), SysError> {
         )?;
         if slot >= 4 {
             user::expect_err(
-                user::map_shared(CapSlot(slot), VirtAddr(0x0101_0000)),
+                user::map_shared(CapSlot(slot), VirtAddr(0x0120_0000)),
                 SysError::Perm,
                 TAG,
                 "empty slot map_shared",
@@ -353,6 +354,15 @@ fn run() -> Result<(), SysError> {
     )?;
 
     let shm_net = user::map_shared(WASM_CAP_SHM_NET, SHM_NET_VA)?;
+    if shm_net.len() < core::mem::size_of::<NetWasmChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let net_chan = shm_net.as_ptr().cast::<NetWasmChannel>();
+    // Safety: kernel mapped zero-initialized shared region >= size_of::<NetWasmChannel>();
+    // wasm-sys is the sole SQ consumer and sole CQ producer.
+    let mut net_sq = unsafe { Consumer::new(&raw const (*net_chan).sq) };
+    let mut net_cq = unsafe { Producer::new(&raw const (*net_chan).cq) };
+
     let shm_blk = user::map_shared(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
 
     // Verify badge=2 block region bounds for both reads and writes (relative LBA 0..4 only).
@@ -370,18 +380,32 @@ fn run() -> Result<(), SysError> {
     )?;
 
     let mut actor = ActorRuntime::new(COUNTER_CWASM)?;
-    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok)");
+    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok, async-net-ring)");
 
     loop {
         let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-        let reply = if badge != NETD_WASM_BADGE {
-            [SysError::Perm.to_raw() as u64, 0, 0, 0]
-        } else if words[0] == WASM_OP_HTTP {
-            handle_http_ipc(&mut actor, shm_net, shm_blk, words[1] as usize)
+        if badge == NOTIFY_BADGE {
+            if words[0] & NETD_WASM_BADGE.0 != 0 {
+                for _ in 0..NET_RING_CAP {
+                    let sqe = match net_sq.try_pop() {
+                        Ok(Some(s)) => s,
+                        Ok(None) => break,
+                        Err(_) => {
+                            uprintln!("{TAG}: FAIL netd SQ ring corrupt");
+                            return Err(SysError::Fault);
+                        }
+                    };
+                    let cqe = handle_http_sqe(&mut actor, shm_blk, &sqe);
+                    if net_cq.try_push(cqe).is_err() {
+                        uprintln!("{TAG}: FAIL netd CQ ring full/corrupt");
+                        return Err(SysError::Fault);
+                    }
+                }
+            }
         } else {
-            [400, 0, 0, 0]
-        };
-        let _ = user::ipc_reply(reply);
+            // Sync IPC on #wasm is disabled (only supervisor's negative Badge(0) probe reaches here).
+            let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 
 use core::panic::PanicInfo;
 
+use alakir_ring::NET_WASM_PAGES;
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, CLIENT_BLK_BADGE,
     CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM,
@@ -65,7 +66,7 @@ fn run() -> Result<(), SysError> {
     //    only #wasm recv endpoint, SHM_NET_WASM, badged #blk(badge=2), and SHM_WASM_BLK.
     let wasm_sys = user::spawn(ElfId::WasmSys, 0)?;
     user::new_endpoint(wasm_sys, SUP_CAP_WASM_EP, WASM_CAP_EP)?;
-    user::new_shared(1, SUP_CAP_SHM_NET_WASM)?;
+    user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_NET_WASM)?;
     user::grant(
         wasm_sys,
         SUP_CAP_SHM_NET_WASM,
@@ -86,10 +87,14 @@ fn run() -> Result<(), SysError> {
     )?;
 
     // Verify wasm-sys enforces caller badge attenuation: supervisor's unbadged (Badge(0))
-    // copy of #wasm must be rejected with SysError::Perm.
+    // copy of #wasm must be rejected on both sync ipc_call (Perm) and async notify (InvalidArg).
     let unbadged_reply = user::ipc_call(SUP_CAP_WASM_EP, [1, 0, 0, 0])?;
     if SysError::from_raw(unbadged_reply[0] as i64) != Err(SysError::Perm) {
         uprintln!("EL0[supervisor]: FAIL wasm-sys accepted unbadged caller");
+        return Err(SysError::Fault);
+    }
+    if user::notify(SUP_CAP_WASM_EP) != Err(SysError::InvalidArg) {
+        uprintln!("EL0[supervisor]: FAIL kernel allowed notify with badge=0");
         return Err(SysError::Fault);
     }
 

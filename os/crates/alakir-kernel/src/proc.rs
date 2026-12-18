@@ -1,10 +1,10 @@
 use core::arch::asm;
 
 use alakir_syscall::{
-    Badge, CapSlot, ELF_COUNT, ElfId, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT,
-    SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY,
-    SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_SPAWN, SYS_WAIT_EXIT,
-    SYS_WRITE, SYS_YIELD, SysError, VirtAddr,
+    Badge, CapSlot, ELF_COUNT, ElfId, MAX_GRANT_BADGE, NOTIFY_BADGE, SUP_CAP_BLK_MMIO,
+    SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GRANT,
+    SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT,
+    SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
@@ -25,7 +25,6 @@ const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
 const MAX_ELF_IMAGE_PAGES: u64 = 4096; // Per-process static ELF image quota (16 MiB)
 const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA mapping quota (2 MiB)
-const MAX_BADGE: u64 = (1u64 << 63) - 1; // Bit 63 reserved for negative SysError encoding
 
 /// ESR_EL1 Exception Class (bits [31:26]).
 const EC_SVC_AARCH64: u64 = 0x15;
@@ -89,6 +88,7 @@ struct ProcSlot {
     frame: TrapFrame,
     caps: CapTable,
     reply_to: Option<usize>,
+    notify_word: u64,
     dynamic_mapped_pages: u64,
     ipc_scan_cursor: usize,
 }
@@ -102,6 +102,7 @@ impl ProcSlot {
             frame: TrapFrame::zeroed(),
             caps: CapTable::empty(),
             reply_to: None,
+            notify_word: 0,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
         }
@@ -216,6 +217,7 @@ impl Scheduler {
             frame,
             caps: CapTable::empty(),
             reply_to: None,
+            notify_word: 0,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
         };
@@ -450,7 +452,7 @@ fn handle_sys_grant(
             rights,
         } => {
             let new_badge = if rights & RIGHT_RECV != 0 {
-                if badge_or_ro > MAX_BADGE {
+                if badge_or_ro > MAX_GRANT_BADGE {
                     return Err(SysError::InvalidArg);
                 }
                 Badge(badge_or_ro)
@@ -600,7 +602,7 @@ fn handle_sys_map_shared(
     cur: usize,
     cap_slot: CapSlot,
     target_va: VirtAddr,
-) -> Result<u64, SysError> {
+) -> Result<(u64, u64), SysError> {
     let Some(KernelCap::SharedMem { paddr, pages, rw }) = s.procs[cur].caps.get(cap_slot) else {
         return Err(SysError::Perm);
     };
@@ -627,7 +629,7 @@ fn handle_sys_map_shared(
     if let Some(e) = map_err {
         return Err(e);
     }
-    Ok(target_va.as_u64())
+    Ok((target_va.as_u64(), (pages as u64) * PAGE_SIZE))
 }
 
 fn handle_sys_alloc_dma(
@@ -725,6 +727,45 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
     }
 }
 
+fn handle_sys_notify(s: &mut Scheduler, cur: usize, cap_slot: CapSlot) -> Result<u64, SysError> {
+    let Some(KernelCap::Endpoint {
+        owner,
+        owner_gen,
+        badge,
+        rights,
+    }) = s.procs[cur].caps.get(cap_slot)
+    else {
+        return Err(SysError::Perm);
+    };
+    if rights & RIGHT_SEND == 0 || owner == 0 || owner >= MAX_PROCS {
+        return Err(SysError::Perm);
+    }
+    if owner == cur || badge.0 == 0 || badge.0 > MAX_GRANT_BADGE {
+        return Err(SysError::InvalidArg);
+    }
+    if s.procs[owner].generation != owner_gen
+        || matches!(
+            s.procs[owner].state,
+            ProcState::Free | ProcState::Exited(_) | ProcState::Faulted
+        )
+    {
+        return Err(SysError::NotFound);
+    }
+
+    s.procs[owner].notify_word |= badge.0;
+    if matches!(s.procs[owner].state, ProcState::BlockedRecv) {
+        let word = s.procs[owner].notify_word;
+        s.procs[owner].notify_word = 0;
+        s.procs[owner].frame.x[0] = NOTIFY_BADGE.0;
+        s.procs[owner].frame.x[1] = word;
+        s.procs[owner].frame.x[2] = 0;
+        s.procs[owner].frame.x[3] = 0;
+        s.procs[owner].frame.x[4] = 0;
+        s.procs[owner].state = ProcState::Ready;
+    }
+    Ok(0)
+}
+
 fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
     if s.procs[cur].reply_to.is_some() {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
@@ -743,6 +784,18 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
     };
     if rights & RIGHT_RECV == 0 || owner != cur || s.procs[cur].generation != owner_gen {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
+        return Some(cur);
+    }
+
+    // Pending async notification bits wake immediately without setting `reply_to`.
+    if s.procs[cur].notify_word != 0 {
+        let word = s.procs[cur].notify_word;
+        s.procs[cur].notify_word = 0;
+        s.procs[cur].frame.x[0] = NOTIFY_BADGE.0;
+        s.procs[cur].frame.x[1] = word;
+        s.procs[cur].frame.x[2] = 0;
+        s.procs[cur].frame.x[3] = 0;
+        s.procs[cur].frame.x[4] = 0;
         return Some(cur);
     }
 
@@ -914,6 +967,18 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     }
                     prefer_next = Some(cur);
                 }
+                SYS_MAP_SHARED => {
+                    match handle_sys_map_shared(s, cur, CapSlot(a0), VirtAddr(a1)) {
+                        Ok((va, bytes)) => {
+                            s.procs[cur].frame.x[0] = va;
+                            s.procs[cur].frame.x[1] = bytes;
+                        }
+                        Err(e) => {
+                            s.procs[cur].frame.x[0] = encode_result(Err(e));
+                        }
+                    }
+                    prefer_next = Some(cur);
+                }
                 _ => {
                     let res: Result<u64, SysError> = match nr {
                         SYS_WRITE => {
@@ -935,11 +1000,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                             handle_sys_new_endpoint(s, cur, a0, CapSlot(a1), CapSlot(a2))
                         }
                         SYS_NEW_SHARED => handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
-                        SYS_MAP_SHARED => {
-                            handle_sys_map_shared(s, cur, CapSlot(a0), VirtAddr(a1))
-                        }
                         SYS_ALLOC_DMA => handle_sys_alloc_dma(s, cur, a0, VirtAddr(a1)),
                         SYS_IPC_REPLY => handle_sys_ipc_reply(s, cur),
+                        SYS_NOTIFY => handle_sys_notify(s, cur, CapSlot(a0)),
                         _ => Err(SysError::UnknownSyscall),
                     };
                     s.procs[cur].frame.x[0] = encode_result(res);

@@ -17,8 +17,8 @@ BIN_DIR="$TEST_TARGET_DIR/aarch64-unknown-none/$PROFILE"
 CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi)..."
-    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring)..."
+    cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring
 
     echo "==> Building wasm-aot host tool ($HOST_TRIPLE)..."
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
@@ -247,7 +247,7 @@ def run_boot(
         out,
         re.M,
     )
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) — resetting Store", out, re.M)

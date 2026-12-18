@@ -25,6 +25,12 @@ pub const SYS_IPC_RECV: u64 = 12;
 pub const SYS_IPC_REPLY: u64 = 13;
 pub const SYS_WAIT_EXIT: u64 = 14;
 pub const SYS_YIELD: u64 = 15;
+pub const SYS_NOTIFY: u64 = 16;
+
+/// Maximum grantable `Endpoint` badge value (`0..=(1 << 62) - 1`).
+/// Bit 62 is reserved for `NOTIFY_BADGE` (unforgeable by `ipc_call`), bit 63 for `SysError`.
+pub const MAX_GRANT_BADGE: u64 = (1u64 << 62) - 1;
+pub const NOTIFY_BADGE: Badge = Badge(1u64 << 62);
 
 /// Kernel virtual address base (`TTBR1_EL1`).
 pub const KERNEL_VMA_BASE: u64 = 0xFFFF_FF80_0000_0000;
@@ -343,56 +349,81 @@ pub mod user {
         SysError::from_raw(ret).map(|n| n as usize)
     }
 
-    /// Raw-pointer wrapper over a kernel-mapped 4 KiB shared IPC page (avoids `&mut [u8]` aliasing UB).
+    /// Raw-pointer wrapper over a kernel-mapped multi-page shared IPC region (avoids `&mut [u8]` aliasing UB).
     /// Obtainable safely via `user::map_shared`.
     #[derive(Clone, Copy)]
-    pub struct SharedPage(*mut u8);
+    pub struct SharedPage {
+        ptr: *mut u8,
+        len: usize,
+    }
 
     impl SharedPage {
-        /// Construct a `SharedPage` from a verified mapped 4 KiB user virtual address.
+        /// Construct a `SharedPage` from a verified mapped user virtual address and byte length.
         ///
         /// # Safety
-        /// `va` must point to a valid, mapped, writable 4 KiB page for the lifetime of this handle.
+        /// `va..va+len` must be a valid, mapped shared region for the lifetime of this handle.
         #[inline]
-        pub const unsafe fn from_va(va: VirtAddr) -> Self {
-            Self(va.as_usize() as *mut u8)
+        pub const unsafe fn from_va_len(va: VirtAddr, len: usize) -> Self {
+            Self {
+                ptr: va.as_usize() as *mut u8,
+                len,
+            }
+        }
+
+        #[inline]
+        pub const fn as_ptr(&self) -> *mut u8 {
+            self.ptr
+        }
+
+        #[inline]
+        pub const fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        pub const fn is_empty(&self) -> bool {
+            self.len == 0
         }
 
         #[inline]
         pub fn zero(&self) {
-            unsafe { core::ptr::write_bytes(self.0, 0, 4096) };
+            unsafe { core::ptr::write_bytes(self.ptr, 0, self.len) };
         }
 
         #[inline]
         pub fn read_into(&self, offset: usize, dst: &mut [u8]) {
-            assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= 4096));
-            unsafe { core::ptr::copy_nonoverlapping(self.0.add(offset), dst.as_mut_ptr(), dst.len()) };
+            assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= self.len));
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.ptr.add(offset), dst.as_mut_ptr(), dst.len())
+            };
         }
 
         #[inline]
         pub fn write_from(&self, offset: usize, src: &[u8]) {
-            assert!(offset.checked_add(src.len()).is_some_and(|e| e <= 4096));
-            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.0.add(offset), src.len()) };
+            assert!(offset.checked_add(src.len()).is_some_and(|e| e <= self.len));
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len())
+            };
         }
 
-        /// Copy `len` bytes from this shared page into `dst`.
+        /// Copy `len` bytes from this shared region into `dst`.
         ///
         /// # Safety
-        /// `dst` must be valid for writes of `len` bytes and not overlap this shared page.
+        /// `dst` must be valid for writes of `len` bytes and not overlap this shared region.
         #[inline]
         pub unsafe fn copy_to_raw(&self, dst: *mut u8, len: usize) {
-            assert!(len <= 4096);
-            unsafe { core::ptr::copy_nonoverlapping(self.0, dst, len) };
+            assert!(len <= self.len);
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr, dst, len) };
         }
 
-        /// Copy `len` bytes from `src` into this shared page.
+        /// Copy `len` bytes from `src` into this shared region.
         ///
         /// # Safety
-        /// `src` must be valid for reads of `len` bytes and not overlap this shared page.
+        /// `src` must be valid for reads of `len` bytes and not overlap this shared region.
         #[inline]
         pub unsafe fn copy_from_raw(&self, src: *const u8, len: usize) {
-            assert!(len <= 4096);
-            unsafe { core::ptr::copy_nonoverlapping(src, self.0, len) };
+            assert!(len <= self.len);
+            unsafe { core::ptr::copy_nonoverlapping(src, self.ptr, len) };
         }
     }
 
@@ -534,17 +565,34 @@ pub mod user {
     #[inline(always)]
     pub fn map_shared(cap: CapSlot, target_va: VirtAddr) -> Result<SharedPage, SysError> {
         let ret: i64;
+        let bytes: u64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_MAP_SHARED,
                 inlateout("x0") cap.0 => ret,
-                in("x1") target_va.0,
+                inlateout("x1") target_va.0 => bytes,
                 options(nostack),
             );
         }
         let va = VirtAddr(SysError::from_raw(ret)?);
-        Ok(unsafe { SharedPage::from_va(va) })
+        Ok(unsafe { SharedPage::from_va_len(va, bytes as usize) })
+    }
+
+    /// Non-blocking async notification: ORs the endpoint capability's badge into the owner's
+    /// `notify_word` and wakes it if blocked in `ipc_recv`. Returns `Err(NotFound)` if owner exited.
+    #[inline(always)]
+    pub fn notify(cap: CapSlot) -> Result<(), SysError> {
+        let ret: i64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_NOTIFY,
+                inlateout("x0") cap.0 => ret,
+                options(nostack),
+            );
+        }
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]

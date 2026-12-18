@@ -1,0 +1,326 @@
+#![no_std]
+
+//! Lock-free, payload-inline SPSC shared-memory rings for AlakirOS EL0 <-> EL0 async IPC.
+//!
+//! Security properties against a compromised peer process:
+//! - **Payload-inline records:** zero external slot allocator, zero slot-lifecycle/aliasing races.
+//! - **Private cursors:** Producer owns private `local_tail`, Consumer owns private `local_head`.
+//!   Each side loads the peer's cursor ONCE with `Acquire`, checks `delta <= N`, and returns
+//!   `Err(RingErr::CorruptPeer)` if the peer forged an out-of-range or rolled-back index.
+//! - **Copy-once, zero Rust `&`/`&mut` aliasing:** entries are integer-only `#[repr(C)]` `Copy`
+//!   structs with explicit padding (no enums/bools in shared RAM) copied once via raw pointers.
+
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+pub const PAGE_SIZE: usize = 4096;
+
+pub const NET_RING_CAP: usize = 16;
+pub const NET_PAYLOAD_BYTES: usize = 1024;
+
+pub const BLK_RING_CAP: usize = 8;
+pub const BLK_PAYLOAD_BYTES: usize = 4096;
+
+/// Opcodes stored in `BlkSqe::op` (plain integers — never Rust `enum`s in shared memory).
+pub const BLK_OP_READ: u32 = 1;
+pub const BLK_OP_WRITE: u32 = 2;
+pub const BLK_OP_FLUSH: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingErr {
+    Full,
+    CorruptPeer,
+}
+
+/// Cache-line-separated lock-free SPSC ring buffer over power-of-two capacity `N`.
+#[repr(C, align(64))]
+pub struct RingBuf<T: Copy, const N: usize> {
+    head: AtomicU32, // Written ONLY by consumer
+    _pad0: [u8; 60],
+    tail: AtomicU32, // Written ONLY by producer
+    _pad1: [u8; 60],
+    slots: [UnsafeCell<T>; N],
+}
+
+/// Producer endpoint holding a private cursor (never trusts shared `tail`).
+pub struct Producer<T: Copy, const N: usize> {
+    ring: *const RingBuf<T, N>,
+    local_tail: u32,
+}
+
+/// Consumer endpoint holding a private cursor (never trusts shared `head`).
+pub struct Consumer<T: Copy, const N: usize> {
+    ring: *const RingBuf<T, N>,
+    local_head: u32,
+}
+
+impl<T: Copy, const N: usize> Producer<T, N> {
+    /// Construct a `Producer` over a zero-initialized `RingBuf` in mapped shared memory.
+    ///
+    /// # Safety
+    /// - `ring` must point to a valid, properly aligned, zero-initialized `RingBuf<T, N>`
+    ///   mapped for the lifetime of this handle.
+    /// - At most one `Producer` may exist for `ring`.
+    pub const unsafe fn new(ring: *const RingBuf<T, N>) -> Self {
+        assert!(N > 0 && N.is_power_of_two());
+        Self {
+            ring,
+            local_tail: 0,
+        }
+    }
+
+    /// Push one record by value. Fails cleanly with `Full` or `CorruptPeer` (never blocks).
+    pub fn try_push(&mut self, val: T) -> Result<(), RingErr> {
+        // Safety: `ring` is valid; `head` is an `AtomicU32` read with Acquire.
+        let head = unsafe { (*self.ring).head.load(Ordering::Acquire) };
+        let used = self.local_tail.wrapping_sub(head);
+        if used > N as u32 {
+            return Err(RingErr::CorruptPeer);
+        }
+        if used == N as u32 {
+            return Err(RingErr::Full);
+        }
+
+        let idx = (self.local_tail as usize) & (N - 1);
+        unsafe {
+            let dst = (*self.ring).slots[idx].get();
+            ptr::copy_nonoverlapping(&val as *const T, dst, 1);
+            self.local_tail = self.local_tail.wrapping_add(1);
+            (*self.ring).tail.store(self.local_tail, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl<T: Copy, const N: usize> Consumer<T, N> {
+    /// Construct a `Consumer` over a zero-initialized `RingBuf` in mapped shared memory.
+    ///
+    /// # Safety
+    /// - `ring` must point to a valid, properly aligned, zero-initialized `RingBuf<T, N>`
+    ///   mapped for the lifetime of this handle.
+    /// - At most one `Consumer` may exist for `ring`.
+    pub const unsafe fn new(ring: *const RingBuf<T, N>) -> Self {
+        assert!(N > 0 && N.is_power_of_two());
+        Self {
+            ring,
+            local_head: 0,
+        }
+    }
+
+    /// Pop one record by value (copy-once into private memory). Returns `Err(CorruptPeer)` if
+    /// the peer forged an invalid delta `> N`.
+    pub fn try_pop(&mut self) -> Result<Option<T>, RingErr> {
+        let tail = unsafe { (*self.ring).tail.load(Ordering::Acquire) };
+        let avail = tail.wrapping_sub(self.local_head);
+        if avail == 0 {
+            return Ok(None);
+        }
+        if avail > N as u32 {
+            return Err(RingErr::CorruptPeer);
+        }
+
+        let idx = (self.local_head as usize) & (N - 1);
+        let val = unsafe {
+            let src = (*self.ring).slots[idx].get() as *const T;
+            let mut out = MaybeUninit::<T>::uninit();
+            ptr::copy_nonoverlapping(src, out.as_mut_ptr(), 1);
+            self.local_head = self.local_head.wrapping_add(1);
+            (*self.ring).head.store(self.local_head, Ordering::Release);
+            out.assume_init()
+        };
+        Ok(Some(val))
+    }
+}
+
+/// Submission record from `netd` -> `wasm-sys` (inline `encode_http_input` payload).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetSqe {
+    pub req_id: u64,
+    pub len: u32,
+    pub _pad: u32,
+    pub data: [u8; NET_PAYLOAD_BYTES],
+}
+
+/// Completion record from `wasm-sys` -> `netd` (inline HTTP response body).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetCqe {
+    pub req_id: u64,
+    pub status: u16,
+    pub len: u16,
+    pub _pad: u32,
+    pub data: [u8; NET_PAYLOAD_BYTES],
+}
+
+/// Bidirectional shared-memory channel between `netd` and `wasm-sys`.
+#[repr(C, align(4096))]
+pub struct NetWasmChannel {
+    pub sq: RingBuf<NetSqe, NET_RING_CAP>,
+    pub cq: RingBuf<NetCqe, NET_RING_CAP>,
+}
+
+/// Submission record from `wasm-sys` -> `blkd` (inline 4 KiB write payload).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlkSqe {
+    pub io_id: u64,
+    pub lba: u64,
+    pub op: u32,
+    pub _pad: u32,
+    pub data: [u8; BLK_PAYLOAD_BYTES],
+}
+
+/// Completion record from `blkd` -> `wasm-sys` (inline 4 KiB read payload).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlkCqe {
+    pub io_id: u64,
+    pub status: i64,
+    pub _pad0: u64,
+    pub _pad1: u64,
+    pub data: [u8; BLK_PAYLOAD_BYTES],
+}
+
+/// Bidirectional shared-memory channel between `wasm-sys` and `blkd` (queue depth 8).
+#[repr(C, align(4096))]
+pub struct WasmBlkChannel {
+    pub sq: RingBuf<BlkSqe, BLK_RING_CAP>,
+    pub cq: RingBuf<BlkCqe, BLK_RING_CAP>,
+}
+
+pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil(PAGE_SIZE)) as u64;
+pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
+
+const _: () = assert!(NET_WASM_PAGES == 9);
+const _: () = assert!(WASM_BLK_PAGES == 17);
+const _: () = assert!(NET_WASM_PAGES <= 32 && WASM_BLK_PAGES <= 32);
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    use super::*;
+
+    fn zeroed_ring<T: Copy, const N: usize>() -> Box<RingBuf<T, N>> {
+        // Safety: `RingBuf` contains `AtomicU32`, padding, and `T` (plain integers).
+        let layout = core::alloc::Layout::new::<RingBuf<T, N>>();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut RingBuf<T, N> };
+        assert!(!ptr.is_null());
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    #[test]
+    fn spsc_fifo_full_empty_and_wraparound() {
+        let ring = zeroed_ring::<u64, 8>();
+        let ptr = &*ring as *const RingBuf<u64, 8>;
+        let mut prod = unsafe { Producer::new(ptr) };
+        let mut cons = unsafe { Consumer::new(ptr) };
+
+        assert_eq!(cons.try_pop(), Ok(None));
+
+        for round in 0..200u64 {
+            for i in 0..8u64 {
+                assert_eq!(prod.try_push(round * 100 + i), Ok(()));
+            }
+            assert_eq!(prod.try_push(9999), Err(RingErr::Full));
+
+            for i in 0..8u64 {
+                assert_eq!(cons.try_pop(), Ok(Some(round * 100 + i)));
+            }
+            assert_eq!(cons.try_pop(), Ok(None));
+        }
+    }
+
+    #[test]
+    fn u32_wraparound_near_max_is_sound() {
+        let ring = zeroed_ring::<u64, 4>();
+        let ptr = &*ring as *const RingBuf<u64, 4>;
+        // Start near u32::MAX to test wrapping_sub across 0.
+        ring.head.store(u32::MAX - 2, Ordering::SeqCst);
+        ring.tail.store(u32::MAX - 2, Ordering::SeqCst);
+        let mut prod = Producer {
+            ring: ptr,
+            local_tail: u32::MAX - 2,
+        };
+        let mut cons = Consumer {
+            ring: ptr,
+            local_head: u32::MAX - 2,
+        };
+
+        for v in 0..20u64 {
+            assert_eq!(prod.try_push(v), Ok(()));
+            assert_eq!(cons.try_pop(), Ok(Some(v)));
+        }
+    }
+
+    #[test]
+    fn adversarial_peer_corrupt_indices_rejected_without_oob() {
+        let ring = zeroed_ring::<u64, 8>();
+        let ptr = &*ring as *const RingBuf<u64, 8>;
+        let mut prod = unsafe { Producer::new(ptr) };
+        let mut cons = unsafe { Consumer::new(ptr) };
+
+        // 1. Adversarial producer forges huge tail delta.
+        ring.tail.store(1_000_000, Ordering::SeqCst);
+        assert_eq!(cons.try_pop(), Err(RingErr::CorruptPeer));
+
+        // 2. Adversarial producer rolls tail backward behind consumer's local_head.
+        ring.tail.store(0, Ordering::SeqCst);
+        assert_eq!(prod.try_push(1), Ok(()));
+        assert_eq!(cons.try_pop(), Ok(Some(1)));
+        ring.tail.store(0, Ordering::SeqCst);
+        assert_eq!(cons.try_pop(), Err(RingErr::CorruptPeer));
+
+        // 3. Adversarial consumer jumps head past producer's local_tail.
+        ring.head.store(50, Ordering::SeqCst);
+        assert_eq!(prod.try_push(2), Err(RingErr::CorruptPeer));
+
+        // 4. Adversarial consumer rolls head far behind producer's local_tail.
+        ring.head.store(u32::MAX - 100, Ordering::SeqCst);
+        assert_eq!(prod.try_push(2), Err(RingErr::CorruptPeer));
+    }
+
+    #[test]
+    fn randomized_interleaved_push_pop_preserves_order() {
+        let ring = zeroed_ring::<u64, 16>();
+        let ptr = &*ring as *const RingBuf<u64, 16>;
+        let mut prod = unsafe { Producer::new(ptr) };
+        let mut cons = unsafe { Consumer::new(ptr) };
+
+        let mut model: Vec<u64> = Vec::new();
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_val = 1u64;
+        for _ in 0..5000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if rng % 2 == 0 {
+                match prod.try_push(next_val) {
+                    Ok(()) => {
+                        model.push(next_val);
+                        next_val += 1;
+                    }
+                    Err(RingErr::Full) => assert_eq!(model.len(), 16),
+                    Err(RingErr::CorruptPeer) => panic!("unexpected corrupt peer"),
+                }
+            } else {
+                match cons.try_pop() {
+                    Ok(Some(v)) => assert_eq!(v, model.remove(0)),
+                    Ok(None) => assert!(model.is_empty()),
+                    Err(e) => panic!("unexpected pop err: {e:?}"),
+                }
+            }
+        }
+        while let Some(expected) = model.first().copied() {
+            assert_eq!(cons.try_pop(), Ok(Some(expected)));
+            model.remove(0);
+        }
+        assert_eq!(cons.try_pop(), Ok(None));
+    }
+}

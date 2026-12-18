@@ -40,6 +40,7 @@ name = "alakir-netd"
 version = "0.1.0"
 dependencies = [
  "alakir-os-abi",
+ "alakir-ring",
  "alakir-syscall",
  "alakir-virtio",
  "xarxa",
@@ -51,9 +52,14 @@ name = "alakir-os-abi"
 version = "0.1.0"
 
 [[package]]
+name = "alakir-ring"
+version = "0.1.0"
+
+[[package]]
 name = "alakir-supervisor"
 version = "0.1.0"
 dependencies = [
+ "alakir-ring",
  "alakir-syscall",
 ]
 
@@ -74,6 +80,7 @@ version = "0.1.0"
 dependencies = [
  "alakir-heap",
  "alakir-os-abi",
+ "alakir-ring",
  "alakir-syscall",
  "wasmtime",
 ]

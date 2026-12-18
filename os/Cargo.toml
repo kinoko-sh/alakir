@@ -4,6 +4,7 @@ members = [
     "crates/alakir-syscall",
     "crates/alakir-os-abi",
     "crates/alakir-heap",
+    "crates/alakir-ring",
     "crates/alakir-virtio",
     "crates/alakir-init",
     "crates/alakir-supervisor",
