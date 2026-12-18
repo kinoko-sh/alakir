@@ -4,7 +4,8 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, Pid, SysError, VirtAddr, uprintln,
+    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, Pid, SysError,
+    USER_ANON_HEAP_BASE, USER_STACK_GUARD_VA, VirtAddr, uprintln,
     user::{self, SharedPage},
 };
 
@@ -52,6 +53,21 @@ fn run() -> Result<(), SysError> {
         SysError::Fault,
         TAG,
         "last-runnable self ipc_recv",
+    )?;
+
+    // 2b. Negative VA layout checks: SHM mappings must never overlap the stack guard page
+    // or the reserved anonymous heap window.
+    user::expect_err(
+        user::map_shared(CLIENT_CAP_SHM, VirtAddr(USER_STACK_GUARD_VA)),
+        SysError::InvalidArg,
+        TAG,
+        "map_shared stack guard",
+    )?;
+    user::expect_err(
+        user::map_shared(CLIENT_CAP_SHM, VirtAddr(USER_ANON_HEAP_BASE)),
+        SysError::InvalidArg,
+        TAG,
+        "map_shared anon window",
     )?;
 
     // 3. Map shared IPC buffer.

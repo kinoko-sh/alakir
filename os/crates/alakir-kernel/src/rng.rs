@@ -253,7 +253,7 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
         return Err(SysError::Io);
     }
 
-    let dma_pa = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
+    let dma_pa = pmm::alloc_contiguous_dma_zeroed(1).ok_or(SysError::NoMem)?;
     let dma = phys_to_virt(dma_pa).cast::<RngDmaPage>();
 
     // Configure VirtQueue 0 (entropy requestq).

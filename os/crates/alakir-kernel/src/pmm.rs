@@ -1,13 +1,193 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+//! EL1 Physical Memory Manager (PMM) with disjoint contiguous and 4 KiB recycling zones
+//! plus a per-frame ownership state array.
+//!
+//! Locking discipline:
+//! - `PMM` is strictly a **leaf** `SpinLock` (`SCHED_LOCK -> PMM_LOCK`).
+//! - Never log (`UART_LOCK`) or acquire `SCHED_LOCK` while holding `PMM`.
+//! - Frame zeroing always executes **outside** `PMM` so lock hold times stay O(1).
 
 use alakir_syscall::{KERNEL_VMA_BASE, PhysAddr, VirtAddr};
+
+use crate::spin::SpinLock;
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const RAM_SIZE: u64 = 128 * 1024 * 1024; // 128 MiB default QEMU virt RAM
+pub const MAX_RAM_FRAMES: usize = (RAM_SIZE / PAGE_SIZE) as usize; // 32,768 frames
 
-static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
-static END_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Dedicated 8 MiB contiguous zone (2,048 frames) reserved exclusively for DMA & SHM.
+/// Kept disjoint from the 4 KiB recycling free list so 4 KiB churn can never fragment DMA.
+pub const CONTIG_ZONE_PAGES: usize = 2048;
+const CONTIG_BITMAP_WORDS: usize = CONTIG_ZONE_PAGES / 64;
+
+const _: () = assert!(CONTIG_ZONE_PAGES.is_multiple_of(64));
+
+const TAG_KERNEL: u8 = 0;
+const TAG_FREE_4K: u8 = 1;
+const TAG_FREE_CONTIG: u8 = 2;
+const TAG_OWNED: u8 = 3;
+const TAG_PAGE_TABLE: u8 = 4;
+const TAG_SHM: u8 = 5;
+const TAG_DMA: u8 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameMeta {
+    tag: u8,
+    _pad: u8,
+    owner_pid: u16,
+}
+
+impl FrameMeta {
+    const fn kernel() -> Self {
+        Self {
+            tag: TAG_KERNEL,
+            _pad: 0,
+            owner_pid: 0,
+        }
+    }
+
+    const fn new(tag: u8, owner_pid: u16) -> Self {
+        Self {
+            tag,
+            _pad: 0,
+            owner_pid,
+        }
+    }
+}
+
+struct PmmState {
+    initialized: bool,
+    contig_start_idx: usize,
+    contig_free: usize,
+    contig_bitmap: [u64; CONTIG_BITMAP_WORDS],
+    zone_4k_start_idx: usize,
+    zone_4k_total: usize,
+    free_stack: [u32; MAX_RAM_FRAMES],
+    free_top: usize,
+    meta: [FrameMeta; MAX_RAM_FRAMES],
+}
+
+impl PmmState {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            contig_start_idx: 0,
+            contig_free: 0,
+            contig_bitmap: [0; CONTIG_BITMAP_WORDS],
+            zone_4k_start_idx: 0,
+            zone_4k_total: 0,
+            free_stack: [0; MAX_RAM_FRAMES],
+            free_top: 0,
+            meta: [FrameMeta::kernel(); MAX_RAM_FRAMES],
+        }
+    }
+
+    #[inline]
+    fn idx_to_pa(idx: usize) -> PhysAddr {
+        PhysAddr(RAM_BASE + (idx as u64) * PAGE_SIZE)
+    }
+
+    #[inline]
+    fn pa_to_idx(pa: PhysAddr) -> Option<usize> {
+        let raw = pa.as_u64();
+        if !pa.is_aligned(PAGE_SIZE) || !(RAM_BASE..RAM_BASE + RAM_SIZE).contains(&raw) {
+            return None;
+        }
+        Some(((raw - RAM_BASE) / PAGE_SIZE) as usize)
+    }
+
+    fn alloc_4k_raw(&mut self, tag: u8, owner_pid: u16) -> Option<PhysAddr> {
+        debug_assert!(self.initialized);
+        if self.free_top == 0 {
+            return None;
+        }
+        self.free_top -= 1;
+        let idx = self.free_stack[self.free_top] as usize;
+        assert!(
+            idx >= self.zone_4k_start_idx && idx < MAX_RAM_FRAMES,
+            "PMM free_stack index out of 4K zone"
+        );
+        assert!(
+            self.meta[idx].tag == TAG_FREE_4K,
+            "PMM free_stack corruption: popped non-Free4k frame"
+        );
+        self.meta[idx] = FrameMeta::new(tag, owner_pid);
+        Some(Self::idx_to_pa(idx))
+    }
+
+    fn alloc_contig_raw(&mut self, pages: usize, tag: u8) -> Option<PhysAddr> {
+        debug_assert!(self.initialized);
+        if pages == 0 || pages > self.contig_free {
+            return None;
+        }
+
+        // First-fit contiguous run scan over the 2,048-page bitmap.
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for bit in 0..CONTIG_ZONE_PAGES {
+            let word = bit / 64;
+            let mask = 1u64 << (bit % 64);
+            if self.contig_bitmap[word] & mask == 0 {
+                if run_len == 0 {
+                    run_start = bit;
+                }
+                run_len += 1;
+                if run_len == pages {
+                    for off in 0..pages {
+                        let b = run_start + off;
+                        self.contig_bitmap[b / 64] |= 1u64 << (b % 64);
+                        let frame_idx = self.contig_start_idx + b;
+                        assert!(
+                            self.meta[frame_idx].tag == TAG_FREE_CONTIG,
+                            "PMM contiguous bitmap/meta mismatch"
+                        );
+                        self.meta[frame_idx] = FrameMeta::new(tag, 0);
+                    }
+                    self.contig_free -= pages;
+                    return Some(Self::idx_to_pa(self.contig_start_idx + run_start));
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
+    }
+
+    fn try_free_owned_or_pt(&mut self, pa: PhysAddr, expected_pid: u16) -> Result<(), &'static str> {
+        if !self.initialized {
+            return Err("pmm not initialized");
+        }
+        if expected_pid == 0 {
+            return Err("invalid owner_pid 0");
+        }
+        let idx = Self::pa_to_idx(pa).ok_or("unaligned or out-of-RAM frame")?;
+        if idx < self.zone_4k_start_idx {
+            return Err("frame outside 4K recycling zone");
+        }
+        let m = self.meta[idx];
+        match m.tag {
+            TAG_OWNED | TAG_PAGE_TABLE => {}
+            TAG_FREE_4K => return Err("double free of 4K frame"),
+            TAG_KERNEL => return Err("attempted free of Kernel frame"),
+            TAG_DMA => return Err("attempted free of DMA frame"),
+            TAG_SHM => return Err("attempted free of SHM frame"),
+            _ => return Err("attempted free of invalid frame tag"),
+        }
+        if m.owner_pid != expected_pid {
+            return Err("frame owner_pid mismatch");
+        }
+        if self.free_top >= self.zone_4k_total {
+            return Err("4K free stack overflow");
+        }
+        self.meta[idx] = FrameMeta::new(TAG_FREE_4K, 0);
+        self.free_stack[self.free_top] = idx as u32;
+        self.free_top += 1;
+        Ok(())
+    }
+}
+
+static PMM: SpinLock<PmmState> = SpinLock::new(PmmState::new());
 
 #[inline]
 pub const fn checked_align_up(addr: u64, align: u64) -> Option<u64> {
@@ -37,43 +217,150 @@ pub const fn virt_to_phys(va: VirtAddr) -> PhysAddr {
     PhysAddr(va.as_u64() - KERNEL_VMA_BASE)
 }
 
-/// Initialize the 4 KiB physical frame allocator after the kernel image.
+#[inline]
+fn zero_frames(pa: PhysAddr, pages: usize) {
+    let bytes = pages * (PAGE_SIZE as usize);
+    unsafe {
+        core::ptr::write_bytes(phys_to_virt(pa), 0, bytes);
+    }
+}
+
+/// Initialize the two-zone physical frame allocator after the kernel image.
 pub fn init(free_start: PhysAddr) {
     let start = align_up(free_start.as_u64(), PAGE_SIZE);
     let end = RAM_BASE + RAM_SIZE;
-    assert!(start < end, "no free RAM for frame allocator");
-    NEXT_FRAME.store(start, Ordering::SeqCst);
-    END_FRAME.store(end, Ordering::SeqCst);
+    assert!(
+        start >= RAM_BASE && start < end,
+        "free_start out of physical RAM bounds"
+    );
+    let start_idx = ((start - RAM_BASE) / PAGE_SIZE) as usize;
+    let contig_end = start_idx + CONTIG_ZONE_PAGES;
+    assert!(
+        contig_end < MAX_RAM_FRAMES,
+        "insufficient RAM for PMM contiguous + 4K zones"
+    );
+
+    let mut st = PMM.lock();
+    assert!(!st.initialized, "PMM::init called twice");
+    st.contig_start_idx = start_idx;
+    st.contig_free = CONTIG_ZONE_PAGES;
+    st.contig_bitmap = [0; CONTIG_BITMAP_WORDS];
+    st.zone_4k_start_idx = contig_end;
+    st.zone_4k_total = MAX_RAM_FRAMES - contig_end;
+    st.free_top = 0;
+
+    for idx in start_idx..contig_end {
+        st.meta[idx] = FrameMeta::new(TAG_FREE_CONTIG, 0);
+    }
+    // Push high-to-low so allocations pop lower physical addresses first.
+    for idx in (contig_end..MAX_RAM_FRAMES).rev() {
+        st.meta[idx] = FrameMeta::new(TAG_FREE_4K, 0);
+        let top = st.free_top;
+        st.free_stack[top] = idx as u32;
+        st.free_top = top + 1;
+    }
+    st.initialized = true;
 }
 
-/// Allocate one zeroed 4 KiB physical page frame.
-pub fn alloc_zeroed() -> Option<PhysAddr> {
-    alloc_contiguous_zeroed(1)
-}
-
-/// Allocate `pages` contiguous zeroed 4 KiB physical frames without poisoning state on OOM.
-pub fn alloc_contiguous_zeroed(pages: usize) -> Option<PhysAddr> {
-    if pages == 0 {
-        return None;
-    }
-    let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
-    let end = END_FRAME.load(Ordering::SeqCst);
-
-    let mut cur = NEXT_FRAME.load(Ordering::SeqCst);
-    loop {
-        let next = cur.checked_add(bytes)?;
-        if next > end {
-            return None;
-        }
-        match NEXT_FRAME.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
-
-    let pa = PhysAddr(cur);
-    unsafe {
-        core::ptr::write_bytes(phys_to_virt(pa), 0, bytes as usize);
-    }
+/// Allocate one zeroed 4 KiB frame permanently owned by the kernel (TTBR1 tables, EL1 stacks).
+pub fn alloc_kernel_zeroed() -> Option<PhysAddr> {
+    let pa = PMM.lock().alloc_4k_raw(TAG_KERNEL, 0)?;
+    zero_frames(pa, 1);
     Some(pa)
+}
+
+/// Allocate one zeroed 4 KiB private data/code/stack frame owned by EL0 `owner_pid`.
+pub fn alloc_owned_zeroed(owner_pid: u16) -> Option<PhysAddr> {
+    assert!(owner_pid != 0, "alloc_owned_zeroed requires non-zero pid");
+    let pa = PMM.lock().alloc_4k_raw(TAG_OWNED, owner_pid)?;
+    zero_frames(pa, 1);
+    Some(pa)
+}
+
+/// Allocate one zeroed 4 KiB L1/L2/L3 page-table frame owned by EL0 `owner_pid`.
+pub fn alloc_pt_zeroed(owner_pid: u16) -> Option<PhysAddr> {
+    assert!(owner_pid != 0, "alloc_pt_zeroed requires non-zero pid");
+    let pa = PMM.lock().alloc_4k_raw(TAG_PAGE_TABLE, owner_pid)?;
+    zero_frames(pa, 1);
+    Some(pa)
+}
+
+/// Allocate `pages` contiguous zeroed DMA frames from the dedicated contiguous zone.
+/// DMA frames are NEVER recycled without an SMMU/IOMMU.
+pub fn alloc_contiguous_dma_zeroed(pages: usize) -> Option<PhysAddr> {
+    let pa = PMM.lock().alloc_contig_raw(pages, TAG_DMA)?;
+    zero_frames(pa, pages);
+    Some(pa)
+}
+
+/// Allocate `pages` contiguous zeroed SHM frames from the dedicated contiguous zone.
+pub fn alloc_contiguous_shm_zeroed(pages: usize) -> Option<PhysAddr> {
+    let pa = PMM.lock().alloc_contig_raw(pages, TAG_SHM)?;
+    zero_frames(pa, pages);
+    Some(pa)
+}
+
+/// Checked variant of `free_owned_or_pt` returning `Err` on ownership/state violations.
+pub fn try_free_owned_or_pt(pa: PhysAddr, expected_pid: u16) -> Result<(), &'static str> {
+    PMM.lock().try_free_owned_or_pt(pa, expected_pid)
+}
+
+/// Return a reclaimed `Owned` or `PageTable` frame to the 4 KiB recycling free list.
+/// Panics immediately on double-free, wrong `expected_pid`, or invalid frame state.
+pub fn free_owned_or_pt(pa: PhysAddr, expected_pid: u16) {
+    if let Err(reason) = try_free_owned_or_pt(pa, expected_pid) {
+        panic!(
+            "PMM invalid free (pa={:#x}, expected_pid={}): {}",
+            pa.as_u64(),
+            expected_pid,
+            reason
+        );
+    }
+}
+
+/// Current number of free 4 KiB frames in the recycling zone (exact leak-detection oracle).
+pub fn free_4k_frames() -> usize {
+    PMM.lock().free_top
+}
+
+/// Total capacity of the 4 KiB recycling zone in frames.
+pub fn total_4k_frames() -> usize {
+    PMM.lock().zone_4k_total
+}
+
+/// Current number of free 4 KiB frames in the dedicated contiguous DMA/SHM zone.
+pub fn free_contig_frames() -> usize {
+    PMM.lock().contig_free
+}
+
+/// Boot-time negative self-tests proving frame ownership enforcement and zero-leak recycling.
+pub fn run_self_tests() {
+    let base_4k = free_4k_frames();
+    let base_contig = free_contig_frames();
+    let contig_sample_pa = {
+        let st = PMM.lock();
+        PmmState::idx_to_pa(st.contig_start_idx)
+    };
+
+    let f_owned = alloc_owned_zeroed(999).expect("pmm self-test alloc_owned");
+    let f_pt = alloc_pt_zeroed(999).expect("pmm self-test alloc_pt");
+    assert_eq!(free_4k_frames(), base_4k - 2);
+
+    // Negative checks: wrong PID, Kernel frame, Contig zone frame, unaligned PA.
+    assert!(try_free_owned_or_pt(f_owned, 998).is_err());
+    assert!(try_free_owned_or_pt(PhysAddr(RAM_BASE), 999).is_err());
+    assert!(try_free_owned_or_pt(contig_sample_pa, 999).is_err());
+    assert!(try_free_owned_or_pt(PhysAddr(f_owned.as_u64() + 16), 999).is_err());
+    assert_eq!(free_4k_frames(), base_4k - 2);
+
+    // Valid frees restore exact baseline.
+    free_owned_or_pt(f_owned, 999);
+    free_owned_or_pt(f_pt, 999);
+    assert_eq!(free_4k_frames(), base_4k);
+    assert_eq!(free_contig_frames(), base_contig);
+
+    // Double-free is strictly rejected without mutating free count.
+    assert!(try_free_owned_or_pt(f_owned, 999).is_err());
+    assert!(try_free_owned_or_pt(f_pt, 999).is_err());
+    assert_eq!(free_4k_frames(), base_4k);
 }

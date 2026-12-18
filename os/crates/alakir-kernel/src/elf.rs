@@ -1,4 +1,4 @@
-use alakir_syscall::VirtAddr;
+use alakir_syscall::{USER_ANON_HEAP_BASE, USER_ANON_HEAP_END, VirtAddr};
 
 use crate::mmu::{self, PagePerm, PageTable};
 use crate::pmm::{self, PAGE_SIZE, align_down, checked_align_up, phys_to_virt};
@@ -73,6 +73,8 @@ pub fn load_elf_into_user_pt(
         return Err(ElfError::BadHeader);
     }
 
+    let owner_pid = pt.owner_pid();
+    assert!(owner_pid != 0, "load_elf_into_user_pt requires a user PageTable");
     let mut mapped_pages = 0u64;
 
     for i in 0..phnum {
@@ -119,6 +121,9 @@ pub fn load_elf_into_user_pt(
         if seg_start < stack_end && seg_end > stack_start {
             return Err(ElfError::OverlappingSegment);
         }
+        if seg_start < USER_ANON_HEAP_END && seg_end > USER_ANON_HEAP_BASE {
+            return Err(ElfError::OverlappingSegment);
+        }
 
         let mut raw_va = seg_start;
         while raw_va < seg_end {
@@ -130,13 +135,10 @@ pub fn load_elf_into_user_pt(
                 return Err(ElfError::OverlappingSegment);
             }
 
-            let pa = pmm::alloc_zeroed().ok_or(ElfError::OutOfMemory)?;
-            let dst_page = phys_to_virt(pa);
-
             let page_end = raw_va + PAGE_SIZE;
             let copy_start = raw_va.max(p_vaddr);
             let copy_end = page_end.min(file_end);
-            if copy_start < copy_end {
+            let copy_slice: Option<(usize, &[u8])> = if copy_start < copy_end {
                 let len = (copy_end - copy_start) as usize;
                 let src_off = usize::try_from(
                     p_offset
@@ -147,15 +149,27 @@ pub fn load_elf_into_user_pt(
                 let src_end = src_off.checked_add(len).ok_or(ElfError::Truncated)?;
                 let dst_off = (copy_start - raw_va) as usize;
                 let src = bytes.get(src_off..src_end).ok_or(ElfError::Truncated)?;
+                Some((dst_off, src))
+            } else {
+                None
+            };
+
+            let pa = pmm::alloc_owned_zeroed(owner_pid).ok_or(ElfError::OutOfMemory)?;
+            let dst_page = phys_to_virt(pa);
+
+            if let Some((dst_off, src)) = copy_slice {
                 unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_page.add(dst_off), len);
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_page.add(dst_off), src.len());
                 }
             }
 
             if perm == PagePerm::UserRx {
                 mmu::sync_icache_for_range(dst_page, PAGE_SIZE as usize);
             }
-            pt.map_page(va, pa, perm).map_err(|_| ElfError::OutOfMemory)?;
+            if pt.map_owned_page(va, pa, perm).is_err() {
+                pmm::free_owned_or_pt(pa, owner_pid);
+                return Err(ElfError::OutOfMemory);
+            }
             mapped_pages += 1;
             raw_va += PAGE_SIZE;
         }

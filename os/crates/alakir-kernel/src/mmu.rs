@@ -28,6 +28,9 @@ const AP_EL0_BIT: u64 = 1 << 6;
 
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
+/// ARMv8 Stage-1 software-defined L3 PTE bit `[55]` marking private EL0 frames owned by this process
+/// (ELF segments, stack, and anonymous heap). Borrowed mappings (MMIO, SHM, DMA) NEVER set this bit.
+const PTE_SW_OWNED: u64 = 1 << 55;
 
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
@@ -67,20 +70,32 @@ impl PagePerm {
 #[derive(Clone, Copy)]
 pub struct PageTable {
     root: PhysAddr,
+    owner_pid: u16,
 }
 
 impl PageTable {
-    pub fn new() -> Result<Self, SysError> {
-        let root = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
-        Ok(Self { root })
+    pub fn new_kernel() -> Result<Self, SysError> {
+        let root = pmm::alloc_kernel_zeroed().ok_or(SysError::NoMem)?;
+        Ok(Self { root, owner_pid: 0 })
     }
 
+    pub fn new_user(owner_pid: u16) -> Result<Self, SysError> {
+        assert!(owner_pid != 0, "user PageTable requires non-zero owner_pid");
+        let root = pmm::alloc_pt_zeroed(owner_pid).ok_or(SysError::NoMem)?;
+        Ok(Self { root, owner_pid })
+    }
+
+    /// Read-only handle to an already-installed `TTBR0` root (used on lock-free syscall fast paths).
     pub const fn from_root(root: PhysAddr) -> Self {
-        Self { root }
+        Self { root, owner_pid: 0 }
     }
 
     pub const fn root_paddr(&self) -> PhysAddr {
         self.root
+    }
+
+    pub const fn owner_pid(&self) -> u16 {
+        self.owner_pid
     }
 
     fn table_ref(&self, pa: PhysAddr) -> &[u64; 512] {
@@ -99,17 +114,21 @@ impl PageTable {
             }
             return Ok(PhysAddr(entry & ADDR_MASK));
         }
-        let child = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
+        let child = if self.owner_pid == 0 {
+            pmm::alloc_kernel_zeroed().ok_or(SysError::NoMem)?
+        } else {
+            pmm::alloc_pt_zeroed(self.owner_pid).ok_or(SysError::NoMem)?
+        };
         self.table_mut(parent)[index] = (child.as_u64() & ADDR_MASK) | DESC_TABLE | DESC_VALID;
         Ok(child)
     }
 
-    /// Map a single 4 KiB page (`va` -> `pa`) with strict W^X permissions.
-    pub fn map_page(
+    fn map_page_inner(
         &mut self,
         va: VirtAddr,
         pa: PhysAddr,
         perm: PagePerm,
+        sw_bits: u64,
     ) -> Result<(), SysError> {
         if !va.is_aligned(PAGE_SIZE) || !pa.is_aligned(PAGE_SIZE) {
             return Err(SysError::InvalidArg);
@@ -121,8 +140,130 @@ impl PageTable {
 
         let l2 = self.next_table(self.root, l1_idx)?;
         let l3 = self.next_table(l2, l2_idx)?;
-        self.table_mut(l3)[l3_idx] = (pa.as_u64() & ADDR_MASK) | perm.attrs() | DESC_TABLE | DESC_VALID;
+        self.table_mut(l3)[l3_idx] =
+            (pa.as_u64() & ADDR_MASK) | perm.attrs() | sw_bits | DESC_TABLE | DESC_VALID;
         Ok(())
+    }
+
+    /// Map a kernel or borrowed EL0 4 KiB page (`MMIO`, `SHM`, `DMA`) without `PTE_SW_OWNED`.
+    pub fn map_page(
+        &mut self,
+        va: VirtAddr,
+        pa: PhysAddr,
+        perm: PagePerm,
+    ) -> Result<(), SysError> {
+        self.map_page_inner(va, pa, perm, 0)
+    }
+
+    /// Map a private EL0 4 KiB page (`ELF`, stack, anon heap) tagged with `PTE_SW_OWNED`
+    /// so `reclaim_user_address_space` frees it deterministically on process termination.
+    pub fn map_owned_page(
+        &mut self,
+        va: VirtAddr,
+        pa: PhysAddr,
+        perm: PagePerm,
+    ) -> Result<(), SysError> {
+        assert!(self.owner_pid != 0, "map_owned_page requires a user PageTable");
+        self.map_page_inner(va, pa, perm, PTE_SW_OWNED)
+    }
+
+    /// Clear a single 4 KiB L3 PTE and broadcast Inner-Shareable TLB invalidation (`tlbi vae1is`).
+    /// Returns the prior L3 descriptor if the page was mapped.
+    pub fn unmap_page_raw(&mut self, va: VirtAddr) -> Option<u64> {
+        let raw_va = va.as_u64();
+        if !va.is_aligned(PAGE_SIZE) || raw_va >= (1u64 << 39) {
+            return None;
+        }
+        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
+        let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
+
+        let l1_e = self.table_ref(self.root)[l1_idx];
+        if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+            return None;
+        }
+        let l2_e = self.table_ref(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
+        if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+            return None;
+        }
+        let l3_pa = PhysAddr(l2_e & ADDR_MASK);
+        let old = self.table_ref(l3_pa)[l3_idx];
+        if old & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+            return None;
+        }
+        self.table_mut(l3_pa)[l3_idx] = 0;
+        let va_operand = (raw_va >> 12) & 0x0FFF_FFFF_FFFF;
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vae1is, {va}",
+                "dsb ish",
+                "isb",
+                va = in(reg) va_operand,
+                options(nostack),
+            );
+        }
+        Some(old)
+    }
+
+    /// Reclaim every `PTE_SW_OWNED` data frame and every L3/L2/L1 page-table frame belonging
+    /// to this EL0 address space. Borrowed mappings (`MMIO`, `SHM`, `DMA`) are skipped.
+    ///
+    /// # Safety Contract (Enforced by Caller)
+    /// No CPU may still hold `self.root` in `TTBR0_EL1` (the caller MUST have executed
+    /// `switch_user_ttbr0(None)` or switched to another root first).
+    pub fn reclaim_user_address_space(self) {
+        let owner_pid = self.owner_pid;
+        assert!(owner_pid != 0, "cannot reclaim kernel or non-owned PageTable");
+
+        // Broadcast full Inner-Shareable TLB + walk-cache flush BEFORE freeing any table or data frame.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack),
+            );
+        }
+
+        let mut freed_exec = false;
+        for l1_idx in 0..512 {
+            let l1_e = self.table_ref(self.root)[l1_idx];
+            if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+                continue;
+            }
+            let l2_pa = PhysAddr(l1_e & ADDR_MASK);
+            for l2_idx in 0..512 {
+                let l2_e = self.table_ref(l2_pa)[l2_idx];
+                if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+                    continue;
+                }
+                let l3_pa = PhysAddr(l2_e & ADDR_MASK);
+                for l3_idx in 0..512 {
+                    let l3_e = self.table_ref(l3_pa)[l3_idx];
+                    if l3_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+                        continue;
+                    }
+                    if (l3_e & PTE_SW_OWNED) != 0 {
+                        if (l3_e & UXN) == 0 {
+                            freed_exec = true;
+                        }
+                        pmm::free_owned_or_pt(PhysAddr(l3_e & ADDR_MASK), owner_pid);
+                    }
+                }
+                pmm::free_owned_or_pt(l3_pa, owner_pid);
+            }
+            pmm::free_owned_or_pt(l2_pa, owner_pid);
+        }
+        pmm::free_owned_or_pt(self.root, owner_pid);
+
+        // Ensure no stale VIPT/PIPT I-cache lines survive before recycled frames are reused.
+        if freed_exec {
+            unsafe {
+                asm!("ic ialluis", "dsb ish", "isb", options(nostack));
+            }
+        }
     }
 
     /// Map a 2 MiB-aligned region using an L2 block descriptor.
@@ -217,7 +358,7 @@ pub static mut KERNEL_TTBR1_PA: u64 = 0;
 /// map GICv3 `GICD` (64 KiB) + `GICR` (`num_cpus * 128 KiB`), and map guarded 64 KiB EL1 stacks
 /// for all secondary CPUs `1..num_cpus`. All `TTBR1_EL1` mappings are frozen BEFORE `PSCI CPU_ON`.
 pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
-    let mut pt = PageTable::new().expect("OOM building kernel page table");
+    let mut pt = PageTable::new_kernel().expect("OOM building kernel page table");
 
     pt.map_page(
         VirtAddr(KERNEL_VMA_BASE + UART0_PHYS),
@@ -256,7 +397,7 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
         let slot_base = CPU_STACK_VA_BASE + (i as u64) * CPU_STACK_SLOT_STRIDE;
         let stack_base = slot_base + CPU_STACK_BYTES;
         for p in 0..CPU_STACK_PAGES {
-            let pa = pmm::alloc_zeroed().expect("OOM allocating secondary CPU stack");
+            let pa = pmm::alloc_kernel_zeroed().expect("OOM allocating secondary CPU stack");
             pt.map_page(
                 VirtAddr(stack_base + p * PAGE_SIZE),
                 pa,
@@ -386,12 +527,15 @@ pub fn switch_user_ttbr0(root: Option<PhysAddr>) {
     }
 }
 
-/// Clean D-cache to PoU and broadcast I-cache invalidation (`ic ivau`) across all Inner-Shareable CPUs.
+/// Clean D-cache to PoU and broadcast I-cache invalidation across all Inner-Shareable CPUs.
+/// Uses `ic ivau` on PIPT L1 I-caches (`CTR_EL0.L1Ip == 0b11`) and `ic ialluis` on VIPT/VPIPT
+/// so writes through a kernel `TTBR1` alias never leave stale user `TTBR0` I-cache lines.
 pub fn sync_icache_for_range(vaddr: *const u8, len: usize) {
     let ctr: u64;
     unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
     let dmin_words = (ctr >> 16) & 0xF;
     let imin_words = ctr & 0xF;
+    let l1ip = (ctr >> 14) & 0b11;
     let dline = 4u64 << dmin_words;
     let iline = 4u64 << imin_words;
 
@@ -405,12 +549,16 @@ pub fn sync_icache_for_range(vaddr: *const u8, len: usize) {
         }
         asm!("dsb ish", options(nostack));
 
-        let istart = (vaddr as u64) & !(iline - 1);
-        let iend = align_up((vaddr as u64) + (len as u64), iline);
-        let mut iaddr = istart;
-        while iaddr < iend {
-            asm!("ic ivau, {}", in(reg) iaddr, options(nostack));
-            iaddr += iline;
+        if l1ip == 0b11 {
+            let istart = (vaddr as u64) & !(iline - 1);
+            let iend = align_up((vaddr as u64) + (len as u64), iline);
+            let mut iaddr = istart;
+            while iaddr < iend {
+                asm!("ic ivau, {}", in(reg) iaddr, options(nostack));
+                iaddr += iline;
+            }
+        } else {
+            asm!("ic ialluis", options(nostack));
         }
         asm!("dsb ish", "isb", options(nostack));
     }

@@ -1301,6 +1301,7 @@ def run_boot(
     assert re.search(r"^EL1: trapped EL0 kernel-read fault \(pid=2, ec=0x24", out, re.M)
     assert re.search(r"^EL1: trapped EL0 W\^X violation \(pid=3, ec=0x24", out, re.M)
     assert re.search(r"^EL1: GICv3 \+ ARM timer preemption verified \(preempt_irqs=[1-9]\d*, quantum_ms=5\)", out, re.M)
+    assert re.search(r"^EL1: PMM zero-leak verified \(1000x spawn/exit, free_4k_frames=[1-9]\d* unchanged\)$", out, re.M)
     assert re.search(rf"^EL1: GICv3 SMP active \({smp_cpus}/{smp_cpus} CPUs online via PSCI CPU_ON,", out, re.M)
 
     blk_m = re.search(r"^EL1: discovered virtio-blk-pci BAR at (0x[0-9a-f]+)", out, re.M)

@@ -21,8 +21,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_syscall::{
-    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
-    VirtAddr, pack_boot_cluster_cfg,
+    INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO,
+    INIT_MODE_PREEMPT_SPIN, VirtAddr, pack_boot_cluster_cfg,
 };
 
 use crate::cap::KernelCap;
@@ -94,9 +94,15 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     gic::init_distributor();
     gic::init_cpu(gicr_bytes);
     kprintln!(
-        "EL1: strict 4 KiB W^X TTBR1_EL1 + GICv3 active (free_ram_start={:#x})",
-        kernel_end_phys.as_u64()
+        "EL1: strict 4 KiB W^X TTBR1_EL1 + GICv3 active (free_ram_start={:#x}, free_4k_frames={}/{}, free_contig_frames={})",
+        kernel_end_phys.as_u64(),
+        pmm::free_4k_frames(),
+        pmm::total_4k_frames(),
+        pmm::free_contig_frames()
     );
+
+    pmm::run_self_tests();
+    let baseline_4k = pmm::free_4k_frames();
 
     // Run single-core Slice 01/06 isolation & timer-preemption checks BEFORE bringing secondaries online.
     match proc::run_single_elf(INIT_ELF, INIT_MODE_HELLO) {
@@ -144,6 +150,32 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         }
         other => panic!("preempt spin unexpected outcome: {other:?}"),
     }
+
+    assert_eq!(
+        pmm::free_4k_frames(),
+        baseline_4k,
+        "PMM leaked frames across single-ELF isolation/fault checks"
+    );
+
+    // Slice 16a-1 gate proof: 1,000x EL0 spawn/exit must reclaim 100% of owned + PT frames
+    // (>35,000 frame alloc/free cycles, exceeding the entire 32,768-frame 128 MiB physical RAM).
+    const ZERO_LEAK_ITERS: usize = 1000;
+    for iter in 0..ZERO_LEAK_ITERS {
+        match proc::run_single_elf(INIT_ELF, INIT_MODE_EXIT_SILENT) {
+            ProcessOutcome::Exited(0) => {}
+            other => panic!("PMM zero-leak iter {iter} unexpected outcome: {other:?}"),
+        }
+    }
+    let after_zero_leak = pmm::free_4k_frames();
+    assert_eq!(
+        after_zero_leak, baseline_4k,
+        "PMM frame leak across {ZERO_LEAK_ITERS}x spawn/exit: before={baseline_4k}, after={after_zero_leak}"
+    );
+    kprintln!(
+        "EL1: PMM zero-leak verified ({}x spawn/exit, free_4k_frames={} unchanged)",
+        ZERO_LEAK_ITERS,
+        after_zero_leak
+    );
 
     // Discover page-isolated VirtIO-PCI devices (blk, net, rng) over PCIe ECAM Bus 0.
     let devs = pci::probe_virtio_pci();
@@ -238,6 +270,11 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
+    let after_system_4k = pmm::free_4k_frames();
+    assert_eq!(
+        after_system_4k, baseline_4k,
+        "PMM leaked 4K frames across SMP run_system lifecycle: before={baseline_4k}, after={after_system_4k}"
+    );
     rng::quiesce();
     let peak_online = percpu::online_count();
     proc::shutdown_secondaries();

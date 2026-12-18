@@ -56,6 +56,22 @@ pub const NOTIFY_BADGE: Badge = Badge(1u64 << 62);
 /// Kernel virtual address base (`TTBR1_EL1`).
 pub const KERNEL_VMA_BASE: u64 = 0xFFFF_FF80_0000_0000;
 
+/// Disjoint EL0 virtual address space layout enforced by EL1 across ELF loading,
+/// device/SHM/DMA mappings, and anonymous heap mappings:
+/// - `USER_VA_MIN .. USER_STACK_GUARD_VA`: ELF segments + early fixed driver mappings
+/// - `USER_STACK_GUARD_VA .. USER_STACK_BASE`: unmapped 4 KiB stack guard page
+/// - `USER_STACK_BASE .. USER_STACK_END`: 128 KiB private EL0 stack (`USER_STACK_PAGES = 32`)
+/// - `USER_STACK_END .. USER_ANON_HEAP_BASE`: dynamic SHM / MMIO / DMA mappings
+/// - `USER_ANON_HEAP_BASE .. USER_ANON_HEAP_END`: reserved 1 GiB anonymous heap window
+pub const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
+pub const USER_STACK_BASE: u64 = 0x0000_0000_0200_0000;
+pub const USER_STACK_PAGES: u64 = 32;
+pub const USER_STACK_GUARD_VA: u64 = USER_STACK_BASE - 4096;
+pub const USER_STACK_END: u64 = USER_STACK_BASE + USER_STACK_PAGES * 4096;
+pub const USER_ANON_HEAP_BASE: u64 = 0x0000_0000_1000_0000;
+pub const USER_ANON_HEAP_END: u64 = 0x0000_0000_5000_0000;
+pub const USER_VA_MAX: u64 = 1u64 << 39;
+
 /// Typed syscall / IPC error codes encoded as negative `i64` in `x0`.
 #[repr(i64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +301,7 @@ pub const INIT_MODE_HELLO: u64 = 0;
 pub const INIT_MODE_FAULT_KERNEL_READ: u64 = 1;
 pub const INIT_MODE_FAULT_WX_WRITE: u64 = 2;
 pub const INIT_MODE_PREEMPT_SPIN: u64 = 3;
+pub const INIT_MODE_EXIT_SILENT: u64 = 4;
 
 /// Well-known capability slots handed to PID 1 (`supervisor`) by EL1.
 pub const SUP_CAP_ROOT: CapSlot = CapSlot(0);

@@ -6,7 +6,9 @@ use alakir_syscall::{
     SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT,
     SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO,
     SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START,
-    SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, VirtAddr,
+    SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, USER_ANON_HEAP_BASE, USER_ANON_HEAP_END,
+    USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_VA_MAX,
+    USER_VA_MIN, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
@@ -24,10 +26,6 @@ use crate::uart::Uart;
 
 pub const MAX_PROCS: usize = 16;
 
-const USER_STACK_BASE: VirtAddr = VirtAddr(0x0000_0000_0200_0000);
-const USER_STACK_PAGES: u64 = 32; // 128 KiB EL0 stack
-const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
-const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
 const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
@@ -154,12 +152,29 @@ impl Scheduler {
     }
 
     fn reset(&mut self, elfs: [&'static [u8]; ELF_COUNT]) {
+        for slot in &self.procs {
+            assert!(
+                slot.page_table.is_none(),
+                "Scheduler::reset called with unreclaimed EL0 PageTable"
+            );
+        }
         self.procs = [ProcSlot::empty(); MAX_PROCS];
         self.root_pid = 0;
         self.next_gen = 1;
         self.root_outcome = None;
         self.shutdown = false;
         self.elfs = elfs;
+    }
+
+    /// Reclaim all remaining live/zombie EL0 address spaces after every CPU has exited EL0
+    /// and disabled `TTBR0_EL1`.
+    fn reclaim_all_remaining_procs(&mut self) {
+        for i in 1..MAX_PROCS {
+            if let Some(pt) = self.procs[i].page_table.take() {
+                pt.reclaim_user_address_space();
+            }
+            self.procs[i] = ProcSlot::empty();
+        }
     }
 
     /// True if any PID other than `exclude` is runnable (`Ready`) or currently `Running` on another CPU.
@@ -256,27 +271,39 @@ impl Scheduler {
             .find(|&i| matches!(self.procs[i].state, ProcState::Free))
             .ok_or(SysError::NoMem)?;
 
-        let mut pt = PageTable::new()?;
-        let stack_start = USER_STACK_BASE.as_u64();
-        let stack_end = stack_start + USER_STACK_PAGES * PAGE_SIZE;
-        let (entry, _elf_pages) = elf::load_elf_into_user_pt(
+        let mut pt = PageTable::new_user(pid as u16)?;
+        let load_res = elf::load_elf_into_user_pt(
             elf_bytes,
             &mut pt,
             USER_VA_MIN,
             USER_VA_MAX,
-            stack_start,
-            stack_end,
+            USER_STACK_GUARD_VA,
+            USER_STACK_END,
             MAX_ELF_IMAGE_PAGES,
-        )
-        .map_err(|_| SysError::NoMem)?;
+        );
+        let (entry, _elf_pages) = match load_res {
+            Ok(v) => v,
+            Err(_) => {
+                pt.reclaim_user_address_space();
+                return Err(SysError::NoMem);
+            }
+        };
 
+        let stack_base = VirtAddr(USER_STACK_BASE);
         for i in 0..USER_STACK_PAGES {
-            let pa = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
-            pt.map_page(USER_STACK_BASE.add(i * PAGE_SIZE), pa, PagePerm::UserRw)?;
+            let Some(pa) = pmm::alloc_owned_zeroed(pid as u16) else {
+                pt.reclaim_user_address_space();
+                return Err(SysError::NoMem);
+            };
+            if let Err(e) = pt.map_owned_page(stack_base.add(i * PAGE_SIZE), pa, PagePerm::UserRw) {
+                pmm::free_owned_or_pt(pa, pid as u16);
+                pt.reclaim_user_address_space();
+                return Err(e);
+            }
         }
 
         let mut frame = TrapFrame::zeroed();
-        frame.sp_el0 = stack_end;
+        frame.sp_el0 = USER_STACK_END;
         frame.elr_el1 = entry.as_u64();
         frame.spsr_el1 = 0; // EL0t, DAIF unmasked
         frame.x[0] = arg0;
@@ -579,6 +606,7 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
 
     let outcome = with_sched(|s| {
         s.quiesce_all_mmio();
+        s.reclaim_all_remaining_procs();
         s.root_outcome.expect("EL0 returned without outcome")
     });
     SHUTDOWN_FLAG.store(false, Ordering::Release);
@@ -630,6 +658,7 @@ pub fn run_system(
     SYSTEM_ACTIVE.store(false, Ordering::Release);
     let outcome = with_sched(|s| {
         s.quiesce_all_mmio();
+        s.reclaim_all_remaining_procs();
         s.root_outcome.expect("supervisor returned without outcome")
     });
     // Keep `SHUTDOWN_FLAG` set until a future `run_system()` / `run_single_elf()` clears it so
@@ -658,6 +687,14 @@ fn validate_free_user_va_range(
         .checked_add(pages * PAGE_SIZE)
         .ok_or(SysError::InvalidArg)?;
     if end > USER_VA_MAX {
+        return Err(SysError::InvalidArg);
+    }
+    // Enforce disjoint VA layout: reject stack + guard page and reserved anonymous heap window.
+    let start = va.as_u64();
+    if start < USER_STACK_END && end > USER_STACK_GUARD_VA {
+        return Err(SysError::InvalidArg);
+    }
+    if start < USER_ANON_HEAP_END && end > USER_ANON_HEAP_BASE {
         return Err(SysError::InvalidArg);
     }
     for i in 0..pages {
@@ -875,7 +912,7 @@ fn handle_sys_new_shared(
     }
     s.procs[cur].caps.validate_empty(dst_slot)?;
 
-    let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
+    let paddr = pmm::alloc_contiguous_shm_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     let cap = KernelCap::SharedMem {
         paddr,
         pages: pages as u32,
@@ -916,12 +953,15 @@ fn handle_sys_map_mmio(
         }
         done += 1;
     }
+    if let Some(e) = map_err {
+        for j in 0..done {
+            let _ = pt.unmap_page_raw(target_va.add(j * PAGE_SIZE));
+        }
+        return Err(e);
+    }
     let root = pt.root_paddr();
     s.procs[cur].dynamic_mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
-    if let Some(e) = map_err {
-        return Err(e);
-    }
     Ok((
         target_va.as_u64(),
         layout.pack_offsets(),
@@ -956,12 +996,15 @@ fn handle_sys_map_shared(
         }
         done += 1;
     }
+    if let Some(e) = map_err {
+        for j in 0..done {
+            let _ = pt.unmap_page_raw(target_va.add(j * PAGE_SIZE));
+        }
+        return Err(e);
+    }
     let root = pt.root_paddr();
     s.procs[cur].dynamic_mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
-    if let Some(e) = map_err {
-        return Err(e);
-    }
     Ok((target_va.as_u64(), (pages as u64) * PAGE_SIZE))
 }
 
@@ -977,7 +1020,7 @@ fn handle_sys_alloc_dma(
     let mapped = s.procs[cur].dynamic_mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
     validate_free_user_va_range(pt, mapped, target_va, pages, MAX_ALLOC_PAGES)?;
-    let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
+    let paddr = pmm::alloc_contiguous_dma_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     let mut done = 0u64;
     let mut map_err = None;
     for i in 0..pages {
@@ -991,12 +1034,15 @@ fn handle_sys_alloc_dma(
         }
         done += 1;
     }
+    if let Some(e) = map_err {
+        for j in 0..done {
+            let _ = pt.unmap_page_raw(target_va.add(j * PAGE_SIZE));
+        }
+        return Err(e);
+    }
     let root = pt.root_paddr();
     s.procs[cur].dynamic_mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
-    if let Some(e) = map_err {
-        return Err(e);
-    }
     Ok(paddr.as_u64())
 }
 
@@ -1295,6 +1341,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
 
         let prefer_next: Option<usize>;
         let mut woke_another = false;
+        let mut ttbr0_cleared = false;
 
         if ec != EC_SVC_AARCH64 {
             let outcome = ProcessOutcome::Fault {
@@ -1304,14 +1351,23 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 elr: frame.elr_el1,
             };
             s.quiesce_mmio(cur);
+            let dead_pt = s.procs[cur].page_table.take();
+            s.procs[cur].caps = CapTable::empty();
             s.procs[cur].state = ProcState::Faulted;
             woke_another |= s.wake_waiters_on_termination(cur, Err(SysError::Fault));
+            // Switch TTBR0 away BEFORE reclaiming any page-table or owned frames so
+            // speculative EL1 walks can never touch a recycled frame.
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            mmu::switch_user_ttbr0(None);
+            ttbr0_cleared = true;
+            if let Some(pt) = dead_pt {
+                pt.reclaim_user_address_space();
+            }
             if cur == s.root_pid {
                 s.root_outcome = Some(outcome);
                 s.shutdown = true;
                 SHUTDOWN_FLAG.store(true, Ordering::Release);
-                me.current_pid.store(0, Ordering::Relaxed);
-                me.current_pt_root.store(0, Ordering::Relaxed);
                 return (1u64, WakeAction::Broadcast);
             }
             crate::kprintln!(
@@ -1331,14 +1387,22 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     // Mask exit code to u32 so children cannot spoof negative SysError values.
                     let code = a0 & 0xFFFF_FFFF;
                     s.quiesce_mmio(cur);
+                    let dead_pt = s.procs[cur].page_table.take();
+                    s.procs[cur].caps = CapTable::empty();
                     s.procs[cur].state = ProcState::Exited(code);
                     woke_another |= s.wake_waiters_on_termination(cur, Ok(code));
+                    // Switch TTBR0 away BEFORE reclaiming dying page tables and owned frames.
+                    me.current_pid.store(0, Ordering::Relaxed);
+                    me.current_pt_root.store(0, Ordering::Relaxed);
+                    mmu::switch_user_ttbr0(None);
+                    ttbr0_cleared = true;
+                    if let Some(pt) = dead_pt {
+                        pt.reclaim_user_address_space();
+                    }
                     if cur == s.root_pid {
                         s.root_outcome = Some(ProcessOutcome::Exited(code));
                         s.shutdown = true;
                         SHUTDOWN_FLAG.store(true, Ordering::Release);
-                        me.current_pid.store(0, Ordering::Relaxed);
-                        me.current_pt_root.store(0, Ordering::Relaxed);
                         return (1u64, WakeAction::Broadcast);
                     }
                     prefer_next = None;
@@ -1471,7 +1535,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         };
 
         s.procs[next].state = ProcState::Running { _cpu: cpu };
-        if next != cur {
+        if next != cur || ttbr0_cleared {
             let next_root = s.procs[next].page_table.unwrap().root_paddr();
             mmu::switch_user_ttbr0(Some(next_root));
             me.current_pid.store(next as u32, Ordering::Relaxed);

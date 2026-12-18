@@ -4,8 +4,8 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
-    KERNEL_VMA_BASE, SysError, VirtAddr, uprintln, user,
+    INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO,
+    INIT_MODE_PREEMPT_SPIN, KERNEL_VMA_BASE, SysError, VirtAddr, uprintln, user,
 };
 
 fn run(mode: u64) -> Result<(), SysError> {
@@ -61,6 +61,7 @@ fn run(mode: u64) -> Result<(), SysError> {
             }
             Ok(())
         }
+        INIT_MODE_EXIT_SILENT => Ok(()),
         _ => Err(SysError::InvalidArg),
     }
 }
