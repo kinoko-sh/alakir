@@ -1075,6 +1075,7 @@ impl CoreRaftActor {
                     self.pump(&mut batch);
                 }
             }
+            ActorInput::PgQuery { .. } => {}
         }
 
         batch.finish().unwrap_or(0)

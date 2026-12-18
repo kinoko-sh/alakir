@@ -24,6 +24,8 @@ pub const MAX_HTTP_REQ_BODY_LEN: usize = 512;
 pub const MAX_PEER_MSG_LEN: usize = 960;
 pub const MAX_EGRESS_PATH_LEN: usize = 256;
 pub const MAX_EGRESS_BODY_LEN: usize = 512;
+pub const MAX_PG_BRANCH_LEN: usize = 32;
+pub const MAX_PG_QUERY_LEN: usize = 512;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
@@ -123,6 +125,7 @@ pub const TAG_IN_TICK: u8 = 5;
 pub const TAG_IN_CLUSTER_CFG: u8 = 6;
 pub const TAG_IN_PEER_MSG: u8 = 7;
 pub const TAG_IN_EGRESS_DONE: u8 = 8;
+pub const TAG_IN_PG_QUERY: u8 = 9;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -169,6 +172,11 @@ pub enum ActorInput<'a> {
         io_id: u64,
         status: u16,
         body: &'a [u8],
+    },
+    PgQuery {
+        req_id: u64,
+        branch: &'a [u8],
+        sql: &'a [u8],
     },
 }
 
@@ -250,6 +258,44 @@ pub fn decode_http_wire(buf: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let p_start = 7 + mlen;
     let b_start = p_start + plen;
     Some((&buf[7..p_start], &buf[p_start..b_start], &buf[b_start..expected]))
+}
+
+/// Wire encoding used by `netd` inside `NetSqe::data` for Postgres v3 Simple Query (`:5432`):
+/// `[TAG_IN_PG_QUERY | blen:u16 | qlen:u16 | branch | sql]`.
+pub fn encode_pg_wire(buf: &mut [u8], branch: &[u8], sql: &[u8]) -> Option<usize> {
+    if branch.is_empty() || branch.len() > MAX_PG_BRANCH_LEN || sql.len() > MAX_PG_QUERY_LEN {
+        return None;
+    }
+    let blen = u16::try_from(branch.len()).ok()?;
+    let qlen = u16::try_from(sql.len()).ok()?;
+    let need = 5usize.checked_add(branch.len())?.checked_add(sql.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_IN_PG_QUERY;
+    buf[1..3].copy_from_slice(&blen.to_le_bytes());
+    buf[3..5].copy_from_slice(&qlen.to_le_bytes());
+    let q_start = 5 + branch.len();
+    buf[5..q_start].copy_from_slice(branch);
+    buf[q_start..need].copy_from_slice(sql);
+    Some(need)
+}
+
+pub fn decode_pg_wire(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+    if buf.len() < 5 || buf[0] != TAG_IN_PG_QUERY {
+        return None;
+    }
+    let blen = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+    let qlen = u16::from_le_bytes([buf[3], buf[4]]) as usize;
+    if blen == 0 || blen > MAX_PG_BRANCH_LEN || qlen > MAX_PG_QUERY_LEN {
+        return None;
+    }
+    let expected = 5usize.checked_add(blen)?.checked_add(qlen)?;
+    if buf.len() != expected {
+        return None;
+    }
+    let q_start = 5 + blen;
+    Some((&buf[5..q_start], &buf[q_start..expected]))
 }
 
 /// Wire encoding used by `wasm-sys` -> `tlsd` over `SHM_TLS_WASM` CQ (`status == TLS_WASM_CQE_EGRESS`):
@@ -368,6 +414,27 @@ pub fn encode_egress_done(buf: &mut [u8], io_id: u64, status: u16, body: &[u8]) 
     buf[9..11].copy_from_slice(&status.to_le_bytes());
     buf[11..13].copy_from_slice(&blen.to_le_bytes());
     buf[13..need].copy_from_slice(body);
+    Some(need)
+}
+
+/// Encode `ActorInput::PgQuery` (`[TAG_IN_PG_QUERY | req_id:u64 | blen:u16 | qlen:u16 | branch | sql]`).
+pub fn encode_pg_input(buf: &mut [u8], req_id: u64, branch: &[u8], sql: &[u8]) -> Option<usize> {
+    if branch.is_empty() || branch.len() > MAX_PG_BRANCH_LEN || sql.len() > MAX_PG_QUERY_LEN {
+        return None;
+    }
+    let blen = u16::try_from(branch.len()).ok()?;
+    let qlen = u16::try_from(sql.len()).ok()?;
+    let need = 13usize.checked_add(branch.len())?.checked_add(sql.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_IN_PG_QUERY;
+    buf[1..9].copy_from_slice(&req_id.to_le_bytes());
+    buf[9..11].copy_from_slice(&blen.to_le_bytes());
+    buf[11..13].copy_from_slice(&qlen.to_le_bytes());
+    let q_start = 13 + branch.len();
+    buf[13..q_start].copy_from_slice(branch);
+    buf[q_start..need].copy_from_slice(sql);
     Some(need)
 }
 
@@ -543,6 +610,27 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
                 io_id,
                 status,
                 body: &buf[13..expected],
+            })
+        }
+        TAG_IN_PG_QUERY => {
+            if buf.len() < 13 {
+                return None;
+            }
+            let req_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let blen = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+            let qlen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+            if blen == 0 || blen > MAX_PG_BRANCH_LEN || qlen > MAX_PG_QUERY_LEN {
+                return None;
+            }
+            let expected = 13usize.checked_add(blen)?.checked_add(qlen)?;
+            if buf.len() != expected {
+                return None;
+            }
+            let q_start = 13 + blen;
+            Some(ActorInput::PgQuery {
+                req_id,
+                branch: &buf[13..q_start],
+                sql: &buf[q_start..expected],
             })
         }
         _ => None,
@@ -1290,5 +1378,30 @@ mod tests {
         );
         assert_eq!(ReleaseSuperblock::target_lba_for_seq(1), SUPERBLOCK_LBA_A);
         assert_eq!(ReleaseSuperblock::target_lba_for_seq(2), SUPERBLOCK_LBA_B);
+    }
+
+    #[test]
+    fn pg_wire_and_input_roundtrip() {
+        let mut wire = [0u8; 64];
+        let wlen = encode_pg_wire(&mut wire, b"main", b"SELECT 1").unwrap();
+        assert_eq!(
+            decode_pg_wire(&wire[..wlen]),
+            Some((b"main".as_slice(), b"SELECT 1".as_slice()))
+        );
+        // Trailing bytes rejected.
+        assert_eq!(decode_pg_wire(&wire[..wlen + 1]), None);
+        // Empty branch rejected.
+        assert_eq!(encode_pg_wire(&mut wire, b"", b"SELECT 1"), None);
+
+        let mut inp = [0u8; 64];
+        let ilen = encode_pg_input(&mut inp, 42, b"dev", b"SELECT * FROM t").unwrap();
+        assert_eq!(
+            decode_input(&inp[..ilen]),
+            Some(ActorInput::PgQuery {
+                req_id: 42,
+                branch: b"dev",
+                sql: b"SELECT * FROM t",
+            })
+        );
     }
 }
