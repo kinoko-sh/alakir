@@ -1,0 +1,16 @@
+schema = 1
+app = "notes"
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[worker.web]
+crate = "notes-app"
+export = "web"
+limits = { max_fuel = 2_000_000, max_memory_kib = 256, max_turns = 8, reply_timeout_ms = 2_000 }
+caps.db = ["main:ro"]
+
+[worker.probe]
+crate = "notes-app"
+export = "probe"
+limits = { max_fuel = 2_000_000, max_memory_kib = 128, max_turns = 8, reply_timeout_ms = 2_000 }
