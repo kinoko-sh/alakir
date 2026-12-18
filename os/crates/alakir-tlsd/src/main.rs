@@ -23,9 +23,10 @@ use core::panic::PanicInfo;
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    EGRESS_TARGET_S3, FmtBuf, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_PEER_MSG_LEN,
-    decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
-    find_http_header_end, parse_http_content_length, parse_http_request_head,
+    EGRESS_TARGET_S3, FmtBuf, HttpRespParse, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN,
+    MAX_PEER_MSG_LEN, decode_egress_wire, encode_cluster_cfg, encode_egress_done,
+    encode_http_wire, encode_peer_msg, find_http_header_end, parse_http_request_head,
+    parse_http_response,
 };
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, Producer,
@@ -59,9 +60,9 @@ static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_WASM_VA: VirtAddr = VirtAddr(0x0310_0000);
 
-const MAX_TLS_SESSIONS: usize = 12;
+const MAX_TLS_SESSIONS: usize = 16;
 const MAX_CIPHER_BUF: usize = 20 * 1024; // >= RFC 8446 max record (16,645 B) + headroom
-const MAX_PLAIN_BUF: usize = 8 * 1024;
+const MAX_PLAIN_BUF: usize = 16 * 1024;
 const MAX_ADMIN_HEADER_BYTES: usize = 2048;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
@@ -532,48 +533,13 @@ fn parse_ipv4_port(body: &[u8]) -> Option<([u8; 4], u16)> {
     Some((octets, port))
 }
 
-/// Parse HTTP/1.x response from outbound S3 server; returns `Some((status, body))` when complete.
+/// Strict outbound HTTP/1.x response parser delegating to `alakir_os_abi::parse_http_response`.
+/// Returns `Some((status, body))` when complete, or `Some((0, []))` on invalid/truncated/chunked/oversize.
 fn try_parse_http_response(buf: &[u8], eof: bool) -> Option<(u16, Vec<u8>)> {
-    let hdr_end = find_http_header_end(buf)?;
-    let head = &buf[..hdr_end];
-    let crlf = head.windows(2).position(|w| w == b"\r\n")?;
-    let status_line = &head[..crlf];
-    let mut parts = status_line.split(|&b| b == b' ');
-    let ver = parts.next()?;
-    if ver != b"HTTP/1.1" && ver != b"HTTP/1.0" {
-        return Some((0, Vec::new()));
-    }
-    let code_bytes = parts.next()?;
-    let status = core::str::from_utf8(code_bytes).ok()?.parse::<u16>().ok()?;
-
-    let mut content_len: Option<usize> = None;
-    let mut rest = &head[crlf + 2..];
-    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
-        let line = &rest[..pos];
-        rest = &rest[pos + 2..];
-        if line.is_empty() {
-            break;
-        }
-        if let Some(colon) = line.iter().position(|&b| b == b':')
-            && line[..colon].eq_ignore_ascii_case(b"content-length")
-            && let Some(n) = parse_http_content_length(line[colon + 1..].trim_ascii())
-        {
-            content_len = Some(n);
-        }
-    }
-
-    let body_slice = &buf[hdr_end..];
-    if let Some(cl) = content_len {
-        if body_slice.len() < cl && !eof {
-            return None;
-        }
-        let take = body_slice.len().min(cl).min(MAX_EGRESS_BODY_LEN);
-        Some((status, body_slice[..take].to_vec()))
-    } else if eof {
-        let take = body_slice.len().min(MAX_EGRESS_BODY_LEN);
-        Some((status, body_slice[..take].to_vec()))
-    } else {
-        None
+    match parse_http_response(buf, eof) {
+        HttpRespParse::Incomplete => None,
+        HttpRespParse::Complete { status, body } => Some((status, body.to_vec())),
+        HttpRespParse::Invalid => Some((0, Vec::new())),
     }
 }
 

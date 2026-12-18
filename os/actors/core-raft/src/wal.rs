@@ -1,20 +1,30 @@
-//! Crash-safe 4 KiB raw-block WAL codec for `core-raft` (zero filesystem, CRC32C-verified).
+//! Crash-safe 4 KiB raw-block WAL + A/B Snapshot codec for `core-raft` (zero filesystem, CRC32C-verified).
 //!
 //! Actor-relative LBA layout (64 blocks = 256 KiB):
 //! - LBA `0`, `1`: ping-pong A/B `HardState` superblock (`ALKRRF01`)
-//! - LBA `2..64`: append-only Raft `LogEntry<Command>` blocks (`ALKRLE01`, 1 entry per 4 KiB block)
+//! - LBA `2`, `3`: ping-pong A/B `Snapshot<Vec<u8>>` superblock (`ALKRSN01`)
+//! - LBA `4..64`: 60-slot ring-buffer Raft `LogEntry<Command>` blocks (`ALKRLE01`, 1 entry per 4 KiB block)
 
-use alakir_core::raft::{ConfigChange, HardState, LogEntry, LogPayload};
-use alakir_core::state::Command;
-use alakir_core::types::NodeId;
+use std::collections::BTreeSet;
+
+use alakir_core::raft::{
+    ConfigChange, HardState, LogEntry, LogPayload, MembershipConfig, Snapshot,
+};
+use alakir_core::state::{ClusterState, Command};
+use alakir_core::types::{KvEntry, Lease, NodeId};
 use alakir_os_abi::{BLOCK_SIZE, crc32c, crc32c_update};
 
 pub const HARD_STATE_LBA_A: u64 = 0;
 pub const HARD_STATE_LBA_B: u64 = 1;
-pub const LOG_BASE_LBA: u64 = 2;
-pub const MAX_WAL_ENTRIES: u64 = 62; // LBAs 2..64
+pub const SNAPSHOT_LBA_A: u64 = 2;
+pub const SNAPSHOT_LBA_B: u64 = 3;
+pub const LOG_BASE_LBA: u64 = 4;
+pub const WAL_SLOTS: u64 = 60; // LBAs 4..64 (ring buffer compacted via A/B Snapshot!)
+pub const MAX_SNAPSHOT_DATA_LEN: usize = 800; // Fits inside 960B InstallSnapshot RPC frame
 
 const HARD_STATE_MAGIC: &[u8; 8] = b"ALKRRF01";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"ALKRSN01";
+const CLUSTER_STATE_MAGIC: &[u8; 8] = b"ALKRCS01";
 const LOG_ENTRY_MAGIC: &[u8; 8] = b"ALKRLE01";
 
 const PAYLOAD_NOOP: u8 = 0;
@@ -72,11 +82,20 @@ pub const fn hard_state_lba_for_seq(seq: u64) -> u64 {
     }
 }
 
+pub const fn snapshot_lba_for_seq(seq: u64) -> u64 {
+    if seq & 1 == 1 {
+        SNAPSHOT_LBA_A
+    } else {
+        SNAPSHOT_LBA_B
+    }
+}
+
+/// Map any non-zero Raft log index into its ring-buffer LBA in `4..64`.
 pub const fn entry_lba(index: u64) -> Option<u64> {
-    if index == 0 || index > MAX_WAL_ENTRIES {
+    if index == 0 {
         return None;
     }
-    Some(LOG_BASE_LBA + (index - 1))
+    Some(LOG_BASE_LBA + ((index - 1) % WAL_SLOTS))
 }
 
 /// Encode Raft `HardState` + monotonic A/B `seq` into a zeroed 4 KiB block with trailing CRC32C.
@@ -474,6 +493,187 @@ pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
     })
 }
 
+/// Encode `ClusterState` (KV + Leases + monotonic lease high-water marks + `next_fence_token`)
+/// into a compact deterministic binary payload (`<= MAX_SNAPSHOT_DATA_LEN` bytes for RPC transport).
+pub fn encode_cluster_state(state: &ClusterState) -> Option<Vec<u8>> {
+    let mut buf = [0u8; MAX_SNAPSHOT_DATA_LEN];
+    let mut enc = Enc::new(&mut buf);
+    for &b in CLUSTER_STATE_MAGIC {
+        enc.put_u8(b)?;
+    }
+    enc.put_u64(state.next_fence_token)?;
+    enc.put_u16(u16::try_from(state.kv.len()).ok()?)?;
+    for (k, v) in &state.kv {
+        enc.put_bytes(k.as_bytes(), MAX_STR_LEN)?;
+        enc.put_u64(v.version)?;
+        enc.put_u64(v.updated_at_ms)?;
+        enc.put_bytes(&v.value, MAX_VAL_LEN)?;
+    }
+    enc.put_u16(u16::try_from(state.leases.len()).ok()?)?;
+    for (name, l) in &state.leases {
+        enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
+        enc.put_bytes(l.holder.as_bytes(), MAX_STR_LEN)?;
+        enc.put_u64(l.fence_token)?;
+        enc.put_u64(l.expires_at_ms)?;
+        enc.put_u64(l.ttl_ms)?;
+    }
+    enc.put_u16(u16::try_from(state.lease_generations.len()).ok()?)?;
+    for (name, &lease_gen) in &state.lease_generations {
+        enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
+        enc.put_u64(lease_gen)?;
+    }
+    let len = enc.pos;
+    Some(buf[..len].to_vec())
+}
+
+/// Decode a `ClusterState` snapshot payload (strict exact length).
+pub fn decode_cluster_state(bytes: &[u8]) -> Option<ClusterState> {
+    if bytes.len() < 8 || &bytes[..8] != CLUSTER_STATE_MAGIC {
+        return None;
+    }
+    let mut dec = Dec::new(&bytes[8..]);
+    let mut st = ClusterState::new();
+    st.next_fence_token = dec.get_u64()?.max(1);
+    let kv_count = dec.get_u16()? as usize;
+    for _ in 0..kv_count {
+        let key = dec.get_string(MAX_STR_LEN)?;
+        let version = dec.get_u64()?;
+        let updated_at_ms = dec.get_u64()?;
+        let value = dec.get_bytes(MAX_VAL_LEN)?;
+        st.kv.insert(
+            key,
+            KvEntry {
+                version,
+                value,
+                updated_at_ms,
+            },
+        );
+    }
+    let lease_count = dec.get_u16()? as usize;
+    for _ in 0..lease_count {
+        let name = dec.get_string(MAX_STR_LEN)?;
+        let holder = dec.get_string(MAX_STR_LEN)?;
+        let fence_token = dec.get_u64()?;
+        let expires_at_ms = dec.get_u64()?;
+        let ttl_ms = dec.get_u64()?;
+        st.leases.insert(
+            name.clone(),
+            Lease {
+                name,
+                holder,
+                fence_token,
+                expires_at_ms,
+                ttl_ms,
+            },
+        );
+    }
+    let hwm_count = dec.get_u16()? as usize;
+    for _ in 0..hwm_count {
+        let name = dec.get_string(MAX_STR_LEN)?;
+        let lease_gen = dec.get_u64()?;
+        st.lease_generations.insert(name, lease_gen);
+    }
+    dec.finish()?;
+    Some(st)
+}
+
+/// Encode `Snapshot<Vec<u8>>` into a zeroed 4 KiB A/B superblock (`ALKRSN01` + CRC32C).
+pub fn encode_snapshot_block(
+    seq: u64,
+    snap: &Snapshot<Vec<u8>>,
+    block: &mut [u8; BLOCK_SIZE],
+) -> Option<()> {
+    block.fill(0);
+    let mut payload = [0u8; BLOCK_SIZE - 24];
+    let mut enc = Enc::new(&mut payload);
+    enc.put_u64(seq)?;
+    enc.put_u64(snap.last_included_index)?;
+    enc.put_u64(snap.last_included_term)?;
+    enc.put_u16(u16::try_from(snap.config.voters.len()).ok()?)?;
+    for v in &snap.config.voters {
+        enc.put_u64(v.0)?;
+    }
+    enc.put_u16(u16::try_from(snap.config.learners.len()).ok()?)?;
+    for l in &snap.config.learners {
+        enc.put_u64(l.0)?;
+    }
+    enc.put_bytes(&snap.data, MAX_SNAPSHOT_DATA_LEN)?;
+    let plen = enc.pos;
+    let end = 16usize.checked_add(plen)?;
+    if end > BLOCK_SIZE {
+        return None;
+    }
+    block[0..8].copy_from_slice(SNAPSHOT_MAGIC);
+    block[8..12].copy_from_slice(&(plen as u32).to_le_bytes());
+    block[16..end].copy_from_slice(&payload[..plen]);
+    let mut crc = !0u32;
+    crc = crc32c_update(crc, &block[..12]);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[16..end]);
+    block[12..16].copy_from_slice(&(!crc).to_le_bytes());
+    Some(())
+}
+
+/// Decode and CRC32C-verify an A/B `Snapshot<Vec<u8>>` superblock.
+pub fn decode_snapshot_block(block: &[u8; BLOCK_SIZE]) -> Option<(u64, Snapshot<Vec<u8>>)> {
+    if &block[0..8] != SNAPSHOT_MAGIC {
+        return None;
+    }
+    let plen = u32::from_le_bytes(block[8..12].try_into().ok()?) as usize;
+    let end = 16usize.checked_add(plen)?;
+    if end > BLOCK_SIZE {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes(block[12..16].try_into().ok()?);
+    let mut crc = !0u32;
+    crc = crc32c_update(crc, &block[..12]);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[16..end]);
+    if !crc != expected_crc {
+        return None;
+    }
+    let mut dec = Dec::new(&block[16..end]);
+    let seq = dec.get_u64()?;
+    if seq == 0 {
+        return None;
+    }
+    let last_included_index = dec.get_u64()?;
+    let last_included_term = dec.get_u64()?;
+    let vcount = dec.get_u16()? as usize;
+    let mut voters = BTreeSet::new();
+    for _ in 0..vcount {
+        voters.insert(NodeId(dec.get_u64()?));
+    }
+    let lcount = dec.get_u16()? as usize;
+    let mut learners = BTreeSet::new();
+    for _ in 0..lcount {
+        learners.insert(NodeId(dec.get_u64()?));
+    }
+    let data = dec.get_bytes(MAX_SNAPSHOT_DATA_LEN)?;
+    dec.finish()?;
+    Some((
+        seq,
+        Snapshot {
+            last_included_index,
+            last_included_term,
+            config: MembershipConfig { voters, learners },
+            data,
+        },
+    ))
+}
+
+pub fn pick_latest_snapshot(
+    a: Option<(u64, Snapshot<Vec<u8>>)>,
+    b: Option<(u64, Snapshot<Vec<u8>>)>,
+) -> Option<(u64, Snapshot<Vec<u8>>)> {
+    match (a, b) {
+        (Some(xa), Some(xb)) => Some(if xb.0 > xa.0 { xb } else { xa }),
+        (Some(xa), None) => Some(xa),
+        (None, Some(xb)) => Some(xb),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +788,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_entry(&bad), None);
+    }
+
+    #[test]
+    fn snapshot_ab_and_cluster_state_roundtrip() {
+        let mut st = ClusterState::new();
+        st.apply_mut(&Command::KvCas {
+            key: "k1".into(),
+            expected_version: Some(0),
+            value: b"v1".to_vec(),
+            now_ms: 1234,
+        });
+        st.apply_mut(&Command::AcquireLease {
+            name: "pg".into(),
+            holder: "n1".into(),
+            ttl_ms: 5000,
+            now_ms: 1234,
+            generation: Some(3),
+        });
+        let data = encode_cluster_state(&st).unwrap();
+        let dec_st = decode_cluster_state(&data).unwrap();
+        assert_eq!(dec_st.kv.len(), 1);
+        assert_eq!(dec_st.leases.len(), 1);
+        assert_eq!(dec_st.next_fence_token, st.next_fence_token);
+        assert_eq!(dec_st.lease_generations.get("pg"), Some(&3));
+
+        let snap1 = Snapshot {
+            last_included_index: 24,
+            last_included_term: 2,
+            config: MembershipConfig::new([NodeId(1), NodeId(2), NodeId(3)]),
+            data: data.clone(),
+        };
+        let snap2 = Snapshot {
+            last_included_index: 48,
+            last_included_term: 3,
+            config: MembershipConfig::new([NodeId(1), NodeId(2), NodeId(3)]),
+            data,
+        };
+        let mut a = [0u8; BLOCK_SIZE];
+        let mut b = [0u8; BLOCK_SIZE];
+        encode_snapshot_block(1, &snap1, &mut a).unwrap();
+        encode_snapshot_block(2, &snap2, &mut b).unwrap();
+        assert_eq!(
+            pick_latest_snapshot(decode_snapshot_block(&a), decode_snapshot_block(&b)),
+            Some((2, snap2))
+        );
+        b[20] ^= 0xAA;
+        assert_eq!(decode_snapshot_block(&b), None);
+        assert_eq!(
+            pick_latest_snapshot(decode_snapshot_block(&a), decode_snapshot_block(&b)),
+            Some((1, snap1))
+        );
     }
 }

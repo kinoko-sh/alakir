@@ -770,32 +770,28 @@ impl<'a> CmdBatchWriter<'a> {
         }
     }
 
+    /// Transactionally append one command; returns `false` without corrupting prior commands
+    /// if the command does not fit in the remaining buffer.
     pub fn push_with(&mut self, f: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         if self.overflowed {
             return false;
         }
         let Some(start) = self.pos.checked_add(2) else {
-            self.overflowed = true;
             return false;
         };
         if start > self.buf.len() {
-            self.overflowed = true;
             return false;
         }
         let Some(written) = f(&mut self.buf[start..]) else {
-            self.overflowed = true;
             return false;
         };
         if written > self.buf.len() - start {
-            self.overflowed = true;
             return false;
         }
         let Ok(len_u16) = u16::try_from(written) else {
-            self.overflowed = true;
             return false;
         };
         let Some(next_count) = self.count.checked_add(1) else {
-            self.overflowed = true;
             return false;
         };
         self.buf[self.pos..start].copy_from_slice(&len_u16.to_le_bytes());
@@ -1095,6 +1091,130 @@ impl<const N: usize> fmt::Write for FmtBuf<N> {
     }
 }
 
+/// Result of strictly parsing an outbound HTTP/1.x response (e.g. S3 egress in `tlsd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpRespParse<'a> {
+    Incomplete,
+    Complete { status: u16, body: &'a [u8] },
+    Invalid,
+}
+
+/// Strictly parse an HTTP/1.x response from outbound S3 egress:
+/// - Skips `1xx` interim responses (e.g. `100 Continue`, bounded to 4 blocks).
+/// - Requires HTTP/1.0 or HTTP/1.1 and a 3-digit final status in `200..=599`.
+/// - Rejects `Transfer-Encoding` (chunked framing is unsupported -> fail closed).
+/// - Rejects duplicate/invalid `Content-Length` or `Content-Length > MAX_EGRESS_BODY_LEN`.
+/// - Rejects EOF-truncated bodies (`body.len() < Content-Length`) instead of returning 200.
+pub fn parse_http_response(mut buf: &[u8], eof: bool) -> HttpRespParse<'_> {
+    for _ in 0..4 {
+        let Some(hdr_end) = find_http_header_end(buf) else {
+            return if eof && !buf.is_empty() {
+                HttpRespParse::Invalid
+            } else {
+                HttpRespParse::Incomplete
+            };
+        };
+        let head = &buf[..hdr_end];
+        let Some(crlf) = head.windows(2).position(|w| w == b"\r\n") else {
+            return HttpRespParse::Invalid;
+        };
+        let status_line = &head[..crlf];
+        let mut parts = status_line.split(|&b| b == b' ');
+        let Some(ver) = parts.next() else {
+            return HttpRespParse::Invalid;
+        };
+        if ver != b"HTTP/1.1" && ver != b"HTTP/1.0" {
+            return HttpRespParse::Invalid;
+        }
+        let Some(code_bytes) = parts.next() else {
+            return HttpRespParse::Invalid;
+        };
+        if code_bytes.len() != 3 || !code_bytes.iter().all(u8::is_ascii_digit) {
+            return HttpRespParse::Invalid;
+        }
+        let Ok(code_str) = core::str::from_utf8(code_bytes) else {
+            return HttpRespParse::Invalid;
+        };
+        let Ok(status) = code_str.parse::<u16>() else {
+            return HttpRespParse::Invalid;
+        };
+
+        // Skip 1xx interim informational responses (RFC 9110 §15.2, e.g. `100 Continue`).
+        if (100..200).contains(&status) {
+            buf = &buf[hdr_end..];
+            continue;
+        }
+        if !(200..=599).contains(&status) {
+            return HttpRespParse::Invalid;
+        }
+
+        let mut content_len: Option<usize> = None;
+        let mut rest = &head[crlf + 2..];
+        while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            let line = &rest[..pos];
+            rest = &rest[pos + 2..];
+            if line.is_empty() {
+                break;
+            }
+            if line[0] == b' ' || line[0] == b'\t' || line.contains(&b'\r') || line.contains(&b'\n') {
+                return HttpRespParse::Invalid;
+            }
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return HttpRespParse::Invalid;
+            };
+            let name = &line[..colon];
+            if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+                return HttpRespParse::Invalid;
+            }
+            let val = trim_http_ows(&line[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return HttpRespParse::Invalid;
+            }
+            if name.eq_ignore_ascii_case(b"content-length") {
+                if content_len.is_some() {
+                    return HttpRespParse::Invalid;
+                }
+                let Some(n) = parse_http_content_length(val) else {
+                    return HttpRespParse::Invalid;
+                };
+                if n > MAX_EGRESS_BODY_LEN {
+                    return HttpRespParse::Invalid;
+                }
+                content_len = Some(n);
+            }
+        }
+
+        let body_slice = &buf[hdr_end..];
+        if status == 204 || status == 304 {
+            return HttpRespParse::Complete { status, body: &[] };
+        }
+        if let Some(cl) = content_len {
+            if body_slice.len() < cl {
+                return if eof {
+                    HttpRespParse::Invalid
+                } else {
+                    HttpRespParse::Incomplete
+                };
+            }
+            return HttpRespParse::Complete {
+                status,
+                body: &body_slice[..cl],
+            };
+        }
+        if eof {
+            if body_slice.len() > MAX_EGRESS_BODY_LEN {
+                return HttpRespParse::Invalid;
+            }
+            return HttpRespParse::Complete {
+                status,
+                body: body_slice,
+            };
+        }
+        return HttpRespParse::Incomplete;
+    }
+    HttpRespParse::Invalid
+}
+
 #[cfg(test)]
 mod tests {
     use core::fmt::Write;
@@ -1290,5 +1410,28 @@ mod tests {
         );
         assert_eq!(ReleaseSuperblock::target_lba_for_seq(1), SUPERBLOCK_LBA_A);
         assert_eq!(ReleaseSuperblock::target_lba_for_seq(2), SUPERBLOCK_LBA_B);
+    }
+
+    #[test]
+    fn http_response_parser_strict_s3_edge_cases() {
+        let r100 = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(
+            parse_http_response(r100, false),
+            HttpRespParse::Complete {
+                status: 200,
+                body: b"ok"
+            }
+        );
+        let trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert_eq!(parse_http_response(trunc, false), HttpRespParse::Incomplete);
+        assert_eq!(parse_http_response(trunc, true), HttpRespParse::Invalid);
+        let big = b"HTTP/1.1 200 OK\r\nContent-Length: 513\r\n\r\n";
+        assert_eq!(parse_http_response(big, false), HttpRespParse::Invalid);
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(chunked, true), HttpRespParse::Invalid);
+        let bad_st = b"HTTP/1.1 600 Weird\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response(bad_st, true), HttpRespParse::Invalid);
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(parse_http_response(dup_cl, true), HttpRespParse::Invalid);
     }
 }

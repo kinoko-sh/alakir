@@ -4,7 +4,8 @@
 //!
 //! Runs the real, unmodified `alakir_core::raft::RaftNode` + `alakir_core::state::ClusterState`
 //! (Chubby leases with strictly monotonic fencing tokens & CAS-KV) inside Ring-3 Wasm, persisting
-//! HardState (A/B CRC32C superblocks) and Raft log entries to raw 4 KiB VirtIO-Blk WAL blocks.
+//! HardState (A/B CRC32C superblocks), Snapshot (A/B CRC32C superblocks), and a 60-slot ring WAL
+//! to raw 4 KiB VirtIO-Blk blocks.
 
 mod rpc;
 mod wal;
@@ -16,7 +17,7 @@ use std::fmt::Write as _;
 
 use alakir_core::raft::{
     HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig, RaftEffect,
-    RaftEvent, RaftMsg, RaftNode, RaftRole,
+    RaftEvent, RaftMsg, RaftNode, RaftRole, Snapshot,
 };
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::NodeId;
@@ -29,25 +30,41 @@ use alakir_os_abi::{
 
 const MAX_QUEUED_REQS: usize = 16;
 const MAX_PENDING_SENDS: usize = 32;
+const MAX_PENDING_REPLIES: usize = 64;
 const RAFT_TICK_MIN_INTERVAL_MS: u64 = 50;
+const RECOVER_RETRY_DELAY_MS: u64 = 50;
+const REQ_INTERNAL_TIMEOUT_MS: u64 = 2_500;
+const COMPACT_INTERVAL: u64 = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IoOp {
+    FlushBeforeRecover,
     ReadHardA,
     ReadHardB,
-    ScanLog { next_idx: u64, prev_term: u64 },
+    ReadSnapA,
+    ReadSnapB,
+    ScanSlot { slot: u64 },
+    ScrubWrite,
+    ScrubFlush,
     Write,
     Flush,
 }
 
+struct RecoverState {
+    hard_a: Option<(u64, HardState)>,
+    hard_b: Option<(u64, HardState)>,
+    hard_state: HardState,
+    snap_a: Option<(u64, Snapshot<Vec<u8>>)>,
+    snap_b: Option<(u64, Snapshot<Vec<u8>>)>,
+    snapshot: Option<(u64, Snapshot<Vec<u8>>)>,
+    found_entries: BTreeMap<u64, (u64, LogEntry<Command>)>,
+    final_entries: Vec<LogEntry<Command>>,
+    scrub_lbas: VecDeque<u64>,
+}
+
 enum BootPhase {
     Uninitialized,
-    Recovering {
-        hard_a: Option<(u64, HardState)>,
-        hard_b: Option<(u64, HardState)>,
-        hard_state: HardState,
-        entries: Vec<LogEntry<Command>>,
-    },
+    Recovering(Box<RecoverState>),
     Running,
 }
 
@@ -67,6 +84,7 @@ enum ProposalKind {
 struct PendingProposal {
     req_id: u64,
     term: u64,
+    deadline_ms: u64,
     kind: ProposalKind,
 }
 
@@ -77,13 +95,26 @@ enum ReadKind {
 
 struct PendingRead {
     req_id: u64,
+    deadline_ms: u64,
     kind: ReadKind,
+}
+
+struct PendingEgress {
+    req_id: u64,
+    deadline_ms: u64,
 }
 
 struct QueuedHttpReq {
     req_id: u64,
+    deadline_ms: u64,
     method: String,
     path: String,
+    body: Vec<u8>,
+}
+
+struct PendingReply {
+    req_id: u64,
+    status: u16,
     body: Vec<u8>,
 }
 
@@ -91,26 +122,33 @@ struct CoreRaftActor {
     node_id: Option<NodeId>,
     cluster_size: u8,
     phase: BootPhase,
-    raft: Option<RaftNode<Command, ()>>,
+    raft: Option<RaftNode<Command, Vec<u8>>>,
     state: ClusterState,
     hard_state_seq: u64,
+    snapshot_seq: u64,
+    durable_snapshot_index: u64,
+    flushing_snapshot_index: u64,
     max_wal_index: u64,
     last_applied: u64,
     clock_offset_ms: u64,
+    raw_uptime_ms: u64,
     now_ms: u64,
     last_raft_tick_ms: u64,
+    recover_retry_after_ms: u64,
     next_io_id: u64,
     next_read_id: u64,
     io_inflight: Option<(u64, IoOp)>,
     pending_writes: VecDeque<PendingWrite>,
     needs_flush: bool,
     pending_sends: VecDeque<(u64, Vec<u8>)>,
+    pending_snapshot_apply: Option<Snapshot<Vec<u8>>>,
     pending_apply: Vec<LogEntry<Command>>,
     pending_proposals: BTreeMap<u64, PendingProposal>,
     pending_reads: BTreeMap<u64, PendingRead>,
-    pending_egress: BTreeMap<u64, u64>, // io_id -> http req_id
-    ready_reads: Vec<(u64, u64)>,       // (read_id, read_index)
+    pending_egress: BTreeMap<u64, PendingEgress>,
+    ready_reads: Vec<(u64, u64)>, // (read_id, read_index)
     queued_reqs: VecDeque<QueuedHttpReq>,
+    pending_replies: VecDeque<PendingReply>,
 }
 
 impl CoreRaftActor {
@@ -122,23 +160,30 @@ impl CoreRaftActor {
             raft: None,
             state: ClusterState::new(),
             hard_state_seq: 0,
+            snapshot_seq: 0,
+            durable_snapshot_index: 0,
+            flushing_snapshot_index: 0,
             max_wal_index: 0,
             last_applied: 0,
             clock_offset_ms: 0,
+            raw_uptime_ms: 0,
             now_ms: 0,
             last_raft_tick_ms: 0,
+            recover_retry_after_ms: 0,
             next_io_id: 1,
             next_read_id: 1,
             io_inflight: None,
             pending_writes: VecDeque::new(),
             needs_flush: false,
             pending_sends: VecDeque::new(),
+            pending_snapshot_apply: None,
             pending_apply: Vec::new(),
             pending_proposals: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             pending_egress: BTreeMap::new(),
             ready_reads: Vec::new(),
             queued_reqs: VecDeque::new(),
+            pending_replies: VecDeque::new(),
         }
     }
 
@@ -154,24 +199,102 @@ impl CoreRaftActor {
         id
     }
 
-    fn start_boot_recovery(&mut self, batch: &mut CmdBatchWriter<'_>) {
-        if !matches!(self.phase, BootPhase::Uninitialized) || self.node_id.is_none() {
+    fn queue_reply(&mut self, req_id: u64, status: u16, body: &[u8]) {
+        if self.pending_replies.len() >= MAX_PENDING_REPLIES {
             return;
         }
-        self.phase = BootPhase::Recovering {
+        let take = body.len().min(MAX_HTTP_BODY_LEN);
+        self.pending_replies.push_back(PendingReply {
+            req_id,
+            status,
+            body: body[..take].to_vec(),
+        });
+    }
+
+    fn drain_replies(&mut self, batch: &mut CmdBatchWriter<'_>) {
+        while let Some(r) = self.pending_replies.pop_front() {
+            if !batch.push_reply_http(r.req_id, r.status, &r.body) {
+                self.pending_replies.push_front(r);
+                return;
+            }
+        }
+    }
+
+    /// Keep logical lease clock (`self.now_ms`) strictly >= every committed timestamp across
+    /// cold reboots, leader failovers, follower replication, and installed snapshots.
+    fn advance_clock_floor(&mut self, floor_ms: u64) {
+        let min_offset = floor_ms.saturating_sub(self.raw_uptime_ms);
+        if min_offset > self.clock_offset_ms {
+            self.clock_offset_ms = min_offset;
+        }
+        let logical = self.clock_offset_ms.saturating_add(self.raw_uptime_ms);
+        if logical > self.now_ms {
+            self.now_ms = logical;
+        }
+    }
+
+    fn advance_clock_from_command(&mut self, cmd: &Command) {
+        let ts = match cmd {
+            Command::KvCas { now_ms, .. }
+            | Command::AcquireLease { now_ms, .. }
+            | Command::RenewLease { now_ms, .. } => *now_ms,
+            _ => 0,
+        };
+        if ts > 0 {
+            self.advance_clock_floor(ts);
+        }
+    }
+
+    fn advance_clock_from_state(&mut self, state: &ClusterState) {
+        let mut max_ts = 0u64;
+        for v in state.kv.values() {
+            if v.updated_at_ms > max_ts {
+                max_ts = v.updated_at_ms;
+            }
+        }
+        for l in state.leases.values() {
+            // `expires_at_ms - ttl_ms` is the lease grant/renew timestamp; floor to at least that
+            // so a newly rebooted leader never issues timestamps older than active leases while
+            // never artificially expiring active leases either!
+            let granted_at = l.expires_at_ms.saturating_sub(l.ttl_ms);
+            if granted_at > max_ts {
+                max_ts = granted_at;
+            }
+        }
+        if max_ts > 0 {
+            self.advance_clock_floor(max_ts);
+        }
+    }
+
+    fn start_boot_recovery(&mut self, batch: &mut CmdBatchWriter<'_>) {
+        if !matches!(self.phase, BootPhase::Uninitialized)
+            || self.node_id.is_none()
+            || self.io_inflight.is_some()
+        {
+            return;
+        }
+        self.phase = BootPhase::Recovering(Box::new(RecoverState {
             hard_a: None,
             hard_b: None,
             hard_state: HardState::default(),
-            entries: Vec::new(),
-        };
+            snap_a: None,
+            snap_b: None,
+            snapshot: None,
+            found_entries: BTreeMap::new(),
+            final_entries: Vec::new(),
+            scrub_lbas: VecDeque::new(),
+        }));
+        // Issue a barrier flush before reading any persisted blocks so unflushed device
+        // write-back cache lines cannot diverge from durable storage across a reset.
         let io_id = self.alloc_io_id();
-        self.io_inflight = Some((io_id, IoOp::ReadHardA));
-        let _ = batch.push_blk_read(io_id, wal::HARD_STATE_LBA_A);
+        self.io_inflight = Some((io_id, IoOp::FlushBeforeRecover));
+        let _ = batch.push_blk_flush(io_id);
     }
 
     fn finish_boot_recovery(
         &mut self,
         hard_state: HardState,
+        snapshot: Option<(u64, Snapshot<Vec<u8>>)>,
         entries: Vec<LogEntry<Command>>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
@@ -179,25 +302,34 @@ impl CoreRaftActor {
             self.fail_all_pending(b"unconfigured node\n", batch);
             return;
         };
-        self.max_wal_index = entries.last().map_or(0, |e| e.index);
-        // Preserve logical lease clock monotonicity across cold reboots by seeding
-        // `clock_offset_ms` from the highest timestamp committed in the recovered WAL.
-        let mut max_ts = 0u64;
+
+        let (snap_seq, snap_opt, restored_state) = match snapshot {
+            Some((seq, s)) => match wal::decode_cluster_state(&s.data) {
+                Some(st) => (seq, Some(s), st),
+                None => {
+                    self.fail_all_pending(b"corrupt snapshot payload\n", batch);
+                    return;
+                }
+            },
+            None => (0, None, ClusterState::new()),
+        };
+
+        let snap_idx = snap_opt.as_ref().map_or(0, |s| s.last_included_index);
+        self.snapshot_seq = snap_seq;
+        self.durable_snapshot_index = snap_idx;
+        self.flushing_snapshot_index = snap_idx;
+        self.last_applied = snap_idx;
+        self.state = restored_state;
+        self.max_wal_index = entries.last().map_or(snap_idx, |e| e.index);
+
+        // Preserve logical lease clock monotonicity across cold reboots from both snapshot & WAL.
+        let snapshot_state = self.state.clone();
+        self.advance_clock_from_state(&snapshot_state);
         for e in &entries {
             if let LogPayload::Command(cmd) = &e.payload {
-                let ts = match cmd {
-                    Command::KvCas { now_ms, .. }
-                    | Command::AcquireLease { now_ms, .. }
-                    | Command::RenewLease { now_ms, .. } => *now_ms,
-                    _ => 0,
-                };
-                if ts > max_ts {
-                    max_ts = ts;
-                }
+                self.advance_clock_from_command(cmd);
             }
         }
-        self.clock_offset_ms = self.clock_offset_ms.max(max_ts);
-        self.now_ms = self.now_ms.max(self.clock_offset_ms);
 
         let cfg = RaftConfig {
             heartbeat_interval: 2,
@@ -217,7 +349,7 @@ impl CoreRaftActor {
             cfg,
             MembershipConfig::new(voters),
             hard_state,
-            None,
+            snap_opt,
             entries,
             seed,
         );
@@ -239,10 +371,27 @@ impl CoreRaftActor {
         }
     }
 
+    fn queue_zero_range(&mut self, from_idx: u64, to_idx: u64) {
+        if from_idx == 0 || to_idx < from_idx {
+            return;
+        }
+        let count = (to_idx - from_idx + 1).min(wal::WAL_SLOTS);
+        for offset in (0..count).rev() {
+            let idx = from_idx + offset;
+            if let Some(lba) = wal::entry_lba(idx) {
+                self.pending_writes.push_back(PendingWrite {
+                    lba,
+                    block: Box::new([0u8; BLOCK_SIZE]),
+                });
+                self.needs_flush = true;
+            }
+        }
+    }
+
     /// Translate `RaftEffect`s into WAL writes, buffered sends, and buffered applies.
     /// Returns `false` (fail-closed) if any `PersistEffect` cannot be encoded or exceeds WAL capacity.
     #[must_use]
-    fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, ()>>) -> bool {
+    fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, Vec<u8>>>) -> bool {
         for eff in effects {
             match eff {
                 RaftEffect::Persist(PersistEffect::HardState(hs)) => {
@@ -257,6 +406,13 @@ impl CoreRaftActor {
                 }
                 RaftEffect::Persist(PersistEffect::Entries(entries)) => {
                     for entry in entries {
+                        // Never wrap around and overwrite an uncompacted WAL ring slot!
+                        let safe_floor = self
+                            .durable_snapshot_index
+                            .max(self.flushing_snapshot_index);
+                        if entry.index > safe_floor.saturating_add(wal::WAL_SLOTS) {
+                            return false;
+                        }
                         let Some(lba) = wal::entry_lba(entry.index) else {
                             return false;
                         };
@@ -274,21 +430,43 @@ impl CoreRaftActor {
                 RaftEffect::Persist(PersistEffect::TruncateEntriesFrom(from_idx)) => {
                     // Zero tail blocks high-to-low so a crash mid-truncate never leaves a hole
                     // before valid entries and replacement writes cannot resurrect truncated tail entries.
-                    if from_idx > 0 && self.max_wal_index >= from_idx {
-                        let top = self.max_wal_index.min(wal::MAX_WAL_ENTRIES);
-                        for idx in (from_idx..=top).rev() {
-                            if let Some(lba) = wal::entry_lba(idx) {
-                                self.pending_writes.push_back(PendingWrite {
-                                    lba,
-                                    block: Box::new([0u8; BLOCK_SIZE]),
-                                });
-                                self.needs_flush = true;
-                            }
-                        }
-                        self.max_wal_index = from_idx.saturating_sub(1);
+                    let lower = from_idx.max(self.durable_snapshot_index.saturating_add(1));
+                    if lower > 0 && self.max_wal_index >= lower {
+                        self.queue_zero_range(lower, self.max_wal_index);
+                        self.max_wal_index = lower.saturating_sub(1);
                     }
                 }
-                RaftEffect::Persist(PersistEffect::Snapshot(_)) => {}
+                RaftEffect::Persist(PersistEffect::Snapshot(snap)) => {
+                    // If `RaftNode::install_snapshot` discarded divergent uncommitted entries past
+                    // `snap.last_included_index`, zero those stale WAL blocks BEFORE writing the
+                    // new snapshot superblock so a crash never resurrects divergent tail entries.
+                    let raft_last = self
+                        .raft
+                        .as_ref()
+                        .map_or(snap.last_included_index, |r| r.last_log_index());
+                    if self.max_wal_index > raft_last {
+                        self.queue_zero_range(raft_last.saturating_add(1), self.max_wal_index);
+                        self.max_wal_index = raft_last;
+                    }
+                    self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+                    let mut block = Box::new([0u8; BLOCK_SIZE]);
+                    if wal::encode_snapshot_block(self.snapshot_seq, &snap, &mut block).is_none() {
+                        return false;
+                    }
+                    self.flushing_snapshot_index =
+                        self.flushing_snapshot_index.max(snap.last_included_index);
+                    if snap.last_included_index > self.max_wal_index {
+                        self.max_wal_index = snap.last_included_index;
+                    }
+                    self.pending_writes.push_back(PendingWrite {
+                        lba: wal::snapshot_lba_for_seq(self.snapshot_seq),
+                        block,
+                    });
+                    self.needs_flush = true;
+                }
+                RaftEffect::ApplySnapshot(snap) => {
+                    self.pending_snapshot_apply = Some(snap);
+                }
                 RaftEffect::ApplyEntries(entries) => {
                     self.pending_apply.extend(entries);
                 }
@@ -305,7 +483,7 @@ impl CoreRaftActor {
                         self.pending_sends.push_back((to.0, bytes));
                     }
                 }
-                RaftEffect::ApplySnapshot(_) | RaftEffect::BecameLeader { .. } => {}
+                RaftEffect::BecameLeader { .. } => {}
             }
         }
         true
@@ -313,47 +491,146 @@ impl CoreRaftActor {
 
     /// Fail all pending work and reset strictly back to cold WAL recovery so a disk error can
     /// never leave split-brain in-memory `RaftNode`/`ClusterState` or reissue fencing tokens.
+    /// Recovery restarts automatically on the next `Tick` after `RECOVER_RETRY_DELAY_MS`.
     fn fail_all_pending(&mut self, msg: &[u8], batch: &mut CmdBatchWriter<'_>) {
         self.phase = BootPhase::Uninitialized;
         self.raft = None;
         self.state = ClusterState::new();
         self.last_applied = 0;
         self.hard_state_seq = 0;
+        self.snapshot_seq = 0;
+        self.durable_snapshot_index = 0;
+        self.flushing_snapshot_index = 0;
         self.max_wal_index = 0;
         self.io_inflight = None;
         self.pending_writes.clear();
         self.needs_flush = false;
         self.pending_sends.clear();
+        self.pending_snapshot_apply = None;
         self.pending_apply.clear();
+        self.recover_retry_after_ms = self.raw_uptime_ms.saturating_add(RECOVER_RETRY_DELAY_MS);
+
         let proposals = core::mem::take(&mut self.pending_proposals);
         for (_, p) in proposals {
-            let _ = batch.push_reply_http(p.req_id, 500, msg);
+            self.queue_reply(p.req_id, 500, msg);
         }
         let reads = core::mem::take(&mut self.pending_reads);
         for (_, r) in reads {
-            let _ = batch.push_reply_http(r.req_id, 500, msg);
+            self.queue_reply(r.req_id, 500, msg);
         }
         let egress = core::mem::take(&mut self.pending_egress);
-        for (_, req_id) in egress {
-            let _ = batch.push_reply_http(req_id, 500, msg);
+        for (_, e) in egress {
+            self.queue_reply(e.req_id, 500, msg);
         }
         self.ready_reads.clear();
         while let Some(q) = self.queued_reqs.pop_front() {
-            let _ = batch.push_reply_http(q.req_id, 500, msg);
+            self.queue_reply(q.req_id, 500, msg);
         }
+        self.drain_replies(batch);
+    }
+
+    /// Expire individual stalled requests cleanly (`504 raft timeout`) without resetting Raft.
+    fn expire_timed_out_reqs(&mut self) {
+        let now = self.raw_uptime_ms;
+        let expired_props: Vec<u64> = self
+            .pending_proposals
+            .iter()
+            .filter(|(_, p)| now >= p.deadline_ms)
+            .map(|(&idx, _)| idx)
+            .collect();
+        for idx in expired_props {
+            if let Some(p) = self.pending_proposals.remove(&idx) {
+                self.queue_reply(p.req_id, 504, b"raft timeout\n");
+            }
+        }
+
+        let expired_reads: Vec<u64> = self
+            .pending_reads
+            .iter()
+            .filter(|(_, r)| now >= r.deadline_ms)
+            .map(|(&id, _)| id)
+            .collect();
+        if !expired_reads.is_empty() {
+            for id in expired_reads {
+                if let Some(r) = self.pending_reads.remove(&id) {
+                    self.queue_reply(r.req_id, 504, b"raft timeout\n");
+                }
+            }
+            self.ready_reads
+                .retain(|(rid, _)| self.pending_reads.contains_key(rid));
+        }
+
+        let expired_egress: Vec<u64> = self
+            .pending_egress
+            .iter()
+            .filter(|(_, e)| now >= e.deadline_ms)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired_egress {
+            if let Some(e) = self.pending_egress.remove(&id) {
+                self.queue_reply(e.req_id, 504, b"egress timeout\n");
+            }
+        }
+
+        let mut keep = VecDeque::with_capacity(self.queued_reqs.len());
+        while let Some(q) = self.queued_reqs.pop_front() {
+            if now >= q.deadline_ms {
+                self.queue_reply(q.req_id, 504, b"raft timeout\n");
+            } else {
+                keep.push_back(q);
+            }
+        }
+        self.queued_reqs = keep;
+    }
+
+    /// Compact the 60-slot WAL ring into an A/B `Snapshot` superblock once `COMPACT_INTERVAL`
+    /// committed entries have been applied since the last durable snapshot.
+    fn maybe_compact(&mut self, batch: &mut CmdBatchWriter<'_>) -> bool {
+        if self.last_applied < self.durable_snapshot_index.saturating_add(COMPACT_INTERVAL) {
+            return false;
+        }
+        if !self.pending_apply.is_empty() || self.pending_snapshot_apply.is_some() {
+            return false;
+        }
+        let Some(data) = wal::encode_cluster_state(&self.state) else {
+            return false;
+        };
+        let Some(raft) = self.raft.as_mut() else {
+            return false;
+        };
+        if self.last_applied <= raft.snapshot_index() || self.last_applied > raft.commit_index() {
+            return false;
+        }
+        let snap = Snapshot {
+            last_included_index: self.last_applied,
+            last_included_term: 0,
+            config: MembershipConfig::new([]),
+            data,
+        };
+        let effs = raft.step(RaftEvent::CompactLog(snap));
+        if effs.is_empty() {
+            return false;
+        }
+        if !self.ingest_raft_effects(effs) {
+            self.fail_all_pending(b"snapshot encode error\n", batch);
+            return false;
+        }
+        true
     }
 
     /// Strict durability pump:
     /// 1. Drain all `pending_writes` one 4 KiB block at a time (fits inside 8 KiB `OUT_BUF`).
     /// 2. Issue `BlockFlush` and wait for `BlockFlushDone`.
-    /// 3. ONLY after flush succeeds, apply `pending_apply` to `ClusterState`, reply to committed
-    ///    proposals, serve linearizable reads, and dequeue the next HTTP request!
+    /// 3. ONLY after flush succeeds, transmit peer RPCs, apply snapshots & committed entries,
+    ///    compact WAL when due, serve linearizable reads, drain replies, and dequeue HTTP requests.
     fn pump(&mut self, batch: &mut CmdBatchWriter<'_>) {
         if !matches!(self.phase, BootPhase::Running) {
+            self.drain_replies(batch);
             return;
         }
         loop {
             if self.io_inflight.is_some() {
+                self.drain_replies(batch);
                 return;
             }
             if let Some(w) = self.pending_writes.pop_front() {
@@ -364,6 +641,7 @@ impl CoreRaftActor {
                 let io_id = self.alloc_io_id();
                 self.io_inflight = Some((io_id, IoOp::Write));
                 let _ = batch.push_blk_write(io_id, w.lba, &w.block);
+                self.drain_replies(batch);
                 return;
             }
             if self.needs_flush {
@@ -374,11 +652,12 @@ impl CoreRaftActor {
                 let io_id = self.alloc_io_id();
                 self.io_inflight = Some((io_id, IoOp::Flush));
                 let _ = batch.push_blk_flush(io_id);
+                self.drain_replies(batch);
                 return;
             }
 
-            // WAL is 100% durably flushed: safe to transmit peer RPCs (Raft §5 ordering),
-            // apply committed entries, and reply!
+            // WAL & snapshots are 100% durably flushed: safe to transmit peer RPCs (Raft §5),
+            // apply snapshots & committed entries, compact, and reply!
             for _ in 0..4 {
                 let Some((to, payload)) = self.pending_sends.pop_front() else {
                     break;
@@ -389,24 +668,61 @@ impl CoreRaftActor {
                 }
             }
 
+            if let Some(snap) = self.pending_snapshot_apply.take() {
+                let Some(decoded) = wal::decode_cluster_state(&snap.data) else {
+                    self.fail_all_pending(b"corrupt snapshot apply\n", batch);
+                    return;
+                };
+                self.state = decoded;
+                let snap_state = self.state.clone();
+                self.advance_clock_from_state(&snap_state);
+                if snap.last_included_index > self.last_applied {
+                    self.last_applied = snap.last_included_index;
+                }
+                // Discard any queued log entries superseded by this snapshot.
+                self.pending_apply
+                    .retain(|e| e.index > snap.last_included_index);
+                // Any proposal superseded by a follower snapshot came from a lost leadership term.
+                let superseded: Vec<u64> = self
+                    .pending_proposals
+                    .keys()
+                    .copied()
+                    .filter(|&idx| idx <= snap.last_included_index)
+                    .collect();
+                for idx in superseded {
+                    if let Some(prop) = self.pending_proposals.remove(&idx) {
+                        self.queue_reply(prop.req_id, 503, b"proposal overwritten\n");
+                    }
+                }
+            }
+
             if !self.pending_apply.is_empty() {
                 let entries = core::mem::take(&mut self.pending_apply);
                 for entry in entries {
+                    if entry.index <= self.last_applied {
+                        continue;
+                    }
                     let outcome = match &entry.payload {
-                        LogPayload::Command(cmd) => self.state.apply_mut(cmd),
+                        LogPayload::Command(cmd) => {
+                            self.advance_clock_from_command(cmd);
+                            self.state.apply_mut(cmd)
+                        }
                         LogPayload::Noop | LogPayload::Config(_) => CommandOutcome::Ok,
                     };
-                    if entry.index > self.last_applied {
-                        self.last_applied = entry.index;
-                    }
+                    self.last_applied = entry.index;
                     if let Some(prop) = self.pending_proposals.remove(&entry.index) {
                         if prop.term == entry.term {
-                            reply_proposal(prop, entry.index, outcome, batch);
+                            self.queue_proposal_reply(prop, entry.index, outcome);
                         } else {
-                            let _ = batch.push_reply_http(prop.req_id, 503, b"proposal overwritten\n");
+                            self.queue_reply(prop.req_id, 503, b"proposal overwritten\n");
                         }
                     }
                 }
+            }
+
+            // Compact the 60-slot ring WAL into A/B Snapshot whenever due.
+            if self.maybe_compact(batch) {
+                continue;
             }
 
             // If leadership was lost, fail any uncommitted proposals/reads immediately.
@@ -417,11 +733,11 @@ impl CoreRaftActor {
             {
                 let props = core::mem::take(&mut self.pending_proposals);
                 for (_, p) in props {
-                    let _ = batch.push_reply_http(p.req_id, 503, b"not leader\n");
+                    self.queue_reply(p.req_id, 503, b"not leader\n");
                 }
                 let reads = core::mem::take(&mut self.pending_reads);
                 for (_, r) in reads {
-                    let _ = batch.push_reply_http(r.req_id, 503, b"not leader\n");
+                    self.queue_reply(r.req_id, 503, b"not leader\n");
                 }
                 self.ready_reads.clear();
             }
@@ -433,7 +749,7 @@ impl CoreRaftActor {
                 for (read_id, read_index) in ready {
                     if self.last_applied >= read_index {
                         if let Some(pr) = self.pending_reads.remove(&read_id) {
-                            self.reply_read(pr, batch);
+                            self.queue_read_reply(pr);
                         }
                     } else {
                         still_waiting.push((read_id, read_index));
@@ -442,22 +758,26 @@ impl CoreRaftActor {
                 self.ready_reads = still_waiting;
             }
 
-            // Dequeue next HTTP request ONLY while `OUT_BUF` still has guaranteed room for a
-            // full 4 KiB BlockWrite + HTTP reply (prevents `CmdBatchWriter` overflow).
+            self.drain_replies(batch);
+            if !self.pending_replies.is_empty() {
+                return;
+            }
+
+            // Dequeue next HTTP request ONLY while `OUT_BUF` has room for a 4 KiB BlockWrite + reply.
             if batch.remaining_bytes() < BLOCK_SIZE + 64 + MAX_HTTP_BODY_LEN {
                 return;
             }
             let Some(q) = self.queued_reqs.pop_front() else {
                 return;
             };
-            self.dispatch_http(q.req_id, &q.method, &q.path, &q.body, batch);
+            self.dispatch_http(q.req_id, q.deadline_ms, &q.method, &q.path, &q.body, batch);
             // Loop back to immediately submit any WAL writes generated by `dispatch_http`.
         }
     }
 
-    fn reply_status(&self, req_id: u64, batch: &mut CmdBatchWriter<'_>) {
+    fn queue_status_reply(&mut self, req_id: u64) {
         let Some(raft) = self.raft.as_ref() else {
-            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            self.queue_reply(req_id, 503, b"not ready\n");
             return;
         };
         let role = match raft.role() {
@@ -470,27 +790,28 @@ impl CoreRaftActor {
         let mut buf = FmtBuf::<256>::new();
         let _ = writeln!(
             buf,
-            "role={role} term={} leader={leader} commit={} applied={} node={} kv={} leases={}",
+            "role={role} term={} leader={leader} commit={} applied={} snap={} node={} kv={} leases={}",
             raft.current_term(),
             raft.commit_index(),
             self.last_applied,
+            self.durable_snapshot_index,
             raft.id.0,
             self.state.kv.len(),
             self.state.leases.len(),
         );
-        let _ = batch.push_reply_http(req_id, 200, buf.as_bytes());
+        self.queue_reply(req_id, 200, buf.as_bytes());
     }
 
-    fn reply_read(&self, pr: PendingRead, batch: &mut CmdBatchWriter<'_>) {
+    fn queue_read_reply(&mut self, pr: PendingRead) {
         let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
         match pr.kind {
             ReadKind::KvGet { key } => {
                 if let Some(entry) = self.state.kv.get(&key) {
                     let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
                     let _ = writeln!(buf, "kv key={key} val={val} ver={}", entry.version);
-                    let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
+                    self.queue_reply(pr.req_id, 200, buf.as_bytes());
                 } else {
-                    let _ = batch.push_reply_http(pr.req_id, 404, b"not found\n");
+                    self.queue_reply(pr.req_id, 404, b"not found\n");
                 }
             }
             ReadKind::LeaseGet { name } => {
@@ -501,27 +822,81 @@ impl CoreRaftActor {
                         "lease name={} holder={} fence={} exp={} expired={}",
                         lease.name, lease.holder, lease.fence_token, lease.expires_at_ms, expired
                     );
-                    let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
+                    self.queue_reply(pr.req_id, 200, buf.as_bytes());
                 } else {
-                    let _ = batch.push_reply_http(pr.req_id, 404, b"not found\n");
+                    self.queue_reply(pr.req_id, 404, b"not found\n");
                 }
             }
         }
     }
 
-    fn start_read_index(&mut self, req_id: u64, kind: ReadKind, batch: &mut CmdBatchWriter<'_>) {
+    fn queue_proposal_reply(
+        &mut self,
+        prop: PendingProposal,
+        log_idx: u64,
+        outcome: CommandOutcome,
+    ) {
+        let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
+        match (prop.kind, outcome) {
+            (ProposalKind::KvCas { key }, CommandOutcome::Kv(entry)) => {
+                let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
+                let _ = writeln!(buf, "kv key={key} val={val} ver={} idx={log_idx}", entry.version);
+                self.queue_reply(prop.req_id, 200, buf.as_bytes());
+            }
+            (ProposalKind::KvDelete, CommandOutcome::Ok) => {
+                let _ = writeln!(buf, "deleted idx={log_idx}");
+                self.queue_reply(prop.req_id, 200, buf.as_bytes());
+            }
+            (ProposalKind::AcquireLease | ProposalKind::RenewLease, CommandOutcome::Lease(lease)) => {
+                let _ = writeln!(
+                    buf,
+                    "lease name={} holder={} fence={} exp={} idx={log_idx}",
+                    lease.name, lease.holder, lease.fence_token, lease.expires_at_ms
+                );
+                self.queue_reply(prop.req_id, 200, buf.as_bytes());
+            }
+            (ProposalKind::ReleaseLease, CommandOutcome::Ok) => {
+                let _ = writeln!(buf, "released idx={log_idx}");
+                self.queue_reply(prop.req_id, 200, buf.as_bytes());
+            }
+            (_, CommandOutcome::LeaseStale { high_water_mark }) => {
+                let _ = writeln!(buf, "stale hwm={high_water_mark}");
+                self.queue_reply(prop.req_id, 409, buf.as_bytes());
+            }
+            (_, CommandOutcome::Conflict) => {
+                self.queue_reply(prop.req_id, 409, b"conflict\n");
+            }
+            _ => {
+                self.queue_reply(prop.req_id, 500, b"unexpected outcome\n");
+            }
+        }
+    }
+
+    fn start_read_index(
+        &mut self,
+        req_id: u64,
+        deadline_ms: u64,
+        kind: ReadKind,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
         let read_id = self.alloc_read_id();
         let Some(raft) = self.raft.as_mut() else {
-            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            self.queue_reply(req_id, 503, b"not ready\n");
             return;
         };
         if !raft.can_serve_linearizable_read() {
-            let _ = batch.push_reply_http(req_id, 503, b"not leader\n");
+            self.queue_reply(req_id, 503, b"not leader\n");
             return;
         }
         let effs = raft.step(RaftEvent::ReadIndex(read_id));
-        self.pending_reads
-            .insert(read_id, PendingRead { req_id, kind });
+        self.pending_reads.insert(
+            read_id,
+            PendingRead {
+                req_id,
+                deadline_ms,
+                kind,
+            },
+        );
         if !self.ingest_raft_effects(effs) {
             self.fail_all_pending(b"wal error\n", batch);
         }
@@ -530,33 +905,40 @@ impl CoreRaftActor {
     fn propose_cmd(
         &mut self,
         req_id: u64,
+        deadline_ms: u64,
         cmd: Command,
         kind: ProposalKind,
         batch: &mut CmdBatchWriter<'_>,
     ) {
         if !wal::validate_command(&cmd) {
-            let _ = batch.push_reply_http(req_id, 400, b"invalid command args\n");
+            self.queue_reply(req_id, 400, b"invalid command args\n");
             return;
         }
         let Some(raft) = self.raft.as_mut() else {
-            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            self.queue_reply(req_id, 503, b"not ready\n");
             return;
         };
         if raft.role() != RaftRole::Leader {
-            let _ = batch.push_reply_http(req_id, 503, b"not leader\n");
+            self.queue_reply(req_id, 503, b"not leader\n");
             return;
         }
         let next_idx = raft.last_log_index().saturating_add(1);
-        // Reserve the final WAL slot so a post-reboot leader election Noop always fits.
-        if next_idx >= wal::MAX_WAL_ENTRIES || wal::entry_lba(next_idx).is_none() {
-            let _ = batch.push_reply_http(req_id, 507, b"wal full\n");
+        // Reserve 2 ring slots for a post-reboot leader election Noop and prevent overwriting
+        // any WAL slot whose old entry is not yet durably covered by a flushed snapshot.
+        let max_safe_idx = self.durable_snapshot_index.saturating_add(wal::WAL_SLOTS - 2);
+        if next_idx > max_safe_idx {
+            if self.last_applied > self.durable_snapshot_index {
+                self.queue_reply(req_id, 503, b"wal compacting\n");
+            } else {
+                self.queue_reply(req_id, 507, b"wal full\n");
+            }
             return;
         }
         let proposed_term = raft.current_term();
         let effs = raft.step(RaftEvent::Propose(cmd));
         let proposed_idx = raft.last_log_index();
         if proposed_idx != next_idx {
-            let _ = batch.push_reply_http(req_id, 503, b"propose rejected\n");
+            self.queue_reply(req_id, 503, b"propose rejected\n");
             return;
         }
         self.pending_proposals.insert(
@@ -564,6 +946,7 @@ impl CoreRaftActor {
             PendingProposal {
                 req_id,
                 term: proposed_term,
+                deadline_ms,
                 kind,
             },
         );
@@ -575,6 +958,7 @@ impl CoreRaftActor {
     fn dispatch_http(
         &mut self,
         req_id: u64,
+        deadline_ms: u64,
         method: &str,
         raw_path: &str,
         body: &[u8],
@@ -591,10 +975,10 @@ impl CoreRaftActor {
 
         if method == "GET" && path == "/raft/status" {
             if query.is_some() {
-                let _ = batch.push_reply_http(req_id, 400, b"unexpected query\n");
+                self.queue_reply(req_id, 400, b"unexpected query\n");
                 return;
             }
-            self.reply_status(req_id, batch);
+            self.queue_status_reply(req_id);
             return;
         }
 
@@ -606,14 +990,14 @@ impl CoreRaftActor {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
             if query.is_some() || !valid_key {
-                let _ = batch.push_reply_http(req_id, 400, b"bad s3 key\n");
+                self.queue_reply(req_id, 400, b"bad s3 key\n");
                 return;
             }
             let s3_path = format!("/alakir-os/{key}");
             match method {
                 "POST" | "PUT" => {
                     if body.is_empty() || body.len() > MAX_EGRESS_BODY_LEN {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad s3 body\n");
+                        self.queue_reply(req_id, 400, b"bad s3 body\n");
                         return;
                     }
                     let io_id = self.alloc_io_id();
@@ -624,9 +1008,15 @@ impl CoreRaftActor {
                         s3_path.as_bytes(),
                         body,
                     ) {
-                        self.pending_egress.insert(io_id, req_id);
+                        self.pending_egress.insert(
+                            io_id,
+                            PendingEgress {
+                                req_id,
+                                deadline_ms,
+                            },
+                        );
                     } else {
-                        let _ = batch.push_reply_http(req_id, 503, b"egress busy\n");
+                        self.queue_reply(req_id, 503, b"egress busy\n");
                     }
                 }
                 "GET" => {
@@ -638,13 +1028,19 @@ impl CoreRaftActor {
                         s3_path.as_bytes(),
                         b"",
                     ) {
-                        self.pending_egress.insert(io_id, req_id);
+                        self.pending_egress.insert(
+                            io_id,
+                            PendingEgress {
+                                req_id,
+                                deadline_ms,
+                            },
+                        );
                     } else {
-                        let _ = batch.push_reply_http(req_id, 503, b"egress busy\n");
+                        self.queue_reply(req_id, 503, b"egress busy\n");
                     }
                 }
                 _ => {
-                    let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+                    self.queue_reply(req_id, 405, b"method not allowed\n");
                 }
             }
             return;
@@ -654,11 +1050,12 @@ impl CoreRaftActor {
             match method {
                 "GET" => {
                     if query.is_some() || rest.is_empty() || rest.contains('/') {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad key\n");
+                        self.queue_reply(req_id, 400, b"bad key\n");
                         return;
                     }
                     self.start_read_index(
                         req_id,
+                        deadline_ms,
                         ReadKind::KvGet {
                             key: rest.to_string(),
                         },
@@ -667,31 +1064,31 @@ impl CoreRaftActor {
                 }
                 "POST" => {
                     let Some(expected_version) = cas_expected else {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad cas query\n");
+                        self.queue_reply(req_id, 400, b"bad cas query\n");
                         return;
                     };
                     // Support BOTH `POST /raft/kv/<k>/<v>` AND `POST /raft/kv/<k>` with HTTP body!
                     let (key, val_bytes): (&str, &[u8]) = if let Some((k, v)) = rest.split_once('/')
                     {
                         if !body.is_empty() || v.is_empty() || v.contains('/') {
-                            let _ = batch.push_reply_http(req_id, 400, b"bad kv args\n");
+                            self.queue_reply(req_id, 400, b"bad kv args\n");
                             return;
                         }
                         (k, v.as_bytes())
                     } else {
                         if body.is_empty() {
-                            let _ =
-                                batch.push_reply_http(req_id, 400, b"expected /raft/kv/<k>/<v> or body\n");
+                            self.queue_reply(req_id, 400, b"expected /raft/kv/<k>/<v> or body\n");
                             return;
                         }
                         (rest, body)
                     };
                     if key.is_empty() {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad kv args\n");
+                        self.queue_reply(req_id, 400, b"bad kv args\n");
                         return;
                     }
                     self.propose_cmd(
                         req_id,
+                        deadline_ms,
                         Command::KvCas {
                             key: key.to_string(),
                             expected_version,
@@ -706,15 +1103,16 @@ impl CoreRaftActor {
                 }
                 "DELETE" => {
                     let Some(expected_version) = cas_expected else {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad cas query\n");
+                        self.queue_reply(req_id, 400, b"bad cas query\n");
                         return;
                     };
                     if rest.is_empty() || rest.contains('/') {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad key\n");
+                        self.queue_reply(req_id, 400, b"bad key\n");
                         return;
                     }
                     self.propose_cmd(
                         req_id,
+                        deadline_ms,
                         Command::KvDelete {
                             key: rest.to_string(),
                             expected_version,
@@ -724,7 +1122,7 @@ impl CoreRaftActor {
                     );
                 }
                 _ => {
-                    let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+                    self.queue_reply(req_id, 405, b"method not allowed\n");
                 }
             }
             return;
@@ -732,16 +1130,17 @@ impl CoreRaftActor {
 
         if let Some(rest) = path.strip_prefix("/raft/lease/") {
             if query.is_some() {
-                let _ = batch.push_reply_http(req_id, 400, b"unexpected query\n");
+                self.queue_reply(req_id, 400, b"unexpected query\n");
                 return;
             }
             if method == "GET" {
                 if rest.is_empty() || rest.contains('/') {
-                    let _ = batch.push_reply_http(req_id, 400, b"bad lease name\n");
+                    self.queue_reply(req_id, 400, b"bad lease name\n");
                     return;
                 }
                 self.start_read_index(
                     req_id,
+                    deadline_ms,
                     ReadKind::LeaseGet {
                         name: rest.to_string(),
                     },
@@ -754,11 +1153,12 @@ impl CoreRaftActor {
                 match segs.as_slice() {
                     ["acquire", name, holder, ttl_s] => {
                         let Ok(ttl_ms) = ttl_s.parse::<u64>() else {
-                            let _ = batch.push_reply_http(req_id, 400, b"bad ttl\n");
+                            self.queue_reply(req_id, 400, b"bad ttl\n");
                             return;
                         };
                         self.propose_cmd(
                             req_id,
+                            deadline_ms,
                             Command::AcquireLease {
                                 name: (*name).to_string(),
                                 holder: (*holder).to_string(),
@@ -775,11 +1175,12 @@ impl CoreRaftActor {
                         let (Ok(ttl_ms), Ok(lease_gen)) =
                             (ttl_s.parse::<u64>(), gen_s.parse::<u64>())
                         else {
-                            let _ = batch.push_reply_http(req_id, 400, b"bad acquire args\n");
+                            self.queue_reply(req_id, 400, b"bad acquire args\n");
                             return;
                         };
                         self.propose_cmd(
                             req_id,
+                            deadline_ms,
                             Command::AcquireLease {
                                 name: (*name).to_string(),
                                 holder: (*holder).to_string(),
@@ -796,11 +1197,12 @@ impl CoreRaftActor {
                         let (Ok(fence_token), Ok(ttl_ms)) =
                             (fence_s.parse::<u64>(), ttl_s.parse::<u64>())
                         else {
-                            let _ = batch.push_reply_http(req_id, 400, b"bad renew args\n");
+                            self.queue_reply(req_id, 400, b"bad renew args\n");
                             return;
                         };
                         self.propose_cmd(
                             req_id,
+                            deadline_ms,
                             Command::RenewLease {
                                 name: (*name).to_string(),
                                 holder: (*holder).to_string(),
@@ -815,11 +1217,12 @@ impl CoreRaftActor {
                     }
                     ["release", name, holder, fence_s] => {
                         let Ok(fence_token) = fence_s.parse::<u64>() else {
-                            let _ = batch.push_reply_http(req_id, 400, b"bad fence\n");
+                            self.queue_reply(req_id, 400, b"bad fence\n");
                             return;
                         };
                         self.propose_cmd(
                             req_id,
+                            deadline_ms,
                             Command::ReleaseLease {
                                 name: (*name).to_string(),
                                 holder: (*holder).to_string(),
@@ -831,16 +1234,34 @@ impl CoreRaftActor {
                         return;
                     }
                     _ => {
-                        let _ = batch.push_reply_http(req_id, 400, b"bad lease route\n");
+                        self.queue_reply(req_id, 400, b"bad lease route\n");
                         return;
                     }
                 }
             }
-            let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+            self.queue_reply(req_id, 405, b"method not allowed\n");
             return;
         }
 
-        let _ = batch.push_reply_http(req_id, 404, b"not found\n");
+        self.queue_reply(req_id, 404, b"not found\n");
+    }
+
+    fn issue_next_scrub_or_finish(&mut self, batch: &mut CmdBatchWriter<'_>) {
+        let next_lba = if let BootPhase::Recovering(r) = &mut self.phase {
+            r.scrub_lbas.pop_front()
+        } else {
+            None
+        };
+        if let Some(lba) = next_lba {
+            let io_id = self.alloc_io_id();
+            self.io_inflight = Some((io_id, IoOp::ScrubWrite));
+            let zero = [0u8; BLOCK_SIZE];
+            let _ = batch.push_blk_write(io_id, lba, &zero);
+        } else {
+            let io_id = self.alloc_io_id();
+            self.io_inflight = Some((io_id, IoOp::ScrubFlush));
+            let _ = batch.push_blk_flush(io_id);
+        }
     }
 
     fn handle_input(&mut self, input: ActorInput<'_>, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> usize {
@@ -851,7 +1272,10 @@ impl CoreRaftActor {
                 node_id,
                 cluster_size,
             } => {
-                if self.node_id.is_none() && (1..=3).contains(&node_id) && (1..=3).contains(&cluster_size) {
+                if self.node_id.is_none()
+                    && (1..=3).contains(&node_id)
+                    && (1..=3).contains(&cluster_size)
+                {
                     self.node_id = Some(NodeId(node_id));
                     self.cluster_size = cluster_size;
                     self.start_boot_recovery(&mut batch);
@@ -866,9 +1290,11 @@ impl CoreRaftActor {
                     let sender_ok = match &msg {
                         RaftMsg::VoteReq(r) => r.candidate_id == NodeId(from),
                         RaftMsg::AppendReq(r) => r.leader_id == NodeId(from),
+                        RaftMsg::SnapshotReq(r) => r.leader_id == NodeId(from),
                         _ => true,
                     };
                     if !sender_ok {
+                        self.drain_replies(&mut batch);
                         return batch.finish().unwrap_or(0);
                     }
                     let effs = raft.step(RaftEvent::Message {
@@ -887,29 +1313,46 @@ impl CoreRaftActor {
                 status,
                 body,
             } => {
-                if let Some(req_id) = self.pending_egress.remove(&io_id) {
+                if let Some(pe) = self.pending_egress.remove(&io_id) {
                     if status == 0 {
-                        let _ = batch.push_reply_http(req_id, 502, b"s3 egress error\n");
+                        self.queue_reply(pe.req_id, 502, b"s3 egress error\n");
                     } else {
-                        let take = body.len().min(MAX_HTTP_BODY_LEN);
-                        let _ = batch.push_reply_http(req_id, status, &body[..take]);
+                        self.queue_reply(pe.req_id, status, body);
                     }
                 }
+                self.drain_replies(&mut batch);
             }
             ActorInput::Tick { now_ms } => {
-                let adjusted = self.clock_offset_ms.saturating_add(now_ms);
+                if now_ms > self.raw_uptime_ms {
+                    self.raw_uptime_ms = now_ms;
+                }
+                let adjusted = self.clock_offset_ms.saturating_add(self.raw_uptime_ms);
                 if adjusted > self.now_ms {
                     self.now_ms = adjusted;
                 }
+                self.expire_timed_out_reqs();
                 match self.phase {
-                    BootPhase::Uninitialized | BootPhase::Recovering { .. } => {}
+                    BootPhase::Uninitialized => {
+                        // Automatically restart cold WAL recovery on Tick after a transient disk
+                        // error so Followers never remain permanently deaf without HTTP traffic.
+                        if self.node_id.is_some()
+                            && self.raw_uptime_ms >= self.recover_retry_after_ms
+                        {
+                            self.start_boot_recovery(&mut batch);
+                        }
+                        self.drain_replies(&mut batch);
+                    }
+                    BootPhase::Recovering(_) => {
+                        self.drain_replies(&mut batch);
+                    }
                     BootPhase::Running => {
                         // Rate-limit `RaftEvent::Tick` to >= 50 ms so high-rate HTTP clock syncs
                         // never accelerate Raft election/heartbeat ticks.
-                        if self.now_ms >= self.last_raft_tick_ms.saturating_add(RAFT_TICK_MIN_INTERVAL_MS)
+                        if self.raw_uptime_ms
+                            >= self.last_raft_tick_ms.saturating_add(RAFT_TICK_MIN_INTERVAL_MS)
                             && let Some(raft) = self.raft.as_mut()
                         {
-                            self.last_raft_tick_ms = self.now_ms;
+                            self.last_raft_tick_ms = self.raw_uptime_ms;
                             let effs = raft.step(RaftEvent::Tick);
                             if !self.ingest_raft_effects(effs) {
                                 self.fail_all_pending(b"wal error\n", &mut batch);
@@ -928,15 +1371,18 @@ impl CoreRaftActor {
             } => {
                 let (Ok(m), Ok(p)) = (core::str::from_utf8(method), core::str::from_utf8(path))
                 else {
-                    let _ = batch.push_reply_http(req_id, 400, b"non-utf8 request\n");
+                    self.queue_reply(req_id, 400, b"non-utf8 request\n");
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 };
                 if self.queued_reqs.len() >= MAX_QUEUED_REQS {
-                    let _ = batch.push_reply_http(req_id, 503, b"raft queue full\n");
+                    self.queue_reply(req_id, 503, b"raft queue full\n");
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 }
                 self.queued_reqs.push_back(QueuedHttpReq {
                     req_id,
+                    deadline_ms: self.raw_uptime_ms.saturating_add(REQ_INTERNAL_TIMEOUT_MS),
                     method: m.to_string(),
                     path: p.to_string(),
                     body: body.to_vec(),
@@ -946,133 +1392,231 @@ impl CoreRaftActor {
                     if self.node_id.is_some() {
                         self.start_boot_recovery(&mut batch);
                     }
+                    self.drain_replies(&mut batch);
                 } else {
                     self.pump(&mut batch);
                 }
             }
             ActorInput::BlockReadDone { io_id, ok, data } => {
                 let Some((exp_id, op)) = self.io_inflight else {
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 };
                 if exp_id != io_id
                     || !matches!(
                         op,
-                        IoOp::ReadHardA | IoOp::ReadHardB | IoOp::ScanLog { .. }
+                        IoOp::ReadHardA
+                            | IoOp::ReadHardB
+                            | IoOp::ReadSnapA
+                            | IoOp::ReadSnapB
+                            | IoOp::ScanSlot { .. }
                     )
                 {
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 }
                 self.io_inflight = None;
 
                 if !ok {
-                    self.phase = BootPhase::Uninitialized;
                     self.fail_all_pending(b"wal read error\n", &mut batch);
                     return batch.finish().unwrap_or(0);
                 }
 
                 match op {
                     IoOp::ReadHardA => {
-                        if let BootPhase::Recovering { hard_a, .. } = &mut self.phase {
-                            *hard_a = wal::decode_hard_state(data);
+                        if let BootPhase::Recovering(r) = &mut self.phase {
+                            r.hard_a = wal::decode_hard_state(data);
                         }
                         let next_id = self.alloc_io_id();
                         self.io_inflight = Some((next_id, IoOp::ReadHardB));
                         let _ = batch.push_blk_read(next_id, wal::HARD_STATE_LBA_B);
                     }
                     IoOp::ReadHardB => {
-                        if let BootPhase::Recovering {
-                            hard_a,
-                            hard_b,
-                            hard_state,
-                            ..
-                        } = &mut self.phase
-                        {
-                            *hard_b = wal::decode_hard_state(data);
-                            let (seq, hs) = wal::pick_latest_hard_state(hard_a.clone(), hard_b.clone());
+                        if let BootPhase::Recovering(r) = &mut self.phase {
+                            r.hard_b = wal::decode_hard_state(data);
+                            let (seq, hs) =
+                                wal::pick_latest_hard_state(r.hard_a.clone(), r.hard_b.clone());
                             self.hard_state_seq = seq;
-                            *hard_state = hs;
+                            r.hard_state = hs;
                         }
                         let next_id = self.alloc_io_id();
-                        self.io_inflight = Some((
-                            next_id,
-                            IoOp::ScanLog {
-                                next_idx: 1,
-                                prev_term: 0,
-                            },
-                        ));
+                        self.io_inflight = Some((next_id, IoOp::ReadSnapA));
+                        let _ = batch.push_blk_read(next_id, wal::SNAPSHOT_LBA_A);
+                    }
+                    IoOp::ReadSnapA => {
+                        if let BootPhase::Recovering(r) = &mut self.phase {
+                            r.snap_a = wal::decode_snapshot_block(data)
+                                .filter(|(_, s)| wal::decode_cluster_state(&s.data).is_some());
+                        }
+                        let next_id = self.alloc_io_id();
+                        self.io_inflight = Some((next_id, IoOp::ReadSnapB));
+                        let _ = batch.push_blk_read(next_id, wal::SNAPSHOT_LBA_B);
+                    }
+                    IoOp::ReadSnapB => {
+                        if let BootPhase::Recovering(r) = &mut self.phase {
+                            r.snap_b = wal::decode_snapshot_block(data)
+                                .filter(|(_, s)| wal::decode_cluster_state(&s.data).is_some());
+                            r.snapshot = wal::pick_latest_snapshot(r.snap_a.clone(), r.snap_b.clone());
+                        }
+                        let next_id = self.alloc_io_id();
+                        self.io_inflight = Some((next_id, IoOp::ScanSlot { slot: 0 }));
                         let _ = batch.push_blk_read(next_id, wal::LOG_BASE_LBA);
                     }
-                    IoOp::ScanLog {
-                        next_idx,
-                        prev_term,
-                    } => {
-                        let done = if let BootPhase::Recovering {
-                            hard_state,
-                            entries,
-                            ..
-                        } = &mut self.phase
-                        {
-                            match wal::decode_entry(data) {
-                                Some(e)
-                                    if e.index == next_idx
-                                        && e.term > 0
-                                        && e.term >= prev_term
-                                        && e.term <= hard_state.current_term =>
-                                {
-                                    let next_prev_term = e.term;
-                                    entries.push(e);
-                                    if let Some(next_lba) = wal::entry_lba(next_idx + 1) {
-                                        let next_id = self.alloc_io_id();
-                                        self.io_inflight = Some((
-                                            next_id,
-                                            IoOp::ScanLog {
-                                                next_idx: next_idx + 1,
-                                                prev_term: next_prev_term,
-                                            },
-                                        ));
-                                        let _ = batch.push_blk_read(next_id, next_lba);
-                                        None
-                                    } else {
-                                        Some((
-                                            hard_state.clone(),
-                                            core::mem::take(entries),
-                                        ))
+                    IoOp::ScanSlot { slot } => {
+                        let lba = wal::LOG_BASE_LBA + slot;
+                        enum ScanOutcome {
+                            NextSlot(u64),
+                            ScrubThenFinish,
+                            Ready(HardState, Option<(u64, Snapshot<Vec<u8>>)>, Vec<LogEntry<Command>>),
+                        }
+                        let outcome = if let BootPhase::Recovering(r) = &mut self.phase {
+                            if let Some(e) = wal::decode_entry(data)
+                                && wal::entry_lba(e.index) == Some(lba)
+                                && e.term > 0
+                                && e.term <= r.hard_state.current_term
+                            {
+                                r.found_entries.insert(e.index, (lba, e));
+                            }
+                            if slot + 1 < wal::WAL_SLOTS {
+                                ScanOutcome::NextSlot(slot + 1)
+                            } else {
+                                // Build maximal contiguous valid prefix from `snapshot_index + 1`
+                                // and collect any orphaned/truncated tail entries past a gap.
+                                let (snap_idx, snap_term) = r
+                                    .snapshot
+                                    .as_ref()
+                                    .map_or((0, 0), |(_, s)| {
+                                        (s.last_included_index, s.last_included_term)
+                                    });
+                                let mut entries = Vec::new();
+                                let mut expected = snap_idx.saturating_add(1);
+                                let mut prev_term = snap_term;
+                                while let Some((_, e)) = r.found_entries.get(&expected) {
+                                    if e.term < prev_term {
+                                        break;
                                     }
+                                    prev_term = e.term;
+                                    entries.push(e.clone());
+                                    expected += 1;
                                 }
-                                _ => Some((hard_state.clone(), core::mem::take(entries))),
+                                let recovered_last = entries.last().map_or(snap_idx, |e| e.index);
+                                // Scrub any valid entries with `index > recovered_last` (orphaned
+                                // tail past a gap or partial truncate) high-to-low before Running!
+                                let mut orphans: Vec<(u64, u64)> = r
+                                    .found_entries
+                                    .iter()
+                                    .filter(|&(&idx, _)| idx > recovered_last)
+                                    .map(|(&idx, &(slot_lba, _))| (idx, slot_lba))
+                                    .collect();
+                                orphans.sort_by_key(|a| core::cmp::Reverse(a.0));
+                                for (_, orphan_lba) in orphans {
+                                    r.scrub_lbas.push_back(orphan_lba);
+                                }
+                                if !r.scrub_lbas.is_empty() {
+                                    r.final_entries = entries;
+                                    ScanOutcome::ScrubThenFinish
+                                } else {
+                                    ScanOutcome::Ready(
+                                        r.hard_state.clone(),
+                                        r.snapshot.clone(),
+                                        entries,
+                                    )
+                                }
                             }
                         } else {
-                            None
+                            return batch.finish().unwrap_or(0);
                         };
 
-                        if let Some((hs, entries)) = done {
-                            self.finish_boot_recovery(hs, entries, &mut batch);
-                            self.pump(&mut batch);
+                        match outcome {
+                            ScanOutcome::NextSlot(next_slot) => {
+                                let next_id = self.alloc_io_id();
+                                self.io_inflight = Some((next_id, IoOp::ScanSlot { slot: next_slot }));
+                                let _ = batch.push_blk_read(next_id, wal::LOG_BASE_LBA + next_slot);
+                            }
+                            ScanOutcome::ScrubThenFinish => {
+                                self.issue_next_scrub_or_finish(&mut batch);
+                            }
+                            ScanOutcome::Ready(hs, snap, entries) => {
+                                self.finish_boot_recovery(hs, snap, entries, &mut batch);
+                                self.pump(&mut batch);
+                            }
                         }
                     }
-                    IoOp::Write | IoOp::Flush => {}
+                    IoOp::FlushBeforeRecover
+                    | IoOp::ScrubWrite
+                    | IoOp::ScrubFlush
+                    | IoOp::Write
+                    | IoOp::Flush => {}
                 }
+                self.drain_replies(&mut batch);
             }
             ActorInput::BlockWriteDone { io_id, ok } => {
-                if self.io_inflight != Some((io_id, IoOp::Write)) {
+                let Some((exp_id, op)) = self.io_inflight else {
+                    self.drain_replies(&mut batch);
+                    return batch.finish().unwrap_or(0);
+                };
+                if exp_id != io_id || !matches!(op, IoOp::Write | IoOp::ScrubWrite) {
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 }
                 self.io_inflight = None;
                 if !ok {
                     self.fail_all_pending(b"wal write error\n", &mut batch);
+                } else if op == IoOp::ScrubWrite {
+                    self.issue_next_scrub_or_finish(&mut batch);
+                    self.drain_replies(&mut batch);
                 } else {
                     self.pump(&mut batch);
                 }
             }
             ActorInput::BlockFlushDone { io_id, ok } => {
-                if self.io_inflight != Some((io_id, IoOp::Flush)) {
+                let Some((exp_id, op)) = self.io_inflight else {
+                    self.drain_replies(&mut batch);
+                    return batch.finish().unwrap_or(0);
+                };
+                if exp_id != io_id
+                    || !matches!(
+                        op,
+                        IoOp::Flush | IoOp::FlushBeforeRecover | IoOp::ScrubFlush
+                    )
+                {
+                    self.drain_replies(&mut batch);
                     return batch.finish().unwrap_or(0);
                 }
                 self.io_inflight = None;
                 if !ok {
                     self.fail_all_pending(b"wal flush error\n", &mut batch);
-                } else {
-                    self.pump(&mut batch);
+                    return batch.finish().unwrap_or(0);
+                }
+                match op {
+                    IoOp::FlushBeforeRecover => {
+                        let next_id = self.alloc_io_id();
+                        self.io_inflight = Some((next_id, IoOp::ReadHardA));
+                        let _ = batch.push_blk_read(next_id, wal::HARD_STATE_LBA_A);
+                        self.drain_replies(&mut batch);
+                    }
+                    IoOp::ScrubFlush => {
+                        let ready = if let BootPhase::Recovering(r) = &mut self.phase {
+                            Some((
+                                r.hard_state.clone(),
+                                r.snapshot.clone(),
+                                core::mem::take(&mut r.final_entries),
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((hs, snap, entries)) = ready {
+                            self.finish_boot_recovery(hs, snap, entries, &mut batch);
+                            self.pump(&mut batch);
+                        }
+                    }
+                    IoOp::Flush => {
+                        if self.flushing_snapshot_index > self.durable_snapshot_index {
+                            self.durable_snapshot_index = self.flushing_snapshot_index;
+                        }
+                        self.pump(&mut batch);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1084,48 +1628,6 @@ impl CoreRaftActor {
 fn parse_cas_query(q: &str) -> Option<u64> {
     let val = q.strip_prefix("cas=")?;
     val.parse::<u64>().ok()
-}
-
-fn reply_proposal(
-    prop: PendingProposal,
-    log_idx: u64,
-    outcome: CommandOutcome,
-    batch: &mut CmdBatchWriter<'_>,
-) {
-    let mut buf = FmtBuf::<MAX_HTTP_BODY_LEN>::new();
-    match (prop.kind, outcome) {
-        (ProposalKind::KvCas { key }, CommandOutcome::Kv(entry)) => {
-            let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
-            let _ = writeln!(buf, "kv key={key} val={val} ver={} idx={log_idx}", entry.version);
-            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
-        }
-        (ProposalKind::KvDelete, CommandOutcome::Ok) => {
-            let _ = writeln!(buf, "deleted idx={log_idx}");
-            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
-        }
-        (ProposalKind::AcquireLease | ProposalKind::RenewLease, CommandOutcome::Lease(lease)) => {
-            let _ = writeln!(
-                buf,
-                "lease name={} holder={} fence={} exp={} idx={log_idx}",
-                lease.name, lease.holder, lease.fence_token, lease.expires_at_ms
-            );
-            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
-        }
-        (ProposalKind::ReleaseLease, CommandOutcome::Ok) => {
-            let _ = writeln!(buf, "released idx={log_idx}");
-            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
-        }
-        (_, CommandOutcome::LeaseStale { high_water_mark }) => {
-            let _ = writeln!(buf, "stale hwm={high_water_mark}");
-            let _ = batch.push_reply_http(prop.req_id, 409, buf.as_bytes());
-        }
-        (_, CommandOutcome::Conflict) => {
-            let _ = batch.push_reply_http(prop.req_id, 409, b"conflict\n");
-        }
-        _ => {
-            let _ = batch.push_reply_http(prop.req_id, 500, b"unexpected outcome\n");
-        }
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1197,5 +1699,292 @@ mod wasm_exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn alakir_healthcheck() -> u32 {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alakir_os_abi::{ActorCmd, CmdBatchIter};
+
+    use super::*;
+
+    struct TestHarness {
+        actor: CoreRaftActor,
+        disk: Vec<[u8; BLOCK_SIZE]>,
+        flushes: usize,
+        fail_next_read: bool,
+        replies: Vec<(u64, u16, String)>,
+        sent_peers: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl TestHarness {
+        fn new(cluster_size: u8) -> Self {
+            Self {
+                actor: CoreRaftActor::new(),
+                disk: vec![[0u8; BLOCK_SIZE]; 64],
+                flushes: 0,
+                fail_next_read: false,
+                replies: Vec::new(),
+                sent_peers: Vec::new(),
+            }
+            .init(1, cluster_size)
+        }
+
+        fn with_disk(node_id: u64, cluster_size: u8, disk: Vec<[u8; BLOCK_SIZE]>) -> Self {
+            Self {
+                actor: CoreRaftActor::new(),
+                disk,
+                flushes: 0,
+                fail_next_read: false,
+                replies: Vec::new(),
+                sent_peers: Vec::new(),
+            }
+            .init(node_id, cluster_size)
+        }
+
+        fn init(mut self, node_id: u64, cluster_size: u8) -> Self {
+            self.step(ActorInput::ClusterCfg {
+                node_id,
+                cluster_size,
+            });
+            self
+        }
+
+        fn step(&mut self, input: ActorInput<'_>) {
+            let mut queue: VecDeque<OwnedInput> = VecDeque::new();
+            let mut out = [0u8; MAX_ACTOR_IO_LEN];
+            let n = self.actor.handle_input(input, &mut out);
+            self.process_out(&out[..n], &mut queue);
+            while let Some(next) = queue.pop_front() {
+                let n = match &next {
+                    OwnedInput::Read { io_id, ok, data } => self.actor.handle_input(
+                        ActorInput::BlockReadDone {
+                            io_id: *io_id,
+                            ok: *ok,
+                            data,
+                        },
+                        &mut out,
+                    ),
+                    OwnedInput::Write { io_id, ok } => self.actor.handle_input(
+                        ActorInput::BlockWriteDone {
+                            io_id: *io_id,
+                            ok: *ok,
+                        },
+                        &mut out,
+                    ),
+                    OwnedInput::Flush { io_id, ok } => self.actor.handle_input(
+                        ActorInput::BlockFlushDone {
+                            io_id: *io_id,
+                            ok: *ok,
+                        },
+                        &mut out,
+                    ),
+                };
+                self.process_out(&out[..n], &mut queue);
+            }
+        }
+
+        fn process_out(&mut self, bytes: &[u8], queue: &mut VecDeque<OwnedInput>) {
+            let iter = CmdBatchIter::new(bytes).expect("core-raft emitted invalid cmd batch");
+            for cmd in iter {
+                match cmd {
+                    ActorCmd::ReplyHttp {
+                        req_id,
+                        status,
+                        body,
+                    } => {
+                        self.replies
+                            .push((req_id, status, String::from_utf8_lossy(body).into_owned()));
+                    }
+                    ActorCmd::BlockRead { io_id, lba } => {
+                        if self.fail_next_read {
+                            self.fail_next_read = false;
+                            queue.push_back(OwnedInput::Read {
+                                io_id,
+                                ok: false,
+                                data: Box::new([0u8; BLOCK_SIZE]),
+                            });
+                        } else {
+                            let blk = self.disk[lba as usize];
+                            queue.push_back(OwnedInput::Read {
+                                io_id,
+                                ok: true,
+                                data: Box::new(blk),
+                            });
+                        }
+                    }
+                    ActorCmd::BlockWrite { io_id, lba, data } => {
+                        self.disk[lba as usize].copy_from_slice(data);
+                        queue.push_back(OwnedInput::Write { io_id, ok: true });
+                    }
+                    ActorCmd::BlockFlush { io_id } => {
+                        self.flushes += 1;
+                        queue.push_back(OwnedInput::Flush { io_id, ok: true });
+                    }
+                    ActorCmd::SendPeer { to, payload } => {
+                        self.sent_peers.push((to, payload.to_vec()));
+                    }
+                    ActorCmd::EgressHttp { .. } => {}
+                }
+            }
+        }
+
+        fn http(&mut self, req_id: u64, method: &str, path: &str, body: &[u8]) -> (u16, String) {
+            self.replies.clear();
+            self.step(ActorInput::HttpReq {
+                req_id,
+                method: method.as_bytes(),
+                path: path.as_bytes(),
+                body,
+            });
+            self.replies
+                .iter()
+                .find(|(id, _, _)| *id == req_id)
+                .map(|(_, st, b)| (*st, b.clone()))
+                .expect("expected reply")
+        }
+    }
+
+    enum OwnedInput {
+        Read {
+            io_id: u64,
+            ok: bool,
+            data: Box<[u8; BLOCK_SIZE]>,
+        },
+        Write {
+            io_id: u64,
+            ok: bool,
+        },
+        Flush {
+            io_id: u64,
+            ok: bool,
+        },
+    }
+
+    /// Bug #1: Exceeding the old 62-entry WAL cap must auto-compact via A/B snapshots and survive reboot.
+    #[test]
+    fn bug1_wal_compaction_past_100_writes_and_cold_reboot() {
+        let mut h = TestHarness::new(1);
+        assert!(h.flushes >= 1, "boot must issue barrier flush before recovery");
+        for i in 1u64..=105 {
+            let path = format!("/raft/kv/counter/v{i}");
+            let (st, body) = h.http(i, "POST", &path, b"");
+            assert_eq!(st, 200, "write {i} failed: {body}");
+        }
+        assert!(
+            h.actor.durable_snapshot_index >= 72,
+            "expected WAL compaction snapshots, got snap={}",
+            h.actor.durable_snapshot_index
+        );
+
+        // Cold reboot from the exact persisted 64-block raw disk image.
+        let disk = h.disk.clone();
+        let mut h2 = TestHarness::with_disk(1, 1, disk);
+        let (st, body) = h2.http(200, "GET", "/raft/kv/counter", b"");
+        assert_eq!(st, 200);
+        assert!(body.contains("val=v105 ver=105"), "unexpected body: {body}");
+    }
+
+    /// Bug #2: Transient block error during recovery must auto-recover on Tick without HTTP traffic.
+    #[test]
+    fn bug2_transient_disk_error_recovers_on_tick_without_http() {
+        let mut h = TestHarness {
+            actor: CoreRaftActor::new(),
+            disk: vec![[0u8; BLOCK_SIZE]; 64],
+            flushes: 0,
+            fail_next_read: true,
+            replies: Vec::new(),
+            sent_peers: Vec::new(),
+        };
+        h.step(ActorInput::ClusterCfg {
+            node_id: 1,
+            cluster_size: 3,
+        });
+        assert!(matches!(h.actor.phase, BootPhase::Uninitialized));
+        // Advance time past RECOVER_RETRY_DELAY_MS with ONLY Tick (no HTTP request!).
+        h.step(ActorInput::Tick { now_ms: 100 });
+        assert!(
+            matches!(h.actor.phase, BootPhase::Running),
+            "actor must auto-recover on Tick without waiting for HTTP"
+        );
+    }
+
+    /// Bug #3: Stalled proposal on minority/stalled leader times out individually (504) without
+    /// resetting Raft state or nuking the actor.
+    #[test]
+    fn bug3_internal_request_timeout_preserves_raft_state() {
+        let mut h = TestHarness::new(3);
+        // Simulate a request queued while in Follower/Uninitialized or awaiting quorum.
+        h.step(ActorInput::Tick { now_ms: 100 });
+        h.step(ActorInput::HttpReq {
+            req_id: 42,
+            method: b"POST",
+            path: b"/raft/s3/slowkey",
+            body: b"abc",
+        });
+        assert!(h.actor.pending_egress.len() == 1);
+        h.replies.clear();
+        h.step(ActorInput::Tick {
+            now_ms: 100 + REQ_INTERNAL_TIMEOUT_MS + 10,
+        });
+        assert_eq!(h.replies.len(), 1);
+        assert_eq!(h.replies[0].0, 42);
+        assert_eq!(h.replies[0].1, 504);
+        assert!(matches!(h.actor.phase, BootPhase::Running));
+    }
+
+    /// Bug #4 & #5: Boot recovery flushes first AND scrubs orphaned tail WAL entries past a gap
+    /// so they can never resurrect on a future reboot.
+    #[test]
+    fn bug4_and_bug5_flush_before_recover_and_scrub_stale_tail_entries() {
+        let mut h = TestHarness::new(1);
+        let (st, _) = h.http(1, "POST", "/raft/kv/a/1", b"");
+        assert_eq!(st, 200);
+        let last_idx = h.actor.last_applied;
+        // Inject a stale orphaned WAL block past a 1-block gap (simulating crash mid-truncate).
+        let orphan_idx = last_idx + 2;
+        let orphan_lba = wal::entry_lba(orphan_idx).unwrap() as usize;
+        let orphan = LogEntry {
+            index: orphan_idx,
+            term: 1,
+            payload: LogPayload::Command(Command::KvCas {
+                key: "ghost".into(),
+                expected_version: None,
+                value: b"resurrected".to_vec(),
+                now_ms: 999,
+            }),
+        };
+        wal::encode_entry(&orphan, &mut h.disk[orphan_lba]).unwrap();
+
+        // Reboot: recovery must flush first, detect the gap, and ZERO the orphaned tail block!
+        let mut h2 = TestHarness::with_disk(1, 1, h.disk.clone());
+        assert!(h2.flushes >= 2, "expected pre-recover flush + post-scrub flush");
+        assert_eq!(
+            wal::decode_entry(&h2.disk[orphan_lba]),
+            None,
+            "orphaned tail WAL block must be scrubbed on recovery"
+        );
+        let (st, _) = h2.http(2, "GET", "/raft/kv/ghost", b"");
+        assert_eq!(st, 404);
+    }
+
+    /// Bug #12: Applying a command with a higher timestamp dynamically advances the logical clock
+    /// floor so newly acquired/checked leases never regress in time.
+    #[test]
+    fn bug12_dynamic_lease_clock_floor_advances_on_apply() {
+        let mut h = TestHarness::new(1);
+        h.step(ActorInput::Tick { now_ms: 100 });
+        assert_eq!(h.actor.now_ms, 100);
+        h.actor.advance_clock_from_command(&Command::AcquireLease {
+            name: "l".into(),
+            holder: "n2".into(),
+            ttl_ms: 5000,
+            now_ms: 50_000,
+            generation: None,
+        });
+        assert!(h.actor.now_ms >= 50_000);
+        // Subsequent small uptime tick must preserve the elevated logical floor.
+        h.step(ActorInput::Tick { now_ms: 150 });
+        assert!(h.actor.now_ms >= 50_050);
     }
 }

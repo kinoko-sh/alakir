@@ -73,10 +73,11 @@ const CORE_RAFT_STEP_FUEL: u64 = 4_000_000;
 const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for alakir-core Raft + ClusterState
 const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + election flush on boot
 
-const REQ_TIMEOUT_MS: u64 = 3_000;
+const REQ_TIMEOUT_MS: u64 = 4_000;
 const RAFT_TICK_INTERVAL_MS: u64 = 50;
 const STATE_SNAPSHOT_LEN: usize = 48;
 const MAX_INFLIGHT_EGRESS: usize = 4;
+const EXPIRED_RAFT_RING_CAP: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActorId {
@@ -573,6 +574,8 @@ struct Dispatcher {
     last_raft_tick_ms: u64,
     superblock_seq: u64,
     cluster_cfg: Option<(u64, u8)>,
+    expired_raft_reqs: [u64; EXPIRED_RAFT_RING_CAP],
+    expired_raft_cursor: usize,
 }
 
 impl Dispatcher {
@@ -689,11 +692,27 @@ impl Dispatcher {
             }
         }
         for id in [ActorId::Counter, ActorId::CoreRaft] {
-            if !self.actor_slot(id).resetting
-                && self
-                    .active_reqs
-                    .iter()
-                    .any(|s| s.is_some_and(|r| r.actor == id && now_ms >= r.deadline_ms))
+            if self.actor_slot(id).resetting {
+                continue;
+            }
+            if id == ActorId::CoreRaft {
+                // Never reset the resident Raft consensus actor just because an individual HTTP
+                // request timed out during a minority partition or slow S3 round trip!
+                for i in 0..NET_RING_CAP {
+                    if self.active_reqs[i]
+                        .is_some_and(|r| r.actor == ActorId::CoreRaft && now_ms >= r.deadline_ms)
+                        && let Some(req) = self.active_reqs[i].take()
+                    {
+                        self.expired_raft_reqs[self.expired_raft_cursor] = req.req_id;
+                        self.expired_raft_cursor =
+                            (self.expired_raft_cursor + 1) % EXPIRED_RAFT_RING_CAP;
+                        self.push_net_cqe(make_cqe(req.req_id, 504, b"raft timeout\n"));
+                    }
+                }
+            } else if self
+                .active_reqs
+                .iter()
+                .any(|s| s.is_some_and(|r| r.actor == id && now_ms >= r.deadline_ms))
             {
                 self.abort_and_begin_reset(id, "ReqTimeout", b"actor timeout\n");
             }
@@ -1058,8 +1077,12 @@ impl Dispatcher {
                         .active_reqs
                         .iter()
                         .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
+                    let is_expired_raft = actor == ActorId::CoreRaft
+                        && req_id != 0
+                        && self.expired_raft_reqs.contains(&req_id);
                     let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
-                    if !is_tracked || is_dup || seen_reply_len >= NET_RING_CAP {
+                    if (!is_tracked && !is_expired_raft) || is_dup || seen_reply_len >= NET_RING_CAP
+                    {
                         self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
                         return;
                     }
@@ -1150,9 +1173,18 @@ impl Dispatcher {
                     body,
                 } => {
                     let cqe = make_cqe(req_id, status, body);
-                    let _ = self.untrack_req(actor, req_id);
-                    self.actor_slot_mut(actor).consecutive_blk_steps = 0;
-                    self.push_net_cqe(cqe);
+                    if self.untrack_req(actor, req_id) {
+                        self.actor_slot_mut(actor).consecutive_blk_steps = 0;
+                        self.push_net_cqe(cqe);
+                    } else if actor == ActorId::CoreRaft {
+                        // Drop late reply for an individually timed-out CoreRaft request cleanly.
+                        for slot in &mut self.expired_raft_reqs {
+                            if *slot == req_id {
+                                *slot = 0;
+                                break;
+                            }
+                        }
+                    }
                 }
                 ActorCmd::SendPeer { to, payload } => {
                     let cqe = make_cqe(to, TLS_WASM_CQE_PEER, payload);
@@ -1564,6 +1596,8 @@ fn run() -> Result<(), SysError> {
         last_raft_tick_ms: 0,
         superblock_seq: boot_seq,
         cluster_cfg: None,
+        expired_raft_reqs: [0; EXPIRED_RAFT_RING_CAP],
+        expired_raft_cursor: 0,
     };
 
     uprintln!(

@@ -1,7 +1,12 @@
-//! Compact, zero-dependency binary RPC codec for `alakir_core::raft::RaftMsg<Command, ()>`.
+//! Compact, zero-dependency binary RPC codec for `alakir_core::raft::RaftMsg<Command, Vec<u8>>`.
 //! Fits strictly within `MAX_PEER_MSG_LEN` (960 bytes) for `NetWasmChannel` transport.
 
-use alakir_core::raft::{AppendReq, AppendResp, LogEntry, RaftMsg, VoteReq, VoteResp};
+use std::collections::BTreeSet;
+
+use alakir_core::raft::{
+    AppendReq, AppendResp, LogEntry, MembershipConfig, RaftMsg, Snapshot, SnapshotReq,
+    SnapshotResp, VoteReq, VoteResp,
+};
 use alakir_core::state::Command;
 use alakir_core::types::NodeId;
 use alakir_os_abi::MAX_PEER_MSG_LEN;
@@ -12,6 +17,8 @@ const MSG_VOTE_REQ: u8 = 1;
 const MSG_VOTE_RESP: u8 = 2;
 const MSG_APPEND_REQ: u8 = 3;
 const MSG_APPEND_RESP: u8 = 4;
+const MSG_SNAPSHOT_REQ: u8 = 5;
+const MSG_SNAPSHOT_RESP: u8 = 6;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -53,7 +60,7 @@ fn get_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
     Some(v)
 }
 
-pub fn encode_raft_msg(msg: &RaftMsg<Command, ()>) -> Option<Vec<u8>> {
+pub fn encode_raft_msg(msg: &RaftMsg<Command, Vec<u8>>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     match msg {
         RaftMsg::VoteReq(r) => {
@@ -99,7 +106,31 @@ pub fn encode_raft_msg(msg: &RaftMsg<Command, ()>) -> Option<Vec<u8>> {
             put_u64(&mut out, r.conflict_term);
             put_u64(&mut out, r.read_round);
         }
-        RaftMsg::SnapshotReq(_) | RaftMsg::SnapshotResp(_) => return None,
+        RaftMsg::SnapshotReq(r) => {
+            put_u8(&mut out, MSG_SNAPSHOT_REQ);
+            put_u64(&mut out, r.term);
+            put_u64(&mut out, r.leader_id.0);
+            put_u64(&mut out, r.snapshot.last_included_index);
+            put_u64(&mut out, r.snapshot.last_included_term);
+            put_u16(&mut out, u16::try_from(r.snapshot.config.voters.len()).ok()?);
+            for v in &r.snapshot.config.voters {
+                put_u64(&mut out, v.0);
+            }
+            put_u16(&mut out, u16::try_from(r.snapshot.config.learners.len()).ok()?);
+            for l in &r.snapshot.config.learners {
+                put_u64(&mut out, l.0);
+            }
+            if r.snapshot.data.len() > wal::MAX_SNAPSHOT_DATA_LEN {
+                return None;
+            }
+            put_u16(&mut out, u16::try_from(r.snapshot.data.len()).ok()?);
+            out.extend_from_slice(&r.snapshot.data);
+        }
+        RaftMsg::SnapshotResp(r) => {
+            put_u8(&mut out, MSG_SNAPSHOT_RESP);
+            put_u64(&mut out, r.term);
+            put_u64(&mut out, r.last_included_index);
+        }
     }
     if out.len() > MAX_PEER_MSG_LEN {
         return None;
@@ -107,7 +138,7 @@ pub fn encode_raft_msg(msg: &RaftMsg<Command, ()>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<Command, ()>> {
+pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<Command, Vec<u8>>> {
     if buf.len() > MAX_PEER_MSG_LEN {
         return None;
     }
@@ -186,6 +217,53 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg<Command, ()>> {
                 read_round,
             })
         }
+        MSG_SNAPSHOT_REQ => {
+            let term = get_u64(buf, &mut pos)?;
+            let leader_id = NodeId(get_u64(buf, &mut pos)?);
+            let last_included_index = get_u64(buf, &mut pos)?;
+            let last_included_term = get_u64(buf, &mut pos)?;
+            let vcount = get_u16(buf, &mut pos)? as usize;
+            if vcount > 16 {
+                return None;
+            }
+            let mut voters = BTreeSet::new();
+            for _ in 0..vcount {
+                voters.insert(NodeId(get_u64(buf, &mut pos)?));
+            }
+            let lcount = get_u16(buf, &mut pos)? as usize;
+            if lcount > 16 {
+                return None;
+            }
+            let mut learners = BTreeSet::new();
+            for _ in 0..lcount {
+                learners.insert(NodeId(get_u64(buf, &mut pos)?));
+            }
+            let dlen = get_u16(buf, &mut pos)? as usize;
+            if dlen > wal::MAX_SNAPSHOT_DATA_LEN {
+                return None;
+            }
+            let end = pos.checked_add(dlen)?;
+            let data = buf.get(pos..end)?.to_vec();
+            pos = end;
+            RaftMsg::SnapshotReq(SnapshotReq {
+                term,
+                leader_id,
+                snapshot: Snapshot {
+                    last_included_index,
+                    last_included_term,
+                    config: MembershipConfig { voters, learners },
+                    data,
+                },
+            })
+        }
+        MSG_SNAPSHOT_RESP => {
+            let term = get_u64(buf, &mut pos)?;
+            let last_included_index = get_u64(buf, &mut pos)?;
+            RaftMsg::SnapshotResp(SnapshotResp {
+                term,
+                last_included_index,
+            })
+        }
         _ => return None,
     };
     (pos == buf.len()).then_some(msg)
@@ -237,6 +315,20 @@ mod tests {
                 conflict_index: 0,
                 conflict_term: 0,
                 read_round: 7,
+            }),
+            RaftMsg::SnapshotReq(SnapshotReq {
+                term: 5,
+                leader_id: NodeId(1),
+                snapshot: Snapshot {
+                    last_included_index: 24,
+                    last_included_term: 4,
+                    config: MembershipConfig::new([NodeId(1), NodeId(2), NodeId(3)]),
+                    data: b"snap-bytes".to_vec(),
+                },
+            }),
+            RaftMsg::SnapshotResp(SnapshotResp {
+                term: 5,
+                last_included_index: 24,
             }),
         ];
         for m in msgs {

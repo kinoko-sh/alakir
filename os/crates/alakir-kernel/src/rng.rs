@@ -12,6 +12,9 @@ use alakir_syscall::{MAX_GETRANDOM_LEN, PhysAddr, SysError};
 use crate::cap::KernelCap;
 use crate::pmm::{self, phys_to_virt};
 use crate::spin::SpinLock;
+use crate::timer;
+
+const RNG_TIMEOUT_MS: u64 = 500;
 
 const QUEUE_SIZE: usize = 4;
 const STATUS_ACK: u8 = 1;
@@ -69,10 +72,78 @@ const _: () = assert!(core::mem::size_of::<RngDmaPage>() <= 4096);
 struct VirtioRng {
     common_va: usize,
     notify_va: usize,
+    notify_mult: u32,
+    notify_base_va: usize,
     dma: *mut RngDmaPage,
     dma_pa: PhysAddr,
     avail_idx: u16,
     used_idx: u16,
+}
+
+impl VirtioRng {
+    /// Reset and re-initialize VirtIO-RNG virtqueue 0 cleanly after a device timeout so
+    /// `avail_idx` and `used_idx` can NEVER desync and hand out stale/scrubbed bytes.
+    fn reset_and_reinit(&mut self) -> Result<(), SysError> {
+        w8(self.common_va + 0x14, 0);
+        for _ in 0..10_000 {
+            if r8(self.common_va + 0x14) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        w8(self.common_va + 0x14, STATUS_ACK);
+        w8(self.common_va + 0x14, STATUS_ACK | STATUS_DRIVER);
+
+        w32(self.common_va, 1);
+        let dev_hi = r32(self.common_va + 0x04);
+        if dev_hi & VIRTIO_F_VERSION_1_WORD1 == 0 {
+            return Err(SysError::Io);
+        }
+        w32(self.common_va + 0x08, 0);
+        w32(self.common_va + 0x0C, 0);
+        w32(self.common_va + 0x08, 1);
+        w32(self.common_va + 0x0C, VIRTIO_F_VERSION_1_WORD1);
+
+        w8(
+            self.common_va + 0x14,
+            STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        if r8(self.common_va + 0x14) & STATUS_FEATURES_OK == 0 {
+            return Err(SysError::Io);
+        }
+
+        unsafe {
+            core::ptr::write_bytes(self.dma.cast::<u8>(), 0, 4096);
+            core::ptr::write_volatile(&raw mut (*self.dma).avail.flags, VIRTQ_AVAIL_F_NO_INTERRUPT);
+        }
+
+        w16(self.common_va + 0x16, 0);
+        let max_q = r16(self.common_va + 0x18);
+        if max_q < QUEUE_SIZE as u16 {
+            return Err(SysError::Io);
+        }
+        let desc_pa = self.dma_pa.add(offset_of!(RngDmaPage, descs) as u64).as_u64();
+        let avail_pa = self.dma_pa.add(offset_of!(RngDmaPage, avail) as u64).as_u64();
+        let used_pa = self.dma_pa.add(offset_of!(RngDmaPage, used) as u64).as_u64();
+        w16(self.common_va + 0x18, QUEUE_SIZE as u16);
+        w32(self.common_va + 0x20, desc_pa as u32);
+        w32(self.common_va + 0x24, (desc_pa >> 32) as u32);
+        w32(self.common_va + 0x28, avail_pa as u32);
+        w32(self.common_va + 0x2C, (avail_pa >> 32) as u32);
+        w32(self.common_va + 0x30, used_pa as u32);
+        w32(self.common_va + 0x34, (used_pa >> 32) as u32);
+        let q_notify_off = r16(self.common_va + 0x1E);
+        self.notify_va = self.notify_base_va + (q_notify_off as usize) * (self.notify_mult as usize);
+        w16(self.common_va + 0x1C, 1);
+
+        w8(
+            self.common_va + 0x14,
+            STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+        self.avail_idx = 0;
+        self.used_idx = 0;
+        Ok(())
+    }
 }
 
 // Safety: VirtioRng is exclusively accessed under `RNG` spinlock across EL1 cores.
@@ -204,6 +275,8 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     *RNG.lock() = Some(VirtioRng {
         common_va,
         notify_va,
+        notify_mult: layout.notify_mult,
+        notify_base_va: bar_va + layout.notify_off as usize,
         dma,
         dma_pa,
         avail_idx: 0,
@@ -253,8 +326,9 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
         dsb_sy();
         w16(dev.notify_va, 0);
 
+        let deadline_ms = timer::uptime_ms().saturating_add(RNG_TIMEOUT_MS);
         let mut completed = false;
-        for _ in 0..500_000 {
+        while timer::uptime_ms() < deadline_ms {
             let hw_used = unsafe { core::ptr::read_volatile(&raw const (*dev.dma).used.idx) };
             if hw_used != dev.used_idx {
                 completed = true;
@@ -263,6 +337,11 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
             core::hint::spin_loop();
         }
         if !completed {
+            // Device timed out with descriptor in flight: reset & resync virtqueue so subsequent
+            // calls can NEVER read stale/scrubbed bytes from a desynced ring (fail closed if reset fails).
+            if dev.reset_and_reinit().is_err() {
+                *guard = None;
+            }
             return Err(SysError::Io);
         }
         dmb_sy();
