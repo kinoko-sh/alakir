@@ -14,10 +14,10 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO,
+    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, VirtAddr,
 };
 
-use crate::cap::{KernelCap, VIRTIO_DEV_BLK};
+use crate::cap::{KernelCap, VirtioDeviceId};
 use crate::pmm::virt_to_phys;
 use crate::proc::ProcessOutcome;
 
@@ -41,12 +41,12 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         timer::freq_hz()
     );
 
-    let kernel_end_phys = virt_to_phys((&raw const __kernel_end) as u64);
+    let kernel_end_phys = virt_to_phys(VirtAddr((&raw const __kernel_end) as u64));
     pmm::init(kernel_end_phys);
     let _kernel_pt = mmu::install_kernel_wx_tables();
     kprintln!(
         "EL1: strict 4 KiB W^X TTBR1_EL1 active (free_ram_start={:#x})",
-        kernel_end_phys
+        kernel_end_phys.as_u64()
     );
 
     // Slice 01 regression checks: EL0 hello + kernel-read fault + W^X write fault.
@@ -55,7 +55,12 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("process 1 unexpected outcome: {other:?}"),
     }
     match proc::run_single_elf(INIT_ELF, INIT_MODE_FAULT_KERNEL_READ) {
-        ProcessOutcome::Fault { ec: 0x24, esr, far, elr } => {
+        ProcessOutcome::Fault {
+            ec: 0x24,
+            esr,
+            far,
+            elr,
+        } => {
             kprintln!(
                 "EL1: trapped EL0 kernel-read fault (pid=2, ec=0x24, esr={:#x}, far={:#x}, elr={:#x})",
                 esr, far, elr
@@ -64,7 +69,12 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("process 2 expected EC=0x24 fault, got: {other:?}"),
     }
     match proc::run_single_elf(INIT_ELF, INIT_MODE_FAULT_WX_WRITE) {
-        ProcessOutcome::Fault { ec: 0x24, esr, far, elr } => {
+        ProcessOutcome::Fault {
+            ec: 0x24,
+            esr,
+            far,
+            elr,
+        } => {
             kprintln!(
                 "EL1: trapped EL0 W^X violation (pid=3, ec=0x24, esr={:#x}, far={:#x}, elr={:#x})",
                 esr, far, elr
@@ -74,12 +84,12 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     }
 
     // Slice 02: Probe virtio-blk MMIO and boot EL0 supervisor -> blkd + client.
-    let blk_mmio = cap::probe_virtio_mmio(VIRTIO_DEV_BLK);
+    let blk_mmio = cap::probe_virtio_mmio(VirtioDeviceId::Block);
     if let Some(KernelCap::Mmio { paddr, offset, .. }) = blk_mmio {
         kprintln!(
             "EL1: discovered virtio-blk at {:#x} (page={:#x}, off={:#x})",
-            paddr + offset as u64,
-            paddr,
+            paddr.as_u64() + offset as u64,
+            paddr.as_u64(),
             offset
         );
     } else {

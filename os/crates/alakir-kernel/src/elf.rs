@@ -1,3 +1,5 @@
+use alakir_syscall::VirtAddr;
+
 use crate::mmu::{self, PagePerm, PageTable};
 use crate::pmm::{self, PAGE_SIZE, align_down, align_up, phys_to_virt};
 
@@ -31,8 +33,7 @@ pub enum ElfError {
 }
 
 /// Load a static AArch64 ELF64 binary into a fresh EL0 `PageTable`, enforcing strict W^X.
-/// Returns the EL0 entry virtual address.
-pub fn load_elf_into_user_pt(bytes: &[u8], pt: &mut PageTable) -> Result<u64, ElfError> {
+pub fn load_elf_into_user_pt(bytes: &[u8], pt: &mut PageTable) -> Result<VirtAddr, ElfError> {
     if bytes.len() < 64 {
         return Err(ElfError::Truncated);
     }
@@ -77,22 +78,18 @@ pub fn load_elf_into_user_pt(bytes: &[u8], pt: &mut PageTable) -> Result<u64, El
         let seg_start = align_down(p_vaddr, PAGE_SIZE);
         let seg_end = align_up(p_vaddr + p_memsz, PAGE_SIZE);
 
-        let mut va = seg_start;
-        while va < seg_end {
+        let mut raw_va = seg_start;
+        while raw_va < seg_end {
             let pa = pmm::alloc_zeroed().ok_or(ElfError::OutOfMemory)?;
             let dst_page = phys_to_virt(pa);
 
-            // Copy overlapping portion of file bytes into this zeroed physical page.
-            let page_end = va + PAGE_SIZE;
-            let file_start = p_vaddr;
-            let file_end = p_vaddr + p_filesz;
-
-            let copy_start = va.max(file_start);
-            let copy_end = page_end.min(file_end);
+            let page_end = raw_va + PAGE_SIZE;
+            let copy_start = raw_va.max(p_vaddr);
+            let copy_end = page_end.min(p_vaddr + p_filesz);
             if copy_start < copy_end {
                 let len = (copy_end - copy_start) as usize;
                 let src_off = (p_offset + (copy_start - p_vaddr)) as usize;
-                let dst_off = (copy_start - va) as usize;
+                let dst_off = (copy_start - raw_va) as usize;
                 let src = bytes
                     .get(src_off..src_off + len)
                     .ok_or(ElfError::Truncated)?;
@@ -104,10 +101,10 @@ pub fn load_elf_into_user_pt(bytes: &[u8], pt: &mut PageTable) -> Result<u64, El
             if perm == PagePerm::UserRx {
                 mmu::sync_icache_for_range(dst_page, PAGE_SIZE as usize);
             }
-            pt.map_page(va, pa, perm);
-            va += PAGE_SIZE;
+            pt.map_page(VirtAddr(raw_va), pa, perm);
+            raw_va += PAGE_SIZE;
         }
     }
 
-    Ok(entry)
+    Ok(VirtAddr(entry))
 }

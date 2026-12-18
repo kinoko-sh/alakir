@@ -1,8 +1,10 @@
 use core::arch::asm;
 
-use alakir_syscall::KERNEL_VMA_BASE;
+use alakir_syscall::{KERNEL_VMA_BASE, PhysAddr, VirtAddr};
 
-use crate::pmm::{self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys};
+use crate::pmm::{
+    self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys,
+};
 use crate::uart::UART0_PHYS;
 
 const DESC_VALID: u64 = 1 << 0;
@@ -24,7 +26,7 @@ const UXN: u64 = 1 << 54;
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
 
-pub const VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
+pub const VIRTIO_MMIO_BASE: PhysAddr = PhysAddr(0x0A00_0000);
 pub const VIRTIO_MMIO_PAGES: u64 = 4; // 32 slots * 0x200 = 16 KiB
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,82 +58,84 @@ impl PagePerm {
 
 #[derive(Clone, Copy)]
 pub struct PageTable {
-    root_paddr: u64,
+    root: PhysAddr,
 }
 
 impl PageTable {
     pub fn new() -> Self {
-        let root_paddr = pmm::alloc_zeroed().expect("OOM allocating L1 page table");
-        Self { root_paddr }
+        let root = pmm::alloc_zeroed().expect("OOM allocating L1 page table");
+        Self { root }
     }
 
-    pub fn root_paddr(&self) -> u64 {
-        self.root_paddr
+    pub const fn root_paddr(&self) -> PhysAddr {
+        self.root
     }
 
-    fn table_mut(paddr: u64) -> &'static mut [u64; 512] {
-        unsafe { &mut *(phys_to_virt(paddr) as *mut [u64; 512]) }
+    fn table_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
+        unsafe { &mut *(phys_to_virt(pa) as *mut [u64; 512]) }
     }
 
-    fn next_table(parent_paddr: u64, index: usize) -> u64 {
-        let entries = Self::table_mut(parent_paddr);
+    fn next_table(parent: PhysAddr, index: usize) -> PhysAddr {
+        let entries = Self::table_mut(parent);
         let entry = entries[index];
         if entry & DESC_VALID != 0 {
             assert!(
                 entry & DESC_TABLE != 0,
                 "attempted to walk through block mapping"
             );
-            return entry & ADDR_MASK;
+            return PhysAddr(entry & ADDR_MASK);
         }
         let child = pmm::alloc_zeroed().expect("OOM allocating page table");
-        entries[index] = (child & ADDR_MASK) | DESC_TABLE | DESC_VALID;
+        entries[index] = (child.as_u64() & ADDR_MASK) | DESC_TABLE | DESC_VALID;
         child
     }
 
     /// Map a single 4 KiB page (`va` -> `pa`) with strict W^X permissions.
-    pub fn map_page(&mut self, va: u64, pa: u64, perm: PagePerm) {
-        assert!(va.is_multiple_of(PAGE_SIZE) && pa.is_multiple_of(PAGE_SIZE));
-        let l1_idx = ((va >> 30) & 0x1FF) as usize;
-        let l2_idx = ((va >> 21) & 0x1FF) as usize;
-        let l3_idx = ((va >> 12) & 0x1FF) as usize;
+    pub fn map_page(&mut self, va: VirtAddr, pa: PhysAddr, perm: PagePerm) {
+        assert!(va.is_aligned(PAGE_SIZE) && pa.is_aligned(PAGE_SIZE));
+        let raw_va = va.as_u64();
+        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
+        let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
 
-        let l2 = Self::next_table(self.root_paddr, l1_idx);
+        let l2 = Self::next_table(self.root, l1_idx);
         let l3 = Self::next_table(l2, l2_idx);
         let entries = Self::table_mut(l3);
-        entries[l3_idx] = (pa & ADDR_MASK) | perm.attrs() | DESC_TABLE | DESC_VALID;
+        entries[l3_idx] = (pa.as_u64() & ADDR_MASK) | perm.attrs() | DESC_TABLE | DESC_VALID;
     }
 
     /// Map a 2 MiB-aligned region using an L2 block descriptor.
-    pub fn map_2m_block(&mut self, va: u64, pa: u64, perm: PagePerm) {
-        assert!(va.is_multiple_of(BLOCK_2M) && pa.is_multiple_of(BLOCK_2M));
-        let l1_idx = ((va >> 30) & 0x1FF) as usize;
-        let l2_idx = ((va >> 21) & 0x1FF) as usize;
+    pub fn map_2m_block(&mut self, va: VirtAddr, pa: PhysAddr, perm: PagePerm) {
+        assert!(va.is_aligned(BLOCK_2M) && pa.is_aligned(BLOCK_2M));
+        let raw_va = va.as_u64();
+        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
 
-        let l2 = Self::next_table(self.root_paddr, l1_idx);
+        let l2 = Self::next_table(self.root, l1_idx);
         let entries = Self::table_mut(l2);
-        // L2 block descriptor has bits [1:0] = 0b01 (VALID, not TABLE).
-        entries[l2_idx] = (pa & ADDR_MASK) | perm.attrs() | DESC_VALID;
+        entries[l2_idx] = (pa.as_u64() & ADDR_MASK) | perm.attrs() | DESC_VALID;
     }
 
-    /// Translate a user virtual address in this `TTBR0` table to its physical address.
-    /// Returns `None` if `va` is in kernel space (`>= 2^39`) or not mapped as EL0-accessible.
-    pub fn translate_user(&self, va: u64) -> Option<u64> {
-        if va >= (1u64 << 39) {
+    /// Translate an EL0 virtual address in this `TTBR0` table to its physical address.
+    /// Returns `None` if `va` is in kernel space (`>= 2^39`) or not EL0-accessible.
+    pub fn translate_user(&self, va: VirtAddr) -> Option<PhysAddr> {
+        let raw_va = va.as_u64();
+        if raw_va >= (1u64 << 39) {
             return None;
         }
-        let l1_idx = ((va >> 30) & 0x1FF) as usize;
-        let l2_idx = ((va >> 21) & 0x1FF) as usize;
-        let l3_idx = ((va >> 12) & 0x1FF) as usize;
+        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
+        let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
 
-        let l1_e = Self::table_mut(self.root_paddr)[l1_idx];
+        let l1_e = Self::table_mut(self.root)[l1_idx];
         if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
-        let l2_e = Self::table_mut(l1_e & ADDR_MASK)[l2_idx];
+        let l2_e = Self::table_mut(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
         if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
-        let l3_e = Self::table_mut(l2_e & ADDR_MASK)[l3_idx];
+        let l3_e = Self::table_mut(PhysAddr(l2_e & ADDR_MASK))[l3_idx];
         if l3_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
             return None;
         }
@@ -139,7 +143,7 @@ impl PageTable {
         if l3_e & (1 << 6) == 0 {
             return None;
         }
-        Some((l3_e & ADDR_MASK) | (va & (PAGE_SIZE - 1)))
+        Some(PhysAddr((l3_e & ADDR_MASK) | (raw_va & (PAGE_SIZE - 1))))
     }
 }
 
@@ -157,40 +161,52 @@ pub fn install_kernel_wx_tables() -> PageTable {
     let mut pt = PageTable::new();
 
     // PL011 UART0 (Device-nGnRnE, EL1-only, PXN+UXN)
-    pt.map_page(KERNEL_VMA_BASE + UART0_PHYS, UART0_PHYS, PagePerm::KernelDevice);
+    pt.map_page(
+        VirtAddr(KERNEL_VMA_BASE + UART0_PHYS),
+        PhysAddr(UART0_PHYS),
+        PagePerm::KernelDevice,
+    );
 
     // QEMU `virt` virtio-mmio region (32 slots = 16 KiB) for EL1 boot probe only.
     for i in 0..VIRTIO_MMIO_PAGES {
-        let pa = VIRTIO_MMIO_BASE + i * PAGE_SIZE;
-        pt.map_page(KERNEL_VMA_BASE + pa, pa, PagePerm::KernelDevice);
+        let pa = VIRTIO_MMIO_BASE.add(i * PAGE_SIZE);
+        pt.map_page(
+            VirtAddr(KERNEL_VMA_BASE + pa.as_u64()),
+            pa,
+            PagePerm::KernelDevice,
+        );
     }
 
-    let text_start = (&raw const __text_start) as u64;
-    let text_end = (&raw const __text_end) as u64;
-    let rodata_start = (&raw const __rodata_start) as u64;
-    let rodata_end = (&raw const __rodata_end) as u64;
-    let data_start = (&raw const __data_start) as u64;
-    let kernel_end = (&raw const __kernel_end) as u64;
+    let text_start = VirtAddr((&raw const __text_start) as u64);
+    let text_end = VirtAddr((&raw const __text_end) as u64);
+    let rodata_start = VirtAddr((&raw const __rodata_start) as u64);
+    let rodata_end = VirtAddr((&raw const __rodata_end) as u64);
+    let data_start = VirtAddr((&raw const __data_start) as u64);
+    let kernel_end = VirtAddr((&raw const __kernel_end) as u64);
 
     map_range_4k(&mut pt, text_start, text_end, PagePerm::KernelRx);
     map_range_4k(&mut pt, rodata_start, rodata_end, PagePerm::KernelRo);
     map_range_4k(&mut pt, data_start, kernel_end, PagePerm::KernelRw);
 
     // Map remaining physical RAM in TTBR1 as EL1-only RW+PXN so phys_to_virt always works.
-    let free_phys_start = align_up(virt_to_phys(kernel_end), PAGE_SIZE);
+    let free_phys_start = align_up(virt_to_phys(kernel_end).as_u64(), PAGE_SIZE);
     let ram_phys_end = RAM_BASE + RAM_SIZE;
     let first_2m = align_up(free_phys_start, BLOCK_2M).min(ram_phys_end);
 
     map_range_4k(
         &mut pt,
-        KERNEL_VMA_BASE + free_phys_start,
-        KERNEL_VMA_BASE + first_2m,
+        VirtAddr(KERNEL_VMA_BASE + free_phys_start),
+        VirtAddr(KERNEL_VMA_BASE + first_2m),
         PagePerm::KernelRw,
     );
 
     let mut pa = first_2m;
     while pa + BLOCK_2M <= ram_phys_end {
-        pt.map_2m_block(KERNEL_VMA_BASE + pa, pa, PagePerm::KernelRw);
+        pt.map_2m_block(
+            VirtAddr(KERNEL_VMA_BASE + pa),
+            PhysAddr(pa),
+            PagePerm::KernelRw,
+        );
         pa += BLOCK_2M;
     }
 
@@ -202,7 +218,7 @@ pub fn install_kernel_wx_tables() -> PageTable {
             "tlbi vmalle1",
             "dsb ish",
             "isb",
-            root = in(reg) pt.root_paddr(),
+            root = in(reg) pt.root_paddr().as_u64(),
             options(nostack),
         );
     }
@@ -210,24 +226,26 @@ pub fn install_kernel_wx_tables() -> PageTable {
     pt
 }
 
-fn map_range_4k(pt: &mut PageTable, start_va: u64, end_va: u64, perm: PagePerm) {
-    let mut va = align_down(start_va, PAGE_SIZE);
-    let end = align_up(end_va, PAGE_SIZE);
-    while va < end {
+fn map_range_4k(pt: &mut PageTable, start: VirtAddr, end: VirtAddr, perm: PagePerm) {
+    let mut raw = align_down(start.as_u64(), PAGE_SIZE);
+    let raw_end = align_up(end.as_u64(), PAGE_SIZE);
+    while raw < raw_end {
+        let va = VirtAddr(raw);
         pt.map_page(va, virt_to_phys(va), perm);
-        va += PAGE_SIZE;
+        raw += PAGE_SIZE;
     }
 }
 
-/// Switch `TTBR0_EL1` to a user process address space (or disable TTBR0 walks when `0`).
-pub fn switch_user_ttbr0(root_paddr: u64) {
+/// Switch `TTBR0_EL1` to a user process address space (or disable TTBR0 walks when `None`).
+pub fn switch_user_ttbr0(root: Option<PhysAddr>) {
+    let raw_root = root.map_or(0, PhysAddr::as_u64);
     unsafe {
         let mut tcr: u64;
         asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
-        if root_paddr == 0 {
-            tcr |= 1 << 7; // EPD0 = 1: disable TTBR0 walks completely (catches null derefs!)
+        if root.is_none() {
+            tcr |= 1 << 7; // EPD0 = 1: disable TTBR0 walks (catches null derefs)
         } else {
-            tcr &= !(1 << 7); // EPD0 = 0: enable TTBR0 walks
+            tcr &= !(1 << 7);
         }
         asm!(
             "msr ttbr0_el1, {root}",
@@ -237,7 +255,7 @@ pub fn switch_user_ttbr0(root_paddr: u64) {
             "tlbi vmalle1",
             "dsb ish",
             "isb",
-            root = in(reg) root_paddr,
+            root = in(reg) raw_root,
             tcr = in(reg) tcr,
             options(nostack),
         );

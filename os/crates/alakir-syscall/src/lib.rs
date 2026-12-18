@@ -1,11 +1,14 @@
 #![no_std]
 
-//! Shared EL1 <-> EL0 syscall numbers, capability slot conventions, and `blkd` IPC protocol.
+//! Shared EL1 <-> EL0 typed syscall ABI, zero-cost address/handle newtypes,
+//! EL0 formatted logging (`uprintln!`), and typed `blkd` IPC requests.
 //!
 //! AArch64 `svc #0` register convention:
 //!   x8       = syscall number
 //!   x0 .. x4 = arguments (and multi-word return values for IPC)
-//!   x0       = status / primary return value (negative errno on error)
+//!   x0       = non-negative value on success, negative `SysError` on failure
+
+use core::fmt;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_CLOCK_MS: u64 = 2;
@@ -22,55 +25,205 @@ pub const SYS_IPC_RECV: u64 = 12;
 pub const SYS_IPC_REPLY: u64 = 13;
 pub const SYS_WAIT_EXIT: u64 = 14;
 
-pub const ERR_INVALID_ARG: i64 = -1;
-pub const ERR_FAULT: i64 = -2;
-pub const ERR_UNKNOWN_SYSCALL: i64 = -3;
-pub const ERR_PERM: i64 = -4;
-pub const ERR_NO_MEM: i64 = -5;
-pub const ERR_NOT_FOUND: i64 = -6;
-pub const ERR_OUT_OF_BOUNDS: i64 = -7;
-pub const ERR_IO: i64 = -8;
-
 /// Kernel virtual address base (`TTBR1_EL1`).
 pub const KERNEL_VMA_BASE: u64 = 0xFFFF_FF80_0000_0000;
 
-/// Embedded ELF image IDs accepted by `SYS_SPAWN`.
-pub const ELF_INIT: u64 = 0;
-pub const ELF_SUPERVISOR: u64 = 1;
-pub const ELF_BLKD: u64 = 2;
-pub const ELF_CLIENT: u64 = 3;
+/// Typed syscall / IPC error codes encoded as negative `i64` in `x0`.
+#[repr(i64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysError {
+    InvalidArg = -1,
+    Fault = -2,
+    UnknownSyscall = -3,
+    Perm = -4,
+    NoMem = -5,
+    NotFound = -6,
+    OutOfBounds = -7,
+    Io = -8,
+}
+
+impl SysError {
+    #[inline]
+    pub const fn to_raw(self) -> i64 {
+        self as i64
+    }
+
+    #[inline]
+    pub const fn from_raw(raw: i64) -> Result<u64, Self> {
+        if raw >= 0 {
+            return Ok(raw as u64);
+        }
+        Err(match raw {
+            -1 => Self::InvalidArg,
+            -2 => Self::Fault,
+            -3 => Self::UnknownSyscall,
+            -4 => Self::Perm,
+            -5 => Self::NoMem,
+            -6 => Self::NotFound,
+            -7 => Self::OutOfBounds,
+            -8 => Self::Io,
+            _ => Self::InvalidArg,
+        })
+    }
+}
+
+/// Zero-cost newtypes preventing argument mixups across EL1 <-> EL0 boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pid(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CapSlot(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Badge(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VirtAddr(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PhysAddr(pub u64);
+
+impl VirtAddr {
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn add(self, offset: u64) -> Self {
+        Self(self.0 + offset)
+    }
+
+    #[inline]
+    pub const fn is_aligned(self, align: u64) -> bool {
+        self.0.is_multiple_of(align)
+    }
+}
+
+impl PhysAddr {
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn add(self, offset: u64) -> Self {
+        Self(self.0 + offset)
+    }
+
+    #[inline]
+    pub const fn is_aligned(self, align: u64) -> bool {
+        self.0.is_multiple_of(align)
+    }
+}
+
+/// Embedded EL0 ELF binaries known to `SYS_SPAWN`.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElfId {
+    Init = 0,
+    Supervisor = 1,
+    Blkd = 2,
+    Client = 3,
+}
+
+impl ElfId {
+    pub const fn from_raw(raw: u64) -> Result<Self, SysError> {
+        match raw {
+            0 => Ok(Self::Init),
+            1 => Ok(Self::Supervisor),
+            2 => Ok(Self::Blkd),
+            3 => Ok(Self::Client),
+            _ => Err(SysError::InvalidArg),
+        }
+    }
+}
+
+/// Attenuation mode passed to `SYS_GRANT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantMode {
+    PassThrough,
+    Badge(Badge),
+    ReadWrite,
+    ReadOnly,
+}
+
+impl GrantMode {
+    #[inline]
+    pub const fn to_raw(self) -> u64 {
+        match self {
+            Self::PassThrough | Self::ReadWrite => 0,
+            Self::ReadOnly => 1,
+            Self::Badge(b) => b.0,
+        }
+    }
+}
 
 /// EL0 test modes passed in `x0` to `alakir-init::_start(mode)`.
 pub const INIT_MODE_HELLO: u64 = 0;
 pub const INIT_MODE_FAULT_KERNEL_READ: u64 = 1;
 pub const INIT_MODE_FAULT_WX_WRITE: u64 = 2;
 
-/// Well-known capability slot indices handed to PID 1 (`supervisor`) by EL1 at boot.
-pub const SUP_CAP_ROOT: u64 = 0;
-pub const SUP_CAP_BLK_MMIO: u64 = 1;
+/// Well-known capability slots handed to PID 1 (`supervisor`) by EL1.
+pub const SUP_CAP_ROOT: CapSlot = CapSlot(0);
+pub const SUP_CAP_BLK_MMIO: CapSlot = CapSlot(1);
 
-/// Well-known capability slot indices granted by `supervisor` to `blkd`.
-pub const BLKD_CAP_MMIO: u64 = 0;
-pub const BLKD_CAP_EP: u64 = 1;
-pub const BLKD_CAP_SHM: u64 = 2;
+/// Well-known capability slots granted by `supervisor` to `blkd`.
+pub const BLKD_CAP_MMIO: CapSlot = CapSlot(0);
+pub const BLKD_CAP_EP: CapSlot = CapSlot(1);
+pub const BLKD_CAP_SHM: CapSlot = CapSlot(2);
 
-/// Well-known capability slot indices granted by `supervisor` to `client`.
-pub const CLIENT_CAP_BLK_EP: u64 = 0;
-pub const CLIENT_CAP_SHM: u64 = 1;
+/// Well-known capability slots granted by `supervisor` to `client`.
+pub const CLIENT_CAP_BLK_EP: CapSlot = CapSlot(0);
+pub const CLIENT_CAP_SHM: CapSlot = CapSlot(1);
 
-/// `blkd` IPC opcodes (passed in `m0`; `m1` = 4 KiB block LBA relative to badge region).
-pub const BLKD_OP_READ: u64 = 1;
-pub const BLKD_OP_WRITE: u64 = 2;
-pub const BLKD_OP_FLUSH: u64 = 3;
+/// Typed IPC request protocol spoken between clients and EL0 `blkd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlkReq {
+    Read { lba: u64 },
+    Write { lba: u64 },
+    Flush,
+}
+
+impl BlkReq {
+    const OP_READ: u64 = 1;
+    const OP_WRITE: u64 = 2;
+    const OP_FLUSH: u64 = 3;
+
+    #[inline]
+    pub const fn to_words(self) -> [u64; 4] {
+        match self {
+            Self::Read { lba } => [Self::OP_READ, lba, 0, 0],
+            Self::Write { lba } => [Self::OP_WRITE, lba, 0, 0],
+            Self::Flush => [Self::OP_FLUSH, 0, 0, 0],
+        }
+    }
+
+    #[inline]
+    pub const fn from_words(words: [u64; 4]) -> Result<Self, SysError> {
+        match words[0] {
+            Self::OP_READ => Ok(Self::Read { lba: words[1] }),
+            Self::OP_WRITE => Ok(Self::Write { lba: words[1] }),
+            Self::OP_FLUSH => Ok(Self::Flush),
+            _ => Err(SysError::InvalidArg),
+        }
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 pub mod user {
     use core::arch::asm;
+    use core::fmt::{self, Write};
 
     use super::*;
 
     #[inline(always)]
-    pub fn write(bytes: &[u8]) -> i64 {
+    pub fn write(bytes: &[u8]) -> Result<usize, SysError> {
         let ret: i64;
         unsafe {
             asm!(
@@ -81,7 +234,7 @@ pub mod user {
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(|n| n as usize)
     }
 
     #[inline(always)]
@@ -111,122 +264,131 @@ pub mod user {
     }
 
     #[inline(always)]
-    pub fn spawn(elf_id: u64, arg0: u64) -> i64 {
+    pub fn spawn(elf: ElfId, arg0: u64) -> Result<Pid, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_SPAWN,
-                inlateout("x0") elf_id => ret,
+                inlateout("x0") elf as u64 => ret,
                 in("x1") arg0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(Pid)
     }
 
     #[inline(always)]
-    pub fn grant(target_pid: u64, src_slot: u64, dst_slot: u64, badge_or_ro: u64) -> i64 {
+    pub fn grant(
+        target: Pid,
+        src: CapSlot,
+        dst: CapSlot,
+        mode: GrantMode,
+    ) -> Result<(), SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_GRANT,
-                inlateout("x0") target_pid => ret,
-                in("x1") src_slot,
-                in("x2") dst_slot,
-                in("x3") badge_or_ro,
+                inlateout("x0") target.0 => ret,
+                in("x1") src.0,
+                in("x2") dst.0,
+                in("x3") mode.to_raw(),
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]
-    pub fn new_endpoint(owner_pid: u64, caller_slot: u64, owner_slot: u64) -> i64 {
+    pub fn new_endpoint(
+        owner: Pid,
+        caller_slot: CapSlot,
+        owner_slot: CapSlot,
+    ) -> Result<(), SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_NEW_ENDPOINT,
-                inlateout("x0") owner_pid => ret,
-                in("x1") caller_slot,
-                in("x2") owner_slot,
+                inlateout("x0") owner.0 => ret,
+                in("x1") caller_slot.0,
+                in("x2") owner_slot.0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]
-    pub fn new_shared(pages: u64, dst_slot: u64) -> i64 {
+    pub fn new_shared(pages: u64, dst: CapSlot) -> Result<(), SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_NEW_SHARED,
                 inlateout("x0") pages => ret,
-                in("x1") dst_slot,
+                in("x1") dst.0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]
-    pub fn map_mmio(cap_slot: u64, target_va: u64) -> i64 {
+    pub fn map_mmio(cap: CapSlot, target_va: VirtAddr) -> Result<VirtAddr, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_MAP_MMIO,
-                inlateout("x0") cap_slot => ret,
-                in("x1") target_va,
+                inlateout("x0") cap.0 => ret,
+                in("x1") target_va.0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(VirtAddr)
     }
 
     #[inline(always)]
-    pub fn map_shared(cap_slot: u64, target_va: u64) -> i64 {
+    pub fn map_shared(cap: CapSlot, target_va: VirtAddr) -> Result<VirtAddr, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_MAP_SHARED,
-                inlateout("x0") cap_slot => ret,
-                in("x1") target_va,
+                inlateout("x0") cap.0 => ret,
+                in("x1") target_va.0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(VirtAddr)
     }
 
     #[inline(always)]
-    pub fn alloc_dma(pages: u64, target_va: u64) -> i64 {
+    pub fn alloc_dma(pages: u64, target_va: VirtAddr) -> Result<PhysAddr, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_ALLOC_DMA,
                 inlateout("x0") pages => ret,
-                in("x1") target_va,
+                in("x1") target_va.0,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(PhysAddr)
     }
 
     #[inline(always)]
-    pub fn ipc_call(cap_slot: u64, msg: [u64; 4]) -> (i64, [u64; 4]) {
+    pub fn ipc_call(cap: CapSlot, msg: [u64; 4]) -> Result<[u64; 4], SysError> {
         let status: i64;
         let (r0, r1, r2, r3): (u64, u64, u64, u64);
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_IPC_CALL,
-                inlateout("x0") cap_slot => status,
+                inlateout("x0") cap.0 => status,
                 inlateout("x1") msg[0] => r0,
                 inlateout("x2") msg[1] => r1,
                 inlateout("x3") msg[2] => r2,
@@ -234,18 +396,19 @@ pub mod user {
                 options(nostack),
             );
         }
-        (status, [r0, r1, r2, r3])
+        SysError::from_raw(status)?;
+        Ok([r0, r1, r2, r3])
     }
 
     #[inline(always)]
-    pub fn ipc_recv(cap_slot: u64) -> (i64, [u64; 4]) {
+    pub fn ipc_recv(cap: CapSlot) -> Result<(Badge, [u64; 4]), SysError> {
         let badge_or_err: i64;
         let (m0, m1, m2, m3): (u64, u64, u64, u64);
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_IPC_RECV,
-                inlateout("x0") cap_slot => badge_or_err,
+                inlateout("x0") cap.0 => badge_or_err,
                 lateout("x1") m0,
                 lateout("x2") m1,
                 lateout("x3") m2,
@@ -253,11 +416,12 @@ pub mod user {
                 options(nostack),
             );
         }
-        (badge_or_err, [m0, m1, m2, m3])
+        let badge = SysError::from_raw(badge_or_err)?;
+        Ok((Badge(badge), [m0, m1, m2, m3]))
     }
 
     #[inline(always)]
-    pub fn ipc_reply(reply: [u64; 4]) -> i64 {
+    pub fn ipc_reply(reply: [u64; 4]) -> Result<(), SysError> {
         let ret: i64;
         unsafe {
             asm!(
@@ -270,20 +434,105 @@ pub mod user {
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret).map(|_| ())
+    }
+
+    /// Typed RPC helper for calling `blkd` over an endpoint capability.
+    #[inline]
+    pub fn blk_call(cap: CapSlot, req: BlkReq) -> Result<(), SysError> {
+        let reply = ipc_call(cap, req.to_words())?;
+        SysError::from_raw(reply[0] as i64).map(|_| ())
     }
 
     #[inline(always)]
-    pub fn wait_exit(target_pid: u64) -> i64 {
+    pub fn wait_exit(target: Pid) -> Result<u64, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_WAIT_EXIT,
-                inlateout("x0") target_pid => ret,
+                inlateout("x0") target.0 => ret,
                 options(nostack),
             );
         }
-        ret
+        SysError::from_raw(ret)
+    }
+
+    /// Tiny stack-buffered `fmt::Write` so EL0 binaries can use `uprintln!` without an allocator.
+    pub struct LogBuf {
+        buf: [u8; 160],
+        len: usize,
+    }
+
+    impl LogBuf {
+        pub const fn new() -> Self {
+            Self {
+                buf: [0; 160],
+                len: 0,
+            }
+        }
+
+        pub fn flush(&mut self) {
+            if self.len > 0 {
+                let _ = write(&self.buf[..self.len]);
+                self.len = 0;
+            }
+        }
+    }
+
+    impl Default for LogBuf {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Write for LogBuf {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for &b in s.as_bytes() {
+                if self.len == self.buf.len() {
+                    self.flush();
+                }
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn print_args(args: fmt::Arguments<'_>) {
+        let mut out = LogBuf::new();
+        let _ = out.write_fmt(args);
+        out.flush();
+    }
+}
+
+#[macro_export]
+macro_rules! uprint {
+    ($($arg:tt)*) => {
+        $crate::user::print_args(format_args!($($arg)*))
+    };
+}
+
+#[macro_export]
+macro_rules! uprintln {
+    () => ($crate::uprint!("\n"));
+    ($($arg:tt)*) => {
+        $crate::user::print_args(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+impl fmt::Display for SysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::InvalidArg => "InvalidArg",
+            Self::Fault => "Fault",
+            Self::UnknownSyscall => "UnknownSyscall",
+            Self::Perm => "Perm",
+            Self::NoMem => "NoMem",
+            Self::NotFound => "NotFound",
+            Self::OutOfBounds => "OutOfBounds",
+            Self::Io => "Io",
+        };
+        f.write_str(name)
     }
 }

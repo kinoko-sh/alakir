@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
-use alakir_syscall::KERNEL_VMA_BASE;
+
+use alakir_syscall::{KERNEL_VMA_BASE, PhysAddr, VirtAddr};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const RAM_BASE: u64 = 0x4000_0000;
@@ -19,41 +20,42 @@ pub const fn align_down(addr: u64, align: u64) -> u64 {
 }
 
 #[inline]
-pub const fn phys_to_virt(paddr: u64) -> *mut u8 {
-    (KERNEL_VMA_BASE + paddr) as *mut u8
+pub const fn phys_to_virt(pa: PhysAddr) -> *mut u8 {
+    (KERNEL_VMA_BASE + pa.as_u64()) as *mut u8
 }
 
 #[inline]
-pub const fn virt_to_phys(vaddr: u64) -> u64 {
-    vaddr - KERNEL_VMA_BASE
+pub const fn virt_to_phys(va: VirtAddr) -> PhysAddr {
+    PhysAddr(va.as_u64() - KERNEL_VMA_BASE)
 }
 
 /// Initialize the 4 KiB bump frame allocator after the kernel image.
-pub fn init(free_start_paddr: u64) {
-    let start = align_up(free_start_paddr, PAGE_SIZE);
+pub fn init(free_start: PhysAddr) {
+    let start = align_up(free_start.as_u64(), PAGE_SIZE);
     let end = RAM_BASE + RAM_SIZE;
     assert!(start < end, "no free RAM for frame allocator");
     NEXT_FRAME.store(start, Ordering::SeqCst);
     END_FRAME.store(end, Ordering::SeqCst);
 }
 
-/// Allocate one zeroed 4 KiB physical page frame and return its physical address.
-pub fn alloc_zeroed() -> Option<u64> {
+/// Allocate one zeroed 4 KiB physical page frame.
+pub fn alloc_zeroed() -> Option<PhysAddr> {
     alloc_contiguous_zeroed(1)
 }
 
-/// Allocate `pages` contiguous zeroed 4 KiB physical frames and return the base physical address.
-pub fn alloc_contiguous_zeroed(pages: usize) -> Option<u64> {
+/// Allocate `pages` contiguous zeroed 4 KiB physical frames.
+pub fn alloc_contiguous_zeroed(pages: usize) -> Option<PhysAddr> {
     if pages == 0 {
         return None;
     }
     let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
-    let paddr = NEXT_FRAME.fetch_add(bytes, Ordering::SeqCst);
-    if paddr.checked_add(bytes)? > END_FRAME.load(Ordering::SeqCst) {
+    let raw = NEXT_FRAME.fetch_add(bytes, Ordering::SeqCst);
+    if raw.checked_add(bytes)? > END_FRAME.load(Ordering::SeqCst) {
         return None;
     }
+    let pa = PhysAddr(raw);
     unsafe {
-        core::ptr::write_bytes(phys_to_virt(paddr), 0, bytes as usize);
+        core::ptr::write_bytes(phys_to_virt(pa), 0, bytes as usize);
     }
-    Some(paddr)
+    Some(pa)
 }
