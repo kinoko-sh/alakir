@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+test-hooks = []
+
 [dependencies]
 alakir-os-abi = { path = "../../crates/alakir-os-abi" }
 

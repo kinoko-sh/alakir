@@ -7,4 +7,4 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-wasmtime = { version = "42", default-features = false, features = ["cranelift", "pulley", "std"] }
+wasmtime = { version = "=42.0.2", default-features = false, features = ["cranelift", "pulley", "std"] }

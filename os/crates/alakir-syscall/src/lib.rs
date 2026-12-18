@@ -139,6 +139,12 @@ impl PhysAddr {
     }
 }
 
+/// Total number of embedded EL0 ELF binaries in `ElfId`.
+pub const ELF_COUNT: usize = 6;
+
+/// Number of capability slots per EL0 process `CapTable`.
+pub const MAX_CAPS: usize = 32;
+
 /// Embedded EL0 ELF binaries known to `SYS_SPAWN`.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +276,11 @@ pub const WASM_CAP_EP: CapSlot = CapSlot(0);
 pub const WASM_CAP_SHM_NET: CapSlot = CapSlot(1);
 pub const WASM_CAP_BLK_EP: CapSlot = CapSlot(2);
 pub const WASM_CAP_SHM_BLK: CapSlot = CapSlot(3);
+
+/// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
+pub const CLIENT_BLK_BADGE: Badge = Badge(1);
+pub const WASM_BLK_BADGE: Badge = Badge(2);
+pub const NETD_WASM_BADGE: Badge = Badge(1);
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -667,6 +678,23 @@ pub mod user {
                 self.len += 1;
             }
             Ok(())
+        }
+    }
+
+    /// Assert a syscall returned the expected error code (for EL0 negative capability self-checks).
+    #[inline]
+    pub fn expect_err<T>(
+        res: Result<T, SysError>,
+        expected: SysError,
+        tag: &str,
+        label: &str,
+    ) -> Result<(), SysError> {
+        match res {
+            Err(e) if e == expected => Ok(()),
+            _ => {
+                crate::uprintln!("{tag}: FAIL {label} expected {expected}");
+                Err(SysError::Fault)
+            }
         }
     }
 

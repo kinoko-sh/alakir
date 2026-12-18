@@ -28,6 +28,8 @@ fn main() {
     cfg.memory_guard_size(0);
     cfg.memory_init_cow(false);
     cfg.memory_may_move(true);
+    cfg.wasm_multi_memory(false);
+    cfg.max_wasm_stack(64 * 1024);
     cfg.macos_use_mach_ports(false);
 
     let engine = Engine::new(&cfg).expect("create pulley64 engine");

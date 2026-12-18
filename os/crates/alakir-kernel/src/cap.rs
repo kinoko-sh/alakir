@@ -1,6 +1,4 @@
-use alakir_syscall::{Badge, CapSlot, PhysAddr, SysError, VirtioPciLayout};
-
-pub const MAX_CAPS: usize = 32;
+use alakir_syscall::{Badge, CapSlot, MAX_CAPS, PhysAddr, SysError, VirtioPciLayout};
 
 pub const RIGHT_SEND: u8 = 1 << 0;
 pub const RIGHT_RECV: u8 = 1 << 1;

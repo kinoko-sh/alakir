@@ -3,32 +3,36 @@
 
 extern crate alloc;
 
-mod heap;
-
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::boxed::Box;
 use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    ActorCmd, BLOCK_SIZE, TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, WASM_OP_HTTP, decode_cmd,
-    encode_blk_read_done, encode_blk_status_done, encode_http_input,
+    ActorCmd, BLOCK_SIZE, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
+    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, WASM_OP_HTTP, decode_cmd, decode_http_input,
+    encode_blk_read_done, encode_blk_status_done,
 };
 use alakir_syscall::{
-    BlkReq, CapSlot, ElfId, SysError, VirtAddr, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK,
-    WASM_CAP_SHM_NET, uprintln,
+    BlkReq, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, SysError, VirtAddr, WASM_CAP_BLK_EP,
+    WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
     user::{self, SharedPage},
 };
 use wasmtime::{
-    Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+    Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    TypedFunc,
 };
 
+const TAG: &str = "EL0[wasm-sys]";
+
 #[global_allocator]
-static HEAP: heap::El0Heap = heap::El0Heap::new();
+static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
 
 static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
+// Safety: `alakir-wasm-sys` is strictly single-threaded in EL0 with no signal/upcall re-entrancy.
+// If multi-threading is ever added, migrate this slot to AArch64 `TPIDR_EL0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn wasmtime_tls_get() -> *mut u8 {
     WASMTIME_TLS.load(Ordering::Relaxed)
@@ -41,11 +45,12 @@ pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
 
 static COUNTER_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 
+// Placed well above the 4 MiB `.bss` arena (~0x0086_0000) and below `USER_STACK_BASE` (0x0200_0000).
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0100_0000);
 const SHM_BLK_VA: VirtAddr = VirtAddr(0x0100_1000);
 
 const STEP_FUEL: u64 = 500_000;
-const ACTOR_MAX_MEM_BYTES: usize = 2 * 1024 * 1024;
+const ACTOR_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
 const MAX_TURNS_PER_REQ: usize = 8;
 
 struct ActorInstance {
@@ -55,17 +60,32 @@ struct ActorInstance {
     step_fn: TypedFunc<(u32, u32), u64>,
 }
 
+/// Reusable scratch buffers allocated once on the heap (zero per-request allocation churn).
+struct Scratch {
+    in_buf: [u8; 2 + BLOCK_SIZE],
+    out_buf: [u8; MAX_ACTOR_IO_LEN],
+    blk_buf: [u8; BLOCK_SIZE],
+}
+
+enum StepError {
+    Trap(Option<Trap>),
+    Bounds,
+    Host,
+}
+
 struct ActorRuntime {
     engine: Engine,
     module: Module,
     inst: Option<ActorInstance>,
+    scratch: Box<Scratch>,
 }
 
 impl ActorRuntime {
     fn new(cwasm: &[u8]) -> Result<Self, SysError> {
+        // Must match `os/tools/wasm-aot/src/main.rs` Config verbatim.
         let mut cfg = Config::new();
         cfg.target("pulley64").map_err(|e| {
-            uprintln!("EL0[wasm-sys]: cfg.target err: {e}");
+            uprintln!("{TAG}: cfg.target err: {e}");
             SysError::Io
         })?;
         cfg.consume_fuel(true);
@@ -75,27 +95,39 @@ impl ActorRuntime {
         cfg.memory_guard_size(0);
         cfg.memory_init_cow(false);
         cfg.memory_may_move(true);
+        cfg.wasm_multi_memory(false);
+        cfg.max_wasm_stack(64 * 1024);
 
         let engine = Engine::new(&cfg).map_err(|e| {
-            uprintln!("EL0[wasm-sys]: Engine::new err: {e}");
+            uprintln!("{TAG}: Engine::new err: {e}");
             SysError::Io
         })?;
-        // Safety: `cwasm` is precompiled by `wasm-aot` at build time for matching wasmtime 42 pulley64.
+        // Safety: `Module::deserialize` trusts that `cwasm` is unmodified output of
+        // `Engine::precompile_module` from the exact matching `wasmtime` version (`=42.0.2`).
+        // `COUNTER_CWASM` is embedded at build time via `wasm-aot` — NEVER deserialize
+        // untrusted bytes from disk or network without cryptographic/build verification.
         let module = unsafe { Module::deserialize(&engine, cwasm) }.map_err(|e| {
-            uprintln!("EL0[wasm-sys]: Module::deserialize err: {e}");
+            uprintln!("{TAG}: Module::deserialize err: {e}");
             SysError::Io
         })?;
         let inst = Self::instantiate(&engine, &module)?;
+        let scratch = Box::new(Scratch {
+            in_buf: [0; 2 + BLOCK_SIZE],
+            out_buf: [0; MAX_ACTOR_IO_LEN],
+            blk_buf: [0; BLOCK_SIZE],
+        });
         Ok(Self {
             engine,
             module,
             inst: Some(inst),
+            scratch,
         })
     }
 
     fn instantiate(engine: &Engine, module: &Module) -> Result<ActorInstance, SysError> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(ACTOR_MAX_MEM_BYTES)
+            .memories(1)
             .tables(4)
             .table_elements(1024)
             .instances(1)
@@ -103,13 +135,13 @@ impl ActorRuntime {
         let mut store = Store::new(engine, limits);
         store.limiter(|l| l);
         store.set_fuel(STEP_FUEL).map_err(|e| {
-            uprintln!("EL0[wasm-sys]: set_fuel err: {e}");
+            uprintln!("{TAG}: set_fuel err: {e}");
             SysError::Io
         })?;
 
         // Zero host imports (`&[]`): Wasm actor has zero ambient I/O.
         let instance = Instance::new(&mut store, module, &[]).map_err(|e| {
-            uprintln!("EL0[wasm-sys]: Instance::new err: {e}");
+            uprintln!("{TAG}: Instance::new err: {e}");
             SysError::Io
         })?;
         let memory = instance
@@ -136,48 +168,59 @@ impl ActorRuntime {
         Ok(())
     }
 
-    /// Execute one fuel-bounded pure Wasm step. Returns `Err(SysError::Fault)` on any Wasm trap.
-    fn step(&mut self, input: &[u8]) -> Result<Vec<u8>, SysError> {
-        let inst = self.inst.as_mut().ok_or(SysError::Fault)?;
-        inst.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
-        let len_u32 = u32::try_from(input.len()).map_err(|_| SysError::InvalidArg)?;
+    /// Execute one fuel-bounded pure Wasm step reading `scratch.in_buf[..in_len]`
+    /// and writing output into `scratch.out_buf[..out_len]`.
+    fn step(&mut self, in_len: usize) -> Result<usize, StepError> {
+        let inst = self.inst.as_mut().ok_or(StepError::Host)?;
+        inst.store
+            .set_fuel(STEP_FUEL)
+            .map_err(|_| StepError::Host)?;
+        let len_u32 = u32::try_from(in_len).map_err(|_| StepError::Host)?;
         let in_ptr = inst
             .alloc_fn
             .call(&mut inst.store, len_u32)
-            .map_err(|_| SysError::Fault)?;
+            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
         if in_ptr == 0 {
-            return Err(SysError::NoMem);
+            return Err(StepError::Bounds);
         }
         inst.memory
-            .write(&mut inst.store, in_ptr as usize, input)
-            .map_err(|_| SysError::Fault)?;
+            .write(&mut inst.store, in_ptr as usize, &self.scratch.in_buf[..in_len])
+            .map_err(|_| StepError::Bounds)?;
 
         let packed = inst
             .step_fn
             .call(&mut inst.store, (in_ptr, len_u32))
-            .map_err(|_| SysError::Fault)?;
+            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
         let out_ptr = (packed >> 32) as usize;
         let out_len = (packed & 0xFFFF_FFFF) as usize;
-        if out_len > 8192 {
-            return Err(SysError::Fault);
+        if out_len > MAX_ACTOR_IO_LEN {
+            return Err(StepError::Bounds);
         }
 
-        let mut out = vec![0u8; out_len];
         inst.memory
-            .read(&inst.store, out_ptr, &mut out)
-            .map_err(|_| SysError::Fault)?;
-        Ok(out)
+            .read(&inst.store, out_ptr, &mut self.scratch.out_buf[..out_len])
+            .map_err(|_| StepError::Bounds)?;
+        Ok(out_len)
     }
 }
 
-fn expect_err<T>(res: Result<T, SysError>, expected: SysError, label: &str) -> Result<(), SysError> {
-    match res {
-        Err(e) if e == expected => Ok(()),
-        _ => {
-            uprintln!("EL0[wasm-sys]: FAIL {label} expected {expected}");
-            Err(SysError::Fault)
-        }
+fn reply_bytes(shm_net: SharedPage, status: u16, body: &[u8]) -> [u64; 4] {
+    shm_net.zero();
+    shm_net.write_from(0, body);
+    [status as u64, body.len() as u64, 0, 0]
+}
+
+fn abort_and_reset(
+    actor: &mut ActorRuntime,
+    shm_net: SharedPage,
+    reason: &str,
+    body: &[u8],
+) -> [u64; 4] {
+    uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
+    if actor.reset().is_err() {
+        uprintln!("{TAG}: FAIL actor reset after abort");
     }
+    reply_bytes(shm_net, 500, body)
 }
 
 /// Drive the Wasm actor multi-turn state machine for one HTTP request from `netd`.
@@ -187,118 +230,130 @@ fn handle_http_ipc(
     shm_blk: SharedPage,
     req_len: usize,
 ) -> [u64; 4] {
-    if !(4..=1024).contains(&req_len) {
-        shm_net.write_from(0, b"bad ipc");
-        return [400, 7, 0, 0];
+    if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) {
+        return reply_bytes(shm_net, 400, b"bad ipc\n");
     }
-    let mut raw = [0u8; 1024];
-    shm_net.read_into(0, &mut raw[..req_len]);
-    let mlen = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-    let plen = u16::from_le_bytes([raw[2], raw[3]]) as usize;
-    let Some(end) = 4usize.checked_add(mlen).and_then(|v| v.checked_add(plen)) else {
-        shm_net.write_from(0, b"bad ipc");
-        return [400, 7, 0, 0];
-    };
-    if end > req_len {
-        shm_net.write_from(0, b"bad ipc");
-        return [400, 7, 0, 0];
+    shm_net.read_into(0, &mut actor.scratch.in_buf[..req_len]);
+    if decode_http_input(&actor.scratch.in_buf[..req_len]).is_none() {
+        return reply_bytes(shm_net, 400, b"bad ipc\n");
     }
-    let method = &raw[4..4 + mlen];
-    let path = &raw[4 + mlen..end];
-
-    let mut in_buf = vec![0u8; 2 + BLOCK_SIZE];
-    let Some(mut in_len) = encode_http_input(&mut in_buf, method, path) else {
-        shm_net.write_from(0, b"encode err");
-        return [500, 10, 0, 0];
-    };
+    let mut in_len = req_len;
 
     for _ in 0..MAX_TURNS_PER_REQ {
-        let out = match actor.step(&in_buf[..in_len]) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                uprintln!("EL0[wasm-sys]: Wasm actor trapped (fuel/fault) — resetting Store");
-                if actor.reset().is_err() {
-                    uprintln!("EL0[wasm-sys]: FAIL actor reset after trap");
-                }
-                shm_net.write_from(0, b"wasm trap\n");
-                return [500, 10, 0, 0];
+        let out_len = match actor.step(in_len) {
+            Ok(n) => n,
+            Err(StepError::Trap(Some(Trap::OutOfFuel))) => {
+                return abort_and_reset(actor, shm_net, "OutOfFuel", b"wasm trap\n");
+            }
+            Err(StepError::Trap(Some(Trap::UnreachableCodeReached))) => {
+                return abort_and_reset(
+                    actor,
+                    shm_net,
+                    "UnreachableCodeReached",
+                    b"wasm trap\n",
+                );
+            }
+            Err(StepError::Trap(_)) => {
+                return abort_and_reset(actor, shm_net, "Trap", b"wasm trap\n");
+            }
+            Err(StepError::Bounds) => {
+                return abort_and_reset(actor, shm_net, "Bounds", b"wasm bounds\n");
+            }
+            Err(StepError::Host) => {
+                return abort_and_reset(actor, shm_net, "HostErr", b"wasm host err\n");
             }
         };
 
-        match decode_cmd(&out) {
+        let next_in_len = match decode_cmd(&actor.scratch.out_buf[..out_len]) {
             Some(ActorCmd::BlockRead { lba }) => {
                 let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Read { lba }).is_ok();
-                let mut blk = [0u8; BLOCK_SIZE];
                 if ok {
-                    shm_blk.read_into(0, &mut blk);
+                    shm_blk.read_into(0, &mut actor.scratch.blk_buf);
+                } else {
+                    actor.scratch.blk_buf.fill(0);
                 }
-                in_len = encode_blk_read_done(&mut in_buf, ok, &blk).unwrap_or(0);
+                encode_blk_read_done(&mut actor.scratch.in_buf, ok, &actor.scratch.blk_buf)
             }
             Some(ActorCmd::BlockWrite { lba, data }) => {
                 shm_blk.write_from(0, data);
                 let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Write { lba }).is_ok();
-                in_len = encode_blk_status_done(&mut in_buf, TAG_IN_BLK_WRITE_DONE, ok).unwrap_or(0);
+                encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_WRITE_DONE, ok)
             }
             Some(ActorCmd::BlockFlush) => {
                 let ok = user::blk_call(WASM_CAP_BLK_EP, BlkReq::Flush).is_ok();
-                in_len = encode_blk_status_done(&mut in_buf, TAG_IN_BLK_FLUSH_DONE, ok).unwrap_or(0);
+                encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_FLUSH_DONE, ok)
             }
-            Some(ActorCmd::ReplyHttp {
-                status,
-                shutdown,
-                body,
-            }) => {
-                let blen = body.len().min(BLOCK_SIZE);
-                shm_net.write_from(0, &body[..blen]);
-                return [status as u64, blen as u64, shutdown as u64, 0];
+            Some(ActorCmd::ReplyHttp { status, body }) => {
+                if body.len() > MAX_HTTP_BODY_LEN {
+                    return abort_and_reset(actor, shm_net, "BodyTooLarge", b"body too large\n");
+                }
+                return reply_bytes(shm_net, status, body);
             }
             None => {
-                shm_net.write_from(0, b"bad actor cmd\n");
-                return [500, 14, 0, 0];
+                return abort_and_reset(actor, shm_net, "BadCmd", b"bad actor cmd\n");
             }
-        }
+        };
+
+        let Some(n) = next_in_len else {
+            return abort_and_reset(actor, shm_net, "EncodeErr", b"encode err\n");
+        };
+        in_len = n;
     }
 
-    shm_net.write_from(0, b"too many turns\n");
-    [500, 15, 0, 0]
+    abort_and_reset(actor, shm_net, "TooManyTurns", b"too many turns\n")
 }
 
 fn run() -> Result<(), SysError> {
-    // Negative capability checks: wasm-sys holds ZERO MMIO, DMA, or Root caps!
-    expect_err(
-        user::map_mmio(CapSlot(0), VirtAddr(0x0050_0000)),
-        SysError::Perm,
-        "map_mmio",
-    )?;
-    expect_err(
+    // Full 32-slot zero-MMIO self-check + DMA/Root capability denial checks.
+    for slot in 0..(MAX_CAPS as u64) {
+        user::expect_err(
+            user::map_mmio(CapSlot(slot), VirtAddr(0x0050_0000)),
+            SysError::Perm,
+            TAG,
+            "map_mmio",
+        )?;
+    }
+    user::expect_err(
         user::alloc_dma(1, VirtAddr(0x0070_0000)),
         SysError::Perm,
+        TAG,
         "alloc_dma",
     )?;
-    expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, "spawn")?;
-    expect_err(
+    user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
+    user::expect_err(
         user::new_shared(1, CapSlot(5)),
         SysError::Perm,
+        TAG,
         "new_shared",
     )?;
 
     let shm_net = user::map_shared(WASM_CAP_SHM_NET, SHM_NET_VA)?;
     let shm_blk = user::map_shared(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
 
-    // Verify badge=2 block region bounds (only blocks 0..4 relative = 4..8 absolute).
-    expect_err(
+    // Verify badge=2 block region bounds for both reads and writes (relative LBA 0..4 only).
+    user::expect_err(
+        user::blk_call(WASM_CAP_BLK_EP, BlkReq::Read { lba: 4 }),
+        SysError::OutOfBounds,
+        TAG,
+        "out-of-bounds block read",
+    )?;
+    user::expect_err(
         user::blk_call(WASM_CAP_BLK_EP, BlkReq::Write { lba: 4 }),
         SysError::OutOfBounds,
+        TAG,
         "out-of-bounds block write",
     )?;
 
     let mut actor = ActorRuntime::new(COUNTER_CWASM)?;
-    uprintln!("EL0[wasm-sys]: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok)");
+    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok)");
 
     loop {
-        let (_badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-        let reply = match words[0] {
-            WASM_OP_HTTP => handle_http_ipc(&mut actor, shm_net, shm_blk, words[1] as usize),
+        let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
+        let reply = match (badge, words[0]) {
+            (b, WASM_OP_HTTP) if b == NETD_WASM_BADGE => {
+                handle_http_ipc(&mut actor, shm_net, shm_blk, words[1] as usize)
+            }
+            (b, _) if b != NETD_WASM_BADGE => [SysError::Perm.to_raw() as u64, 0, 0, 0],
             _ => [400, 0, 0, 0],
         };
         let _ = user::ipc_reply(reply);
@@ -311,7 +366,7 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
     match run() {
         Ok(()) => user::exit(0),
         Err(e) => {
-            uprintln!("EL0[wasm-sys]: FAIL {e}");
+            uprintln!("{TAG}: FAIL {e}");
             user::exit(1);
         }
     }
@@ -319,6 +374,6 @@ pub extern "C" fn _start(_arg0: u64) -> ! {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    uprintln!("EL0[wasm-sys]: panic");
+    uprintln!("{TAG}: panic");
     user::exit(101);
 }

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 alakir-os-abi = { path = "../alakir-os-abi" }
 alakir-syscall = { path = "../alakir-syscall" }

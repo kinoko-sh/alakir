@@ -8,18 +8,9 @@ use alakir_syscall::{
     user::{self, SharedPage},
 };
 
+const TAG: &str = "EL0[client]";
 const SHM_VA: VirtAddr = VirtAddr(0x0060_0000);
 const MAGIC: &[u8; 8] = b"ALKRBLK1";
-
-fn expect_err<T>(res: Result<T, SysError>, expected: SysError, label: &str) -> Result<(), SysError> {
-    match res {
-        Err(e) if e == expected => Ok(()),
-        _ => {
-            uprintln!("EL0[client]: FAIL {label} expected {expected}");
-            Err(SysError::Fault)
-        }
-    }
-}
 
 fn read_header(shm: SharedPage) -> Option<u64> {
     let mut hdr = [0u8; 16];
@@ -33,29 +24,33 @@ fn read_header(shm: SharedPage) -> Option<u64> {
 
 fn run() -> Result<(), SysError> {
     // 1. Negative capability checks: client holds ZERO MMIO or Root caps.
-    expect_err(
+    user::expect_err(
         user::map_mmio(CapSlot(0), VirtAddr(0x0050_0000)),
         SysError::Perm,
+        TAG,
         "map_mmio",
     )?;
-    expect_err(
+    user::expect_err(
         user::alloc_dma(1, VirtAddr(0x0070_0000)),
         SysError::Perm,
+        TAG,
         "alloc_dma",
     )?;
-    expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, "spawn")?;
-    expect_err(
+    user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
+    user::expect_err(
         user::new_shared(1, CapSlot(5)),
         SysError::Perm,
+        TAG,
         "new_shared",
     )?;
 
     // 2. Negative deadlock check: creating a self-endpoint and blocking as the last runnable
     // process must return Err(Fault), never panic EL1.
     user::new_endpoint(Pid(0), CapSlot(6), CapSlot(6))?;
-    expect_err(
+    user::expect_err(
         user::ipc_recv(CapSlot(6)),
         SysError::Fault,
+        TAG,
         "last-runnable self ipc_recv",
     )?;
 
@@ -63,9 +58,10 @@ fn run() -> Result<(), SysError> {
     let shm = user::map_shared(CLIENT_CAP_SHM, SHM_VA)?;
 
     // 4. Negative region-bounds check: badge=1 only owns blocks 0..4.
-    expect_err(
+    user::expect_err(
         user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Write { lba: 99 }),
         SysError::OutOfBounds,
+        TAG,
         "out-of-bounds write",
     )?;
 

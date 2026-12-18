@@ -7,10 +7,12 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::WASM_OP_HTTP;
+use alakir_os_abi::{
+    FmtBuf, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN, WASM_OP_HTTP, encode_http_input,
+};
 use alakir_syscall::{
-    CapSlot, ElfId, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP, PhysAddr,
-    SysError, VirtAddr, uprintln,
+    CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP,
+    PhysAddr, SysError, VirtAddr, uprintln,
     user::{self, SharedPage},
 };
 use alakir_virtio::{
@@ -35,10 +37,12 @@ const SLOT_BYTES: usize = 2048;
 const VIRTIO_NET_HDR_LEN: usize = 12;
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
+const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
 const MAX_CONNS: usize = 4;
 const CONN_IDLE_TIMEOUT_MS: u64 = 2_000;
-const MAX_HTTP_BODY_LEN: usize = 768;
+const HTTP_RESP_BUF_LEN: usize = 1024;
+const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
 
 #[repr(C, align(4096))]
 struct NetDmaMeta {
@@ -364,49 +368,74 @@ struct ConnSlot {
     deadline_ms: u64,
 }
 
-struct FmtBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> FmtBuf<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        let take = bytes.len().min(N - self.len);
-        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-        self.len += take;
-    }
-}
-
-impl<const N: usize> core::fmt::Write for FmtBuf<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for &b in s.as_bytes() {
-            if self.len >= N {
-                return Err(core::fmt::Error);
-            }
-            self.buf[self.len] = b;
-            self.len += 1;
-        }
-        Ok(())
-    }
-}
-
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+}
+
+fn is_valid_path_byte(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b)
+}
+
+fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Reject any `Transfer-Encoding` or non-zero/duplicate `Content-Length` header since Slice 04
+/// does not read request bodies (allows standard bodyless `Content-Length: 0`).
+fn has_body_framing_header(headers_raw: &[u8]) -> bool {
+    let mut seen_cl = false;
+    let mut rest = headers_raw;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            let val = trim_ows(&line[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return true;
+            }
+            if name.eq_ignore_ascii_case(b"content-length") {
+                if seen_cl || val != b"0" {
+                    return true;
+                }
+                seen_cl = true;
+            }
+        }
+    }
+    false
+}
+
+/// Strictly parse an HTTP/1.x request head (`\r\n` delimiters, exact HTTP/1.0 or HTTP/1.1,
+/// valid method token and visible-ASCII path starting with `/`, no body-framing headers).
 fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
-    let first_line = req.split(|&b| b == b'\r' || b == b'\n').next()?;
+    let crlf = req.windows(2).position(|w| w == b"\r\n")?;
+    let first_line = &req[..crlf];
+    let headers_raw = &req[crlf + 2..];
+    if has_body_framing_header(headers_raw) {
+        return None;
+    }
+
     let mut parts = first_line.split(|&b| b == b' ');
     let method = parts.next()?;
     let path = parts.next()?;
@@ -414,7 +443,10 @@ fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
     if parts.next().is_some()
         || method.is_empty()
         || path.is_empty()
-        || !version.starts_with(b"HTTP/1.")
+        || !method.iter().all(|&b| is_http_token_byte(b))
+        || path[0] != b'/'
+        || !path.iter().all(|&b| is_valid_path_byte(b))
+        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
     {
         return None;
     }
@@ -427,84 +459,89 @@ const fn reason_phrase(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        _ => "Internal Server Error",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Status",
     }
 }
 
+fn write_static_response(status: u16, body: &str) -> FmtBuf<HTTP_RESP_BUF_LEN> {
+    let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
+    let _ = write!(
+        resp,
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason_phrase(status),
+        body.len(),
+        body
+    );
+    resp
+}
+
 /// Forward parsed HTTP request `(method, path)` to isolated EL0 `alakir-wasm-sys` over `#wasm`.
-/// `netd` holds ZERO disk / `#blk` capabilities.
+/// `netd` holds ZERO disk / `#blk` capabilities, and Wasm actors hold ZERO shutdown authority.
+/// Returns `Err(SysError)` if `wasm-sys` itself is gone so the node fails loudly.
 fn dispatch_to_wasm(
     req: &[u8],
     shm: SharedPage,
-    now_ms: u64,
-    shutdown_deadline_ms: &mut Option<u64>,
-) -> FmtBuf<1024> {
-    let mut resp = FmtBuf::<1024>::new();
+    _now_ms: u64,
+    _shutdown_deadline_ms: &mut Option<u64>,
+) -> Result<FmtBuf<HTTP_RESP_BUF_LEN>, SysError> {
     let Some((method, path)) = parse_request_line(req) else {
-        let _ = write!(
-            resp,
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
-        );
-        return resp;
+        return Ok(write_static_response(400, "bad request"));
     };
 
-    let Some(total_len) = 4usize
-        .checked_add(method.len())
-        .and_then(|v| v.checked_add(path.len()))
-    else {
-        let _ = write!(
-            resp,
-            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
-        );
-        return resp;
-    };
-    if total_len > 1024 {
+    #[cfg(feature = "test-hooks")]
+    if method == b"POST" && path == b"/shutdown" {
+        *_shutdown_deadline_ms = Some(_now_ms.saturating_add(150));
+        return Ok(write_static_response(200, "bye\n"));
+    }
+
+    let mut frame = [0u8; MAX_NET_IPC_REQ_LEN];
+    let Some(frame_len) = encode_http_input(&mut frame, method, path) else {
+        let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
         let _ = write!(
             resp,
             "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
-        return resp;
+        return Ok(resp);
+    };
+
+    shm.zero();
+    shm.write_from(0, &frame[..frame_len]);
+
+    let reply = user::ipc_call(NETD_CAP_WASM_EP, [WASM_OP_HTTP, frame_len as u64, 0, 0])?;
+    let Some(status) = u16::try_from(reply[0])
+        .ok()
+        .filter(|s| (200..=599).contains(s))
+    else {
+        return Ok(write_static_response(502, "bad gateway\n"));
+    };
+    let Ok(body_len) = usize::try_from(reply[1]) else {
+        return Ok(write_static_response(502, "bad gateway\n"));
+    };
+    if body_len > MAX_HTTP_BODY_LEN || ((status == 204 || status == 304) && body_len > 0) {
+        return Ok(write_static_response(502, "bad gateway\n"));
     }
 
-    let mut hdr = [0u8; 4];
-    hdr[0..2].copy_from_slice(&(method.len() as u16).to_le_bytes());
-    hdr[2..4].copy_from_slice(&(path.len() as u16).to_le_bytes());
-    shm.write_from(0, &hdr);
-    shm.write_from(4, method);
-    shm.write_from(4 + method.len(), path);
-
-    match user::ipc_call(NETD_CAP_WASM_EP, [WASM_OP_HTTP, total_len as u64, 0, 0]) {
-        Ok(reply) => {
-            let status = (reply[0] as u16).clamp(100, 599);
-            let body_len = (reply[1] as usize).min(MAX_HTTP_BODY_LEN);
-            let shutdown = reply[2] != 0;
-
-            let mut body = [0u8; MAX_HTTP_BODY_LEN];
-            if body_len > 0 {
-                shm.read_into(0, &mut body[..body_len]);
-            }
-
-            let _ = write!(
-                resp,
-                "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                status,
-                reason_phrase(status),
-                body_len
-            );
-            resp.write_bytes(&body[..body_len]);
-            if shutdown {
-                *shutdown_deadline_ms = Some(now_ms.saturating_add(150));
-            }
-        }
-        Err(e) => {
-            uprintln!("EL0[netd]: wasm-sys IPC error {e}");
-            let _ = write!(
-                resp,
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\nConnection: close\r\n\r\nipc error"
-            );
-        }
+    let mut body = [0u8; MAX_HTTP_BODY_LEN];
+    if body_len > 0 {
+        shm.read_into(0, &mut body[..body_len]);
     }
-    resp
+
+    let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
+    let hdr_ok = write!(
+        resp,
+        "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason_phrase(status),
+        body_len
+    )
+    .is_ok();
+    if !hdr_ok || !resp.push_bytes(&body[..body_len]) {
+        return Ok(write_static_response(502, "bad gateway\n"));
+    }
+    Ok(resp)
 }
 
 fn run() -> Result<(), SysError> {
@@ -516,12 +553,27 @@ fn run() -> Result<(), SysError> {
     }
 
     let shm = user::map_shared(NETD_CAP_SHM_WASM, SHM_VA)?;
-    // Verify netd has ZERO Root or disk capabilities (slot 3+ is empty; spawn/new_shared denied).
-    if user::spawn(ElfId::Init, 0) != Err(SysError::Perm)
-        || user::ipc_call(CapSlot(3), [0; 4]) != Err(SysError::Perm)
-    {
-        uprintln!("EL0[netd]: FAIL unexpected privilege on netd");
-        return Err(SysError::Fault);
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, and ZERO extra caps (slots 3..32 empty).
+    user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
+    user::expect_err(
+        user::new_shared(1, CapSlot(3)),
+        SysError::Perm,
+        TAG,
+        "new_shared",
+    )?;
+    for slot in 3..(MAX_CAPS as u64) {
+        user::expect_err(
+            user::ipc_call(CapSlot(slot), [0; 4]),
+            SysError::Perm,
+            TAG,
+            "empty slot ipc_call",
+        )?;
+        user::expect_err(
+            user::map_mmio(CapSlot(slot), VirtAddr(0x0051_0000)),
+            SysError::Perm,
+            TAG,
+            "empty slot map_mmio",
+        )?;
     }
 
     let dma_pa = user::alloc_dma(NET_DMA_PAGES, DMA_VA)?;
@@ -634,20 +686,34 @@ fn run() -> Result<(), SysError> {
 
             if !conn.replied {
                 if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
-                    let resp = dispatch_to_wasm(
+                    let resp = match dispatch_to_wasm(
                         &conn.req_buf[..conn.req_len],
                         shm,
                         now_ms,
                         &mut shutdown_deadline_ms,
-                    );
-                    let _ = sock.send_slice(resp.as_bytes());
-                    sock.close();
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            uprintln!("{TAG}: wasm-sys IPC fatal {e} — exiting loudly");
+                            drop(stack);
+                            pci_handle.reset();
+                            return Err(e);
+                        }
+                    };
+                    let bytes = resp.as_bytes();
+                    if sock.send_slice(bytes) == Ok(bytes.len()) {
+                        sock.close();
+                    } else {
+                        sock.abort();
+                    }
                     conn.replied = true;
                 } else if conn.req_len == conn.req_buf.len() {
-                    let _ = sock.send_slice(
-                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    sock.close();
+                    let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    if sock.send_slice(msg) == Ok(msg.len()) {
+                        sock.close();
+                    } else {
+                        sock.abort();
+                    }
                     conn.replied = true;
                 } else if sock.state() == TcpState::CloseWait || now_ms >= conn.deadline_ms {
                     sock.abort();

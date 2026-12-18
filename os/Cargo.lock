@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-heap"
+version = "0.1.0"
+
+[[package]]
 name = "alakir-init"
 version = "0.1.0"
 dependencies = [
@@ -68,6 +72,7 @@ dependencies = [
 name = "alakir-wasm-sys"
 version = "0.1.0"
 dependencies = [
+ "alakir-heap",
  "alakir-os-abi",
  "alakir-syscall",
  "wasmtime",

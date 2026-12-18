@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+alakir-heap = { path = "../alakir-heap" }
 alakir-os-abi = { path = "../alakir-os-abi" }
 alakir-syscall = { path = "../alakir-syscall" }
-wasmtime = { version = "42", default-features = false, features = ["runtime", "pulley"] }
+wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

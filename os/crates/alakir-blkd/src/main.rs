@@ -5,8 +5,8 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, Badge, BlkReq, MappedMmio,
-    PhysAddr, SysError, VirtAddr, uprintln,
+    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, Badge, BlkReq,
+    CLIENT_BLK_BADGE, MappedMmio, PhysAddr, SysError, VirtAddr, WASM_BLK_BADGE, uprintln,
     user::{self, SharedPage},
 };
 use alakir_virtio::{
@@ -235,12 +235,12 @@ fn binding_for_badge(
     shm_wasm: SharedPage,
 ) -> Result<ClientBinding, SysError> {
     match badge {
-        Badge(1) => Ok(ClientBinding {
+        CLIENT_BLK_BADGE => Ok(ClientBinding {
             start_lba: 0,
             blocks: 4,
             shm: shm_client,
         }),
-        Badge(2) => Ok(ClientBinding {
+        WASM_BLK_BADGE => Ok(ClientBinding {
             start_lba: 4,
             blocks: 4,
             shm: shm_wasm,

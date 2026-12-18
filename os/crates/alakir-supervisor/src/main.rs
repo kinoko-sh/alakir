@@ -4,10 +4,11 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, Badge, CLIENT_CAP_BLK_EP,
-    CLIENT_CAP_SHM, CapSlot, ElfId, GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP,
-    SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK,
-    WASM_CAP_SHM_NET, uprintln, user,
+    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, CLIENT_BLK_BADGE,
+    CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM,
+    NETD_CAP_WASM_EP, NETD_WASM_BADGE, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError,
+    WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
+    user,
 };
 
 const SUP_CAP_BLK_EP: CapSlot = CapSlot(3);
@@ -15,10 +16,6 @@ const SUP_CAP_SHM_CLIENT: CapSlot = CapSlot(4);
 const SUP_CAP_SHM_WASM_BLK: CapSlot = CapSlot(5);
 const SUP_CAP_WASM_EP: CapSlot = CapSlot(6);
 const SUP_CAP_SHM_NET_WASM: CapSlot = CapSlot(7);
-
-const CLIENT_BADGE: Badge = Badge(1);
-const WASM_BLK_BADGE: Badge = Badge(2);
-const NETD_WASM_BADGE: Badge = Badge(1);
 
 fn run() -> Result<(), SysError> {
     uprintln!("EL0[supervisor]: booting isolated EL0 services");
@@ -48,7 +45,7 @@ fn run() -> Result<(), SysError> {
         client,
         SUP_CAP_BLK_EP,
         CLIENT_CAP_BLK_EP,
-        GrantMode::Badge(CLIENT_BADGE),
+        GrantMode::Badge(CLIENT_BLK_BADGE),
     )?;
     user::grant(
         client,
@@ -87,6 +84,14 @@ fn run() -> Result<(), SysError> {
         WASM_CAP_SHM_BLK,
         GrantMode::ReadWrite,
     )?;
+
+    // Verify wasm-sys enforces caller badge attenuation: supervisor's unbadged (Badge(0))
+    // copy of #wasm must be rejected with SysError::Perm.
+    let unbadged_reply = user::ipc_call(SUP_CAP_WASM_EP, [1, 0, 0, 0])?;
+    if SysError::from_raw(unbadged_reply[0] as i64) != Err(SysError::Perm) {
+        uprintln!("EL0[supervisor]: FAIL wasm-sys accepted unbadged caller");
+        return Err(SysError::Fault);
+    }
 
     // 4. Spawn netd with ONLY virtio-net-pci BAR + badged #wasm(badge=1) + SHM_NET_WASM.
     //    ZERO #blk / disk capabilities!
