@@ -1,0 +1,23 @@
+[package]
+name = "multi-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+v2 = []
+v3-broken = []
+
+[dependencies]
+alakir-os-abi = { path = "../../crates/alakir-os-abi" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

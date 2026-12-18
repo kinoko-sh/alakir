@@ -1,0 +1,17 @@
+schema = 1
+app = "multi"
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[worker.edge]
+crate = "multi-app"
+export = "edge"
+limits = { max_fuel = 2_000_000, max_memory_kib = 256, max_turns = 8, reply_timeout_ms = 2_000 }
+caps.db = ["main:ro"]
+caps.egress = ["api.stripe.com"]
+
+[worker.restricted]
+crate = "multi-app"
+export = "restricted"
+limits = { max_fuel = 2_000_000, max_memory_kib = 128, max_turns = 8, reply_timeout_ms = 2_000 }
