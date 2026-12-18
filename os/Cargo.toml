@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/alakir-syscall",
     "crates/alakir-init",
+    "crates/alakir-supervisor",
+    "crates/alakir-blkd",
+    "crates/alakir-client",
     "crates/alakir-kernel",
 ]
 

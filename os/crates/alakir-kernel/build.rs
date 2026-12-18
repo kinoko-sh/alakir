@@ -11,17 +11,23 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=src/boot.S");
     println!("cargo:rerun-if-changed=src/vectors.S");
-    println!("cargo:rerun-if-env-changed=ALAKIR_INIT_ELF");
 
-    let init_elf = std::env::var("ALAKIR_INIT_ELF")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    let bins = [
+        ("ALAKIR_INIT_ELF", "alakir-init"),
+        ("ALAKIR_SUPERVISOR_ELF", "alakir-supervisor"),
+        ("ALAKIR_BLKD_ELF", "alakir-blkd"),
+        ("ALAKIR_CLIENT_ELF", "alakir-client"),
+    ];
+
+    for (env_key, bin_name) in bins {
+        println!("cargo:rerun-if-env-changed={env_key}");
+        let path = std::env::var(env_key).map(PathBuf::from).unwrap_or_else(|_| {
             manifest_dir
                 .join("../../target/aarch64-unknown-none")
                 .join(&profile)
-                .join("alakir-init")
+                .join(bin_name)
         });
-
-    println!("cargo:rerun-if-changed={}", init_elf.display());
-    println!("cargo:rustc-env=ALAKIR_INIT_ELF={}", init_elf.display());
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env={env_key}={}", path.display());
+    }
 }

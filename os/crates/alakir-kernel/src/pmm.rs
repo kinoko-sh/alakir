@@ -39,12 +39,21 @@ pub fn init(free_start_paddr: u64) {
 
 /// Allocate one zeroed 4 KiB physical page frame and return its physical address.
 pub fn alloc_zeroed() -> Option<u64> {
-    let paddr = NEXT_FRAME.fetch_add(PAGE_SIZE, Ordering::SeqCst);
-    if paddr + PAGE_SIZE > END_FRAME.load(Ordering::SeqCst) {
+    alloc_contiguous_zeroed(1)
+}
+
+/// Allocate `pages` contiguous zeroed 4 KiB physical frames and return the base physical address.
+pub fn alloc_contiguous_zeroed(pages: usize) -> Option<u64> {
+    if pages == 0 {
+        return None;
+    }
+    let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
+    let paddr = NEXT_FRAME.fetch_add(bytes, Ordering::SeqCst);
+    if paddr.checked_add(bytes)? > END_FRAME.load(Ordering::SeqCst) {
         return None;
     }
     unsafe {
-        core::ptr::write_bytes(phys_to_virt(paddr), 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(phys_to_virt(paddr), 0, bytes as usize);
     }
     Some(paddr)
 }

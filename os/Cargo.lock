@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "alakir-blkd"
+version = "0.1.0"
+dependencies = [
+ "alakir-syscall",
+]
+
+[[package]]
+name = "alakir-client"
+version = "0.1.0"
+dependencies = [
+ "alakir-syscall",
+]
+
+[[package]]
 name = "alakir-init"
 version = "0.1.0"
 dependencies = [
@@ -11,6 +25,13 @@ dependencies = [
 
 [[package]]
 name = "alakir-kernel"
+version = "0.1.0"
+dependencies = [
+ "alakir-syscall",
+]
+
+[[package]]
+name = "alakir-supervisor"
 version = "0.1.0"
 dependencies = [
  "alakir-syscall",

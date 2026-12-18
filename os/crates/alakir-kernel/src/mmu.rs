@@ -24,12 +24,16 @@ const UXN: u64 = 1 << 54;
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
 
+pub const VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
+pub const VIRTIO_MMIO_PAGES: u64 = 4; // 32 slots * 0x200 = 16 KiB
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PagePerm {
     KernelDevice,
     KernelRx,
     KernelRo,
     KernelRw,
+    UserDevice,
     UserRx,
     UserRo,
     UserRw,
@@ -42,6 +46,7 @@ impl PagePerm {
             PagePerm::KernelRx => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL1_RO | UXN,
             PagePerm::KernelRo => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL1_RO | PXN | UXN,
             PagePerm::KernelRw => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL1_RW | PXN | UXN,
+            PagePerm::UserDevice => DESC_AF | ATTR_DEVICE | AP_EL0_RW | PXN | UXN,
             PagePerm::UserRx => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL0_RO | PXN,
             PagePerm::UserRo => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL0_RO | PXN | UXN,
             PagePerm::UserRw => DESC_AF | SH_INNER | ATTR_NORMAL | AP_EL0_RW | PXN | UXN,
@@ -153,6 +158,12 @@ pub fn install_kernel_wx_tables() -> PageTable {
 
     // PL011 UART0 (Device-nGnRnE, EL1-only, PXN+UXN)
     pt.map_page(KERNEL_VMA_BASE + UART0_PHYS, UART0_PHYS, PagePerm::KernelDevice);
+
+    // QEMU `virt` virtio-mmio region (32 slots = 16 KiB) for EL1 boot probe only.
+    for i in 0..VIRTIO_MMIO_PAGES {
+        let pa = VIRTIO_MMIO_BASE + i * PAGE_SIZE;
+        pt.map_page(KERNEL_VMA_BASE + pa, pa, PagePerm::KernelDevice);
+    }
 
     let text_start = (&raw const __text_start) as u64;
     let text_end = (&raw const __text_end) as u64;
