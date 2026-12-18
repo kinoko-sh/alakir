@@ -56,7 +56,31 @@ fn main() {
     let out_dir = PathBuf::from(env::args().nth(1).expect("usage: gen-pki <out_dir>"));
     fs::create_dir_all(&out_dir).expect("create pki dir");
 
-    // Idempotent: if CA + all certs already exist, skip regeneration so cargo rebuilds stay cached.
+    // Idempotent: if CA + all certs + deploy keypair already exist, skip regeneration so rebuilds stay cached.
+    if out_dir.join("ca.der").is_file()
+        && out_dir.join("node3.key.der").is_file()
+        && out_dir.join("node2.pem").is_file()
+        && out_dir.join("admin.pem").is_file()
+        && out_dir.join("s3.pem").is_file()
+        && out_dir.join("rogue.pem").is_file()
+        && out_dir.join("deploy.key").is_file()
+        && out_dir.join("deploy.pub").is_file()
+    {
+        return;
+    }
+
+    // Generate dedicated Ed25519 deploy signing keypair (raw 32B seed + raw 32B verifying key)
+    // so even if all existing certs exist, deploy keys are created independently if missing.
+    if !out_dir.join("deploy.key").is_file() || !out_dir.join("deploy.pub").is_file() {
+        let deploy_kp = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 deploy key");
+        let der = deploy_kp.serialize_der();
+        assert!(der.len() >= 32, "unexpected ed25519 pkcs8 len");
+        let seed = &der[der.len() - 32..];
+        let pubkey = deploy_kp.public_key_raw();
+        assert_eq!(pubkey.len(), 32, "unexpected ed25519 pubkey len");
+        fs::write(out_dir.join("deploy.key"), seed).unwrap();
+        fs::write(out_dir.join("deploy.pub"), pubkey).unwrap();
+    }
     if out_dir.join("ca.der").is_file()
         && out_dir.join("node3.key.der").is_file()
         && out_dir.join("node2.pem").is_file()

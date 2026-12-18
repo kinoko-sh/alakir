@@ -12,7 +12,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -259,9 +259,41 @@ pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil
 pub const NET_TLS_PAGES: u64 = (core::mem::size_of::<NetTlsChannel>().div_ceil(PAGE_SIZE)) as u64;
 pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
 
+/// Shared deploy staging buffer (`ReadWrite` in `tlsd`, strictly `ReadOnly` in every `wasm-worker`).
+pub const DEPLOY_SHM_MAX_BUNDLE: usize = 248 * 1024;
+pub const DEPLOY_SHM_APP_NAME_CAP: usize = 32;
+
+#[repr(C, align(4096))]
+pub struct DeployShm {
+    pub seq: AtomicU64,
+    pub app_len: u32,
+    pub bundle_len: u32,
+    pub app_name: [u8; DEPLOY_SHM_APP_NAME_CAP],
+    pub bundle: [u8; DEPLOY_SHM_MAX_BUNDLE],
+}
+
+/// Per-worker isolated deploy acknowledgment + telemetry page (`ReadWrite` ONLY between `tlsd`
+/// and that single `wasm-worker`, preventing any cross-worker writable memory).
+#[repr(C, align(4096))]
+pub struct WorkerAckShm {
+    pub ack_seq: AtomicU64,
+    pub ack_ok: AtomicU32,
+    pub worker_id: AtomicU32,
+    pub deployed_apps: AtomicU32,
+    pub _pad0: u32,
+    pub reqs_served: AtomicU64,
+    pub traps_total: AtomicU64,
+}
+
+pub const DEPLOY_SHM_PAGES: u64 = (core::mem::size_of::<DeployShm>().div_ceil(PAGE_SIZE)) as u64;
+pub const WORKER_ACK_PAGES: u64 =
+    (core::mem::size_of::<WorkerAckShm>().div_ceil(PAGE_SIZE)) as u64;
+
 const _: () = assert!(NET_WASM_PAGES == 9);
 const _: () = assert!(NET_TLS_PAGES == 9);
 const _: () = assert!(WASM_BLK_PAGES == 17);
+const _: () = assert!(DEPLOY_SHM_PAGES <= 64);
+const _: () = assert!(WORKER_ACK_PAGES == 1);
 const _: () = assert!(NET_WASM_PAGES <= 32 && NET_TLS_PAGES <= 32 && WASM_BLK_PAGES <= 32);
 
 #[cfg(test)]

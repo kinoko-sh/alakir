@@ -14,6 +14,7 @@ members = [
     "crates/alakir-netd",
     "crates/alakir-tlsd",
     "crates/alakir-wasm-sys",
+    "crates/alakir-wasm-worker",
     "crates/alakir-kernel",
 ]
 

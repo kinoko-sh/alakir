@@ -26,6 +26,52 @@ pub const MAX_EGRESS_PATH_LEN: usize = 256;
 pub const MAX_EGRESS_BODY_LEN: usize = 512;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
+/// Signed Pulley64 `.cwasm` user-workload deploy bundle format (`ALKRWM01`).
+pub const DEPLOY_BUNDLE_MAGIC: &[u8; 8] = b"ALKRWM01";
+pub const DEPLOY_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-DEPLOY-V1\0";
+pub const DEPLOY_HEADER_LEN: usize = 8 + 4 + 4 + 64; // magic + version + cwasm_len + ed25519_sig
+pub const MAX_DEPLOY_APP_NAME_LEN: usize = 32;
+pub const MAX_DEPLOY_CWASM_BYTES: usize = 240 * 1024;
+pub const MAX_DEPLOY_BUNDLE_BYTES: usize = DEPLOY_HEADER_LEN + MAX_DEPLOY_CWASM_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeployBundle<'a> {
+    pub version: u32,
+    pub sig: &'a [u8; 64],
+    pub cwasm: &'a [u8],
+}
+
+/// Strict user-app identifier validation (`1..=32` ASCII lowercase/digit/`-`/`_`).
+pub fn is_valid_app_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_DEPLOY_APP_NAME_LEN
+        && name
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Strictly parse an Ed25519-signed Pulley64 `.cwasm` deploy bundle (exact length, non-empty).
+pub fn parse_deploy_bundle(buf: &[u8]) -> Option<DeployBundle<'_>> {
+    if buf.len() <= DEPLOY_HEADER_LEN || &buf[0..8] != DEPLOY_BUNDLE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    let cwasm_len = u32::from_le_bytes(buf[12..16].try_into().ok()?) as usize;
+    if version == 0 || cwasm_len == 0 || cwasm_len > MAX_DEPLOY_CWASM_BYTES {
+        return None;
+    }
+    let expected = DEPLOY_HEADER_LEN.checked_add(cwasm_len)?;
+    if buf.len() != expected {
+        return None;
+    }
+    let sig: &[u8; 64] = buf[16..80].try_into().ok()?;
+    Some(DeployBundle {
+        version,
+        sig,
+        cwasm: &buf[80..expected],
+    })
+}
+
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
 pub const EGRESS_TARGET_S3: u16 = 1;
 
@@ -979,6 +1025,15 @@ pub fn parse_http_content_length(val: &[u8]) -> Option<usize> {
 /// `HTTP/1.0` or `HTTP/1.1`, mandatory single `Host` on HTTP/1.1, no `Transfer-Encoding`, no
 /// duplicate `Content-Length`, body allowed only on `POST`/`PUT` up to `MAX_HTTP_REQ_BODY_LEN`).
 pub fn parse_http_request_head(head: &[u8]) -> Result<(&[u8], &[u8], usize), u16> {
+    parse_http_request_head_with_max_body(head, MAX_HTTP_REQ_BODY_LEN)
+}
+
+/// Same strict RFC 9112 §5.1 request head parser as [`parse_http_request_head`], with a caller-specified
+/// maximum `Content-Length` (e.g. `MAX_DEPLOY_BUNDLE_BYTES` for mTLS `:8443 POST /admin/deploy/<app>`).
+pub fn parse_http_request_head_with_max_body(
+    head: &[u8],
+    max_body: usize,
+) -> Result<(&[u8], &[u8], usize), u16> {
     let crlf = head.windows(2).position(|w| w == b"\r\n").ok_or(400u16)?;
     let first_line = &head[..crlf];
     let headers_raw = &head[crlf + 2..];
@@ -1040,7 +1095,7 @@ pub fn parse_http_request_head(head: &[u8]) -> Result<(&[u8], &[u8], usize), u16
             if n > 0 && !allow_body {
                 return Err(400);
             }
-            if n > MAX_HTTP_REQ_BODY_LEN {
+            if n > max_body {
                 return Err(413);
             }
             content_len = Some(n);
@@ -1584,5 +1639,46 @@ mod tests {
             *target = full_new;
             committed = next_sb;
         }
+    }
+
+    #[test]
+    fn deploy_bundle_parser_and_app_name_validation() {
+        assert!(is_valid_app_name(b"demo"));
+        assert!(is_valid_app_name(b"user_app-01"));
+        assert!(!is_valid_app_name(b""));
+        assert!(!is_valid_app_name(b"Demo"));
+        assert!(!is_valid_app_name(b"a/b"));
+        assert!(!is_valid_app_name(b"../etc"));
+        assert!(!is_valid_app_name(&[b'a'; MAX_DEPLOY_APP_NAME_LEN + 1]));
+
+        let payload = b"cwasm-bytes";
+        let mut raw = [0u8; DEPLOY_HEADER_LEN + 11];
+        raw[0..8].copy_from_slice(DEPLOY_BUNDLE_MAGIC);
+        raw[8..12].copy_from_slice(&7u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw[16..80].copy_from_slice(&[0x5Au8; 64]);
+        raw[80..].copy_from_slice(payload);
+
+        let parsed = parse_deploy_bundle(&raw).expect("valid bundle");
+        assert_eq!(parsed.version, 7);
+        assert_eq!(parsed.sig, &[0x5Au8; 64]);
+        assert_eq!(parsed.cwasm, payload);
+
+        // Trailing/truncated/bad-magic/zero-version bundles must all be rejected.
+        assert_eq!(parse_deploy_bundle(&raw[..raw.len() - 1]), None);
+        let mut bad_magic = raw;
+        bad_magic[0] = b'X';
+        assert_eq!(parse_deploy_bundle(&bad_magic), None);
+        let mut zero_ver = raw;
+        zero_ver[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_deploy_bundle(&zero_ver), None);
+
+        // Custom body cap works for deploy uploads while default parser rejects >512 B.
+        let req = b"POST /admin/deploy/demo HTTP/1.1\r\nHost: node1\r\nContent-Length: 4096\r\n\r\n";
+        assert_eq!(parse_http_request_head(req), Err(413));
+        assert_eq!(
+            parse_http_request_head_with_max_body(req, MAX_DEPLOY_BUNDLE_BYTES),
+            Ok((&b"POST"[..], &b"/admin/deploy/demo"[..], 4096))
+        );
     }
 }

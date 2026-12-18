@@ -7,4 +7,6 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
+alakir-os-abi = { path = "../../crates/alakir-os-abi" }
+alakir-tls-crypto = { path = "../../crates/alakir-tls-crypto" }
 wasmtime = { version = "=42.0.2", default-features = false, features = ["cranelift", "pulley", "std"] }

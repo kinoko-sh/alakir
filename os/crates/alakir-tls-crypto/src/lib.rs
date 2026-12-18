@@ -666,6 +666,52 @@ pub fn cert_matches_dns_name(cert_der: &[u8], ca_der: &[u8], expected_dns: &str)
         && ee.verify_is_valid_for_subject_name(&server_name).is_ok()
 }
 
+const DEPLOY_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-DEPLOY-V1\0";
+
+fn deploy_sign_message(app: &[u8], version: u32, cwasm: &[u8]) -> [u8; 52] {
+    let mut h = Sha256::new();
+    h.update(app);
+    h.update([0u8]);
+    h.update(version.to_le_bytes());
+    h.update((cwasm.len() as u32).to_le_bytes());
+    h.update(cwasm);
+    let digest = h.finalize();
+
+    let mut msg = [0u8; 52];
+    msg[..20].copy_from_slice(DEPLOY_SIGN_DOMAIN);
+    msg[20..52].copy_from_slice(&digest);
+    msg
+}
+
+/// Sign a Pulley64 `.cwasm` user-workload deploy payload with a 32-byte Ed25519 signing seed.
+pub fn sign_deploy_payload(
+    seed: &[u8; 32],
+    app: &[u8],
+    version: u32,
+    cwasm: &[u8],
+) -> [u8; 64] {
+    let sk = EdSigningKey::from_bytes(seed);
+    let msg = deploy_sign_message(app, version, cwasm);
+    sk.sign(&msg).to_bytes()
+}
+
+/// Strictly verify an Ed25519 signature over `(app, version, cwasm)` BEFORE calling
+/// `unsafe { Module::deserialize(...) }` inside Ring-3 `tlsd` and `alakir-wasm-worker`.
+pub fn verify_deploy_signature(
+    pubkey: &[u8; 32],
+    app: &[u8],
+    version: u32,
+    sig_bytes: &[u8; 64],
+    cwasm: &[u8],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(sig_bytes);
+    let msg = deploy_sign_message(app, version, cwasm);
+    vk.verify_strict(&msg, &sig).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use rcgen::{
@@ -994,5 +1040,28 @@ mod tests {
             }
         }
         assert_eq!(srv_got, payload);
+    }
+
+    #[test]
+    fn ed25519_deploy_signature_roundtrip_and_tamper_rejection() {
+        let seed = [0x17u8; 32];
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pubkey = sk.verifying_key().to_bytes();
+        let cwasm = b"\x7fELF-fake-pulley64-cwasm-payload";
+        let sig = sign_deploy_payload(&seed, b"demo", 1, cwasm);
+
+        assert!(verify_deploy_signature(&pubkey, b"demo", 1, &sig, cwasm));
+        // Wrong app name, version, payload byte, signature byte, or pubkey MUST fail.
+        assert!(!verify_deploy_signature(&pubkey, b"other", 1, &sig, cwasm));
+        assert!(!verify_deploy_signature(&pubkey, b"demo", 2, &sig, cwasm));
+        let mut bad_cwasm = *cwasm;
+        bad_cwasm[5] ^= 1;
+        assert!(!verify_deploy_signature(&pubkey, b"demo", 1, &sig, &bad_cwasm));
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x80;
+        assert!(!verify_deploy_signature(&pubkey, b"demo", 1, &bad_sig, cwasm));
+        let mut bad_pub = pubkey;
+        bad_pub[0] ^= 1;
+        assert!(!verify_deploy_signature(&bad_pub, b"demo", 1, &sig, cwasm));
     }
 }

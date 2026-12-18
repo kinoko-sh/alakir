@@ -22,7 +22,7 @@ use crate::spin::SpinLock;
 use crate::timer;
 use crate::uart::Uart;
 
-pub const MAX_PROCS: usize = 8;
+pub const MAX_PROCS: usize = 16;
 
 const USER_STACK_BASE: VirtAddr = VirtAddr(0x0000_0000_0200_0000);
 const USER_STACK_PAGES: u64 = 32; // 128 KiB EL0 stack
@@ -30,6 +30,7 @@ const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
 const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
+const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
 const MAX_ELF_IMAGE_PAGES: u64 = 4096; // Per-process static ELF image quota (16 MiB)
 const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA mapping quota (2 MiB)
 
@@ -641,8 +642,9 @@ fn validate_free_user_va_range(
     mapped_pages: u64,
     va: VirtAddr,
     pages: u64,
+    max_pages: u64,
 ) -> Result<(), SysError> {
-    if pages == 0 || pages > MAX_ALLOC_PAGES || !va.is_aligned(PAGE_SIZE) {
+    if pages == 0 || pages > max_pages || !va.is_aligned(PAGE_SIZE) {
         return Err(SysError::InvalidArg);
     }
     if mapped_pages.saturating_add(pages) > MAX_DYNAMIC_MAPPED_PAGES {
@@ -868,7 +870,7 @@ fn handle_sys_new_shared(
     if !s.procs[cur].caps.has_root() {
         return Err(SysError::Perm);
     }
-    if pages == 0 || pages > MAX_ALLOC_PAGES {
+    if pages == 0 || pages > MAX_SHARED_PAGES {
         return Err(SysError::InvalidArg);
     }
     s.procs[cur].caps.validate_empty(dst_slot)?;
@@ -900,7 +902,7 @@ fn handle_sys_map_mmio(
     };
     let mapped = s.procs[cur].dynamic_mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages as u64, MAX_ALLOC_PAGES)?;
     let mut done = 0u64;
     let mut map_err = None;
     for i in 0..(pages as u64) {
@@ -939,7 +941,7 @@ fn handle_sys_map_shared(
     };
     let mapped = s.procs[cur].dynamic_mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages as u64, MAX_SHARED_PAGES)?;
     let perm = if rw { PagePerm::UserRw } else { PagePerm::UserRo };
     let mut done = 0u64;
     let mut map_err = None;
@@ -974,7 +976,7 @@ fn handle_sys_alloc_dma(
     }
     let mapped = s.procs[cur].dynamic_mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
-    validate_free_user_va_range(pt, mapped, target_va, pages)?;
+    validate_free_user_va_range(pt, mapped, target_va, pages, MAX_ALLOC_PAGES)?;
     let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     let mut done = 0u64;
     let mut map_err = None;

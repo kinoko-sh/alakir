@@ -1,0 +1,13 @@
+[package]
+name = "alakir-wasm-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alakir-heap = { path = "../alakir-heap" }
+alakir-os-abi = { path = "../alakir-os-abi" }
+alakir-ring = { path = "../alakir-ring" }
+alakir-syscall = { path = "../alakir-syscall" }
+alakir-tls-crypto = { path = "../alakir-tls-crypto" }
+wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

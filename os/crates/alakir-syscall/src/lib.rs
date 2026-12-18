@@ -167,7 +167,10 @@ impl PhysAddr {
 }
 
 /// Total number of embedded EL0 ELF binaries in `ElfId`.
-pub const ELF_COUNT: usize = 7;
+pub const ELF_COUNT: usize = 8;
+
+/// Number of isolated multi-core EL0 `alakir-wasm-worker` processes spawned by `supervisor`.
+pub const WORKER_COUNT: usize = 2;
 
 /// Number of capability slots per EL0 process `CapTable`.
 pub const MAX_CAPS: usize = 32;
@@ -183,6 +186,7 @@ pub enum ElfId {
     Netd = 4,
     WasmSys = 5,
     Tlsd = 6,
+    WasmWorker = 7,
 }
 
 impl ElfId {
@@ -195,6 +199,7 @@ impl ElfId {
             4 => Ok(Self::Netd),
             5 => Ok(Self::WasmSys),
             6 => Ok(Self::Tlsd),
+            7 => Ok(Self::WasmWorker),
             _ => Err(SysError::InvalidArg),
         }
     }
@@ -303,6 +308,10 @@ pub const NETD_CAP_WASM_EP: CapSlot = CapSlot(1);
 pub const NETD_CAP_SHM_WASM: CapSlot = CapSlot(2);
 pub const NETD_CAP_TLS_EP: CapSlot = CapSlot(3);
 pub const NETD_CAP_SHM_TLS: CapSlot = CapSlot(4);
+pub const NETD_CAP_WORKER0_EP: CapSlot = CapSlot(5);
+pub const NETD_CAP_SHM_WORKER0: CapSlot = CapSlot(6);
+pub const NETD_CAP_WORKER1_EP: CapSlot = CapSlot(7);
+pub const NETD_CAP_SHM_WORKER1: CapSlot = CapSlot(8);
 
 /// Well-known capability slots granted by `supervisor` to `wasm-sys` (ZERO MMIO/DMA/private-key caps!).
 pub const WASM_CAP_EP: CapSlot = CapSlot(0);
@@ -317,6 +326,19 @@ pub const TLSD_CAP_EP: CapSlot = CapSlot(0);
 pub const TLSD_CAP_SHM_NET: CapSlot = CapSlot(1);
 pub const TLSD_CAP_WASM_EP: CapSlot = CapSlot(2);
 pub const TLSD_CAP_SHM_WASM: CapSlot = CapSlot(3);
+pub const TLSD_CAP_SHM_DEPLOY: CapSlot = CapSlot(4);
+pub const TLSD_CAP_WORKER0_EP: CapSlot = CapSlot(5);
+pub const TLSD_CAP_SHM_WACK0: CapSlot = CapSlot(6);
+pub const TLSD_CAP_WORKER1_EP: CapSlot = CapSlot(7);
+pub const TLSD_CAP_SHM_WACK1: CapSlot = CapSlot(8);
+
+/// Well-known capability slots granted by `supervisor` to each isolated `alakir-wasm-worker` EL0 process
+/// (ZERO MMIO, ZERO DMA, ZERO `#blk`, ZERO private keys; deploy SHM is strictly ReadOnly!).
+pub const WORKER_CAP_EP: CapSlot = CapSlot(0);
+pub const WORKER_CAP_SHM_NET: CapSlot = CapSlot(1);
+pub const WORKER_CAP_SHM_DEPLOY: CapSlot = CapSlot(2);
+pub const WORKER_CAP_SHM_ACK: CapSlot = CapSlot(3);
+pub const WORKER_CAP_TLS_EP: CapSlot = CapSlot(4);
 
 /// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
 /// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
@@ -327,6 +349,9 @@ pub const BLKD_WASM_BADGE: Badge = Badge(1 << 1);
 pub const TLSD_WASM_BADGE: Badge = Badge(1 << 2);
 pub const NETD_TLSD_BADGE: Badge = Badge(1 << 0);
 pub const WASM_TLSD_BADGE: Badge = Badge(1 << 1);
+pub const WORKER_TLSD_BADGE: Badge = Badge(1 << 2);
+pub const NETD_WORKER_BADGE: Badge = Badge(1 << 0);
+pub const TLSD_WORKER_BADGE: Badge = Badge(1 << 1);
 
 /// Block layout granted to `wasm-sys` by `blkd` (relative to `wasm-sys`'s region start):
 /// - `0..4`: `counter-actor` app data

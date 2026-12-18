@@ -21,6 +21,7 @@ fn main() {
         ("ALAKIR_NODE2_KEY_DER", "node2.key.der"),
         ("ALAKIR_NODE3_DER", "node3.der"),
         ("ALAKIR_NODE3_KEY_DER", "node3.key.der"),
+        ("ALAKIR_DEPLOY_PUB", "deploy.pub"),
     ] {
         let path = pki_dir.join(filename);
         assert!(

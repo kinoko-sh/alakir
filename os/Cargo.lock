@@ -118,6 +118,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-wasm-worker"
+version = "0.1.0"
+dependencies = [
+ "alakir-heap",
+ "alakir-os-abi",
+ "alakir-ring",
+ "alakir-syscall",
+ "alakir-tls-crypto",
+ "wasmtime",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"

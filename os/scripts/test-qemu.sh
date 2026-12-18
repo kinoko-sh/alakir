@@ -54,7 +54,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_CWASM="$BASE_TARGET_DIR/counter_actor.cwasm" \
     ALAKIR_COUNTER_V2_CWASM="$BASE_TARGET_DIR/counter_actor_v2.cwasm" \
     ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd -p alakir-wasm-worker $CARGO_FLAG
     PROD_BIN_DIR="$BASE_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
     ALAKIR_SUPERVISOR_ELF="$PROD_BIN_DIR/alakir-supervisor" \
@@ -63,6 +63,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_NETD_ELF="$PROD_BIN_DIR/alakir-netd" \
     ALAKIR_WASM_SYS_ELF="$PROD_BIN_DIR/alakir-wasm-sys" \
     ALAKIR_TLSD_ELF="$PROD_BIN_DIR/alakir-tlsd" \
+    ALAKIR_WASM_WORKER_ELF="$PROD_BIN_DIR/alakir-wasm-worker" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 
     echo "==> Building isolated test-hooks artifacts ($TEST_TARGET_DIR)..."
@@ -87,7 +88,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         "$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_PKI_DIR="$PKI_DIR" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-tlsd $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-tlsd -p alakir-wasm-worker $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
@@ -104,6 +105,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_NETD_ELF="$BIN_DIR/alakir-netd" \
     ALAKIR_WASM_SYS_ELF="$BIN_DIR/alakir-wasm-sys" \
     ALAKIR_TLSD_ELF="$BIN_DIR/alakir-tlsd" \
+    ALAKIR_WASM_WORKER_ELF="$BIN_DIR/alakir-wasm-worker" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 fi
 

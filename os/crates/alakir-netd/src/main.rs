@@ -20,7 +20,9 @@ use alakir_ring::{
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
-    NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, PhysAddr, SysError, VirtAddr, uprintln, user,
+    NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP,
+    NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr, SysError, VirtAddr, WORKER_COUNT, uprintln,
+    user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -38,6 +40,8 @@ use xarxa_driver::{
 const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
 const SHM_VA: VirtAddr = VirtAddr(0x0060_0000);
 const SHM_TLS_VA: VirtAddr = VirtAddr(0x0064_0000);
+const SHM_WORKER0_VA: VirtAddr = VirtAddr(0x0068_0000);
+const SHM_WORKER1_VA: VirtAddr = VirtAddr(0x006C_0000);
 const DMA_VA: VirtAddr = VirtAddr(0x0070_0000);
 
 const QUEUE_SIZE: usize = 16;
@@ -62,7 +66,7 @@ const PEER_IDLE_TIMEOUT_MS: u64 = 10_000;
 const TX_STASH_MAX_STALL_MS: u64 = 1_500;
 const TLS_TX_STASH_CAP: usize = 2048;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
-const ADMIN_TLS_TIMEOUT_MS: u64 = 8_000;
+const ADMIN_TLS_TIMEOUT_MS: u64 = 12_000;
 const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const MAX_HTTP_HEADER_BYTES: usize = 1024;
@@ -398,11 +402,18 @@ static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
     tls_tx: [[0; 16384]; MAX_TLS_SOCKS],
 });
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReqTarget {
+    WasmSys,
+    Worker(usize),
+}
+
 struct ConnSlot {
     handle: TcpHandle,
     active: bool,
     generation: u32,
     in_flight_req_id: Option<u64>,
+    in_flight_target: Option<ReqTarget>,
     req_buf: [u8; HTTP_REQ_BUF_LEN],
     req_len: usize,
     replied: bool,
@@ -501,18 +512,23 @@ fn format_cqe_response(cqe: &NetCqe) -> FmtBuf<HTTP_RESP_BUF_LEN> {
 }
 
 enum SubmitOutcome {
-    Enqueued(u64),
+    Enqueued(u64, ReqTarget),
     Immediate(u16, &'static str),
 }
 
-/// Non-blocking enqueue of a parsed HTTP request onto the lock-free `SHM_NET_WASM` SQ ring.
-/// Returns `Err(SysError)` if `wasm-sys` exited or corrupted the ring so the node fails loudly.
+/// Non-blocking enqueue of a parsed HTTP request onto either `SHM_NET_WASM` (`wasm-sys`)
+/// or least-loaded round-robin `SHM_NET_WORKER{0,1}` (`wasm-worker-{0,1}` for `/w/*`).
+/// Returns `Err(SysError)` if a peer exited or corrupted its ring so the node fails loudly.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_http_request(
     method: &[u8],
     path: &[u8],
     body: &[u8],
     req_id: u64,
-    sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    net_sq: &mut Producer<NetSqe, NET_RING_CAP>,
+    worker_sq: &mut [Producer<NetSqe, NET_RING_CAP>; WORKER_COUNT],
+    worker_inflight: &mut [usize; WORKER_COUNT],
+    worker_rr: &mut usize,
     _now_ms: u64,
     _shutdown_deadline_ms: &mut Option<u64>,
 ) -> Result<SubmitOutcome, SysError> {
@@ -533,10 +549,38 @@ fn enqueue_http_request(
     };
     sqe.len = frame_len as u32;
 
-    match sq.try_push(sqe) {
+    if path.starts_with(b"/w/") {
+        // Least-loaded worker selection with round-robin tie-breaker so parallel requests
+        // spread across physical SMP cores (`wasm-worker-0` & `wasm-worker-1`).
+        let first = if worker_inflight[0] < worker_inflight[1] {
+            0
+        } else if worker_inflight[1] < worker_inflight[0] {
+            1
+        } else {
+            let pick = *worker_rr % WORKER_COUNT;
+            *worker_rr = worker_rr.wrapping_add(1);
+            pick
+        };
+        let order = [first, 1 - first];
+        let eps = [NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP];
+        for w in order {
+            match worker_sq[w].try_push(sqe) {
+                Ok(()) => {
+                    worker_inflight[w] = worker_inflight[w].saturating_add(1);
+                    user::notify(eps[w])?;
+                    return Ok(SubmitOutcome::Enqueued(req_id, ReqTarget::Worker(w)));
+                }
+                Err(RingErr::Full) => continue,
+                Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+            }
+        }
+        return Ok(SubmitOutcome::Immediate(503, "busy\n"));
+    }
+
+    match net_sq.try_push(sqe) {
         Ok(()) => {
             user::notify(NETD_CAP_WASM_EP)?;
-            Ok(SubmitOutcome::Enqueued(req_id))
+            Ok(SubmitOutcome::Enqueued(req_id, ReqTarget::WasmSys))
         }
         Err(RingErr::Full) => Ok(SubmitOutcome::Immediate(503, "busy\n")),
         Err(RingErr::CorruptPeer) => Err(SysError::Fault),
@@ -569,15 +613,36 @@ fn run() -> Result<(), SysError> {
     let mut tls_sq = unsafe { Producer::new(&raw const (*tls_chan).sq) };
     let mut tls_cq = unsafe { Consumer::new(&raw const (*tls_chan).cq) };
 
-    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 5..32 empty).
+    let shm_w0 = user::map_shared(NETD_CAP_SHM_WORKER0, SHM_WORKER0_VA)?;
+    if shm_w0.len() < core::mem::size_of::<NetWasmChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let w0_chan = shm_w0.as_ptr().cast::<NetWasmChannel>();
+    let shm_w1 = user::map_shared(NETD_CAP_SHM_WORKER1, SHM_WORKER1_VA)?;
+    if shm_w1.len() < core::mem::size_of::<NetWasmChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let w1_chan = shm_w1.as_ptr().cast::<NetWasmChannel>();
+    let mut worker_sq = [
+        unsafe { Producer::new(&raw const (*w0_chan).sq) },
+        unsafe { Producer::new(&raw const (*w1_chan).sq) },
+    ];
+    let mut worker_cq = [
+        unsafe { Consumer::new(&raw const (*w0_chan).cq) },
+        unsafe { Consumer::new(&raw const (*w1_chan).cq) },
+    ];
+    let mut worker_inflight = [0usize; WORKER_COUNT];
+    let mut worker_rr = 0usize;
+
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty).
     user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
     user::expect_err(
-        user::new_shared(1, CapSlot(5)),
+        user::new_shared(1, CapSlot(9)),
         SysError::Perm,
         TAG,
         "new_shared",
     )?;
-    for slot in 5..(MAX_CAPS as u64) {
+    for slot in 9..(MAX_CAPS as u64) {
         user::expect_err(
             user::ipc_call(CapSlot(slot), [0; 4]),
             SysError::Perm,
@@ -591,7 +656,7 @@ fn run() -> Result<(), SysError> {
             "empty slot map_mmio",
         )?;
         user::expect_err(
-            user::map_shared(CapSlot(slot), VirtAddr(0x0068_0000)),
+            user::map_shared(CapSlot(slot), VirtAddr(0x0080_0000)),
             SysError::Perm,
             TAG,
             "empty slot map_shared",
@@ -674,6 +739,7 @@ fn run() -> Result<(), SysError> {
         active: false,
         generation: 0,
         in_flight_req_id: None,
+        in_flight_target: None,
         req_buf: [0; HTTP_REQ_BUF_LEN],
         req_len: 0,
         replied: false,
@@ -761,6 +827,7 @@ fn run() -> Result<(), SysError> {
                     sock.set_timeout(Some(Duration::from_secs(4)));
                     conn.active = true;
                     conn.in_flight_req_id = None;
+                    conn.in_flight_target = None;
                     conn.req_len = 0;
                     conn.replied = false;
                     conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
@@ -809,7 +876,7 @@ fn run() -> Result<(), SysError> {
                 };
                 let mut sock = stack.tcp_socket(slot.handle);
                 if sock.accept(token).is_ok() {
-                    sock.set_timeout(Some(Duration::from_secs(8)));
+                    sock.set_timeout(Some(Duration::from_secs(12)));
                     let cid = next_tls_conn_id;
                     next_tls_conn_id = next_tls_conn_id.wrapping_add(1).max(1);
                     let open_rec = TlsNetRec {
@@ -1310,7 +1377,7 @@ fn run() -> Result<(), SysError> {
             return Err(e);
         }
 
-        // Drain completed plain HTTP responses from `wasm-sys` CQ ring (`SHM_NET_WASM`).
+        // Drain completed plain HTTP responses from `wasm-sys` and `wasm-worker-{0,1}` CQ rings.
         for _ in 0..NET_RING_CAP {
             let cqe = match net_cq.try_pop() {
                 Ok(Some(c)) => c,
@@ -1326,8 +1393,10 @@ fn run() -> Result<(), SysError> {
             if let Some(conn) = conns.get_mut(idx)
                 && conn.active
                 && conn.in_flight_req_id == Some(cqe.req_id)
+                && conn.in_flight_target == Some(ReqTarget::WasmSys)
             {
                 conn.in_flight_req_id = None;
+                conn.in_flight_target = None;
                 let resp = format_cqe_response(&cqe);
                 let bytes = resp.as_bytes();
                 let mut sock = stack.tcp_socket(conn.handle);
@@ -1338,6 +1407,40 @@ fn run() -> Result<(), SysError> {
                 }
                 conn.replied = true;
                 conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+            }
+        }
+        for (w, wcq) in worker_cq.iter_mut().enumerate() {
+            for _ in 0..NET_RING_CAP {
+                let cqe = match wcq.try_pop() {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(_) => {
+                        uprintln!("{TAG}: wasm-worker-{w} CQ ring corrupt -- exiting loudly");
+                        drop(stack);
+                        pci_handle.reset();
+                        return Err(SysError::Fault);
+                    }
+                };
+                let idx = (cqe.req_id >> 32) as usize;
+                if let Some(conn) = conns.get_mut(idx)
+                    && conn.active
+                    && conn.in_flight_req_id == Some(cqe.req_id)
+                    && conn.in_flight_target == Some(ReqTarget::Worker(w))
+                {
+                    conn.in_flight_req_id = None;
+                    conn.in_flight_target = None;
+                    worker_inflight[w] = worker_inflight[w].saturating_sub(1);
+                    let resp = format_cqe_response(&cqe);
+                    let bytes = resp.as_bytes();
+                    let mut sock = stack.tcp_socket(conn.handle);
+                    if sock.send_slice(bytes) == Ok(bytes.len()) {
+                        sock.close();
+                    } else {
+                        sock.abort();
+                    }
+                    conn.replied = true;
+                    conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                }
             }
         }
 
@@ -1360,6 +1463,9 @@ fn run() -> Result<(), SysError> {
                 if let Some(_req_id) = conn.in_flight_req_id {
                     if now_ms >= conn.deadline_ms {
                         conn.in_flight_req_id = None;
+                        if let Some(ReqTarget::Worker(w)) = conn.in_flight_target.take() {
+                            worker_inflight[w] = worker_inflight[w].saturating_sub(1);
+                        }
                         let resp = write_static_response(504, "gateway timeout\n");
                         let bytes = resp.as_bytes();
                         if sock.send_slice(bytes) == Ok(bytes.len()) {
@@ -1411,20 +1517,24 @@ fn run() -> Result<(), SysError> {
                                         body,
                                         req_id,
                                         &mut net_sq,
+                                        &mut worker_sq,
+                                        &mut worker_inflight,
+                                        &mut worker_rr,
                                         now_ms,
                                         &mut shutdown_deadline_ms,
                                     ) {
                                         Ok(o) => o,
                                         Err(e) => {
-                                            uprintln!("{TAG}: wasm-sys async ring fatal {e} -- exiting loudly");
+                                            uprintln!("{TAG}: wasm/worker async ring fatal {e} -- exiting loudly");
                                             drop(stack);
                                             pci_handle.reset();
                                             return Err(e);
                                         }
                                     };
                                     match outcome {
-                                        SubmitOutcome::Enqueued(req_id) => {
+                                        SubmitOutcome::Enqueued(req_id, target) => {
                                             conn.in_flight_req_id = Some(req_id);
+                                            conn.in_flight_target = Some(target);
                                             conn.deadline_ms =
                                                 now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
                                         }
@@ -1473,6 +1583,9 @@ fn run() -> Result<(), SysError> {
             if !sock.is_open() {
                 conn.active = false;
                 conn.in_flight_req_id = None;
+                if let Some(ReqTarget::Worker(w)) = conn.in_flight_target.take() {
+                    worker_inflight[w] = worker_inflight[w].saturating_sub(1);
+                }
             }
         }
 
