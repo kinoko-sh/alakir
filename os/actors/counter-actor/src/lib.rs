@@ -71,6 +71,7 @@ impl LbaState {
 
 struct ActorState {
     next_io_id: u64,
+    hot_swaps: u32,
     lbas: [LbaState; NUM_LBAS],
     #[cfg(feature = "test-hooks")]
     many_turns_io: Option<u64>,
@@ -80,6 +81,7 @@ impl ActorState {
     const fn new() -> Self {
         Self {
             next_io_id: 1,
+            hot_swaps: 0,
             lbas: [LbaState::new(); NUM_LBAS],
             #[cfg(feature = "test-hooks")]
             many_turns_io: None,
@@ -285,13 +287,32 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
                     state.fail_slot_waiters(lba_idx, b"block flush error", &mut batch);
                 } else {
                     let n = state.lbas[lba_idx].inflight_len;
+                    let swaps = state.hot_swaps;
                     for i in 0..n {
                         let (req_id, count) = state.lbas[lba_idx].inflight[i];
-                        let mut body = FmtBuf::<64>::new();
-                        if lba_idx == 0 {
-                            let _ = writeln!(body, "alakir-os wasm counter={count}");
-                        } else {
-                            let _ = writeln!(body, "alakir-os wasm slot{lba_idx}={count}");
+                        let mut body = FmtBuf::<80>::new();
+                        #[cfg(feature = "actor-v2")]
+                        {
+                            if lba_idx == 0 {
+                                let _ = writeln!(
+                                    body,
+                                    "alakir-os wasm-v2 counter={count} (swaps={swaps})"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    body,
+                                    "alakir-os wasm-v2 slot{lba_idx}={count} (swaps={swaps})"
+                                );
+                            }
+                        }
+                        #[cfg(not(feature = "actor-v2"))]
+                        {
+                            let _ = swaps;
+                            if lba_idx == 0 {
+                                let _ = writeln!(body, "alakir-os wasm counter={count}");
+                            } else {
+                                let _ = writeln!(body, "alakir-os wasm slot{lba_idx}={count}");
+                            }
                         }
                         let _ = batch.push_reply_http(req_id, 200, body.as_bytes());
                     }
@@ -347,6 +368,74 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
         StepOut::BatchLen(out_len) => ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64),
         #[cfg(feature = "test-hooks")]
         StepOut::RawPacked(packed) => packed,
+    }
+}
+
+/// Erlang-style live state export: writes 48-byte snapshot into `OUT_BUF`
+/// `[version:u32=1 | hot_swaps:u32 | loaded_mask:u32 | reserved:u32 | values:[u64; 4]]`
+/// and returns `(out_ptr << 32) | 48`.
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_export_state() -> u64 {
+    let state = unsafe { &*STATE.0.get() };
+    let out = unsafe { &mut *OUT_BUF.0.get() };
+    let mut loaded_mask = 0u32;
+    for i in 0..NUM_LBAS {
+        if state.lbas[i].loaded {
+            loaded_mask |= 1u32 << i;
+        }
+    }
+    out[0..4].copy_from_slice(&1u32.to_le_bytes());
+    out[4..8].copy_from_slice(&state.hot_swaps.to_le_bytes());
+    out[8..12].copy_from_slice(&loaded_mask.to_le_bytes());
+    out[12..16].copy_from_slice(&0u32.to_le_bytes());
+    for i in 0..NUM_LBAS {
+        let off = 16 + i * 8;
+        out[off..off + 8].copy_from_slice(&state.lbas[i].value.to_le_bytes());
+    }
+    ((out.as_ptr() as u32 as u64) << 32) | 48u64
+}
+
+/// Erlang-style live state migration: imports 48-byte snapshot from `IN_BUF`.
+/// `version == 1`: live upgrade (increments `hot_swaps` by 1).
+/// `version == 2`: boot/reset restore (keeps `hot_swaps` exact).
+/// Returns `1` on success, `0` on invalid snapshot.
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
+    let expected_ptr = IN_BUF.0.get() as u32;
+    if ptr != expected_ptr || len != 48 {
+        return 0;
+    }
+    let buf = unsafe { &(&*IN_BUF.0.get())[..48] };
+    let version = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let prev_swaps = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let loaded_mask = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+
+    let state = unsafe { &mut *STATE.0.get() };
+    state.hot_swaps = match version {
+        1 => prev_swaps.saturating_add(1),
+        2 => prev_swaps,
+        _ => return 0,
+    };
+    for i in 0..NUM_LBAS {
+        let off = 16 + i * 8;
+        state.lbas[i].loaded = (loaded_mask & (1u32 << i)) != 0;
+        state.lbas[i].value = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        state.lbas[i].phase = LbaPhase::Idle;
+    }
+    1
+}
+
+/// Post-migration watchdog healthcheck called before committing a hot upgrade.
+/// Returns `1` when healthy; `actor-v3-broken` traps to verify automatic rollback.
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_healthcheck() -> u32 {
+    #[cfg(feature = "actor-v3-broken")]
+    {
+        core::arch::wasm32::unreachable();
+    }
+    #[cfg(not(feature = "actor-v3-broken"))]
+    {
+        1
     }
 }
 

@@ -33,7 +33,7 @@ const SYNC_SPIN_LIMIT: usize = 1_000_000;
 const CLIENT_START_LBA: u64 = 0;
 const CLIENT_BLOCKS: u64 = 4;
 const WASM_START_LBA: u64 = 4;
-const WASM_BLOCKS: u64 = 4;
+const WASM_BLOCKS: u64 = 8; // Relative 0..4 app data, 4..6 A/B superblock, 6..8 reserved
 
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -417,7 +417,7 @@ fn run() -> Result<(), SysError> {
 
     let dma_pa = user::alloc_dma(DMA_PAGES, DMA_VA)?;
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;
-    if blk.capacity_blocks < 8 {
+    if blk.capacity_blocks < 12 {
         return Err(SysError::Io);
     }
 

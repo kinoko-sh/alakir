@@ -11,8 +11,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
     ActorCmd, BLOCK_SIZE, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
-    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, decode_http_wire, encode_blk_read_done,
-    encode_blk_status_done, encode_http_input,
+    ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B, TAG_IN_BLK_FLUSH_DONE,
+    TAG_IN_BLK_WRITE_DONE, decode_http_wire, encode_blk_read_done, encode_blk_status_done,
+    encode_http_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
@@ -47,7 +48,9 @@ pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
     WASMTIME_TLS.store(p, Ordering::Relaxed);
 }
 
-static COUNTER_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
+static COUNTER_V1_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
+static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"));
+static COUNTER_V3_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V3_CWASM"));
 
 // Spaced 1 MiB apart so multi-page NetWasmChannel (9 pages) and WasmBlkChannel (17 pages)
 // never overlap each other, the 4 MiB `.bss` arena (~0x0086_0000), or USER_STACK_BASE (0x0200_0000).
@@ -57,12 +60,154 @@ const SHM_BLK_VA: VirtAddr = VirtAddr(0x0110_0000);
 const STEP_FUEL: u64 = 500_000;
 const ACTOR_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
 const MAX_CONSECUTIVE_BLK_STEPS: u32 = 24;
+const STATE_SNAPSHOT_LEN: usize = 48;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    V1,
+    V2,
+    V3Broken,
+}
+
+impl Release {
+    const fn id(self) -> u32 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+            Self::V3Broken => 3,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V3Broken => "v3",
+        }
+    }
+
+    const fn cwasm(self) -> &'static [u8] {
+        match self {
+            Self::V1 => COUNTER_V1_CWASM,
+            Self::V2 => COUNTER_V2_CWASM,
+            Self::V3Broken => COUNTER_V3_CWASM,
+        }
+    }
+
+    const fn from_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::V1),
+            2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
 
 struct ActorInstance {
     store: Store<StoreLimits>,
     memory: Memory,
     alloc_fn: TypedFunc<u32, u32>,
     step_fn: TypedFunc<(u32, u32), u64>,
+    export_fn: TypedFunc<(), u64>,
+    import_fn: TypedFunc<(u32, u32), u32>,
+    health_fn: TypedFunc<(), u32>,
+}
+
+impl ActorInstance {
+    fn instantiate(engine: &Engine, module: &Module) -> Result<Self, SysError> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(ACTOR_MAX_MEM_BYTES)
+            .memories(1)
+            .tables(4)
+            .table_elements(1024)
+            .instances(1)
+            .build();
+        let mut store = Store::new(engine, limits);
+        store.limiter(|l| l);
+        store.set_fuel(STEP_FUEL).map_err(|e| {
+            uprintln!("{TAG}: set_fuel err: {e}");
+            SysError::Io
+        })?;
+
+        // Zero host imports (`&[]`): Wasm actor has zero ambient I/O.
+        let instance = Instance::new(&mut store, module, &[]).map_err(|e| {
+            uprintln!("{TAG}: Instance::new err: {e}");
+            SysError::Io
+        })?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or(SysError::InvalidArg)?;
+        let alloc_fn = instance
+            .get_typed_func::<u32, u32>(&mut store, "alakir_alloc")
+            .map_err(|_| SysError::InvalidArg)?;
+        let step_fn = instance
+            .get_typed_func::<(u32, u32), u64>(&mut store, "alakir_step")
+            .map_err(|_| SysError::InvalidArg)?;
+        let export_fn = instance
+            .get_typed_func::<(), u64>(&mut store, "alakir_export_state")
+            .map_err(|_| SysError::InvalidArg)?;
+        let import_fn = instance
+            .get_typed_func::<(u32, u32), u32>(&mut store, "alakir_import_state")
+            .map_err(|_| SysError::InvalidArg)?;
+        let health_fn = instance
+            .get_typed_func::<(), u32>(&mut store, "alakir_healthcheck")
+            .map_err(|_| SysError::InvalidArg)?;
+        Ok(Self {
+            store,
+            memory,
+            alloc_fn,
+            step_fn,
+            export_fn,
+            import_fn,
+            health_fn,
+        })
+    }
+
+    fn export_state(&mut self) -> Result<[u8; STATE_SNAPSHOT_LEN], SysError> {
+        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        let packed = self
+            .export_fn
+            .call(&mut self.store, ())
+            .map_err(|_| SysError::Fault)?;
+        let ptr = (packed >> 32) as usize;
+        let len = (packed & 0xFFFF_FFFF) as usize;
+        if len != STATE_SNAPSHOT_LEN {
+            return Err(SysError::Fault);
+        }
+        let mut snap = [0u8; STATE_SNAPSHOT_LEN];
+        self.memory
+            .read(&self.store, ptr, &mut snap)
+            .map_err(|_| SysError::Fault)?;
+        Ok(snap)
+    }
+
+    fn import_state(&mut self, snap: &[u8; STATE_SNAPSHOT_LEN]) -> Result<(), SysError> {
+        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        let ptr = self
+            .alloc_fn
+            .call(&mut self.store, STATE_SNAPSHOT_LEN as u32)
+            .map_err(|_| SysError::Fault)?;
+        if ptr == 0 {
+            return Err(SysError::NoMem);
+        }
+        self.memory
+            .write(&mut self.store, ptr as usize, snap)
+            .map_err(|_| SysError::Fault)?;
+        let ok = self
+            .import_fn
+            .call(&mut self.store, (ptr, STATE_SNAPSHOT_LEN as u32))
+            .map_err(|_| SysError::Fault)?;
+        if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
+    }
+
+    fn healthcheck(&mut self) -> Result<(), SysError> {
+        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        let ok = self
+            .health_fn
+            .call(&mut self.store, ())
+            .map_err(|_| SysError::Fault)?;
+        if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
+    }
 }
 
 /// Reusable scratch buffers allocated once on the heap (zero per-request allocation churn).
@@ -93,13 +238,15 @@ struct InFlightIo {
 
 struct ActorRuntime {
     engine: Engine,
+    release: Release,
     module: Module,
     inst: Option<ActorInstance>,
+    hot_swaps: u32,
     scratch: Box<Scratch>,
 }
 
 impl ActorRuntime {
-    fn new(cwasm: &[u8]) -> Result<Self, SysError> {
+    fn new(release: Release, hot_swaps: u32) -> Result<Self, SysError> {
         // Must match `os/tools/wasm-aot/src/main.rs` Config verbatim.
         let mut cfg = Config::new();
         cfg.target("pulley64").map_err(|e| {
@@ -120,61 +267,34 @@ impl ActorRuntime {
             uprintln!("{TAG}: Engine::new err: {e}");
             SysError::Io
         })?;
-        // Safety: `Module::deserialize` trusts that `cwasm` is unmodified output of
-        // `Engine::precompile_module` from the exact matching `wasmtime` version (`=42.0.2`).
-        // `COUNTER_CWASM` is embedded at build time via `wasm-aot` — NEVER deserialize
-        // untrusted bytes from disk or network without cryptographic/build verification.
-        let module = unsafe { Module::deserialize(&engine, cwasm) }.map_err(|e| {
-            uprintln!("{TAG}: Module::deserialize err: {e}");
-            SysError::Io
-        })?;
-        let inst = Self::instantiate(&engine, &module)?;
+        let module = Self::deserialize_release(&engine, release)?;
+        let mut inst = ActorInstance::instantiate(&engine, &module)?;
+        if hot_swaps > 0 {
+            let mut snap = [0u8; STATE_SNAPSHOT_LEN];
+            snap[0..4].copy_from_slice(&2u32.to_le_bytes()); // version=2: boot restore
+            snap[4..8].copy_from_slice(&hot_swaps.to_le_bytes());
+            inst.import_state(&snap)?;
+        }
         let scratch = Box::new(Scratch {
             in_buf: [0; 16 + BLOCK_SIZE],
             out_buf: [0; MAX_ACTOR_IO_LEN],
         });
         Ok(Self {
             engine,
+            release,
             module,
             inst: Some(inst),
+            hot_swaps,
             scratch,
         })
     }
 
-    fn instantiate(engine: &Engine, module: &Module) -> Result<ActorInstance, SysError> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(ACTOR_MAX_MEM_BYTES)
-            .memories(1)
-            .tables(4)
-            .table_elements(1024)
-            .instances(1)
-            .build();
-        let mut store = Store::new(engine, limits);
-        store.limiter(|l| l);
-        store.set_fuel(STEP_FUEL).map_err(|e| {
-            uprintln!("{TAG}: set_fuel err: {e}");
+    fn deserialize_release(engine: &Engine, release: Release) -> Result<Module, SysError> {
+        // Safety: `Module::deserialize` trusts unmodified `wasm-aot` output from matching
+        // `wasmtime =42.0.2`. Only build-time embedded verified `.cwasm` slices are passed here.
+        unsafe { Module::deserialize(engine, release.cwasm()) }.map_err(|e| {
+            uprintln!("{TAG}: Module::deserialize({}) err: {e}", release.name());
             SysError::Io
-        })?;
-
-        // Zero host imports (`&[]`): Wasm actor has zero ambient I/O.
-        let instance = Instance::new(&mut store, module, &[]).map_err(|e| {
-            uprintln!("{TAG}: Instance::new err: {e}");
-            SysError::Io
-        })?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or(SysError::InvalidArg)?;
-        let alloc_fn = instance
-            .get_typed_func::<u32, u32>(&mut store, "alakir_alloc")
-            .map_err(|_| SysError::InvalidArg)?;
-        let step_fn = instance
-            .get_typed_func::<(u32, u32), u64>(&mut store, "alakir_step")
-            .map_err(|_| SysError::InvalidArg)?;
-        Ok(ActorInstance {
-            store,
-            memory,
-            alloc_fn,
-            step_fn,
         })
     }
 
@@ -184,8 +304,36 @@ impl ActorRuntime {
 
     fn reinstantiate(&mut self) -> Result<(), SysError> {
         self.inst = None;
-        self.inst = Some(Self::instantiate(&self.engine, &self.module)?);
+        let mut inst = ActorInstance::instantiate(&self.engine, &self.module)?;
+        if self.hot_swaps > 0 {
+            let mut snap = [0u8; STATE_SNAPSHOT_LEN];
+            snap[0..4].copy_from_slice(&2u32.to_le_bytes());
+            snap[4..8].copy_from_slice(&self.hot_swaps.to_le_bytes());
+            inst.import_state(&snap)?;
+        }
+        self.inst = Some(inst);
         Ok(())
+    }
+
+    /// Erlang live upgrade preparation: export state from live Store, instantiate candidate in
+    /// parallel, migrate state, and run watchdog healthcheck. Leaves live Store 100% untouched on error!
+    fn prepare_upgrade(&mut self, target: Release) -> Result<(Module, ActorInstance, u32), SysError> {
+        let live = self.inst.as_mut().ok_or(SysError::Fault)?;
+        let snapshot = live.export_state()?;
+
+        let cand_mod = Self::deserialize_release(&self.engine, target)?;
+        let mut cand_inst = ActorInstance::instantiate(&self.engine, &cand_mod)?;
+        cand_inst.import_state(&snapshot)?;
+        cand_inst.healthcheck()?;
+
+        Ok((cand_mod, cand_inst, self.hot_swaps.saturating_add(1)))
+    }
+
+    fn commit_upgrade(&mut self, target: Release, module: Module, inst: ActorInstance, swaps: u32) {
+        self.inst = Some(inst);
+        self.module = module;
+        self.release = target;
+        self.hot_swaps = swaps;
     }
 
     /// Execute one fuel-bounded pure Wasm step reading `scratch.in_buf[..in_len]`
@@ -236,7 +384,45 @@ fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
     cqe
 }
 
-/// Host state coordinating concurrent HTTP requests, in-flight block I/O, and safe reset quiesce.
+/// Blocking single-op helper used ONLY during startup A/B superblock recovery and quiesced
+/// admin upgrade commits (when `inflight_ios` is strictly empty).
+fn sync_blk_op(
+    blk_sq: &mut Producer<BlkSqe, BLK_RING_CAP>,
+    blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
+    io_id: u64,
+    op: u32,
+    lba: u64,
+    write_data: Option<&[u8; BLOCK_SIZE]>,
+) -> Result<BlkCqe, SysError> {
+    let mut sqe = BlkSqe {
+        io_id,
+        lba,
+        op,
+        _pad: 0,
+        data: [0; BLK_PAYLOAD_BYTES],
+    };
+    if let Some(d) = write_data {
+        sqe.data.copy_from_slice(d);
+    }
+    blk_sq.try_push(sqe).map_err(|_| SysError::Fault)?;
+    user::notify(WASM_CAP_BLK_EP)?;
+
+    loop {
+        while let Some(cqe) = blk_cq.try_pop().map_err(|_| SysError::Fault)? {
+            if cqe.io_id == io_id {
+                return Ok(cqe);
+            }
+        }
+        let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
+        if badge != NOTIFY_BADGE {
+            let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+        } else if words[0] & BLKD_WASM_BADGE.0 == 0 {
+            user::yield_now();
+        }
+    }
+}
+
+/// Host state coordinating concurrent HTTP requests, in-flight block I/O, reset quiesce, and live upgrades.
 struct Dispatcher {
     actor: ActorRuntime,
     net_cq: Producer<NetCqe, NET_RING_CAP>,
@@ -248,6 +434,7 @@ struct Dispatcher {
     resetting: bool,
     consecutive_blk_steps: u32,
     blk_pushed: bool,
+    superblock_seq: u64,
 }
 
 impl Dispatcher {
@@ -278,6 +465,19 @@ impl Dispatcher {
 
     fn has_active_req_room(&self) -> bool {
         self.active_reqs.iter().any(Option::is_none)
+    }
+
+    fn is_quiesced(&self) -> bool {
+        self.active_reqs.iter().all(Option::is_none)
+            && self.inflight_ios.iter().all(Option::is_none)
+            && self.orphaned_ios == 0
+            && !self.resetting
+    }
+
+    fn next_io_id(&mut self) -> u64 {
+        let id = self.next_host_io_id;
+        self.next_host_io_id = self.next_host_io_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Abort the Wasm Store, fail every currently tracked HTTP request with 500, and enter
@@ -311,12 +511,22 @@ impl Dispatcher {
         }
     }
 
-    fn submit_blk(&mut self, actor_io_id: u64, kind: BlkIoKind, lba: u64, data: Option<&[u8; BLOCK_SIZE]>) -> bool {
+    fn submit_blk(
+        &mut self,
+        actor_io_id: u64,
+        kind: BlkIoKind,
+        lba: u64,
+        data: Option<&[u8; BLOCK_SIZE]>,
+    ) -> bool {
+        // Restrict guest actors strictly to app data region (relative LBAs 0..4);
+        // LBAs 4..6 are reserved exclusively for host A/B release superblocks!
+        if kind != BlkIoKind::Flush && lba >= 4 {
+            return false;
+        }
         let Some(slot_idx) = self.inflight_ios.iter().position(Option::is_none) else {
             return false;
         };
-        let host_io_id = self.next_host_io_id;
-        self.next_host_io_id = self.next_host_io_id.wrapping_add(1).max(1);
+        let host_io_id = self.next_io_id();
 
         let mut sqe = BlkSqe {
             io_id: host_io_id,
@@ -344,6 +554,87 @@ impl Dispatcher {
         true
     }
 
+    fn handle_admin_upgrade(
+        &mut self,
+        req_id: u64,
+        target: Release,
+        blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
+    ) {
+        if !self.is_quiesced() {
+            self.push_net_cqe(make_cqe(req_id, 409, b"upgrade busy\n"));
+            return;
+        }
+        let prev = self.actor.release;
+        match self.actor.prepare_upgrade(target) {
+            Ok((cand_mod, cand_inst, new_swaps)) => {
+                // Commit A/B ping-pong superblock + Flush before swapping live actor.
+                let next_seq = self.superblock_seq.saturating_add(1);
+                let sb = ReleaseSuperblock {
+                    seq: next_seq,
+                    release_id: target.id(),
+                    hot_swaps: new_swaps,
+                };
+                let mut block = [0u8; BLOCK_SIZE];
+                sb.encode(&mut block);
+                let target_lba = ReleaseSuperblock::target_lba_for_seq(next_seq);
+
+                let w_id = self.next_io_id();
+                let f_id = self.next_io_id();
+                let persisted = sync_blk_op(
+                    &mut self.blk_sq,
+                    blk_cq,
+                    w_id,
+                    BLK_OP_WRITE,
+                    target_lba,
+                    Some(&block),
+                )
+                .is_ok_and(|c| c.status == 0)
+                    && sync_blk_op(&mut self.blk_sq, blk_cq, f_id, BLK_OP_FLUSH, 0, None)
+                        .is_ok_and(|c| c.status == 0);
+
+                if !persisted {
+                    uprintln!(
+                        "{TAG}: hot-upgrade to {} rejected (superblock write/flush error) — rolled back to {}",
+                        target.name(),
+                        prev.name()
+                    );
+                    self.push_net_cqe(make_cqe(req_id, 500, b"superblock error\n"));
+                    return;
+                }
+
+                self.superblock_seq = next_seq;
+                self.actor
+                    .commit_upgrade(target, cand_mod, cand_inst, new_swaps);
+                uprintln!(
+                    "{TAG}: hot-upgrade committed ({} -> {}, seq={}, swaps={})",
+                    prev.name(),
+                    target.name(),
+                    next_seq,
+                    new_swaps
+                );
+                let body: &[u8] = match target {
+                    Release::V1 => b"upgraded to v1\n",
+                    Release::V2 => b"upgraded to v2\n",
+                    Release::V3Broken => b"upgraded to v3\n",
+                };
+                self.push_net_cqe(make_cqe(req_id, 200, body));
+            }
+            Err(_) => {
+                uprintln!(
+                    "{TAG}: hot-upgrade to {} rejected — rolled back to {} (state preserved)",
+                    target.name(),
+                    prev.name()
+                );
+                let body: &[u8] = match prev {
+                    Release::V1 => b"upgrade rolled back to v1\n",
+                    Release::V2 => b"upgrade rolled back to v2\n",
+                    Release::V3Broken => b"upgrade rolled back to v3\n",
+                };
+                self.push_net_cqe(make_cqe(req_id, 500, body));
+            }
+        }
+    }
+
     /// Step the actor with `self.actor.scratch.in_buf[..in_len]` and execute every emitted command.
     fn step_and_dispatch(&mut self, in_len: usize) {
         let out_len = match self.actor.step(in_len) {
@@ -367,14 +658,11 @@ impl Dispatcher {
             }
         };
 
-        // Validate entire command batch before executing any side-effecting command.
         if CmdBatchIter::new(&self.actor.scratch.out_buf[..out_len]).is_none() {
             self.abort_and_begin_reset("BadCmd", b"bad actor cmd\n");
             return;
         }
 
-        // Copy validated out_buf slice into a temporary fixed buffer? No — iterate by offset
-        // without borrowing `&self.actor` across `self.submit_blk` / `self.push_net_cqe`!
         let count = u16::from_le_bytes([
             self.actor.scratch.out_buf[0],
             self.actor.scratch.out_buf[1],
@@ -405,7 +693,6 @@ impl Dispatcher {
                     }
                 }
                 ActorCmd::BlockWrite { io_id, lba, data } => {
-                    // Copy out of `out_buf` before mutably borrowing `self`.
                     let mut tmp = [0u8; BLOCK_SIZE];
                     tmp.copy_from_slice(data);
                     if !self.submit_blk(io_id, BlkIoKind::Write, lba, Some(&tmp)) {
@@ -489,7 +776,7 @@ impl Dispatcher {
         self.step_and_dispatch(in_len);
     }
 
-    fn on_net_sqe(&mut self, sqe: &NetSqe) {
+    fn on_net_sqe(&mut self, sqe: &NetSqe, blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>) {
         let req_len = sqe.len as usize;
         if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
@@ -499,11 +786,23 @@ impl Dispatcher {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
+
+        // Control-plane hot-upgrade endpoints handled exclusively by the host runtime (never by Wasm).
+        if method == b"POST" && path == b"/admin/upgrade/v2" {
+            self.handle_admin_upgrade(sqe.req_id, Release::V2, blk_cq);
+            return;
+        }
+        if method == b"POST" && path == b"/admin/upgrade/v3" {
+            self.handle_admin_upgrade(sqe.req_id, Release::V3Broken, blk_cq);
+            return;
+        }
+
         if !self.track_req(sqe.req_id) {
             self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
             return;
         }
-        let Some(in_len) = encode_http_input(&mut self.actor.scratch.in_buf, sqe.req_id, method, path)
+        let Some(in_len) =
+            encode_http_input(&mut self.actor.scratch.in_buf, sqe.req_id, method, path)
         else {
             self.untrack_req(sqe.req_id);
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
@@ -513,44 +812,36 @@ impl Dispatcher {
     }
 }
 
-/// Startup negative self-check: verify `blkd` rejects out-of-bounds Read & Write (LBA 4) over
-/// the async `WasmBlkChannel` ring before opening the event loop.
-fn verify_blk_bounds(
+/// Startup negative self-check: verify `blkd` rejects out-of-bounds Read & Write (LBA 8) over
+/// the async `WasmBlkChannel` ring, then recover latest committed release from A/B superblocks.
+fn init_storage_and_recover_release(
     blk_sq: &mut Producer<BlkSqe, BLK_RING_CAP>,
     blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
-) -> Result<(), SysError> {
+) -> Result<(Release, u64, u32), SysError> {
+    // Region is relative LBAs 0..8 -> LBA 8 must be rejected with OutOfBounds.
     for (id, op) in [(1u64, BLK_OP_READ), (2u64, BLK_OP_WRITE)] {
-        let sqe = BlkSqe {
-            io_id: id,
-            lba: 4,
-            op,
-            _pad: 0,
-            data: [0; BLK_PAYLOAD_BYTES],
-        };
-        blk_sq.try_push(sqe).map_err(|_| SysError::Fault)?;
+        let cqe = sync_blk_op(blk_sq, blk_cq, id, op, 8, None)?;
+        if SysError::from_raw(cqe.status) != Err(SysError::OutOfBounds) {
+            uprintln!("{TAG}: FAIL out-of-bounds async blk op not rejected");
+            return Err(SysError::Fault);
+        }
     }
-    user::notify(WASM_CAP_BLK_EP)?;
 
-    let mut checked = 0usize;
-    while checked < 2 {
-        while let Some(cqe) = blk_cq.try_pop().map_err(|_| SysError::Fault)? {
-            if SysError::from_raw(cqe.status) != Err(SysError::OutOfBounds) {
-                uprintln!("{TAG}: FAIL out-of-bounds async blk op not rejected");
-                return Err(SysError::Fault);
-            }
-            checked += 1;
-        }
-        if checked < 2 {
-            let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-            if badge != NOTIFY_BADGE {
-                let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
-            } else if words[0] & BLKD_WASM_BADGE.0 == 0 {
-                // Keep waiting until blkd signals completions.
-                user::yield_now();
-            }
-        }
+    let cqe_a = sync_blk_op(blk_sq, blk_cq, 3, BLK_OP_READ, SUPERBLOCK_LBA_A, None)?;
+    let cqe_b = sync_blk_op(blk_sq, blk_cq, 4, BLK_OP_READ, SUPERBLOCK_LBA_B, None)?;
+    let sb_a = (cqe_a.status == 0)
+        .then(|| ReleaseSuperblock::decode(&cqe_a.data))
+        .flatten();
+    let sb_b = (cqe_b.status == 0)
+        .then(|| ReleaseSuperblock::decode(&cqe_b.data))
+        .flatten();
+
+    if let Some(sb) = ReleaseSuperblock::pick_latest(sb_a, sb_b)
+        && let Some(rel) = Release::from_id(sb.release_id)
+    {
+        return Ok((rel, sb.seq, sb.hot_swaps));
     }
-    Ok(())
+    Ok((Release::V1, 0, 0))
 }
 
 fn run() -> Result<(), SysError> {
@@ -607,9 +898,10 @@ fn run() -> Result<(), SysError> {
     let mut blk_sq = unsafe { Producer::new(&raw const (*blk_chan).sq) };
     let mut blk_cq = unsafe { Consumer::new(&raw const (*blk_chan).cq) };
 
-    verify_blk_bounds(&mut blk_sq, &mut blk_cq)?;
+    let (boot_release, boot_seq, boot_swaps) =
+        init_storage_and_recover_release(&mut blk_sq, &mut blk_cq)?;
 
-    let actor = ActorRuntime::new(COUNTER_CWASM)?;
+    let actor = ActorRuntime::new(boot_release, boot_swaps)?;
     let mut disp = Dispatcher {
         actor,
         net_cq,
@@ -621,9 +913,15 @@ fn run() -> Result<(), SysError> {
         resetting: false,
         consecutive_blk_steps: 0,
         blk_pushed: false,
+        superblock_seq: boot_seq,
     };
 
-    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok, async-rings)");
+    uprintln!(
+        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, zero MMIO, cap_checks=ok, async-rings)",
+        boot_release.name(),
+        boot_seq,
+        boot_swaps
+    );
 
     loop {
         let mut did_work = false;
@@ -657,7 +955,7 @@ fn run() -> Result<(), SysError> {
                     }
                 };
                 did_work = true;
-                disp.on_net_sqe(&sqe);
+                disp.on_net_sqe(&sqe, &mut blk_cq);
             }
         }
 

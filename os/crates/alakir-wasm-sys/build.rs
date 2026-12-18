@@ -7,16 +7,30 @@ fn main() {
         manifest_dir.display()
     );
     println!("cargo:rerun-if-changed=../alakir-init/linker.ld");
-    println!("cargo:rerun-if-env-changed=ALAKIR_COUNTER_CWASM");
 
-    let cwasm = std::env::var("ALAKIR_COUNTER_CWASM")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("../../target/counter_actor.cwasm"));
-    assert!(
-        cwasm.is_file(),
-        "missing precompiled pulley64 artifact at {} (run wasm-aot first or set ALAKIR_COUNTER_CWASM)",
-        cwasm.display()
-    );
-    println!("cargo:rerun-if-changed={}", cwasm.display());
-    println!("cargo:rustc-env=ALAKIR_COUNTER_CWASM={}", cwasm.display());
+    let artifacts = [
+        ("ALAKIR_COUNTER_CWASM", "../../target/counter_actor.cwasm"),
+        (
+            "ALAKIR_COUNTER_V2_CWASM",
+            "../../target/counter_actor_v2.cwasm",
+        ),
+        (
+            "ALAKIR_COUNTER_V3_CWASM",
+            "../../target/counter_actor_v3.cwasm",
+        ),
+    ];
+
+    for (env_key, default_rel) in artifacts {
+        println!("cargo:rerun-if-env-changed={env_key}");
+        let cwasm = std::env::var(env_key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| manifest_dir.join(default_rel));
+        assert!(
+            cwasm.is_file(),
+            "missing precompiled pulley64 artifact for {env_key} at {} (run wasm-aot first)",
+            cwasm.display()
+        );
+        println!("cargo:rerun-if-changed={}", cwasm.display());
+        println!("cargo:rustc-env={env_key}={}", cwasm.display());
+    }
 }

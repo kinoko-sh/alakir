@@ -24,13 +24,25 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
         --target "$HOST_TRIPLE" --release
 
-    echo "==> Verifying production (no test-hooks) actor + netd + kernel compile..."
+    echo "==> Verifying production (no test-hooks) actors (v1/v2/v3) + netd + kernel compile..."
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --release
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$CARGO_TARGET_DIR/counter_actor.cwasm"
+    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --features actor-v2 --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$CARGO_TARGET_DIR/counter_actor_v2.cwasm"
+    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --features actor-v3-broken --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$CARGO_TARGET_DIR/counter_actor_v3.cwasm"
     ALAKIR_COUNTER_CWASM="$CARGO_TARGET_DIR/counter_actor.cwasm" \
+    ALAKIR_COUNTER_V2_CWASM="$CARGO_TARGET_DIR/counter_actor_v2.cwasm" \
+    ALAKIR_COUNTER_V3_CWASM="$CARGO_TARGET_DIR/counter_actor_v3.cwasm" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
     PROD_BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
@@ -49,7 +61,22 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
         "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
         "$CWASM_PATH"
-    CARGO_TARGET_DIR="$TEST_TARGET_DIR" ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+        cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --features test-hooks,actor-v2 --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm"
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+        cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
+        --target wasm32-unknown-unknown --features test-hooks,actor-v3-broken --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$TEST_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm"
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+    ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
+    ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
+    ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-sys $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
@@ -222,9 +249,12 @@ def run_boot(
             status, body = http_req(port, "GET", "/")
             print(f"    HTTP GET / -> {status} {body.strip()!r}", flush=True)
             assert status == 200, f"expected 200, got {status}"
-            assert body == f"alakir-os wasm counter={expected}\n", (
-                f"expected 'alakir-os wasm counter={expected}\\n', got {body!r}"
+            expected_str = (
+                f"alakir-os wasm counter={expected}\n"
+                if run_dos_checks
+                else f"alakir-os wasm-v2 counter={expected} (swaps=1)\n"
             )
+            assert body == expected_str, f"expected {expected_str!r}, got {body!r}"
             # Mid-run trap after counter=1 proves trap recovery preserves persisted disk state.
             if run_dos_checks and idx == 0:
                 st, t_body = http_req(port, "GET", "/loop")
@@ -261,6 +291,24 @@ def run_boot(
             print(f"    HTTP 8x parallel multi-LBA + /health -> {mbodies}", flush=True)
             assert mbodies == expected_mbodies, f"unexpected multi-LBA replies: {mbodies}"
 
+            # 9. Slice 07: Live Erlang hot code upgrade v1 -> v2 (migrates state + commits A/B superblock)
+            st, body = http_req(port, "POST", "/admin/upgrade/v2")
+            print(f"    HTTP POST /admin/upgrade/v2 -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "upgraded to v2\n", f"v2 upgrade failed: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/")
+            print(f"    HTTP GET / (after v2 live swap) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "alakir-os wasm-v2 counter=11 (swaps=1)\n", f"post-v2 got {body!r}"
+
+            # 10. Slice 07: Broken v3 release traps in watchdog healthcheck -> automatic rollback to v2!
+            st, body = http_req(port, "POST", "/admin/upgrade/v3")
+            print(f"    HTTP POST /admin/upgrade/v3 -> {st} {body.strip()!r}", flush=True)
+            assert st == 500 and body == "upgrade rolled back to v2\n", f"v3 rollback failed: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/")
+            print(f"    HTTP GET / (after v3 rollback) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "alakir-os wasm-v2 counter=12 (swaps=1)\n", f"post-rollback got {body!r}"
+
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
         assert status == 200 and body == "bye\n", f"unexpected shutdown response: {status} {body!r}"
@@ -292,7 +340,7 @@ def run_boot(
         out,
         re.M,
     )
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) — resetting Store", out, re.M)
@@ -300,14 +348,18 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadCmd\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(TooManyTurns\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) — resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade committed \(v1 -> v2, seq=1, swaps=1\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade to v3 rejected — rolled back to v2 \(state preserved\)$", out, re.M)
+    else:
+        assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 06 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 07 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
-run_boot(2, client_prev=1, client_next=2, expected_http_counts=[11], run_dos_checks=False)
+run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01..06 (Async Ring IPC + GICv2 Timer Preemption) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..07 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades) verified in QEMU!")
 PY

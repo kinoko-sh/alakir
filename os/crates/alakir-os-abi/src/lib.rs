@@ -22,6 +22,86 @@ pub const MAX_NET_IPC_REQ_LEN: usize = 1024;
 pub const MAX_HTTP_BODY_LEN: usize = 768;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
+/// A/B Release Superblock persisted in `wasm-sys`'s `blkd` relative LBAs 4 & 5.
+pub const SUPERBLOCK_MAGIC: &[u8; 8] = b"ALKRAB01";
+pub const SUPERBLOCK_LBA_A: u64 = 4;
+pub const SUPERBLOCK_LBA_B: u64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseSuperblock {
+    pub seq: u64,
+    pub release_id: u32, // 1 = v1 (genesis), 2 = v2
+    pub hot_swaps: u32,
+}
+
+/// Pure `no_std` IEEE CRC32C (Castagnoli, polynomial 0x82F63B78).
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+impl ReleaseSuperblock {
+    /// Encode superblock into a zeroed 4 KiB block with trailing CRC32C over bytes `[0..24]`.
+    pub fn encode(&self, block: &mut [u8; BLOCK_SIZE]) {
+        block.fill(0);
+        block[0..8].copy_from_slice(SUPERBLOCK_MAGIC);
+        block[8..16].copy_from_slice(&self.seq.to_le_bytes());
+        block[16..20].copy_from_slice(&self.release_id.to_le_bytes());
+        block[20..24].copy_from_slice(&self.hot_swaps.to_le_bytes());
+        let crc = crc32c(&block[0..24]);
+        block[24..28].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Decode and verify magic + CRC32C. Returns `None` on fresh/corrupt/torn blocks.
+    pub fn decode(block: &[u8; BLOCK_SIZE]) -> Option<Self> {
+        if &block[0..8] != SUPERBLOCK_MAGIC {
+            return None;
+        }
+        let expected_crc = u32::from_le_bytes(block[24..28].try_into().ok()?);
+        if crc32c(&block[0..24]) != expected_crc {
+            return None;
+        }
+        let seq = u64::from_le_bytes(block[8..16].try_into().ok()?);
+        let release_id = u32::from_le_bytes(block[16..20].try_into().ok()?);
+        let hot_swaps = u32::from_le_bytes(block[20..24].try_into().ok()?);
+        if seq == 0 || release_id == 0 {
+            return None;
+        }
+        Some(Self {
+            seq,
+            release_id,
+            hot_swaps,
+        })
+    }
+
+    /// Pick the newest valid commit across ping-pong slots A and B.
+    pub fn pick_latest(slot_a: Option<Self>, slot_b: Option<Self>) -> Option<Self> {
+        match (slot_a, slot_b) {
+            (Some(a), Some(b)) => Some(if b.seq > a.seq { b } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Target LBA for the next commit (strictly alternates A -> B -> A so torn writes never
+    /// overwrite the last committed superblock).
+    pub const fn target_lba_for_seq(seq: u64) -> u64 {
+        if seq & 1 == 1 {
+            SUPERBLOCK_LBA_A
+        } else {
+            SUPERBLOCK_LBA_B
+        }
+    }
+}
+
 /// Tags for `ActorInput` encoded into Wasm linear memory.
 pub const TAG_IN_HTTP_REQ: u8 = 1;
 pub const TAG_IN_BLK_READ_DONE: u8 = 2;
@@ -599,5 +679,47 @@ mod tests {
         assert_eq!(f.as_bytes(), b"hi 42");
         assert!(!f.push_bytes(b"1234"));
         assert_eq!(f.as_bytes(), b"hi 42");
+    }
+
+    #[test]
+    fn superblock_ab_crc32c_and_torn_write_recovery() {
+        let mut a = [0u8; BLOCK_SIZE];
+        let mut b = [0u8; BLOCK_SIZE];
+        assert_eq!(ReleaseSuperblock::decode(&a), None);
+
+        let sb1 = ReleaseSuperblock {
+            seq: 1,
+            release_id: 2,
+            hot_swaps: 1,
+        };
+        sb1.encode(&mut a);
+        assert_eq!(ReleaseSuperblock::decode(&a), Some(sb1));
+
+        let sb2 = ReleaseSuperblock {
+            seq: 2,
+            release_id: 2,
+            hot_swaps: 2,
+        };
+        sb2.encode(&mut b);
+        assert_eq!(
+            ReleaseSuperblock::pick_latest(
+                ReleaseSuperblock::decode(&a),
+                ReleaseSuperblock::decode(&b),
+            ),
+            Some(sb2)
+        );
+
+        // Simulate torn write corrupting slot B -> must fall back cleanly to committed slot A!
+        b[12] ^= 0xFF;
+        assert_eq!(ReleaseSuperblock::decode(&b), None);
+        assert_eq!(
+            ReleaseSuperblock::pick_latest(
+                ReleaseSuperblock::decode(&a),
+                ReleaseSuperblock::decode(&b),
+            ),
+            Some(sb1)
+        );
+        assert_eq!(ReleaseSuperblock::target_lba_for_seq(1), SUPERBLOCK_LBA_A);
+        assert_eq!(ReleaseSuperblock::target_lba_for_seq(2), SUPERBLOCK_LBA_B);
     }
 }
