@@ -10,16 +10,18 @@ pub const RIGHT_RECV: u8 = 1 << 1;
 pub enum KernelCap {
     /// Root privilege (ONLY PID 1 `supervisor`): spawn processes & grant caps.
     Root,
-    /// IPC endpoint owned by `owner` PID. EL1 stamps `badge` on every delivered call.
+    /// IPC endpoint owned by `(owner, owner_gen)`. Generation prevents PID-reuse redirection.
     Endpoint {
         owner: usize,
+        owner_gen: u64,
         badge: Badge,
         rights: u8,
     },
-    /// Page-isolated PCIe BAR + VirtIO-PCI 1.0+ capability offsets.
+    /// Page-isolated PCIe BAR + VirtIO-PCI 1.0+ capability offsets (moved on grant).
     Mmio {
         paddr: PhysAddr,
         pages: u32,
+        pci_dev: u8,
         layout: VirtioPciLayout,
     },
     /// Shared RAM page(s) for zero-copy IPC buffers.
@@ -44,6 +46,14 @@ impl CapTable {
 
     pub fn get(&self, slot: CapSlot) -> Option<KernelCap> {
         *self.slots.get(slot.0 as usize)?
+    }
+
+    pub fn take(&mut self, slot: CapSlot) -> Option<KernelCap> {
+        self.slots.get_mut(slot.0 as usize)?.take()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &KernelCap> {
+        self.slots.iter().flatten()
     }
 
     /// Check that `slot` is in bounds and currently unoccupied (prevents silent clobbering).

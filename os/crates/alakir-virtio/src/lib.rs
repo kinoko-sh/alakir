@@ -4,17 +4,22 @@
 
 use core::arch::asm;
 
-use alakir_syscall::{MappedMmio, PhysAddr, SysError};
+use alakir_syscall::{MappedMmio, PhysAddr, SysError, user};
 
 pub const STATUS_ACK: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;
 pub const STATUS_DRIVER_OK: u8 = 4;
 pub const STATUS_FEATURES_OK: u8 = 8;
+pub const STATUS_FAILED: u8 = 0x80;
 
 pub const VIRTIO_F_VERSION_1_WORD1: u32 = 1 << 0;
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
+pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+const COMMON_CFG_MIN_BYTES: u64 = 0x38;
+const RESET_SPIN_LIMIT: usize = 100_000;
 
 #[inline(always)]
 pub fn dmb_sy() {
@@ -26,7 +31,8 @@ pub fn dsb_sy() {
     unsafe { asm!("dsb sy", options(nostack)) };
 }
 
-#[repr(C)]
+/// VirtIO 1.1 §2.7.5 split virtqueue descriptor (16-byte aligned).
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct VirtqDesc {
     pub addr: u64,
@@ -65,18 +71,51 @@ pub struct VirtioPci {
 }
 
 impl VirtioPci {
-    pub const fn new(mmio: MappedMmio) -> Self {
-        Self { mmio }
+    /// Validate that all VirtIO-PCI capability windows fit strictly inside the mapped BAR.
+    pub fn new(mmio: MappedMmio) -> Result<Self, SysError> {
+        let bar = mmio.bar_bytes();
+        let l = mmio.layout();
+        let ok = (l.common_off as u64).checked_add(COMMON_CFG_MIN_BYTES).is_some_and(|e| e <= bar)
+            && (l.notify_off as u64).checked_add(2).is_some_and(|e| e <= bar)
+            && (l.isr_off as u64).checked_add(1).is_some_and(|e| e <= bar)
+            && (l.device_off as u64).checked_add(8).is_some_and(|e| e <= bar);
+        if !ok {
+            return Err(SysError::OutOfBounds);
+        }
+        Ok(Self { mmio })
     }
 
     #[inline]
     fn common_addr(&self, off: usize) -> usize {
-        self.mmio.base.as_usize() + (self.mmio.layout.common_off as usize) + off
+        self.mmio.base().as_usize() + (self.mmio.layout().common_off as usize) + off
     }
 
     #[inline]
-    fn device_addr(&self, off: usize) -> usize {
-        self.mmio.base.as_usize() + (self.mmio.layout.device_off as usize) + off
+    fn checked_device_addr(&self, off: usize, size: usize) -> Result<usize, SysError> {
+        let rel = (self.mmio.layout().device_off as u64)
+            .checked_add(off as u64)
+            .ok_or(SysError::OutOfBounds)?;
+        let end = rel.checked_add(size as u64).ok_or(SysError::OutOfBounds)?;
+        if end > self.mmio.bar_bytes() {
+            return Err(SysError::OutOfBounds);
+        }
+        Ok(self.mmio.base().as_usize() + rel as usize)
+    }
+
+    #[inline]
+    fn checked_notify_addr(&self, notify_off: u16) -> Result<usize, SysError> {
+        let l = self.mmio.layout();
+        let delta = (notify_off as u64)
+            .checked_mul(l.notify_mult as u64)
+            .ok_or(SysError::OutOfBounds)?;
+        let rel = (l.notify_off as u64)
+            .checked_add(delta)
+            .ok_or(SysError::OutOfBounds)?;
+        let end = rel.checked_add(2).ok_or(SysError::OutOfBounds)?;
+        if end > self.mmio.bar_bytes() {
+            return Err(SysError::OutOfBounds);
+        }
+        Ok(self.mmio.base().as_usize() + rel as usize)
     }
 
     #[inline]
@@ -122,28 +161,49 @@ impl VirtioPci {
         self.w8(self.common_addr(0x14), status);
     }
 
+    /// Quiesce the device cleanly (halts all DMA before exit/shutdown).
+    pub fn reset(&self) {
+        self.set_device_status(0);
+        for _ in 0..RESET_SPIN_LIMIT {
+            if self.device_status() == 0 {
+                return;
+            }
+            user::yield_now();
+        }
+    }
+
     pub fn config_generation(&self) -> u8 {
         self.r8(self.common_addr(0x15))
     }
 
-    pub fn device_cfg_u8(&self, off: usize) -> u8 {
-        self.r8(self.device_addr(off))
+    pub fn device_cfg_u8(&self, off: usize) -> Result<u8, SysError> {
+        Ok(self.r8(self.checked_device_addr(off, 1)?))
     }
 
-    pub fn device_cfg_u32(&self, off: usize) -> u32 {
-        self.r32(self.device_addr(off))
+    pub fn device_cfg_u32(&self, off: usize) -> Result<u32, SysError> {
+        Ok(self.r32(self.checked_device_addr(off, 4)?))
     }
 
     pub fn ack_isr(&self) -> u8 {
-        self.r8(self.mmio.base.as_usize() + (self.mmio.layout.isr_off as usize))
+        self.r8(self.mmio.base().as_usize() + (self.mmio.layout().isr_off as usize))
     }
 
     /// Reset device and negotiate `want_word0` features + mandatory `VIRTIO_F_VERSION_1`.
-    /// Returns the accepted feature bits from feature word 0.
     pub fn reset_and_negotiate(&self, want_word0: u32) -> Result<u32, SysError> {
         // VirtIO 1.1 §3.1.1: Reset -> ACKNOWLEDGE -> DRIVER (distinct writes).
         self.set_device_status(0);
-        while self.device_status() != 0 {}
+        let mut reset_ok = false;
+        for _ in 0..RESET_SPIN_LIMIT {
+            if self.device_status() == 0 {
+                reset_ok = true;
+                break;
+            }
+            user::yield_now();
+        }
+        if !reset_ok {
+            return Err(SysError::Io);
+        }
+
         self.set_device_status(STATUS_ACK);
         self.set_device_status(STATUS_ACK | STATUS_DRIVER);
 
@@ -152,6 +212,7 @@ impl VirtioPci {
         self.w32(self.common_addr(0x00), 1);
         let feat1 = self.r32(self.common_addr(0x04));
         if feat1 & VIRTIO_F_VERSION_1_WORD1 == 0 {
+            self.set_device_status(STATUS_FAILED);
             return Err(SysError::Io);
         }
 
@@ -163,12 +224,13 @@ impl VirtioPci {
 
         self.set_device_status(STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
         if self.device_status() & STATUS_FEATURES_OK == 0 {
+            self.set_device_status(STATUS_FAILED);
             return Err(SysError::Io);
         }
         Ok(accepted0)
     }
 
-    /// Configure a split VirtQueue and return its `queue_notify_off` doorbell index.
+    /// Configure a split VirtQueue, validating queue bounds and doorbell address inside the BAR.
     pub fn setup_queue(
         &self,
         queue_idx: u16,
@@ -177,6 +239,14 @@ impl VirtioPci {
         avail_pa: PhysAddr,
         used_pa: PhysAddr,
     ) -> Result<u16, SysError> {
+        if queue_size == 0 || !queue_size.is_power_of_two() {
+            return Err(SysError::InvalidArg);
+        }
+        let num_queues = self.r16(self.common_addr(0x12));
+        if queue_idx >= num_queues {
+            return Err(SysError::OutOfBounds);
+        }
+
         self.w16(self.common_addr(0x16), queue_idx);
         let max_size = self.r16(self.common_addr(0x18));
         if max_size < queue_size {
@@ -184,6 +254,9 @@ impl VirtioPci {
         }
         self.w16(self.common_addr(0x18), queue_size);
         let notify_off = self.r16(self.common_addr(0x1E));
+        // Validate doorbell address fits strictly inside the mapped BAR before enabling queue.
+        let _ = self.checked_notify_addr(notify_off)?;
+
         self.w64_pair(0x20, 0x24, desc_pa.as_u64());
         self.w64_pair(0x28, 0x2C, avail_pa.as_u64());
         self.w64_pair(0x30, 0x34, used_pa.as_u64());
@@ -196,11 +269,10 @@ impl VirtioPci {
     }
 
     /// Ring a VirtQueue doorbell after ensuring all prior Normal DMA writes are globally visible.
-    pub fn notify(&self, queue_idx: u16, notify_off: u16) {
+    pub fn notify(&self, queue_idx: u16, notify_off: u16) -> Result<(), SysError> {
+        let addr = self.checked_notify_addr(notify_off)?;
         dsb_sy();
-        let addr = self.mmio.base.as_usize()
-            + (self.mmio.layout.notify_off as usize)
-            + (notify_off as usize) * (self.mmio.layout.notify_mult as usize);
         self.w16(addr, queue_idx);
+        Ok(())
     }
 }

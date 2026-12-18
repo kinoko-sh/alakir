@@ -1,7 +1,0 @@
-cargo:rustc-link-arg=-T/Users/marcecoll/proj/alakir/os/crates/alakir-kernel/linker.ld
-cargo:rerun-if-changed=linker.ld
-cargo:rerun-if-changed=src/boot.S
-cargo:rerun-if-changed=src/vectors.S
-cargo:rerun-if-env-changed=ALAKIR_INIT_ELF
-cargo:rerun-if-changed=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init
-cargo:rustc-env=ALAKIR_INIT_ELF=/Users/marcecoll/proj/alakir/os/target/aarch64-unknown-none/release/alakir-init

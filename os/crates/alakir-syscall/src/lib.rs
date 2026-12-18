@@ -192,11 +192,30 @@ impl VirtioPciLayout {
     }
 }
 
-/// Mapped hardware MMIO BAR returned to a driver by `user::map_mmio`.
+/// Mapped hardware MMIO BAR returned exclusively by `user::map_mmio`.
+/// Fields are private so safe EL0 code cannot forge arbitrary MMIO addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappedMmio {
-    pub base: VirtAddr,
-    pub layout: VirtioPciLayout,
+    base: VirtAddr,
+    bar_bytes: u64,
+    layout: VirtioPciLayout,
+}
+
+impl MappedMmio {
+    #[inline]
+    pub const fn base(&self) -> VirtAddr {
+        self.base
+    }
+
+    #[inline]
+    pub const fn bar_bytes(&self) -> u64 {
+        self.bar_bytes
+    }
+
+    #[inline]
+    pub const fn layout(&self) -> VirtioPciLayout {
+        self.layout
+    }
 }
 
 /// Attenuation mode passed to `SYS_GRANT`.
@@ -305,13 +324,18 @@ pub mod user {
         SysError::from_raw(ret).map(|n| n as usize)
     }
 
-    /// Raw-pointer wrapper over a shared 4 KiB IPC page (avoids `&mut [u8]` aliasing UB).
+    /// Raw-pointer wrapper over a kernel-mapped 4 KiB shared IPC page (avoids `&mut [u8]` aliasing UB).
+    /// Obtainable safely via `user::map_shared`.
     #[derive(Clone, Copy)]
     pub struct SharedPage(*mut u8);
 
     impl SharedPage {
+        /// Construct a `SharedPage` from a verified mapped 4 KiB user virtual address.
+        ///
+        /// # Safety
+        /// `va` must point to a valid, mapped, writable 4 KiB page for the lifetime of this handle.
         #[inline]
-        pub const fn from_va(va: VirtAddr) -> Self {
+        pub const unsafe fn from_va(va: VirtAddr) -> Self {
             Self(va.as_usize() as *mut u8)
         }
 
@@ -456,6 +480,7 @@ pub mod user {
         let ret: i64;
         let packed_offsets: u64;
         let notify_mult: u64;
+        let bar_bytes: u64;
         unsafe {
             asm!(
                 "svc #0",
@@ -463,12 +488,14 @@ pub mod user {
                 inlateout("x0") cap.0 => ret,
                 inlateout("x1") target_va.0 => packed_offsets,
                 lateout("x2") notify_mult,
+                lateout("x3") bar_bytes,
                 options(nostack),
             );
         }
         let base = VirtAddr(SysError::from_raw(ret)?);
         Ok(MappedMmio {
             base,
+            bar_bytes,
             layout: VirtioPciLayout::unpack(packed_offsets, notify_mult as u32),
         })
     }
@@ -479,13 +506,14 @@ pub mod user {
             asm!(
                 "svc #0",
                 in("x8") SYS_YIELD,
+                lateout("x0") _,
                 options(nostack),
             );
         }
     }
 
     #[inline(always)]
-    pub fn map_shared(cap: CapSlot, target_va: VirtAddr) -> Result<VirtAddr, SysError> {
+    pub fn map_shared(cap: CapSlot, target_va: VirtAddr) -> Result<SharedPage, SysError> {
         let ret: i64;
         unsafe {
             asm!(
@@ -496,7 +524,8 @@ pub mod user {
                 options(nostack),
             );
         }
-        SysError::from_raw(ret).map(VirtAddr)
+        let va = VirtAddr(SysError::from_raw(ret)?);
+        Ok(unsafe { SharedPage::from_va(va) })
     }
 
     #[inline(always)]

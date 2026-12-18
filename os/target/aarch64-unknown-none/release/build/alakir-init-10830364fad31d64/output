@@ -1,2 +1,0 @@
-cargo:rustc-link-arg=-T/Users/marcecoll/proj/alakir/os/crates/alakir-init/linker.ld
-cargo:rerun-if-changed=linker.ld

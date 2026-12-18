@@ -4,7 +4,7 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, SysError, VirtAddr, uprintln,
+    BlkReq, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, Pid, SysError, VirtAddr, uprintln,
     user::{self, SharedPage},
 };
 
@@ -50,21 +50,29 @@ fn run() -> Result<(), SysError> {
         "new_shared",
     )?;
 
-    // 2. Map shared IPC buffer (raw-pointer wrapper avoids &mut aliasing UB).
-    let shm_va = user::map_shared(CLIENT_CAP_SHM, SHM_VA)?;
-    let shm = SharedPage::from_va(shm_va);
+    // 2. Negative deadlock check: creating a self-endpoint and blocking as the last runnable
+    // process must return Err(Fault), never panic EL1.
+    user::new_endpoint(Pid(0), CapSlot(6), CapSlot(6))?;
+    expect_err(
+        user::ipc_recv(CapSlot(6)),
+        SysError::Fault,
+        "last-runnable self ipc_recv",
+    )?;
 
-    // 3. Negative region-bounds check: badge=1 only owns blocks 0..4.
+    // 3. Map shared IPC buffer.
+    let shm = user::map_shared(CLIENT_CAP_SHM, SHM_VA)?;
+
+    // 4. Negative region-bounds check: badge=1 only owns blocks 0..4.
     expect_err(
         user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Write { lba: 99 }),
         SysError::OutOfBounds,
         "out-of-bounds write",
     )?;
 
-    // 4. Read block 0, increment counter, write + flush, and verify read-back.
+    // 5. Read block 0, increment counter, write + flush, and verify read-back.
     user::blk_call(CLIENT_CAP_BLK_EP, BlkReq::Read { lba: 0 })?;
     let prev_counter = read_header(shm).unwrap_or(0);
-    let next_counter = prev_counter + 1;
+    let next_counter = prev_counter.saturating_add(1);
 
     shm.zero();
     shm.write_from(0, MAGIC);

@@ -10,7 +10,8 @@ use alakir_syscall::{
     user::{self, SharedPage},
 };
 use alakir_virtio::{
-    VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed, dmb_sy,
+    VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail,
+    VirtqDesc, VirtqUsed, dmb_sy,
 };
 
 const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
@@ -20,6 +21,7 @@ const DMA_VA: VirtAddr = VirtAddr(0x0070_0000);
 const BLOCK_SIZE: usize = 4096;
 const SECTORS_PER_BLOCK: u64 = 8; // 8 * 512B = 4 KiB
 const QUEUE_SIZE: usize = 16;
+const SUBMIT_SPIN_LIMIT: usize = 1_000_000;
 
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -63,9 +65,14 @@ struct VirtioBlk {
 
 impl VirtioBlk {
     fn init(mmio: MappedMmio, dma_va: VirtAddr, dma_pa: PhysAddr) -> Result<Self, SysError> {
-        let pci = VirtioPci::new(mmio);
+        let pci = VirtioPci::new(mmio)?;
         let accepted = pci.reset_and_negotiate(VIRTIO_BLK_F_FLUSH)?;
         let has_flush = accepted & VIRTIO_BLK_F_FLUSH != 0;
+
+        let dma = dma_va.as_usize() as *mut DmaArea;
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*dma).meta.avail.flags, VIRTQ_AVAIL_F_NO_INTERRUPT);
+        }
 
         let desc_pa = dma_pa.add((offset_of!(DmaArea, meta) + offset_of!(DmaMeta, descs)) as u64);
         let avail_pa = dma_pa.add((offset_of!(DmaArea, meta) + offset_of!(DmaMeta, avail)) as u64);
@@ -76,8 +83,8 @@ impl VirtioBlk {
         // VirtIO §2.4.1: read 64-bit capacity consistently via config_generation.
         let capacity_sectors = loop {
             let gen1 = pci.config_generation();
-            let lo = pci.device_cfg_u32(0) as u64;
-            let hi = pci.device_cfg_u32(4) as u64;
+            let lo = pci.device_cfg_u32(0)? as u64;
+            let hi = pci.device_cfg_u32(4)? as u64;
             let gen2 = pci.config_generation();
             if gen1 == gen2 {
                 break (hi << 32) | lo;
@@ -87,7 +94,7 @@ impl VirtioBlk {
         Ok(Self {
             pci,
             notify_off,
-            dma: dma_va.as_usize() as *mut DmaArea,
+            dma,
             dma_pa,
             avail_idx: 0,
             used_idx: 0,
@@ -114,6 +121,11 @@ impl VirtioBlk {
         let status_pa = self.dma_phys(offset_of!(DmaArea, meta) + offset_of!(DmaMeta, status));
 
         unsafe {
+            // Zero DMA bounce buffer before reads so stale bytes from another badge can never leak.
+            if req_type == VIRTIO_BLK_T_IN {
+                core::ptr::write_bytes(self.dma_data_ptr(), 0, BLOCK_SIZE);
+            }
+
             let meta = &raw mut (*self.dma).meta;
             core::ptr::write_volatile(
                 &raw mut (*meta).hdr,
@@ -162,18 +174,35 @@ impl VirtioBlk {
             core::ptr::write_volatile(&raw mut (*meta).avail.idx, self.avail_idx);
         }
 
-        self.pci.notify(0, self.notify_off);
+        self.pci.notify(0, self.notify_off)?;
 
         let expected = self.used_idx.wrapping_add(1);
-        loop {
+        let mut completed = false;
+        for _ in 0..SUBMIT_SPIN_LIMIT {
             let cur = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.used.idx) };
             if cur == expected {
+                completed = true;
                 break;
             }
+            user::yield_now();
+        }
+        if !completed {
+            return Err(SysError::Io);
         }
         dmb_sy();
+
+        let used_slot = (self.used_idx as usize) % QUEUE_SIZE;
+        let elem = unsafe {
+            core::ptr::read_volatile(&raw const (*self.dma).meta.used.ring[used_slot])
+        };
         self.used_idx = expected;
-        let _ = self.pci.ack_isr();
+
+        if elem.id != 0 {
+            return Err(SysError::Io);
+        }
+        if req_type == VIRTIO_BLK_T_IN && (elem.len as usize) < BLOCK_SIZE + 1 {
+            return Err(SysError::Io);
+        }
 
         let st = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.status) };
         if st == 0 { Ok(()) } else { Err(SysError::Io) }
@@ -250,13 +279,13 @@ fn handle_request(
 fn run() -> Result<(), SysError> {
     let mmio = user::map_mmio(BLKD_CAP_MMIO, MMIO_VA)?;
     // Verify EL1 rejects SYS_WRITE over UserDevice MMIO BAR pages.
-    if user::write_raw(mmio.base, 16) != Err(SysError::Fault) {
+    if user::write_raw(mmio.base(), 16) != Err(SysError::Fault) {
         uprintln!("EL0[blkd]: FAIL SYS_WRITE on MMIO page was not rejected");
         return Err(SysError::Fault);
     }
 
-    let shm_client = SharedPage::from_va(user::map_shared(BLKD_CAP_SHM_CLIENT, SHM_CLIENT_VA)?);
-    let shm_netd = SharedPage::from_va(user::map_shared(BLKD_CAP_SHM_NETD, SHM_NETD_VA)?);
+    let shm_client = user::map_shared(BLKD_CAP_SHM_CLIENT, SHM_CLIENT_VA)?;
+    let shm_netd = user::map_shared(BLKD_CAP_SHM_NETD, SHM_NETD_VA)?;
     let dma_pa = user::alloc_dma(2, DMA_VA)?;
 
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;

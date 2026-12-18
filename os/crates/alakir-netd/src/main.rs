@@ -5,6 +5,7 @@ use core::cell::UnsafeCell;
 use core::fmt::Write as _;
 use core::mem::offset_of;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alakir_syscall::{
     BlkReq, MappedMmio, NETD_CAP_BLK_EP, NETD_CAP_MMIO, NETD_CAP_SHM, PhysAddr, SysError, VirtAddr,
@@ -12,10 +13,11 @@ use alakir_syscall::{
     user::{self, SharedPage},
 };
 use alakir_virtio::{
-    VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed, dmb_sy,
+    VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
+    dmb_sy,
 };
 use xarxa::tcp::{State as TcpState, TcpHandle};
-use xarxa::time::Instant;
+use xarxa::time::{Duration, Instant};
 use xarxa::wire::IpAddr;
 use xarxa::{Stack, StaticPool};
 use xarxa_driver::{
@@ -34,6 +36,8 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const HTTP_PORT: u16 = 8080;
 const HTTP_MAGIC: &[u8; 8] = b"ALKRNET1";
+const MAX_CONNS: usize = 4;
+const CONN_IDLE_TIMEOUT_MS: u64 = 2_000;
 
 #[repr(C, align(4096))]
 struct NetDmaMeta {
@@ -72,20 +76,32 @@ struct VirtioNet {
 
 impl VirtioNet {
     fn init(mmio: MappedMmio, dma_va: VirtAddr, dma_pa: PhysAddr) -> Result<Self, SysError> {
-        let pci = VirtioPci::new(mmio);
+        let pci = VirtioPci::new(mmio)?;
         let accepted = pci.reset_and_negotiate(VIRTIO_NET_F_MAC)?;
         let mac = if accepted & VIRTIO_NET_F_MAC != 0 {
             [
-                pci.device_cfg_u8(0),
-                pci.device_cfg_u8(1),
-                pci.device_cfg_u8(2),
-                pci.device_cfg_u8(3),
-                pci.device_cfg_u8(4),
-                pci.device_cfg_u8(5),
+                pci.device_cfg_u8(0)?,
+                pci.device_cfg_u8(1)?,
+                pci.device_cfg_u8(2)?,
+                pci.device_cfg_u8(3)?,
+                pci.device_cfg_u8(4)?,
+                pci.device_cfg_u8(5)?,
             ]
         } else {
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
         };
+
+        let dma = dma_va.as_usize() as *mut NetDmaArea;
+        unsafe {
+            core::ptr::write_volatile(
+                &raw mut (*dma).meta.rx_avail.flags,
+                VIRTQ_AVAIL_F_NO_INTERRUPT,
+            );
+            core::ptr::write_volatile(
+                &raw mut (*dma).meta.tx_avail.flags,
+                VIRTQ_AVAIL_F_NO_INTERRUPT,
+            );
+        }
 
         let meta_off = offset_of!(NetDmaArea, meta);
         let rx_notify_off = pci.setup_queue(
@@ -109,7 +125,7 @@ impl VirtioNet {
             rx_notify_off,
             tx_notify_off,
             mac,
-            dma: dma_va.as_usize() as *mut NetDmaArea,
+            dma,
             dma_pa,
             rx_avail_idx: 0,
             rx_used_idx: 0,
@@ -119,11 +135,10 @@ impl VirtioNet {
             rx_stash: [const { None }; 4],
         };
 
-        // Pre-populate all 16 RX slots so incoming DHCP/ARP/TCP frames land immediately.
         for slot in 0..QUEUE_SIZE {
             dev.post_rx_slot(slot);
         }
-        dev.pci.notify(0, dev.rx_notify_off);
+        dev.pci.notify(0, dev.rx_notify_off)?;
         Ok(dev)
     }
 
@@ -163,7 +178,8 @@ impl VirtioNet {
     }
 
     fn reclaim_tx(&mut self) {
-        loop {
+        // Bound iterations to QUEUE_SIZE so a corrupt hw_idx cannot spin 65k times.
+        for _ in 0..QUEUE_SIZE {
             let hw_idx =
                 unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.tx_used.idx) };
             if hw_idx == self.tx_used_idx {
@@ -220,42 +236,53 @@ impl Driver for VirtioNet {
     }
 
     fn receive(&mut self) -> Option<DriverBuf> {
-        let hw_idx = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.rx_used.idx) };
-        if hw_idx == self.rx_used_idx {
-            return None;
-        }
-        dmb_sy();
-        let ring_idx = (self.rx_used_idx as usize) % QUEUE_SIZE;
-        let elem = unsafe {
-            core::ptr::read_volatile(&raw const (*self.dma).meta.rx_used.ring[ring_idx])
-        };
-        self.rx_used_idx = self.rx_used_idx.wrapping_add(1);
-        let _ = self.pci.ack_isr();
+        // Apply backpressure: if we have no stash buffer, leave packets in the VirtIO RX ring.
+        let stash_idx = self.rx_stash.iter().position(Option::is_some)?;
 
-        let slot = elem.id as usize;
-        let total_len = (elem.len as usize).min(SLOT_BYTES);
-        let mut out: Option<DriverBuf> = None;
+        for _ in 0..QUEUE_SIZE {
+            let hw_idx =
+                unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.rx_used.idx) };
+            if hw_idx == self.rx_used_idx {
+                return None;
+            }
+            dmb_sy();
+            let ring_idx = (self.rx_used_idx as usize) % QUEUE_SIZE;
+            let elem = unsafe {
+                core::ptr::read_volatile(&raw const (*self.dma).meta.rx_used.ring[ring_idx])
+            };
+            self.rx_used_idx = self.rx_used_idx.wrapping_add(1);
 
-        if slot < QUEUE_SIZE && total_len > VIRTIO_NET_HDR_LEN {
-            let frame_len = total_len - VIRTIO_NET_HDR_LEN;
-            if let Some(mut buf) = self.rx_stash.iter_mut().find_map(Option::take)
-                && frame_len <= buf.capacity()
-            {
-                buf.reserve(0);
-                buf.set_len(frame_len);
-                unsafe {
-                    let src = &raw const (*self.dma).rx_bufs[slot][VIRTIO_NET_HDR_LEN];
-                    core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), frame_len);
+            let slot = elem.id as usize;
+            let total_len = (elem.len as usize).min(SLOT_BYTES);
+            let mut delivered: Option<DriverBuf> = None;
+
+            if slot < QUEUE_SIZE && total_len > VIRTIO_NET_HDR_LEN {
+                let frame_len = total_len - VIRTIO_NET_HDR_LEN;
+                let fits = self.rx_stash[stash_idx]
+                    .as_ref()
+                    .is_some_and(|b| frame_len <= b.capacity());
+                if fits {
+                    let mut buf = self.rx_stash[stash_idx].take().unwrap();
+                    buf.reserve(0);
+                    buf.set_len(frame_len);
+                    unsafe {
+                        let src = &raw const (*self.dma).rx_bufs[slot][VIRTIO_NET_HDR_LEN];
+                        core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), frame_len);
+                    }
+                    delivered = Some(buf);
                 }
-                out = Some(buf);
+            }
+
+            if slot < QUEUE_SIZE {
+                self.post_rx_slot(slot);
+                let _ = self.pci.notify(0, self.rx_notify_off);
+            }
+
+            if delivered.is_some() {
+                return delivered;
             }
         }
-
-        if slot < QUEUE_SIZE {
-            self.post_rx_slot(slot);
-            self.pci.notify(0, self.rx_notify_off);
-        }
-        out
+        None
     }
 
     fn can_transmit(&mut self) -> bool {
@@ -276,7 +303,6 @@ impl Driver for VirtioNet {
 
         unsafe {
             let dst = (&raw mut (*self.dma).tx_bufs[slot]) as *mut u8;
-            // Zero 12-byte VirtioNetHdr (no offload flags, modern VIRTIO_F_VERSION_1).
             core::ptr::write_bytes(dst, 0, VIRTIO_NET_HDR_LEN);
             core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(VIRTIO_NET_HDR_LEN), frame_len);
 
@@ -297,36 +323,44 @@ impl Driver for VirtioNet {
             self.tx_avail_idx = self.tx_avail_idx.wrapping_add(1);
             core::ptr::write_volatile(&raw mut (*meta).tx_avail.idx, self.tx_avail_idx);
         }
-        self.pci.notify(1, self.tx_notify_off);
+        let _ = self.pci.notify(1, self.tx_notify_off);
         Ok(())
     }
 }
 
-struct SyncCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for SyncCell<T> {}
+/// One-shot static cell guaranteeing `StaticPool` can only ever be borrowed once.
+struct TakeOnce<T> {
+    taken: AtomicBool,
+    val: UnsafeCell<T>,
+}
+unsafe impl<T: Send> Sync for TakeOnce<T> {}
 
-const MAX_CONNS: usize = 4;
+impl<T> TakeOnce<T> {
+    const fn new(val: T) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            val: UnsafeCell::new(val),
+        }
+    }
 
-static POOL: SyncCell<StaticPool<1536, 16, 8>> = SyncCell(UnsafeCell::new(StaticPool::new()));
-static TCP_RX_BUFS: SyncCell<[[u8; 1024]; MAX_CONNS]> = SyncCell(UnsafeCell::new([[0; 1024]; MAX_CONNS]));
-static TCP_TX_BUFS: SyncCell<[[u8; 1024]; MAX_CONNS]> = SyncCell(UnsafeCell::new([[0; 1024]; MAX_CONNS]));
+    fn take(&self) -> Option<&'static mut T> {
+        if self.taken.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // Safety: `taken` guarantees unique `'static` access.
+        Some(unsafe { &mut *self.val.get() })
+    }
+}
+
+static POOL: TakeOnce<StaticPool<1536, 16, 8>> = TakeOnce::new(StaticPool::new());
 
 struct ConnSlot {
-    handle: Option<TcpHandle>,
+    handle: TcpHandle,
+    active: bool,
     req_buf: [u8; 1024],
     req_len: usize,
     replied: bool,
-}
-
-impl ConnSlot {
-    const fn empty() -> Self {
-        Self {
-            handle: None,
-            req_buf: [0; 1024],
-            req_len: 0,
-            replied: false,
-        }
-    }
+    deadline_ms: u64,
 }
 
 struct FmtBuf<const N: usize> {
@@ -369,7 +403,7 @@ fn increment_persisted_counter(shm: SharedPage) -> Result<u64, SysError> {
     } else {
         0
     };
-    let next = prev + 1;
+    let next = prev.saturating_add(1);
 
     shm.zero();
     shm.write_from(0, HTTP_MAGIC);
@@ -384,24 +418,91 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+fn format_http_response(
+    req: &[u8],
+    shm: SharedPage,
+    now_ms: u64,
+    shutdown_deadline_ms: &mut Option<u64>,
+) -> FmtBuf<256> {
+    let mut resp = FmtBuf::<256>::new();
+    let first_line = req
+        .split(|&b| b == b'\r' || b == b'\n')
+        .next()
+        .unwrap_or(&[]);
+
+    if first_line.starts_with(b"POST /shutdown HTTP/1.") {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbye\n"
+        );
+        *shutdown_deadline_ms = Some(now_ms.saturating_add(150));
+    } else if first_line.starts_with(b"GET / HTTP/1.") {
+        match increment_persisted_counter(shm) {
+            Ok(count) => {
+                let mut body = FmtBuf::<64>::new();
+                let _ = writeln!(body, "alakir-os counter={count}");
+                let _ = write!(
+                    resp,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\nalakir-os counter={count}\n",
+                    body.as_bytes().len()
+                );
+            }
+            Err(e) => {
+                uprintln!("EL0[netd]: blkd error {e}");
+                let _ = write!(
+                    resp,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"
+                );
+            }
+        }
+    } else if first_line.starts_with(b"GET ") {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+        );
+    } else {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 18\r\nConnection: close\r\n\r\nmethod not allowed"
+        );
+    }
+    resp
+}
+
 fn run() -> Result<(), SysError> {
     let mmio = user::map_mmio(NETD_CAP_MMIO, MMIO_VA)?;
-    let shm = SharedPage::from_va(user::map_shared(NETD_CAP_SHM, SHM_VA)?);
-    let dma_pa = user::alloc_dma(NET_DMA_PAGES, DMA_VA)?;
+    // Verify EL1 rejects SYS_WRITE over UserDevice MMIO BAR pages.
+    if user::write_raw(mmio.base(), 16) != Err(SysError::Fault) {
+        uprintln!("EL0[netd]: FAIL SYS_WRITE on MMIO page was not rejected");
+        return Err(SysError::Fault);
+    }
 
+    let shm = user::map_shared(NETD_CAP_SHM, SHM_VA)?;
+    // Verify badge=2 region isolation: netd only owns 4 blocks (relative LBA 0..4).
+    if user::blk_call(NETD_CAP_BLK_EP, BlkReq::Write { lba: 4 }) != Err(SysError::OutOfBounds) {
+        uprintln!("EL0[netd]: FAIL out-of-bounds block write was not denied");
+        return Err(SysError::Fault);
+    }
+
+    let dma_pa = user::alloc_dma(NET_DMA_PAGES, DMA_VA)?;
     let mut driver = VirtioNet::init(mmio, DMA_VA, dma_pa)?;
+    let pci_handle = driver.pci;
+    let mac = driver.mac;
     uprintln!(
         "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-        driver.mac[0],
-        driver.mac[1],
-        driver.mac[2],
-        driver.mac[3],
-        driver.mac[4],
-        driver.mac[5],
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
     );
 
-    let pool = unsafe { &mut *POOL.0.get() };
-    let mut stack = Stack::new(pool, 0xA1A4_1050 ^ user::clock_ms());
+    // Mix clock + MAC bytes into TCP ISN seed (upgraded to virtio-rng in later slices).
+    let mac_mix = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0xA1, 0x05]);
+    let seed = mac_mix ^ user::clock_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    // Stack-owned TCP buffers borrowed once into pre-allocated sockets (zero static aliasing UB).
+    let mut rx_bufs = [[0u8; 1024]; MAX_CONNS];
+    let mut tx_bufs = [[0u8; 1024]; MAX_CONNS];
+
+    let pool = POOL.take().ok_or(SysError::Fault)?;
+    let mut stack = Stack::new(pool, seed);
     let iface = stack
         .add_iface_borrowed(&mut driver)
         .map_err(|_| SysError::Io)?;
@@ -416,14 +517,32 @@ fn run() -> Result<(), SysError> {
         .listen(HTTP_PORT)
         .map_err(|_| SysError::Io)?;
 
-    let mut conns = [const { ConnSlot::empty() }; MAX_CONNS];
+    let mut handles = [None; MAX_CONNS];
+    for (slot, (rx, tx)) in handles
+        .iter_mut()
+        .zip(rx_bufs.iter_mut().zip(tx_bufs.iter_mut()))
+    {
+        *slot = Some(
+            stack
+                .add_tcp_socket_with_bufs(rx, tx)
+                .map_err(|_| SysError::NoMem)?,
+        );
+    }
+    let mut conns = handles.map(|h| ConnSlot {
+        handle: h.unwrap(),
+        active: false,
+        req_buf: [0; 1024],
+        req_len: 0,
+        replied: false,
+        deadline_ms: 0,
+    });
+
     let mut ip_logged = false;
     let mut shutdown_deadline_ms: Option<u64> = None;
 
     loop {
         let now_ms = user::clock_ms();
-        let now = Instant::from_millis(now_ms as u32);
-        stack.poll(now);
+        stack.poll(Instant::from_millis(now_ms as u32));
 
         if !ip_logged
             && let Some(entry) = stack.iface(iface).ip_addrs().first().copied()
@@ -439,98 +558,83 @@ fn run() -> Result<(), SysError> {
             ip_logged = true;
         }
 
-        // Accept queued connections into free slots.
-        while let Some(slot_idx) = conns.iter().position(|c| c.handle.is_none()) {
-            let Some(token) = stack.tcp_listener(listener).accept() else {
-                break;
-            };
-            let rx_buf = unsafe { &mut (*TCP_RX_BUFS.0.get())[slot_idx] };
-            let tx_buf = unsafe { &mut (*TCP_TX_BUFS.0.get())[slot_idx] };
-            let handle = stack
-                .add_tcp_socket_with_bufs(rx_buf, tx_buf)
-                .map_err(|_| SysError::NoMem)?;
-            if stack.tcp_socket(handle).accept(token).is_ok() {
-                conns[slot_idx].handle = Some(handle);
-                conns[slot_idx].req_len = 0;
-                conns[slot_idx].replied = false;
-            } else {
-                stack.remove_tcp_socket(handle);
+        // Accept queued connections into free pre-allocated sockets (stop once shutting down).
+        if shutdown_deadline_ms.is_none() {
+            for conn in &mut conns {
+                if conn.active {
+                    continue;
+                }
+                let Some(token) = stack.tcp_listener(listener).accept() else {
+                    break;
+                };
+                let mut sock = stack.tcp_socket(conn.handle);
+                if sock.accept(token).is_ok() {
+                    sock.set_timeout(Some(Duration::from_secs(2)));
+                    conn.active = true;
+                    conn.req_len = 0;
+                    conn.replied = false;
+                    conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+                }
             }
         }
 
         for conn in &mut conns {
-            let Some(handle) = conn.handle else {
+            if !conn.active {
                 continue;
-            };
-            let mut reclaim = false;
-            {
-                let mut sock = stack.tcp_socket(handle);
-                if !conn.replied
-                    && sock.can_recv()
-                    && conn.req_len < conn.req_buf.len()
-                    && let Ok(n) = sock.recv_slice(&mut conn.req_buf[conn.req_len..])
-                {
-                    conn.req_len += n;
-                }
+            }
+            let mut sock = stack.tcp_socket(conn.handle);
 
-                if !conn.replied && find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
-                    let is_shutdown = conn.req_buf[..conn.req_len].starts_with(b"POST /shutdown ");
-                    let mut resp = FmtBuf::<256>::new();
-                    if is_shutdown {
-                        let _ = write!(
-                            resp,
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbye\n"
-                        );
-                        shutdown_deadline_ms = Some(now_ms + 150);
-                    } else {
-                        match increment_persisted_counter(shm) {
-                            Ok(count) => {
-                                let mut body = FmtBuf::<64>::new();
-                                let _ = writeln!(body, "alakir-os counter={count}");
-                                let _ = write!(
-                                    resp,
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.as_bytes().len()
-                                );
-                                let _ = resp.write_str(
-                                    core::str::from_utf8(body.as_bytes()).unwrap_or(""),
-                                );
-                            }
-                            Err(e) => {
-                                uprintln!("EL0[netd]: blkd error {e}");
-                                let _ = write!(
-                                    resp,
-                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"
-                                );
-                            }
-                        }
-                    }
+            if !conn.replied
+                && sock.can_recv()
+                && conn.req_len < conn.req_buf.len()
+                && let Ok(n) = sock.recv_slice(&mut conn.req_buf[conn.req_len..])
+            {
+                conn.req_len += n;
+            }
+
+            if !conn.replied {
+                if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
+                    let resp = format_http_response(
+                        &conn.req_buf[..conn.req_len],
+                        shm,
+                        now_ms,
+                        &mut shutdown_deadline_ms,
+                    );
                     let _ = sock.send_slice(resp.as_bytes());
                     sock.close();
                     conn.replied = true;
+                } else if conn.req_len == conn.req_buf.len() {
+                    let _ = sock.send_slice(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    sock.close();
+                    conn.replied = true;
+                } else if sock.state() == TcpState::CloseWait || now_ms >= conn.deadline_ms {
+                    sock.abort();
                 }
-
-                let st = sock.state();
-                if st == TcpState::Closed || st == TcpState::TimeWait {
-                    reclaim = true;
-                }
+            } else if now_ms >= conn.deadline_ms {
+                sock.abort();
             }
-            if reclaim {
-                stack.remove_tcp_socket(handle);
-                conn.handle = None;
-            }
-        }
 
-        if shutdown_deadline_ms.is_some() && conns.iter().all(|c| c.handle.is_none()) {
-            uprintln!("EL0[netd]: shutdown complete");
-            return Ok(());
+            if sock.state() == TcpState::TimeWait {
+                sock.abort();
+            }
+            // Wait until `!sock.is_open()` (all pending RST/FIN frames flushed by poll())
+            // before reusing this socket slot for `accept()`.
+            if !sock.is_open() {
+                conn.active = false;
+            }
         }
 
         stack.poll(Instant::from_millis(user::clock_ms() as u32));
 
-        if let Some(deadline) = shutdown_deadline_ms
-            && user::clock_ms() >= deadline
-        {
+        let shutdown_ready = shutdown_deadline_ms.is_some_and(|deadline| {
+            conns.iter().all(|c| !c.active) || user::clock_ms() >= deadline
+        });
+        if shutdown_ready {
+            drop(stack);
+            // Quiesce VirtIO-Net DMA cleanly before exiting.
+            pci_handle.reset();
             uprintln!("EL0[netd]: shutdown complete");
             return Ok(());
         }

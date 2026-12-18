@@ -40,7 +40,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 
 kernel_elf, disk_img = sys.argv[1], sys.argv[2]
 
@@ -49,17 +48,23 @@ def free_port() -> int:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
-def http_req(port: int, method: str, path: str) -> tuple[int, str]:
+def http_req(port: int, method: str, path: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, path)
+        conn.request(method, path, headers=headers or {})
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
         return resp.status, body
     finally:
         conn.close()
 
-def run_boot(boot_num: int, client_prev: int, client_next: int, expected_http_counts: list[int]):
+def run_boot(
+    boot_num: int,
+    client_prev: int,
+    client_next: int,
+    expected_http_counts: list[int],
+    run_dos_checks: bool = False,
+):
     port = free_port()
     print(f"==> QEMU Boot #{boot_num} (hostfwd 127.0.0.1:{port} -> :8080)...", flush=True)
     cmd = [
@@ -88,7 +93,7 @@ def run_boot(boot_num: int, client_prev: int, client_next: int, expected_http_co
             sys.stdout.write(line)
             sys.stdout.flush()
             lines.append(line)
-            if "listening on :8080" in line:
+            if "U| EL0[netd]: dhcpv4 up" in line and "listening on :8080" in line:
                 ready_evt.set()
 
     t = threading.Thread(target=reader, daemon=True)
@@ -97,6 +102,22 @@ def run_boot(boot_num: int, client_prev: int, client_next: int, expected_http_co
     try:
         if not ready_evt.wait(timeout=15):
             raise RuntimeError("timed out waiting for EL0[netd] DHCPv4 + :8080")
+
+        if run_dos_checks:
+            # 1. 5x connect-and-close without sending data (must reclaim CloseWait slots).
+            for _ in range(5):
+                with socket.create_connection(("127.0.0.1", port), timeout=5):
+                    pass
+
+            # 2. >1 KiB header must return 431 and free the slot.
+            st, _ = http_req(port, "GET", "/", headers={"X-Pad": "A" * 1100})
+            print(f"    HTTP oversize header -> {st}", flush=True)
+            assert st == 431, f"expected 431 on >1 KiB header, got {st}"
+
+            # 3. Unknown path must return 404 without mutating persisted disk counter.
+            st, _ = http_req(port, "GET", "/favicon.ico")
+            print(f"    HTTP GET /favicon.ico -> {st}", flush=True)
+            assert st == 404, f"expected 404 on /favicon.ico, got {st}"
 
         for expected in expected_http_counts:
             status, body = http_req(port, "GET", "/")
@@ -119,24 +140,31 @@ def run_boot(boot_num: int, client_prev: int, client_next: int, expected_http_co
             proc.wait()
 
     out = "".join(lines)
-    # Slice 01 assertions
-    assert "EL1: strict 4 KiB W^X TTBR1_EL1 active" in out
-    assert re.search(r"EL0: hello from ring 3 \(uptime_ms=\d+, bad_ptr_rejected=true\)", out)
-    assert "EL1: trapped EL0 kernel-read fault (pid=2, ec=0x24" in out
-    assert "EL1: trapped EL0 W^X violation (pid=3, ec=0x24" in out
+    # Unforgeable anchored EL1 assertions (EL0 output is always prefixed with "U| ")
+    assert re.search(r"^EL1: strict 4 KiB W\^X TTBR1_EL1 active", out, re.M)
+    assert re.search(r"^EL1: trapped EL0 kernel-read fault \(pid=2, ec=0x24", out, re.M)
+    assert re.search(r"^EL1: trapped EL0 W\^X violation \(pid=3, ec=0x24", out, re.M)
 
-    # Slice 02 + 03 assertions
-    assert "EL1: discovered virtio-blk-pci BAR at 0x100" in out
-    assert "EL1: discovered virtio-net-pci BAR at 0x100" in out
-    assert "EL0[blkd]: virtio-blk-pci ready in ring 3" in out
-    assert f"EL0[client]: persisted counter={client_next} (prev={client_prev}, cap_checks=ok)" in out
-    assert "EL0[netd]: dhcpv4 up ip=" in out
-    assert "EL0[supervisor]: netd exited cleanly (code=0)" in out
-    assert "EL1: ALL SLICE 03 CHECKS PASSED" in out
-    assert "EL1 FATAL" not in out and "EL1 PANIC" not in out and "FAIL" not in out
+    blk_m = re.search(r"^EL1: discovered virtio-blk-pci BAR at (0x[0-9a-f]+)", out, re.M)
+    net_m = re.search(r"^EL1: discovered virtio-net-pci BAR at (0x[0-9a-f]+)", out, re.M)
+    assert blk_m and net_m, "missing PCIe BAR discovery logs"
+    assert blk_m.group(1) != net_m.group(1), f"BARs must be distinct: {blk_m.group(1)}"
 
-run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2])
-run_boot(2, client_prev=1, client_next=2, expected_http_counts=[3])
+    assert re.search(r"^U\| EL0: hello from ring 3 \(uptime_ms=\d+, bad_ptr_rejected=true\)", out, re.M)
+    assert re.search(r"^U\| EL0\[blkd\]: virtio-blk-pci ready in ring 3", out, re.M)
+    assert re.search(
+        rf"^U\| EL0\[client\]: persisted counter={client_next} \(prev={client_prev}, cap_checks=ok\)",
+        out,
+        re.M,
+    )
+    assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
+    assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 03 CHECKS PASSED$", out, re.M)
+    assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
+    assert "FAIL" not in out
 
-print("==> PASS: AlakirOS Slice 01 + 02 + 03 (virtio-pci + xarxa HTTP -> blkd persistence) verified in QEMU!")
+run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
+run_boot(2, client_prev=1, client_next=2, expected_http_counts=[3], run_dos_checks=False)
+
+print("==> PASS: AlakirOS Slice 01 + 02 + 03 + Hardening verified in QEMU!")
 PY

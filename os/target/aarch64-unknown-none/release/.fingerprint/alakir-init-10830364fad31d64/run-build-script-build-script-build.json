@@ -1,1 +1,0 @@
-{"rustc":13976775244188850736,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[17863962678046606114,"build_script_build",false,1481380480582070175]],"local":[{"RerunIfChanged":{"output":"aarch64-unknown-none/release/build/alakir-init-10830364fad31d64/output","paths":["linker.ld"]}}],"rustflags":[],"config":0,"compile_kind":0}

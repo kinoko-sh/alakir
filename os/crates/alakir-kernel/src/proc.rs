@@ -10,6 +10,7 @@ use alakir_syscall::{
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
 use crate::elf;
 use crate::mmu::{self, PagePerm, PageTable};
+use crate::pci;
 use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
 use crate::timer;
 use crate::uart::Uart;
@@ -82,24 +83,28 @@ enum ProcState {
 #[derive(Clone, Copy)]
 struct ProcSlot {
     state: ProcState,
+    generation: u64,
     page_table: Option<PageTable>,
     frame: TrapFrame,
     caps: CapTable,
     reply_to: Option<usize>,
     mapped_pages: u64,
     ipc_scan_cursor: usize,
+    at_line_start: bool,
 }
 
 impl ProcSlot {
     const fn empty() -> Self {
         Self {
             state: ProcState::Free,
+            generation: 0,
             page_table: None,
             frame: TrapFrame::zeroed(),
             caps: CapTable::empty(),
             reply_to: None,
             mapped_pages: 0,
             ipc_scan_cursor: 1,
+            at_line_start: true,
         }
     }
 }
@@ -108,6 +113,7 @@ struct Scheduler {
     procs: [ProcSlot; MAX_PROCS],
     current: usize,
     root_pid: usize,
+    next_gen: u64,
     root_outcome: Option<ProcessOutcome>,
     elfs: [&'static [u8]; 5],
 }
@@ -118,6 +124,7 @@ impl Scheduler {
             procs: [ProcSlot::empty(); MAX_PROCS],
             current: 0,
             root_pid: 0,
+            next_gen: 1,
             root_outcome: None,
             elfs: [&[]; 5],
         }
@@ -127,8 +134,22 @@ impl Scheduler {
         self.procs = [ProcSlot::empty(); MAX_PROCS];
         self.current = 0;
         self.root_pid = 0;
+        self.next_gen = 1;
         self.root_outcome = None;
         self.elfs = elfs;
+    }
+
+    fn has_other_ready(&self, exclude: usize) -> bool {
+        (1..MAX_PROCS)
+            .any(|i| i != exclude && matches!(self.procs[i].state, ProcState::Ready))
+    }
+
+    fn quiesce_mmio(&self, pid: usize) {
+        for cap in self.procs[pid].caps.iter() {
+            if let KernelCap::Mmio { pci_dev, .. } = *cap {
+                pci::disable_bus_master(pci_dev);
+            }
+        }
     }
 
     fn require_allocated_pid(&self, raw_pid: u64) -> Result<usize, SysError> {
@@ -180,14 +201,18 @@ impl Scheduler {
         frame.spsr_el1 = 0; // EL0t, DAIF unmasked
         frame.x[0] = arg0;
 
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.procs[pid] = ProcSlot {
             state: ProcState::Ready,
+            generation,
             page_table: Some(pt),
             frame,
             caps: CapTable::empty(),
             reply_to: None,
             mapped_pages: elf_pages + USER_STACK_PAGES,
             ipc_scan_cursor: 1,
+            at_line_start: true,
         };
         Ok(pid)
     }
@@ -354,7 +379,12 @@ fn validate_free_user_va_range(
     Ok(())
 }
 
-fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64, SysError> {
+fn handle_sys_write(
+    pt: &PageTable,
+    at_line_start: &mut bool,
+    user_ptr: VirtAddr,
+    len: u64,
+) -> Result<u64, SysError> {
     let len = len as usize;
     if len == 0 {
         return Ok(0);
@@ -377,7 +407,7 @@ fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64,
         check_rem -= chunk;
     }
 
-    // Pass 2: Emit validated bytes to UART.
+    // Pass 2: Emit validated bytes to UART with unforgeable `U|` prefix on each EL0 line.
     let mut remaining = len;
     let mut va = user_ptr;
     while remaining > 0 {
@@ -385,7 +415,16 @@ fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64,
         let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
         let chunk = remaining.min(page_rem);
         let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
-        Uart::write_bytes(slice);
+        for &b in slice {
+            if *at_line_start {
+                Uart::write_bytes(b"U| ");
+                *at_line_start = false;
+            }
+            Uart::put_byte(b);
+            if b == b'\n' {
+                *at_line_start = true;
+            }
+        }
         va = va.add(chunk as u64);
         remaining -= chunk;
     }
@@ -407,11 +446,13 @@ fn handle_sys_grant(
     s.procs[tpid].caps.validate_empty(dst_slot)?;
     let src_cap = s.procs[cur].caps.get(src_slot).ok_or(SysError::Perm)?;
 
-    // Attenuation-only transfer; Root can never be granted.
+    // Attenuation-only transfer; Root can never be granted; Mmio is MOVED so only one driver owns a BAR.
+    let mut move_src = false;
     let granted = match src_cap {
         KernelCap::Root => return Err(SysError::Perm),
         KernelCap::Endpoint {
             owner,
+            owner_gen,
             badge,
             rights,
         } => {
@@ -425,6 +466,7 @@ fn handle_sys_grant(
             };
             KernelCap::Endpoint {
                 owner,
+                owner_gen,
                 badge: new_badge,
                 rights: RIGHT_SEND,
             }
@@ -432,12 +474,17 @@ fn handle_sys_grant(
         KernelCap::Mmio {
             paddr,
             pages,
+            pci_dev,
             layout,
-        } => KernelCap::Mmio {
-            paddr,
-            pages,
-            layout,
-        },
+        } => {
+            move_src = true;
+            KernelCap::Mmio {
+                paddr,
+                pages,
+                pci_dev,
+                layout,
+            }
+        }
         KernelCap::SharedMem { paddr, pages, rw } => KernelCap::SharedMem {
             paddr,
             pages,
@@ -446,6 +493,9 @@ fn handle_sys_grant(
     };
 
     s.procs[tpid].caps.set(dst_slot, granted)?;
+    if move_src {
+        let _ = s.procs[cur].caps.take(src_slot);
+    }
     Ok(0)
 }
 
@@ -472,6 +522,7 @@ fn handle_sys_new_endpoint(
 
     let ep = KernelCap::Endpoint {
         owner,
+        owner_gen: s.procs[owner].generation,
         badge: Badge(0),
         rights: RIGHT_SEND | RIGHT_RECV,
     };
@@ -511,11 +562,12 @@ fn handle_sys_map_mmio(
     cur: usize,
     cap_slot: CapSlot,
     target_va: VirtAddr,
-) -> Result<(u64, u64, u64), SysError> {
+) -> Result<(u64, u64, u64, u64), SysError> {
     let Some(KernelCap::Mmio {
         paddr,
         pages,
         layout,
+        ..
     }) = s.procs[cur].caps.get(cap_slot)
     else {
         return Err(SysError::Perm);
@@ -523,20 +575,30 @@ fn handle_sys_map_mmio(
     let mapped = s.procs[cur].mapped_pages;
     let pt = s.procs[cur].page_table.as_mut().unwrap();
     validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
+    let mut done = 0u64;
+    let mut map_err = None;
     for i in 0..(pages as u64) {
-        pt.map_page(
+        if let Err(e) = pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             PagePerm::UserDevice,
-        )?;
+        ) {
+            map_err = Some(e);
+            break;
+        }
+        done += 1;
     }
     let root = pt.root_paddr();
-    s.procs[cur].mapped_pages += pages as u64;
+    s.procs[cur].mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
+    if let Some(e) = map_err {
+        return Err(e);
+    }
     Ok((
         target_va.as_u64(),
         layout.pack_offsets(),
         layout.notify_mult as u64,
+        (pages as u64) * PAGE_SIZE,
     ))
 }
 
@@ -553,16 +615,25 @@ fn handle_sys_map_shared(
     let pt = s.procs[cur].page_table.as_mut().unwrap();
     validate_free_user_va_range(pt, mapped, target_va, pages as u64)?;
     let perm = if rw { PagePerm::UserRw } else { PagePerm::UserRo };
+    let mut done = 0u64;
+    let mut map_err = None;
     for i in 0..(pages as u64) {
-        pt.map_page(
+        if let Err(e) = pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             perm,
-        )?;
+        ) {
+            map_err = Some(e);
+            break;
+        }
+        done += 1;
     }
     let root = pt.root_paddr();
-    s.procs[cur].mapped_pages += pages as u64;
+    s.procs[cur].mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
+    if let Some(e) = map_err {
+        return Err(e);
+    }
     Ok(target_va.as_u64())
 }
 
@@ -579,16 +650,25 @@ fn handle_sys_alloc_dma(
     let pt = s.procs[cur].page_table.as_mut().unwrap();
     validate_free_user_va_range(pt, mapped, target_va, pages)?;
     let paddr = pmm::alloc_contiguous_zeroed(pages as usize).ok_or(SysError::NoMem)?;
+    let mut done = 0u64;
+    let mut map_err = None;
     for i in 0..pages {
-        pt.map_page(
+        if let Err(e) = pt.map_page(
             target_va.add(i * PAGE_SIZE),
             paddr.add(i * PAGE_SIZE),
             PagePerm::UserRw,
-        )?;
+        ) {
+            map_err = Some(e);
+            break;
+        }
+        done += 1;
     }
     let root = pt.root_paddr();
-    s.procs[cur].mapped_pages += pages;
+    s.procs[cur].mapped_pages += done;
     mmu::switch_user_ttbr0(Some(root));
+    if let Some(e) = map_err {
+        return Err(e);
+    }
     Ok(paddr.as_u64())
 }
 
@@ -602,6 +682,7 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
     ];
     let Some(KernelCap::Endpoint {
         owner,
+        owner_gen,
         badge,
         rights,
     }) = s.procs[cur].caps.get(cap_slot)
@@ -611,6 +692,10 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
     };
     if rights & RIGHT_SEND == 0 || owner == 0 || owner >= MAX_PROCS {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
+        return Some(cur);
+    }
+    if s.procs[owner].generation != owner_gen {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::NotFound));
         return Some(cur);
     }
     if owner == cur {
@@ -632,6 +717,11 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
             Some(cur)
         }
         _ => {
+            // Never deadlock the entire system if no other process is Ready.
+            if !s.has_other_ready(cur) {
+                s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
+                return Some(cur);
+            }
             s.procs[cur].state = ProcState::BlockedCall {
                 target_pid: owner,
                 badge,
@@ -648,11 +738,17 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         return Some(cur);
     }
     let cap_slot = CapSlot(s.procs[cur].frame.x[0]);
-    let Some(KernelCap::Endpoint { owner, rights, .. }) = s.procs[cur].caps.get(cap_slot) else {
+    let Some(KernelCap::Endpoint {
+        owner,
+        owner_gen,
+        rights,
+        ..
+    }) = s.procs[cur].caps.get(cap_slot)
+    else {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
         return Some(cur);
     };
-    if rights & RIGHT_RECV == 0 || owner != cur {
+    if rights & RIGHT_RECV == 0 || owner != cur || s.procs[cur].generation != owner_gen {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Perm));
         return Some(cur);
     }
@@ -677,6 +773,12 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
             s.procs[caller].state = ProcState::BlockedReply { target_pid: cur };
             return Some(cur);
         }
+    }
+
+    // Never allow an unprivileged process to deadlock the last runnable slot and panic EL1.
+    if !s.has_other_ready(cur) {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
+        return Some(cur);
     }
 
     s.procs[cur].state = ProcState::BlockedRecv;
@@ -730,6 +832,10 @@ fn handle_sys_wait_exit(s: &mut Scheduler, cur: usize, target_pid: u64) -> Optio
             Some(cur)
         }
         _ => {
+            if !s.has_other_ready(cur) {
+                s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
+                return Some(cur);
+            }
             s.procs[cur].state = ProcState::BlockedWaitExit { target_pid: tpid };
             None
         }
@@ -760,6 +866,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 far,
                 elr: frame.elr_el1,
             };
+            s.quiesce_mmio(cur);
             s.procs[cur].state = ProcState::Faulted;
             s.wake_waiters_on_termination(cur, Err(SysError::Fault));
             if cur == s.root_pid {
@@ -778,6 +885,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 SYS_EXIT => {
                     // Mask exit code to u32 so children cannot spoof negative SysError values.
                     let code = a0 & 0xFFFF_FFFF;
+                    s.quiesce_mmio(cur);
                     s.procs[cur].state = ProcState::Exited(code);
                     s.wake_waiters_on_termination(cur, Ok(code));
                     if cur == s.root_pid {
@@ -795,10 +903,11 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 }
                 SYS_MAP_MMIO => {
                     match handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)) {
-                        Ok((va, packed, mult)) => {
+                        Ok((va, packed, mult, bar_bytes)) => {
                             s.procs[cur].frame.x[0] = va;
                             s.procs[cur].frame.x[1] = packed;
                             s.procs[cur].frame.x[2] = mult;
+                            s.procs[cur].frame.x[3] = bar_bytes;
                         }
                         Err(e) => {
                             s.procs[cur].frame.x[0] = encode_result(Err(e));
@@ -810,7 +919,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     let res: Result<u64, SysError> = match nr {
                         SYS_WRITE => {
                             let pt = s.procs[cur].page_table.unwrap();
-                            handle_sys_write(&pt, VirtAddr(a0), a1)
+                            handle_sys_write(&pt, &mut s.procs[cur].at_line_start, VirtAddr(a0), a1)
                         }
                         SYS_CLOCK_MS => Ok(timer::uptime_ms()),
                         SYS_SPAWN => {
