@@ -293,9 +293,15 @@ pub const WASM_BLK_BADGE: Badge = Badge(2);
 pub const NETD_WASM_BADGE: Badge = Badge(1 << 0);
 pub const BLKD_WASM_BADGE: Badge = Badge(1 << 1);
 
-/// Total 4 KiB blocks granted to `wasm-sys` by `blkd` (relative LBAs `0..4` app data,
-/// `4..6` host A/B release superblocks, `6..8` reserved). Shared across `blkd` and `wasm-sys`.
-pub const WASM_TOTAL_BLOCKS: u64 = 8;
+/// Block layout granted to `wasm-sys` by `blkd` (relative to `wasm-sys`'s region start):
+/// - `0..4`: `counter-actor` app data
+/// - `4..6`: `wasm-sys` host A/B release superblocks (`ALKRAB01`)
+/// - `6..8`: reserved
+/// - `8..72`: `core-raft` actor WAL (64 blocks = 256 KiB; 2 A/B HardState + 62 log entries)
+pub const WASM_COUNTER_BLOCKS: u64 = 4;
+pub const WASM_CORE_RAFT_LBA_BASE: u64 = 8;
+pub const WASM_CORE_RAFT_BLOCKS: u64 = 64;
+pub const WASM_TOTAL_BLOCKS: u64 = WASM_CORE_RAFT_LBA_BASE + WASM_CORE_RAFT_BLOCKS;
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

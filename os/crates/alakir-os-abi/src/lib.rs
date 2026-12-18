@@ -107,6 +107,7 @@ pub const TAG_IN_HTTP_REQ: u8 = 1;
 pub const TAG_IN_BLK_READ_DONE: u8 = 2;
 pub const TAG_IN_BLK_WRITE_DONE: u8 = 3;
 pub const TAG_IN_BLK_FLUSH_DONE: u8 = 4;
+pub const TAG_IN_TICK: u8 = 5;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -134,6 +135,9 @@ pub enum ActorInput<'a> {
     BlockFlushDone {
         io_id: u64,
         ok: bool,
+    },
+    Tick {
+        now_ms: u64,
     },
 }
 
@@ -236,6 +240,15 @@ pub fn encode_blk_status_done(buf: &mut [u8], tag: u8, io_id: u64, ok: bool) -> 
     Some(10)
 }
 
+pub fn encode_tick_input(buf: &mut [u8], now_ms: u64) -> Option<usize> {
+    if buf.len() < 9 {
+        return None;
+    }
+    buf[0] = TAG_IN_TICK;
+    buf[1..9].copy_from_slice(&now_ms.to_le_bytes());
+    Some(9)
+}
+
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -284,6 +297,13 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
             } else {
                 Some(ActorInput::BlockFlushDone { io_id, ok })
             }
+        }
+        TAG_IN_TICK => {
+            if buf.len() != 9 {
+                return None;
+            }
+            let now_ms = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            Some(ActorInput::Tick { now_ms })
         }
         _ => None,
     }
@@ -638,6 +658,10 @@ mod tests {
             decode_input(&buf[..f]),
             Some(ActorInput::BlockFlushDone { io_id: 9, ok: true })
         );
+
+        let t = encode_tick_input(&mut buf, 12345).unwrap();
+        assert_eq!(decode_input(&buf[..t]), Some(ActorInput::Tick { now_ms: 12345 }));
+        assert_eq!(decode_input(&buf[..t + 1]), None);
     }
 
     #[test]

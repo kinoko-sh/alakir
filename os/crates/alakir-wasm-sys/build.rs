@@ -18,6 +18,7 @@ fn main() {
             "ALAKIR_COUNTER_V3_CWASM",
             "../../target/counter_actor_v3.cwasm",
         ),
+        ("ALAKIR_CORE_RAFT_CWASM", "../../target/core_raft.cwasm"),
     ];
 
     for (env_key, default_rel) in artifacts {

@@ -13,7 +13,7 @@ use alakir_os_abi::{
     ActorCmd, BLOCK_SIZE, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
     ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B, TAG_IN_BLK_FLUSH_DONE,
     TAG_IN_BLK_WRITE_DONE, decode_http_wire, encode_blk_read_done, encode_blk_status_done,
-    encode_http_input,
+    encode_http_input, encode_tick_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
@@ -22,8 +22,8 @@ use alakir_ring::{
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, VirtAddr,
-    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_TOTAL_BLOCKS, uprintln,
-    user,
+    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CORE_RAFT_BLOCKS,
+    WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS, WASM_TOTAL_BLOCKS, uprintln, user,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
@@ -33,7 +33,7 @@ use wasmtime::{
 const TAG: &str = "EL0[wasm-sys]";
 
 #[global_allocator]
-static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: El0Heap<{ 8 * 1024 * 1024 }> = El0Heap::new();
 
 static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
@@ -52,17 +52,74 @@ pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
 static COUNTER_V1_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"));
 static COUNTER_V3_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V3_CWASM"));
+static CORE_RAFT_CWASM: &[u8] = include_bytes!(env!("ALAKIR_CORE_RAFT_CWASM"));
 
-// Spaced 1 MiB apart so multi-page NetWasmChannel (9 pages) and WasmBlkChannel (17 pages)
-// never overlap each other, the 4 MiB `.bss` arena (~0x0086_0000), or USER_STACK_BASE (0x0200_0000).
-const SHM_NET_VA: VirtAddr = VirtAddr(0x0100_0000);
-const SHM_BLK_VA: VirtAddr = VirtAddr(0x0110_0000);
+// Placed above `USER_STACK_BASE` (0x0200_0000..0x0202_0000) so the 8 MiB `.bss` heap and
+// embedded `.cwasm` artifacts have ample headroom below stack with zero VA overlap.
+const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
+const SHM_BLK_VA: VirtAddr = VirtAddr(0x0310_0000);
 
-const STEP_FUEL: u64 = 500_000;
-const ACTOR_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
-const MAX_CONSECUTIVE_BLK_STEPS: u32 = 24;
+const COUNTER_STEP_FUEL: u64 = 500_000;
+const COUNTER_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
+const COUNTER_MAX_BLK_STEPS: u32 = 24;
+
+const CORE_RAFT_STEP_FUEL: u64 = 4_000_000;
+const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for alakir-core Raft + ClusterState
+const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + election flush on boot
+
 const REQ_TIMEOUT_MS: u64 = 3_000;
+const RAFT_TICK_INTERVAL_MS: u64 = 100;
 const STATE_SNAPSHOT_LEN: usize = 48;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActorId {
+    Counter,
+    CoreRaft,
+}
+
+impl ActorId {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::CoreRaft => "core-raft",
+        }
+    }
+
+    const fn lba_base(self) -> u64 {
+        match self {
+            Self::Counter => 0,
+            Self::CoreRaft => WASM_CORE_RAFT_LBA_BASE,
+        }
+    }
+
+    const fn lba_len(self) -> u64 {
+        match self {
+            Self::Counter => WASM_COUNTER_BLOCKS,
+            Self::CoreRaft => WASM_CORE_RAFT_BLOCKS,
+        }
+    }
+
+    const fn max_mem_bytes(self) -> usize {
+        match self {
+            Self::Counter => COUNTER_MAX_MEM_BYTES,
+            Self::CoreRaft => CORE_RAFT_MAX_MEM_BYTES,
+        }
+    }
+
+    const fn step_fuel(self) -> u64 {
+        match self {
+            Self::Counter => COUNTER_STEP_FUEL,
+            Self::CoreRaft => CORE_RAFT_STEP_FUEL,
+        }
+    }
+
+    const fn max_consecutive_blk_steps(self) -> u32 {
+        match self {
+            Self::Counter => COUNTER_MAX_BLK_STEPS,
+            Self::CoreRaft => CORE_RAFT_MAX_BLK_STEPS,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -115,12 +172,18 @@ struct ActorInstance {
     export_fn: TypedFunc<(), u64>,
     import_fn: TypedFunc<(u32, u32), u32>,
     health_fn: TypedFunc<(), u32>,
+    step_fuel: u64,
 }
 
 impl ActorInstance {
-    fn instantiate(engine: &Engine, module: &Module) -> Result<Self, SysError> {
+    fn instantiate(
+        engine: &Engine,
+        module: &Module,
+        max_mem_bytes: usize,
+        step_fuel: u64,
+    ) -> Result<Self, SysError> {
         let limits = StoreLimitsBuilder::new()
-            .memory_size(ACTOR_MAX_MEM_BYTES)
+            .memory_size(max_mem_bytes)
             .memories(1)
             .tables(4)
             .table_elements(1024)
@@ -128,12 +191,12 @@ impl ActorInstance {
             .build();
         let mut store = Store::new(engine, limits);
         store.limiter(|l| l);
-        store.set_fuel(STEP_FUEL).map_err(|e| {
+        store.set_fuel(step_fuel).map_err(|e| {
             uprintln!("{TAG}: set_fuel err: {e}");
             SysError::Io
         })?;
 
-        // Zero host imports (`&[]`): Wasm actor has zero ambient I/O.
+        // Zero host imports (`&[]`): Wasm actors have zero ambient I/O.
         let instance = Instance::new(&mut store, module, &[]).map_err(|e| {
             uprintln!("{TAG}: Instance::new err: {e}");
             SysError::Io
@@ -164,12 +227,15 @@ impl ActorInstance {
             export_fn,
             import_fn,
             health_fn,
+            step_fuel,
         })
     }
 
     #[allow(dead_code)]
     fn export_state(&mut self) -> Result<[u8; STATE_SNAPSHOT_LEN], SysError> {
-        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        self.store
+            .set_fuel(self.step_fuel)
+            .map_err(|_| SysError::Io)?;
         let packed = self
             .export_fn
             .call(&mut self.store, ())
@@ -187,7 +253,9 @@ impl ActorInstance {
     }
 
     fn import_state(&mut self, snap: &[u8; STATE_SNAPSHOT_LEN]) -> Result<(), SysError> {
-        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        self.store
+            .set_fuel(self.step_fuel)
+            .map_err(|_| SysError::Io)?;
         let ptr = self
             .alloc_fn
             .call(&mut self.store, STATE_SNAPSHOT_LEN as u32)
@@ -207,12 +275,50 @@ impl ActorInstance {
 
     #[allow(dead_code)]
     fn healthcheck(&mut self) -> Result<(), SysError> {
-        self.store.set_fuel(STEP_FUEL).map_err(|_| SysError::Io)?;
+        self.store
+            .set_fuel(self.step_fuel)
+            .map_err(|_| SysError::Io)?;
         let ok = self
             .health_fn
             .call(&mut self.store, ())
             .map_err(|_| SysError::Fault)?;
         if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
+    }
+
+    fn step(
+        &mut self,
+        in_buf: &[u8],
+        out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
+    ) -> Result<usize, StepError> {
+        self.store
+            .set_fuel(self.step_fuel)
+            .map_err(|_| StepError::Host)?;
+        let len_u32 = u32::try_from(in_buf.len()).map_err(|_| StepError::Host)?;
+        let in_ptr = self
+            .alloc_fn
+            .call(&mut self.store, len_u32)
+            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
+        if in_ptr == 0 {
+            return Err(StepError::Bounds);
+        }
+        self.memory
+            .write(&mut self.store, in_ptr as usize, in_buf)
+            .map_err(|_| StepError::Bounds)?;
+
+        let packed = self
+            .step_fn
+            .call(&mut self.store, (in_ptr, len_u32))
+            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
+        let out_ptr = (packed >> 32) as usize;
+        let out_len = (packed & 0xFFFF_FFFF) as usize;
+        if out_len > MAX_ACTOR_IO_LEN {
+            return Err(StepError::Bounds);
+        }
+
+        self.memory
+            .read(&self.store, out_ptr, &mut out_buf[..out_len])
+            .map_err(|_| StepError::Bounds)?;
+        Ok(out_len)
     }
 }
 
@@ -237,87 +343,74 @@ enum BlkIoKind {
 
 #[derive(Clone, Copy)]
 struct TrackedReq {
+    actor: ActorId,
     req_id: u64,
     deadline_ms: u64,
 }
 
 #[derive(Clone, Copy)]
 struct InFlightIo {
+    actor: ActorId,
     host_io_id: u64,
     actor_io_id: u64,
     kind: BlkIoKind,
 }
 
-struct ActorRuntime {
-    engine: Engine,
+struct ActorSlot {
+    id: ActorId,
     #[allow(dead_code)]
     release: Release,
     module: Module,
     inst: Option<ActorInstance>,
     hot_swaps: u32,
-    scratch: Box<Scratch>,
+    resetting: bool,
+    reset_deadline_ms: u64,
+    consecutive_blk_steps: u32,
+    orphaned_io_ids: [Option<u64>; BLK_RING_CAP],
 }
 
-impl ActorRuntime {
-    fn new(release: Release, hot_swaps: u32) -> Result<Self, SysError> {
-        // Must match `os/tools/wasm-aot/src/main.rs` Config verbatim.
-        let mut cfg = Config::new();
-        cfg.target("pulley64").map_err(|e| {
-            uprintln!("{TAG}: cfg.target err: {e}");
-            SysError::Io
-        })?;
-        cfg.consume_fuel(true);
-        cfg.signals_based_traps(false);
-        cfg.memory_reservation(0);
-        cfg.memory_reservation_for_growth(0);
-        cfg.memory_guard_size(0);
-        cfg.memory_init_cow(false);
-        cfg.memory_may_move(true);
-        cfg.wasm_multi_memory(false);
-        cfg.max_wasm_stack(64 * 1024);
-
-        let engine = Engine::new(&cfg).map_err(|e| {
-            uprintln!("{TAG}: Engine::new err: {e}");
-            SysError::Io
-        })?;
-        let module = Self::deserialize_release(&engine, release)?;
-        let mut inst = ActorInstance::instantiate(&engine, &module)?;
+impl ActorSlot {
+    fn new(
+        engine: &Engine,
+        id: ActorId,
+        release: Release,
+        cwasm: &[u8],
+        hot_swaps: u32,
+    ) -> Result<Self, SysError> {
+        let module = deserialize_cwasm(engine, id.name(), cwasm)?;
+        let mut inst = ActorInstance::instantiate(
+            engine,
+            &module,
+            id.max_mem_bytes(),
+            id.step_fuel(),
+        )?;
         if hot_swaps > 0 {
             let mut snap = [0u8; STATE_SNAPSHOT_LEN];
             snap[0..4].copy_from_slice(&2u32.to_le_bytes()); // version=2: boot restore
             snap[4..8].copy_from_slice(&hot_swaps.to_le_bytes());
             inst.import_state(&snap)?;
         }
-        let scratch = Box::new(Scratch {
-            in_buf: [0; 16 + BLOCK_SIZE],
-            out_buf: [0; MAX_ACTOR_IO_LEN],
-        });
         Ok(Self {
-            engine,
+            id,
             release,
             module,
             inst: Some(inst),
             hot_swaps,
-            scratch,
+            resetting: false,
+            reset_deadline_ms: 0,
+            consecutive_blk_steps: 0,
+            orphaned_io_ids: [None; BLK_RING_CAP],
         })
     }
 
-    fn deserialize_release(engine: &Engine, release: Release) -> Result<Module, SysError> {
-        // Safety: `Module::deserialize` trusts unmodified `wasm-aot` output from matching
-        // `wasmtime =42.0.2`. Only build-time embedded verified `.cwasm` slices are passed here.
-        unsafe { Module::deserialize(engine, release.cwasm()) }.map_err(|e| {
-            uprintln!("{TAG}: Module::deserialize({}) err: {e}", release.name());
-            SysError::Io
-        })
-    }
-
-    fn drop_store(&mut self) {
+    fn reinstantiate(&mut self, engine: &Engine) -> Result<(), SysError> {
         self.inst = None;
-    }
-
-    fn reinstantiate(&mut self) -> Result<(), SysError> {
-        self.inst = None;
-        let mut inst = ActorInstance::instantiate(&self.engine, &self.module)?;
+        let mut inst = ActorInstance::instantiate(
+            engine,
+            &self.module,
+            self.id.max_mem_bytes(),
+            self.id.step_fuel(),
+        )?;
         if self.hot_swaps > 0 {
             let mut snap = [0u8; STATE_SNAPSHOT_LEN];
             snap[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -331,12 +424,21 @@ impl ActorRuntime {
     /// Erlang live upgrade preparation: export state from live Store, instantiate candidate in
     /// parallel, migrate state, and run watchdog healthcheck. Leaves live Store 100% untouched on error!
     #[allow(dead_code)]
-    fn prepare_upgrade(&mut self, target: Release) -> Result<(Module, ActorInstance, u32), SysError> {
+    fn prepare_upgrade(
+        &mut self,
+        engine: &Engine,
+        target: Release,
+    ) -> Result<(Module, ActorInstance, u32), SysError> {
         let live = self.inst.as_mut().ok_or(SysError::Fault)?;
         let snapshot = live.export_state()?;
 
-        let cand_mod = Self::deserialize_release(&self.engine, target)?;
-        let mut cand_inst = ActorInstance::instantiate(&self.engine, &cand_mod)?;
+        let cand_mod = deserialize_cwasm(engine, target.name(), target.cwasm())?;
+        let mut cand_inst = ActorInstance::instantiate(
+            engine,
+            &cand_mod,
+            self.id.max_mem_bytes(),
+            self.id.step_fuel(),
+        )?;
         cand_inst.import_state(&snapshot)?;
         cand_inst.healthcheck()?;
 
@@ -350,41 +452,38 @@ impl ActorRuntime {
         self.release = target;
         self.hot_swaps = swaps;
     }
+}
 
-    /// Execute one fuel-bounded pure Wasm step reading `scratch.in_buf[..in_len]`
-    /// and writing output into `scratch.out_buf[..out_len]`.
-    fn step(&mut self, in_len: usize) -> Result<usize, StepError> {
-        let inst = self.inst.as_mut().ok_or(StepError::Host)?;
-        inst.store
-            .set_fuel(STEP_FUEL)
-            .map_err(|_| StepError::Host)?;
-        let len_u32 = u32::try_from(in_len).map_err(|_| StepError::Host)?;
-        let in_ptr = inst
-            .alloc_fn
-            .call(&mut inst.store, len_u32)
-            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
-        if in_ptr == 0 {
-            return Err(StepError::Bounds);
-        }
-        inst.memory
-            .write(&mut inst.store, in_ptr as usize, &self.scratch.in_buf[..in_len])
-            .map_err(|_| StepError::Bounds)?;
+fn build_engine() -> Result<Engine, SysError> {
+    // Must match `os/tools/wasm-aot/src/main.rs` Config verbatim.
+    let mut cfg = Config::new();
+    cfg.target("pulley64").map_err(|e| {
+        uprintln!("{TAG}: cfg.target err: {e}");
+        SysError::Io
+    })?;
+    cfg.consume_fuel(true);
+    cfg.signals_based_traps(false);
+    cfg.memory_reservation(0);
+    cfg.memory_reservation_for_growth(0);
+    cfg.memory_guard_size(0);
+    cfg.memory_init_cow(false);
+    cfg.memory_may_move(true);
+    cfg.wasm_multi_memory(false);
+    cfg.max_wasm_stack(64 * 1024);
 
-        let packed = inst
-            .step_fn
-            .call(&mut inst.store, (in_ptr, len_u32))
-            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
-        let out_ptr = (packed >> 32) as usize;
-        let out_len = (packed & 0xFFFF_FFFF) as usize;
-        if out_len > MAX_ACTOR_IO_LEN {
-            return Err(StepError::Bounds);
-        }
+    Engine::new(&cfg).map_err(|e| {
+        uprintln!("{TAG}: Engine::new err: {e}");
+        SysError::Io
+    })
+}
 
-        inst.memory
-            .read(&inst.store, out_ptr, &mut self.scratch.out_buf[..out_len])
-            .map_err(|_| StepError::Bounds)?;
-        Ok(out_len)
-    }
+fn deserialize_cwasm(engine: &Engine, label: &str, bytes: &[u8]) -> Result<Module, SysError> {
+    // Safety: `Module::deserialize` trusts unmodified `wasm-aot` output from matching
+    // `wasmtime =42.0.2`. Only build-time embedded verified `.cwasm` slices are passed here.
+    unsafe { Module::deserialize(engine, bytes) }.map_err(|e| {
+        uprintln!("{TAG}: Module::deserialize({label}) err: {e}");
+        SysError::Io
+    })
 }
 
 fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
@@ -437,24 +536,43 @@ fn sync_blk_op(
     }
 }
 
-/// Host state coordinating concurrent HTTP requests, in-flight block I/O, reset quiesce, and live upgrades.
+/// Host state coordinating multiple isolated Wasm actors (`counter` + `core-raft`),
+/// concurrent HTTP requests, in-flight block I/O, per-actor reset quiesce, and live upgrades.
 struct Dispatcher {
-    actor: ActorRuntime,
+    engine: Engine,
+    counter: ActorSlot,
+    core_raft: ActorSlot,
+    scratch: Box<Scratch>,
     net_cq: Producer<NetCqe, NET_RING_CAP>,
     blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
     active_reqs: [Option<TrackedReq>; NET_RING_CAP],
     inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
-    orphaned_io_ids: [Option<u64>; BLK_RING_CAP],
     next_host_io_id: u64,
-    resetting: bool,
-    reset_deadline_ms: u64,
-    consecutive_blk_steps: u32,
     blk_pushed: bool,
+    last_raft_tick_ms: u64,
     #[allow(dead_code)]
     superblock_seq: u64,
 }
 
 impl Dispatcher {
+    fn actor_slot(&self, id: ActorId) -> &ActorSlot {
+        match id {
+            ActorId::Counter => &self.counter,
+            ActorId::CoreRaft => &self.core_raft,
+        }
+    }
+
+    fn actor_slot_mut(&mut self, id: ActorId) -> &mut ActorSlot {
+        match id {
+            ActorId::Counter => &mut self.counter,
+            ActorId::CoreRaft => &mut self.core_raft,
+        }
+    }
+
+    fn any_resetting(&self) -> bool {
+        self.counter.resetting || self.core_raft.resetting
+    }
+
     fn push_net_cqe(&mut self, cqe: NetCqe) {
         if self.net_cq.try_push(cqe).is_err() {
             uprintln!("{TAG}: FAIL netd CQ ring full/corrupt — exiting loudly");
@@ -462,9 +580,10 @@ impl Dispatcher {
         }
     }
 
-    fn track_req(&mut self, req_id: u64, now_ms: u64) -> bool {
+    fn track_req(&mut self, actor: ActorId, req_id: u64, now_ms: u64) -> bool {
         if let Some(slot) = self.active_reqs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(TrackedReq {
+                actor,
                 req_id,
                 deadline_ms: now_ms.saturating_add(REQ_TIMEOUT_MS),
             });
@@ -474,9 +593,9 @@ impl Dispatcher {
         }
     }
 
-    fn untrack_req(&mut self, req_id: u64) -> bool {
+    fn untrack_req(&mut self, actor: ActorId, req_id: u64) -> bool {
         for slot in &mut self.active_reqs {
-            if slot.is_some_and(|r| r.req_id == req_id) {
+            if slot.is_some_and(|r| r.actor == actor && r.req_id == req_id) {
                 *slot = None;
                 return true;
             }
@@ -496,6 +615,12 @@ impl Dispatcher {
         self.inflight_ios.iter().all(Option::is_none)
     }
 
+    fn actor_inflight_empty(&self, id: ActorId) -> bool {
+        self.inflight_ios
+            .iter()
+            .all(|s| s.is_none_or(|io| io.actor != id))
+    }
+
     /// Backpressure gate: reserve 1 `net_cq` slot for every tracked active request PLUS 1 for
     /// the next SQE so `push_net_cqe` can never overflow `net_cq`, even on mass abort/reset.
     fn can_accept_net_req(&self) -> Result<bool, RingErr> {
@@ -505,28 +630,37 @@ impl Dispatcher {
     }
 
     fn reap_expired_reqs(&mut self, now_ms: u64) {
-        if self.resetting {
-            if now_ms >= self.reset_deadline_ms {
-                uprintln!("{TAG}: FAIL reset quiesce timed out (blkd unresponsive) — exiting loudly");
+        for id in [ActorId::Counter, ActorId::CoreRaft] {
+            let slot = self.actor_slot(id);
+            if slot.resetting && now_ms >= slot.reset_deadline_ms {
+                uprintln!(
+                    "{TAG}: FAIL {} reset quiesce timed out (blkd unresponsive) — exiting loudly",
+                    id.name()
+                );
                 user::exit(1);
             }
-            return;
         }
-        if self
-            .active_reqs
-            .iter()
-            .any(|s| s.is_some_and(|r| now_ms >= r.deadline_ms))
-        {
-            self.abort_and_begin_reset("ReqTimeout", b"actor timeout\n");
+        for id in [ActorId::Counter, ActorId::CoreRaft] {
+            if !self.actor_slot(id).resetting
+                && self
+                    .active_reqs
+                    .iter()
+                    .any(|s| s.is_some_and(|r| r.actor == id && now_ms >= r.deadline_ms))
+            {
+                self.abort_and_begin_reset(id, "ReqTimeout", b"actor timeout\n");
+            }
         }
     }
 
     #[allow(dead_code)]
-    fn is_quiesced(&self) -> bool {
-        self.active_reqs.iter().all(Option::is_none)
+    fn is_quiesced_for_upgrade(&self) -> bool {
+        self.active_reqs
+            .iter()
+            .all(|s| s.is_none_or(|r| r.actor != ActorId::Counter))
             && self.inflight_ios.iter().all(Option::is_none)
-            && self.orphaned_io_ids.iter().all(Option::is_none)
-            && !self.resetting
+            && self.counter.orphaned_io_ids.iter().all(Option::is_none)
+            && self.core_raft.orphaned_io_ids.iter().all(Option::is_none)
+            && !self.any_resetting()
     }
 
     fn next_io_id(&mut self) -> u64 {
@@ -535,52 +669,76 @@ impl Dispatcher {
         id
     }
 
-    /// Abort the Wasm Store, fail every currently tracked HTTP request with 500, and enter
-    /// **reset quiesce** so the fresh Store never runs while orphaned VirtIO Writes are in flight.
-    fn abort_and_begin_reset(&mut self, reason: &str, body: &[u8]) {
+    /// Abort one actor's Store, fail ONLY that actor's tracked HTTP requests with 500, and enter
+    /// per-actor **reset quiesce** so the fresh Store never runs while orphaned Writes are in flight.
+    fn abort_and_begin_reset(&mut self, actor: ActorId, reason: &str, body: &[u8]) {
         uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
-        self.actor.drop_store();
+        self.actor_slot_mut(actor).inst = None;
 
         for i in 0..NET_RING_CAP {
-            if let Some(req) = self.active_reqs[i].take() {
+            if self.active_reqs[i].is_some_and(|r| r.actor == actor)
+                && let Some(req) = self.active_reqs[i].take()
+            {
                 self.push_net_cqe(make_cqe(req.req_id, 500, body));
             }
         }
+        let mut orphaned = [None; BLK_RING_CAP];
+        let mut n = 0;
         for slot in &mut self.inflight_ios {
-            if let Some(io) = slot.take()
-                && let Some(dst) = self.orphaned_io_ids.iter_mut().find(|o| o.is_none())
+            if slot.is_some_and(|io| io.actor == actor)
+                && let Some(io) = slot.take()
             {
-                *dst = Some(io.host_io_id);
+                orphaned[n] = Some(io.host_io_id);
+                n += 1;
             }
         }
-        self.consecutive_blk_steps = 0;
-        self.resetting = true;
-        self.reset_deadline_ms = user::clock_ms().saturating_add(REQ_TIMEOUT_MS);
-        self.try_finish_reset();
+        let deadline = user::clock_ms().saturating_add(REQ_TIMEOUT_MS);
+        let a = self.actor_slot_mut(actor);
+        for id in orphaned.into_iter().flatten() {
+            if let Some(dst) = a.orphaned_io_ids.iter_mut().find(|o| o.is_none()) {
+                *dst = Some(id);
+            }
+        }
+        a.consecutive_blk_steps = 0;
+        a.resetting = true;
+        a.reset_deadline_ms = deadline;
+        self.try_finish_reset(actor);
     }
 
-    fn try_finish_reset(&mut self) {
-        if self.resetting && self.orphaned_io_ids.iter().all(Option::is_none) {
-            if self.actor.reinstantiate().is_err() {
-                uprintln!("{TAG}: FAIL actor reset after abort — exiting loudly");
+    fn try_finish_reset(&mut self, actor: ActorId) {
+        let ready = {
+            let a = self.actor_slot(actor);
+            a.resetting && a.orphaned_io_ids.iter().all(Option::is_none)
+        };
+        if ready {
+            let res = match actor {
+                ActorId::Counter => self.counter.reinstantiate(&self.engine),
+                ActorId::CoreRaft => self.core_raft.reinstantiate(&self.engine),
+            };
+            if res.is_err() {
+                uprintln!("{TAG}: FAIL {} actor reset after abort — exiting loudly", actor.name());
                 user::exit(1);
             }
-            self.resetting = false;
+            self.actor_slot_mut(actor).resetting = false;
         }
     }
 
     fn submit_blk(
         &mut self,
+        actor: ActorId,
         actor_io_id: u64,
         kind: BlkIoKind,
-        lba: u64,
+        rel_lba: u64,
         data: Option<&[u8; BLOCK_SIZE]>,
     ) -> bool {
-        // Restrict guest actors strictly to app data region (relative LBAs 0..4);
-        // LBAs 4..6 are reserved exclusively for host A/B release superblocks!
-        if kind != BlkIoKind::Flush && lba >= 4 {
+        if kind != BlkIoKind::Flush && rel_lba >= actor.lba_len() {
             return false;
         }
+        let blkd_lba = if kind == BlkIoKind::Flush {
+            0
+        } else {
+            actor.lba_base() + rel_lba
+        };
         let Some(slot_idx) = self.inflight_ios.iter().position(Option::is_none) else {
             return false;
         };
@@ -588,7 +746,7 @@ impl Dispatcher {
 
         let mut sqe = BlkSqe {
             io_id: host_io_id,
-            lba,
+            lba: blkd_lba,
             op: match kind {
                 BlkIoKind::Read => BLK_OP_READ,
                 BlkIoKind::Write => BLK_OP_WRITE,
@@ -609,6 +767,7 @@ impl Dispatcher {
             }
         }
         self.inflight_ios[slot_idx] = Some(InFlightIo {
+            actor,
             host_io_id,
             actor_io_id,
             kind,
@@ -624,12 +783,12 @@ impl Dispatcher {
         target: Release,
         blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
     ) {
-        if !self.is_quiesced() {
+        if !self.is_quiesced_for_upgrade() {
             self.push_net_cqe(make_cqe(req_id, 409, b"upgrade busy\n"));
             return;
         }
-        let prev = self.actor.release;
-        match self.actor.prepare_upgrade(target) {
+        let prev = self.counter.release;
+        match self.counter.prepare_upgrade(&self.engine, target) {
             Ok((cand_mod, cand_inst, new_swaps)) => {
                 // Commit A/B ping-pong superblock + Flush before swapping live actor.
                 let next_seq = self.superblock_seq.saturating_add(1);
@@ -667,7 +826,7 @@ impl Dispatcher {
                 }
 
                 self.superblock_seq = next_seq;
-                self.actor
+                self.counter
                     .commit_upgrade(target, cand_mod, cand_inst, new_swaps);
                 uprintln!(
                     "{TAG}: hot-upgrade committed ({} -> {}, seq={}, swaps={})",
@@ -699,9 +858,24 @@ impl Dispatcher {
         }
     }
 
-    /// Step the actor with `self.actor.scratch.in_buf[..in_len]` and execute every emitted command.
-    fn step_and_dispatch(&mut self, in_len: usize) {
-        let out_len = match self.actor.step(in_len) {
+    /// Step `actor` with `self.scratch.in_buf[..in_len]` and atomically validate + dispatch commands.
+    fn step_and_dispatch(&mut self, actor: ActorId, in_len: usize) {
+        let step_res = match actor {
+            ActorId::Counter => self
+                .counter
+                .inst
+                .as_mut()
+                .ok_or(StepError::Host)
+                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+            ActorId::CoreRaft => self
+                .core_raft
+                .inst
+                .as_mut()
+                .ok_or(StepError::Host)
+                .and_then(|i| i.step(&self.scratch.in_buf[..in_len], &mut self.scratch.out_buf)),
+        };
+
+        let out_len = match step_res {
             Ok(n) => n,
             Err(StepError::Trap(trap)) => {
                 let name = match trap {
@@ -709,23 +883,23 @@ impl Dispatcher {
                     Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
                     _ => "Trap",
                 };
-                self.abort_and_begin_reset(name, b"wasm trap\n");
+                self.abort_and_begin_reset(actor, name, b"wasm trap\n");
                 return;
             }
             Err(StepError::Bounds) => {
-                self.abort_and_begin_reset("Bounds", b"wasm bounds\n");
+                self.abort_and_begin_reset(actor, "Bounds", b"wasm bounds\n");
                 return;
             }
             Err(StepError::Host) => {
-                self.abort_and_begin_reset("HostErr", b"wasm host err\n");
+                self.abort_and_begin_reset(actor, "HostErr", b"wasm host err\n");
                 return;
             }
         };
 
-        // Pass 1: Read-only semantic validation over the entire batch before executing ANY
-        // side effect (zero partial block writes or forged/duplicate HTTP replies on error).
-        let Some(iter) = CmdBatchIter::new(&self.actor.scratch.out_buf[..out_len]) else {
-            self.abort_and_begin_reset("BadCmd", b"bad actor cmd\n");
+        // Pass 1: Read-only semantic validation over the entire batch before ANY side effect
+        // (zero partial block writes, zero cross-actor LBA escape, zero forged/duplicate replies).
+        let Some(iter) = CmdBatchIter::new(&self.scratch.out_buf[..out_len]) else {
+            self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
             return;
         };
         let free_blk_slots = self.inflight_ios.iter().filter(|s| s.is_none()).count();
@@ -738,6 +912,7 @@ impl Dispatcher {
         };
         let free_blk_sq = BLK_RING_CAP.saturating_sub(used_blk_sq);
         let max_blk_cmds = free_blk_slots.min(free_blk_sq);
+        let max_lba = actor.lba_len();
         let mut blk_cmds = 0usize;
         let mut seen_replies = [0u64; NET_RING_CAP];
         let mut seen_reply_len = 0usize;
@@ -745,20 +920,20 @@ impl Dispatcher {
         for cmd in iter {
             match cmd {
                 ActorCmd::BlockRead { lba, .. } | ActorCmd::BlockWrite { lba, .. } => {
-                    if lba >= 4 {
-                        self.abort_and_begin_reset("BadLba", b"bad lba\n");
+                    if lba >= max_lba {
+                        self.abort_and_begin_reset(actor, "BadLba", b"bad lba\n");
                         return;
                     }
                     blk_cmds += 1;
                     if blk_cmds > max_blk_cmds {
-                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
                         return;
                     }
                 }
                 ActorCmd::BlockFlush { .. } => {
                     blk_cmds += 1;
                     if blk_cmds > max_blk_cmds {
-                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
                         return;
                     }
                 }
@@ -770,20 +945,20 @@ impl Dispatcher {
                     if !(200..=599).contains(&status)
                         || ((status == 204 || status == 304) && !body.is_empty())
                     {
-                        self.abort_and_begin_reset("BadStatus", b"bad status\n");
+                        self.abort_and_begin_reset(actor, "BadStatus", b"bad status\n");
                         return;
                     }
                     if body.len() > MAX_HTTP_BODY_LEN {
-                        self.abort_and_begin_reset("BodyTooLarge", b"body too large\n");
+                        self.abort_and_begin_reset(actor, "BodyTooLarge", b"body too large\n");
                         return;
                     }
                     let is_tracked = self
                         .active_reqs
                         .iter()
-                        .any(|s| s.is_some_and(|r| r.req_id == req_id));
+                        .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
                     let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
                     if !is_tracked || is_dup || seen_reply_len >= NET_RING_CAP {
-                        self.abort_and_begin_reset("BadReqId", b"bad req id\n");
+                        self.abort_and_begin_reset(actor, "BadReqId", b"bad req id\n");
                         return;
                     }
                     seen_replies[seen_reply_len] = req_id;
@@ -793,46 +968,42 @@ impl Dispatcher {
         }
 
         // Pass 2: Execute validated commands atomically.
-        let count = u16::from_le_bytes([
-            self.actor.scratch.out_buf[0],
-            self.actor.scratch.out_buf[1],
-        ]);
+        let count = u16::from_le_bytes([self.scratch.out_buf[0], self.scratch.out_buf[1]]);
         let mut pos = 2usize;
         for _ in 0..count {
-            let clen = u16::from_le_bytes([
-                self.actor.scratch.out_buf[pos],
-                self.actor.scratch.out_buf[pos + 1],
-            ]) as usize;
+            let clen =
+                u16::from_le_bytes([self.scratch.out_buf[pos], self.scratch.out_buf[pos + 1]])
+                    as usize;
             let start = pos + 2;
             let end = start + clen;
             pos = end;
 
-            let cmd = match alakir_os_abi::decode_cmd(&self.actor.scratch.out_buf[start..end]) {
+            let cmd = match alakir_os_abi::decode_cmd(&self.scratch.out_buf[start..end]) {
                 Some(c) => c,
                 None => {
-                    self.abort_and_begin_reset("BadCmd", b"bad actor cmd\n");
+                    self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                     return;
                 }
             };
 
             match cmd {
                 ActorCmd::BlockRead { io_id, lba } => {
-                    if !self.submit_blk(io_id, BlkIoKind::Read, lba, None) {
-                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                    if !self.submit_blk(actor, io_id, BlkIoKind::Read, lba, None) {
+                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
                         return;
                     }
                 }
                 ActorCmd::BlockWrite { io_id, lba, data } => {
                     let mut tmp = [0u8; BLOCK_SIZE];
                     tmp.copy_from_slice(data);
-                    if !self.submit_blk(io_id, BlkIoKind::Write, lba, Some(&tmp)) {
-                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                    if !self.submit_blk(actor, io_id, BlkIoKind::Write, lba, Some(&tmp)) {
+                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
                         return;
                     }
                 }
                 ActorCmd::BlockFlush { io_id } => {
-                    if !self.submit_blk(io_id, BlkIoKind::Flush, 0, None) {
-                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                    if !self.submit_blk(actor, io_id, BlkIoKind::Flush, 0, None) {
+                        self.abort_and_begin_reset(actor, "BlkQueueFull", b"blk queue full\n");
                         return;
                     }
                 }
@@ -842,26 +1013,44 @@ impl Dispatcher {
                     body,
                 } => {
                     let cqe = make_cqe(req_id, status, body);
-                    let _ = self.untrack_req(req_id);
-                    self.consecutive_blk_steps = 0;
+                    let _ = self.untrack_req(actor, req_id);
+                    self.actor_slot_mut(actor).consecutive_blk_steps = 0;
                     self.push_net_cqe(cqe);
                 }
             }
         }
     }
 
+    fn deliver_raft_tick(&mut self, now_ms: u64) {
+        if self.core_raft.resetting {
+            return;
+        }
+        self.last_raft_tick_ms = now_ms;
+        if let Some(in_len) = encode_tick_input(&mut self.scratch.in_buf, now_ms) {
+            self.step_and_dispatch(ActorId::CoreRaft, in_len);
+        }
+    }
+
     fn on_blk_cqe(&mut self, cqe: &BlkCqe) {
-        if self.resetting {
-            if let Some(slot) = self
+        // First check if this CQE finishes an orphaned I/O for a resetting actor.
+        for id in [ActorId::Counter, ActorId::CoreRaft] {
+            let matched = if let Some(slot) = self
+                .actor_slot_mut(id)
                 .orphaned_io_ids
                 .iter_mut()
                 .find(|o| **o == Some(cqe.io_id))
             {
                 *slot = None;
-                self.try_finish_reset();
+                true
+            } else {
+                false
+            };
+            if matched {
+                self.try_finish_reset(id);
+                return;
             }
-            return;
         }
+
         let Some(idx) = self
             .inflight_ios
             .iter()
@@ -870,36 +1059,41 @@ impl Dispatcher {
             return;
         };
         let io = self.inflight_ios[idx].take().unwrap();
+        let actor = io.actor;
         let ok = cqe.status == 0;
 
-        self.consecutive_blk_steps = self.consecutive_blk_steps.saturating_add(1);
-        if self.consecutive_blk_steps > MAX_CONSECUTIVE_BLK_STEPS {
-            self.abort_and_begin_reset("TooManyTurns", b"too many turns\n");
+        let steps = {
+            let a = self.actor_slot_mut(actor);
+            a.consecutive_blk_steps = a.consecutive_blk_steps.saturating_add(1);
+            a.consecutive_blk_steps
+        };
+        if steps > actor.max_consecutive_blk_steps() {
+            self.abort_and_begin_reset(actor, "TooManyTurns", b"too many turns\n");
             return;
         }
 
         let encoded = match io.kind {
             BlkIoKind::Read => {
-                encode_blk_read_done(&mut self.actor.scratch.in_buf, io.actor_io_id, ok, &cqe.data)
+                encode_blk_read_done(&mut self.scratch.in_buf, io.actor_io_id, ok, &cqe.data)
             }
             BlkIoKind::Write => encode_blk_status_done(
-                &mut self.actor.scratch.in_buf,
+                &mut self.scratch.in_buf,
                 TAG_IN_BLK_WRITE_DONE,
                 io.actor_io_id,
                 ok,
             ),
             BlkIoKind::Flush => encode_blk_status_done(
-                &mut self.actor.scratch.in_buf,
+                &mut self.scratch.in_buf,
                 TAG_IN_BLK_FLUSH_DONE,
                 io.actor_io_id,
                 ok,
             ),
         };
         let Some(in_len) = encoded else {
-            self.abort_and_begin_reset("EncodeErr", b"encode err\n");
+            self.abort_and_begin_reset(actor, "EncodeErr", b"encode err\n");
             return;
         };
-        self.step_and_dispatch(in_len);
+        self.step_and_dispatch(actor, in_len);
     }
 
     fn on_net_sqe(
@@ -931,18 +1125,33 @@ impl Dispatcher {
             return;
         }
 
-        if !self.track_req(sqe.req_id, now_ms) {
+        let target = if path.starts_with(b"/raft/") {
+            ActorId::CoreRaft
+        } else {
+            ActorId::Counter
+        };
+
+        // Keep `core-raft`'s logical clock fresh to the millisecond before lease/KV requests.
+        if target == ActorId::CoreRaft && now_ms > self.last_raft_tick_ms {
+            self.deliver_raft_tick(now_ms);
+            if self.core_raft.resetting {
+                self.push_net_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
+                return;
+            }
+        }
+
+        if !self.track_req(target, sqe.req_id, now_ms) {
             self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
             return;
         }
         let Some(in_len) =
-            encode_http_input(&mut self.actor.scratch.in_buf, sqe.req_id, method, path)
+            encode_http_input(&mut self.scratch.in_buf, sqe.req_id, method, path)
         else {
-            let _ = self.untrack_req(sqe.req_id);
+            let _ = self.untrack_req(target, sqe.req_id);
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         };
-        self.step_and_dispatch(in_len);
+        self.step_and_dispatch(target, in_len);
     }
 }
 
@@ -953,14 +1162,12 @@ fn init_storage_and_recover_release(
     blk_sq: &mut Producer<BlkSqe, BLK_RING_CAP>,
     blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
 ) -> Result<(Release, u64, u32), SysError> {
-    // Sync IPC on #blk is strictly reserved for `CLIENT_BLK_BADGE`; `WASM_BLK_BADGE` must get Perm.
     let sync_reply = user::ipc_call(WASM_CAP_BLK_EP, [1, 0, 0, 0])?;
     if SysError::from_raw(sync_reply[0] as i64) != Err(SysError::Perm) {
         uprintln!("{TAG}: FAIL blkd accepted sync ipc_call from wasm-sys badge");
         return Err(SysError::Fault);
     }
 
-    // Region is relative LBAs 0..WASM_TOTAL_BLOCKS -> boundary & u64::MAX must be rejected.
     let mut id = 1u64;
     for lba in [WASM_TOTAL_BLOCKS, u64::MAX] {
         for op in [BLK_OP_READ, BLK_OP_WRITE] {
@@ -1001,7 +1208,7 @@ fn run() -> Result<(), SysError> {
         )?;
         if slot >= 4 {
             user::expect_err(
-                user::map_shared(CapSlot(slot), VirtAddr(0x0120_0000)),
+                user::map_shared(CapSlot(slot), VirtAddr(0x0320_0000)),
                 SysError::Perm,
                 TAG,
                 "empty slot map_shared",
@@ -1047,24 +1254,50 @@ fn run() -> Result<(), SysError> {
     let (boot_release, boot_seq, boot_swaps) =
         init_storage_and_recover_release(&mut blk_sq, &mut blk_cq)?;
 
-    let actor = ActorRuntime::new(boot_release, boot_swaps)?;
+    let engine = build_engine()?;
+    let counter = ActorSlot::new(
+        &engine,
+        ActorId::Counter,
+        boot_release,
+        boot_release.cwasm(),
+        boot_swaps,
+    )?;
+    let core_raft = ActorSlot::new(
+        &engine,
+        ActorId::CoreRaft,
+        Release::V1,
+        CORE_RAFT_CWASM,
+        0,
+    )?;
+    let scratch = Box::new(Scratch {
+        in_buf: [0; 16 + BLOCK_SIZE],
+        out_buf: [0; MAX_ACTOR_IO_LEN],
+    });
+
     let mut disp = Dispatcher {
-        actor,
+        engine,
+        counter,
+        core_raft,
+        scratch,
         net_cq,
         blk_sq,
         active_reqs: [None; NET_RING_CAP],
         inflight_ios: [None; BLK_RING_CAP],
-        orphaned_io_ids: [None; BLK_RING_CAP],
         next_host_io_id: 100,
-        resetting: false,
-        reset_deadline_ms: 0,
-        consecutive_blk_steps: 0,
         blk_pushed: false,
+        last_raft_tick_ms: 0,
         superblock_seq: boot_seq,
     };
 
+    // Kick `core-raft` immediately so WAL recovery & 1-node Leader election start at boot.
+    disp.deliver_raft_tick(user::clock_ms());
+    if disp.blk_pushed {
+        disp.blk_pushed = false;
+        user::notify(WASM_CAP_BLK_EP)?;
+    }
+
     uprintln!(
-        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, zero MMIO, cap_checks=ok, async-rings)",
+        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft, zero MMIO, cap_checks=ok, async-rings)",
         boot_release.name(),
         boot_seq,
         boot_swaps
@@ -1089,11 +1322,20 @@ fn run() -> Result<(), SysError> {
             disp.on_blk_cqe(&cqe);
         }
 
-        // 2. If not quiescing after a reset, drain incoming HTTP requests from `netd` SQ ring
+        // 2. Periodic Raft tick (every 100 ms when core-raft has no block I/O in flight).
+        if now_ms >= disp.last_raft_tick_ms.saturating_add(RAFT_TICK_INTERVAL_MS)
+            && !disp.core_raft.resetting
+            && disp.actor_inflight_empty(ActorId::CoreRaft)
+        {
+            did_work = true;
+            disp.deliver_raft_tick(now_ms);
+        }
+
+        // 3. If no actor is quiescing after a reset, drain incoming HTTP requests from `netd` SQ
         //    only while `net_cq` has guaranteed reserved room for every active request + 1.
-        if !disp.resetting {
+        if !disp.any_resetting() {
             for _ in 0..NET_RING_CAP {
-                if disp.resetting {
+                if disp.any_resetting() {
                     break;
                 }
                 let has_room = match disp.can_accept_net_req() {
@@ -1119,7 +1361,7 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 3. Batch-notify `blkd` once if any block SQEs were enqueued this tick.
+        // 4. Batch-notify `blkd` once if any block SQEs were enqueued this tick.
         if disp.blk_pushed {
             disp.blk_pushed = false;
             if let Err(e) = user::notify(WASM_CAP_BLK_EP) {
@@ -1128,11 +1370,11 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 4. Sleep in `ipc_recv` when both rings are idle — EXCEPT while resetting (so quiesce
+        // 5. Sleep in `ipc_recv` when both rings are idle — EXCEPT while resetting (so quiesce
         //    deadline & blkd liveness are enforced) or when requests are stranded with zero I/O.
         if !did_work {
-            if disp.resetting || (disp.has_active_reqs() && disp.inflight_ios_empty()) {
-                if disp.resetting && let Err(e) = user::notify(WASM_CAP_BLK_EP) {
+            if disp.any_resetting() || (disp.has_active_reqs() && disp.inflight_ios_empty()) {
+                if disp.any_resetting() && let Err(e) = user::notify(WASM_CAP_BLK_EP) {
                     uprintln!("{TAG}: FAIL blkd died during reset quiesce ({e}) — exiting loudly");
                     return Err(e);
                 }

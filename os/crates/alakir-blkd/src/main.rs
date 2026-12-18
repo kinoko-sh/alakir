@@ -428,7 +428,7 @@ fn run() -> Result<(), SysError> {
 
     let dma_pa = user::alloc_dma(DMA_PAGES, DMA_VA)?;
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;
-    if blk.capacity_blocks < 12 {
+    if blk.capacity_blocks < WASM_START_LBA + WASM_BLOCKS {
         return Err(SysError::Io);
     }
 

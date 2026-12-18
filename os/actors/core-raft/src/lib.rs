@@ -1,0 +1,877 @@
+//! Resident `core-raft` WebAssembly actor for AlakirOS (`wasm32-unknown-unknown`, zero host imports).
+//!
+//! Runs the real, unmodified `alakir_core::raft::RaftNode` + `alakir_core::state::ClusterState`
+//! (Chubby leases with strictly monotonic fencing tokens & CAS-KV) inside Ring-3 Wasm, persisting
+//! HardState (A/B CRC32C superblocks) and Raft log entries to raw 4 KiB VirtIO-Blk WAL blocks.
+
+mod wal;
+
+use std::cell::UnsafeCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
+
+use alakir_core::raft::{
+    HardState, LogEntry, LogPayload, MembershipConfig, PersistEffect, RaftConfig, RaftEffect,
+    RaftEvent, RaftNode, RaftRole,
+};
+use alakir_core::state::{ClusterState, Command, CommandOutcome};
+use alakir_core::types::NodeId;
+use alakir_os_abi::{
+    ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, decode_input,
+};
+
+const NODE_ID: NodeId = NodeId(1);
+const MAX_QUEUED_REQS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoOp {
+    ReadHardA,
+    ReadHardB,
+    ScanLog { next_idx: u64 },
+    Write,
+    Flush,
+}
+
+enum BootPhase {
+    Uninitialized,
+    Recovering {
+        hard_a: Option<(u64, HardState)>,
+        hard_b: Option<(u64, HardState)>,
+        hard_state: HardState,
+        entries: Vec<LogEntry<Command>>,
+    },
+    Running,
+}
+
+struct PendingWrite {
+    lba: u64,
+    block: [u8; BLOCK_SIZE],
+}
+
+enum ProposalKind {
+    KvCas { key: String },
+    KvDelete,
+    AcquireLease,
+    RenewLease,
+    ReleaseLease,
+}
+
+struct PendingProposal {
+    req_id: u64,
+    kind: ProposalKind,
+}
+
+enum ReadKind {
+    Status,
+    KvGet { key: String },
+    LeaseGet { name: String },
+}
+
+struct PendingRead {
+    req_id: u64,
+    kind: ReadKind,
+}
+
+struct CoreRaftActor {
+    phase: BootPhase,
+    raft: Option<RaftNode<Command, ()>>,
+    state: ClusterState,
+    hard_state_seq: u64,
+    last_applied: u64,
+    now_ms: u64,
+    next_io_id: u64,
+    next_read_id: u64,
+    io_inflight: Option<(u64, IoOp)>,
+    pending_writes: VecDeque<PendingWrite>,
+    needs_flush: bool,
+    pending_apply: Vec<LogEntry<Command>>,
+    pending_proposals: BTreeMap<u64, PendingProposal>,
+    pending_reads: BTreeMap<u64, PendingRead>,
+    ready_reads: Vec<(u64, u64)>, // (read_id, read_index)
+    queued_reqs: VecDeque<(u64, String, String)>,
+}
+
+impl CoreRaftActor {
+    fn new() -> Self {
+        Self {
+            phase: BootPhase::Uninitialized,
+            raft: None,
+            state: ClusterState::new(),
+            hard_state_seq: 0,
+            last_applied: 0,
+            now_ms: 0,
+            next_io_id: 1,
+            next_read_id: 1,
+            io_inflight: None,
+            pending_writes: VecDeque::new(),
+            needs_flush: false,
+            pending_apply: Vec::new(),
+            pending_proposals: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
+            ready_reads: Vec::new(),
+            queued_reqs: VecDeque::new(),
+        }
+    }
+
+    fn alloc_io_id(&mut self) -> u64 {
+        let id = self.next_io_id;
+        self.next_io_id = self.next_io_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_read_id(&mut self) -> u64 {
+        let id = self.next_read_id;
+        self.next_read_id = self.next_read_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn start_boot_recovery(&mut self, batch: &mut CmdBatchWriter<'_>) {
+        if !matches!(self.phase, BootPhase::Uninitialized) {
+            return;
+        }
+        self.phase = BootPhase::Recovering {
+            hard_a: None,
+            hard_b: None,
+            hard_state: HardState::default(),
+            entries: Vec::new(),
+        };
+        let io_id = self.alloc_io_id();
+        self.io_inflight = Some((io_id, IoOp::ReadHardA));
+        let _ = batch.push_blk_read(io_id, wal::HARD_STATE_LBA_A);
+    }
+
+    fn finish_boot_recovery(&mut self, hard_state: HardState, entries: Vec<LogEntry<Command>>) {
+        let cfg = RaftConfig {
+            heartbeat_interval: 2,
+            election_timeout_min: 4,
+            election_timeout_max: 6,
+            max_entries_per_append: 64,
+        };
+        let mut node = RaftNode::from_persisted(
+            NODE_ID,
+            cfg,
+            MembershipConfig::new([NODE_ID]),
+            hard_state,
+            None,
+            entries,
+            0xA1A8_0008,
+        );
+        // Drive initial ticks so a 1-node voter immediately elects itself Leader and commits
+        // its term's Noop (replaying all persisted WAL entries into `ClusterState`).
+        let mut all_effects = Vec::new();
+        for _ in 0..(cfg.election_timeout_max + 2) {
+            let effs = node.step(RaftEvent::Tick);
+            all_effects.extend(effs);
+            if node.role() == RaftRole::Leader {
+                break;
+            }
+        }
+        self.raft = Some(node);
+        self.phase = BootPhase::Running;
+        self.ingest_raft_effects(all_effects);
+    }
+
+    fn ingest_raft_effects(&mut self, effects: Vec<RaftEffect<Command, ()>>) {
+        for eff in effects {
+            match eff {
+                RaftEffect::Persist(PersistEffect::HardState(hs)) => {
+                    self.hard_state_seq = self.hard_state_seq.saturating_add(1);
+                    let mut block = [0u8; BLOCK_SIZE];
+                    wal::encode_hard_state(self.hard_state_seq, &hs, &mut block);
+                    self.pending_writes.push_back(PendingWrite {
+                        lba: wal::hard_state_lba_for_seq(self.hard_state_seq),
+                        block,
+                    });
+                    self.needs_flush = true;
+                }
+                RaftEffect::Persist(PersistEffect::Entries(entries)) => {
+                    for entry in entries {
+                        if let Some(lba) = wal::entry_lba(entry.index) {
+                            let mut block = [0u8; BLOCK_SIZE];
+                            if wal::encode_entry(&entry, &mut block).is_some() {
+                                self.pending_writes.push_back(PendingWrite { lba, block });
+                                self.needs_flush = true;
+                            }
+                        }
+                    }
+                }
+                RaftEffect::Persist(PersistEffect::TruncateEntriesFrom(from_idx)) => {
+                    if let Some(lba) = wal::entry_lba(from_idx) {
+                        self.pending_writes.push_back(PendingWrite {
+                            lba,
+                            block: [0u8; BLOCK_SIZE],
+                        });
+                        self.needs_flush = true;
+                    }
+                }
+                RaftEffect::Persist(PersistEffect::Snapshot(_)) => {}
+                RaftEffect::ApplyEntries(entries) => {
+                    self.pending_apply.extend(entries);
+                }
+                RaftEffect::ReadReady {
+                    read_id,
+                    read_index,
+                } => {
+                    self.ready_reads.push((read_id, read_index));
+                }
+                RaftEffect::Send { .. }
+                | RaftEffect::ApplySnapshot(_)
+                | RaftEffect::BecameLeader { .. } => {}
+            }
+        }
+    }
+
+    fn fail_all_pending(&mut self, msg: &[u8], batch: &mut CmdBatchWriter<'_>) {
+        self.pending_writes.clear();
+        self.needs_flush = false;
+        self.pending_apply.clear();
+        let proposals = core::mem::take(&mut self.pending_proposals);
+        for (_, p) in proposals {
+            let _ = batch.push_reply_http(p.req_id, 500, msg);
+        }
+        let reads = core::mem::take(&mut self.pending_reads);
+        for (_, r) in reads {
+            let _ = batch.push_reply_http(r.req_id, 500, msg);
+        }
+        self.ready_reads.clear();
+        while let Some((req_id, _, _)) = self.queued_reqs.pop_front() {
+            let _ = batch.push_reply_http(req_id, 500, msg);
+        }
+    }
+
+    /// Strict durability pump:
+    /// 1. Drain all `pending_writes` one 4 KiB block at a time (fits inside 8 KiB `OUT_BUF`).
+    /// 2. Issue `BlockFlush` and wait for `BlockFlushDone`.
+    /// 3. ONLY after flush succeeds, apply `pending_apply` to `ClusterState`, reply to committed
+    ///    proposals, serve linearizable reads, and dequeue the next HTTP request!
+    fn pump(&mut self, batch: &mut CmdBatchWriter<'_>) {
+        if !matches!(self.phase, BootPhase::Running) {
+            return;
+        }
+        loop {
+            if self.io_inflight.is_some() {
+                return;
+            }
+            if let Some(w) = self.pending_writes.pop_front() {
+                let io_id = self.alloc_io_id();
+                self.io_inflight = Some((io_id, IoOp::Write));
+                let _ = batch.push_blk_write(io_id, w.lba, &w.block);
+                return;
+            }
+            if self.needs_flush {
+                self.needs_flush = false;
+                let io_id = self.alloc_io_id();
+                self.io_inflight = Some((io_id, IoOp::Flush));
+                let _ = batch.push_blk_flush(io_id);
+                return;
+            }
+
+            // WAL is 100% durably flushed: safe to apply committed entries and reply!
+            if !self.pending_apply.is_empty() {
+                let entries = core::mem::take(&mut self.pending_apply);
+                for entry in entries {
+                    let outcome = match &entry.payload {
+                        LogPayload::Command(cmd) => self.state.apply_mut(cmd),
+                        LogPayload::Noop | LogPayload::Config(_) => CommandOutcome::Ok,
+                    };
+                    if entry.index > self.last_applied {
+                        self.last_applied = entry.index;
+                    }
+                    if let Some(prop) = self.pending_proposals.remove(&entry.index) {
+                        reply_proposal(prop, entry.index, outcome, batch);
+                    }
+                }
+            }
+
+            // Serve linearizable ReadIndex queries whose `read_index` is now applied.
+            if !self.ready_reads.is_empty() {
+                let mut still_waiting = Vec::new();
+                let ready = core::mem::take(&mut self.ready_reads);
+                for (read_id, read_index) in ready {
+                    if self.last_applied >= read_index {
+                        if let Some(pr) = self.pending_reads.remove(&read_id) {
+                            self.reply_read(pr, batch);
+                        }
+                    } else {
+                        still_waiting.push((read_id, read_index));
+                    }
+                }
+                self.ready_reads = still_waiting;
+            }
+
+            // Dequeue next HTTP request if any.
+            let Some((req_id, method, path)) = self.queued_reqs.pop_front() else {
+                return;
+            };
+            self.dispatch_http(req_id, &method, &path, batch);
+            // Loop back to immediately submit any WAL writes generated by `dispatch_http`.
+        }
+    }
+
+    fn reply_read(&self, pr: PendingRead, batch: &mut CmdBatchWriter<'_>) {
+        let mut buf = FmtBuf::<256>::new();
+        match pr.kind {
+            ReadKind::Status => {
+                let Some(raft) = self.raft.as_ref() else {
+                    let _ = batch.push_reply_http(pr.req_id, 503, b"not ready\n");
+                    return;
+                };
+                let role = match raft.role() {
+                    RaftRole::Leader => "Leader",
+                    RaftRole::Follower => "Follower",
+                    RaftRole::Candidate => "Candidate",
+                    RaftRole::PreCandidate => "PreCandidate",
+                };
+                let _ = writeln!(
+                    buf,
+                    "role={role} term={} commit={} applied={} node={} kv={} leases={}",
+                    raft.current_term(),
+                    raft.commit_index(),
+                    self.last_applied,
+                    raft.id.0,
+                    self.state.kv.len(),
+                    self.state.leases.len(),
+                );
+                let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
+            }
+            ReadKind::KvGet { key } => {
+                if let Some(entry) = self.state.kv.get(&key) {
+                    let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
+                    let _ = writeln!(buf, "kv key={key} val={val} ver={}", entry.version);
+                    let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
+                } else {
+                    let _ = batch.push_reply_http(pr.req_id, 404, b"not found\n");
+                }
+            }
+            ReadKind::LeaseGet { name } => {
+                if let Some(lease) = self.state.leases.get(&name) {
+                    let expired = lease.is_expired(self.now_ms);
+                    let _ = writeln!(
+                        buf,
+                        "lease name={} holder={} fence={} exp={} expired={}",
+                        lease.name, lease.holder, lease.fence_token, lease.expires_at_ms, expired
+                    );
+                    let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
+                } else {
+                    let _ = batch.push_reply_http(pr.req_id, 404, b"not found\n");
+                }
+            }
+        }
+    }
+
+    fn start_read_index(&mut self, req_id: u64, kind: ReadKind, batch: &mut CmdBatchWriter<'_>) {
+        let Some(raft) = self.raft.as_ref() else {
+            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            return;
+        };
+        if !raft.can_serve_linearizable_read() {
+            let _ = batch.push_reply_http(req_id, 503, b"not leader\n");
+            return;
+        }
+        let read_id = self.alloc_read_id();
+        self.pending_reads
+            .insert(read_id, PendingRead { req_id, kind });
+        let effs = self
+            .raft
+            .as_mut()
+            .unwrap()
+            .step(RaftEvent::ReadIndex(read_id));
+        self.ingest_raft_effects(effs);
+    }
+
+    fn propose_cmd(
+        &mut self,
+        req_id: u64,
+        cmd: Command,
+        kind: ProposalKind,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
+        let Some(raft) = self.raft.as_mut() else {
+            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            return;
+        };
+        if raft.role() != RaftRole::Leader {
+            let _ = batch.push_reply_http(req_id, 503, b"not leader\n");
+            return;
+        }
+        let next_idx = raft.last_log_index().saturating_add(1);
+        if wal::entry_lba(next_idx).is_none() {
+            let _ = batch.push_reply_http(req_id, 507, b"wal full\n");
+            return;
+        }
+        let effs = raft.step(RaftEvent::Propose(cmd));
+        let proposed_idx = raft.last_log_index();
+        if proposed_idx != next_idx {
+            let _ = batch.push_reply_http(req_id, 503, b"propose rejected\n");
+            return;
+        }
+        self.pending_proposals
+            .insert(proposed_idx, PendingProposal { req_id, kind });
+        self.ingest_raft_effects(effs);
+    }
+
+    fn dispatch_http(
+        &mut self,
+        req_id: u64,
+        method: &str,
+        raw_path: &str,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
+        let (path, query) = match raw_path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_path, None),
+        };
+        let cas_expected = match query {
+            None => Some(None),
+            Some(q) => parse_cas_query(q).map(Some),
+        };
+
+        if method == "GET" && path == "/raft/status" {
+            self.start_read_index(req_id, ReadKind::Status, batch);
+            return;
+        }
+
+        if let Some(rest) = path.strip_prefix("/raft/kv/") {
+            match method {
+                "GET" => {
+                    if rest.is_empty() || rest.contains('/') {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad key\n");
+                        return;
+                    }
+                    self.start_read_index(
+                        req_id,
+                        ReadKind::KvGet {
+                            key: rest.to_string(),
+                        },
+                        batch,
+                    );
+                }
+                "POST" => {
+                    let Some((key, val)) = rest.split_once('/') else {
+                        let _ = batch.push_reply_http(req_id, 400, b"expected /raft/kv/<k>/<v>\n");
+                        return;
+                    };
+                    let Some(expected_version) = cas_expected else {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad cas query\n");
+                        return;
+                    };
+                    if key.is_empty() || val.is_empty() || val.contains('/') {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad kv args\n");
+                        return;
+                    }
+                    self.propose_cmd(
+                        req_id,
+                        Command::KvCas {
+                            key: key.to_string(),
+                            expected_version,
+                            value: val.as_bytes().to_vec(),
+                            now_ms: self.now_ms,
+                        },
+                        ProposalKind::KvCas {
+                            key: key.to_string(),
+                        },
+                        batch,
+                    );
+                }
+                "DELETE" => {
+                    let Some(expected_version) = cas_expected else {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad cas query\n");
+                        return;
+                    };
+                    if rest.is_empty() || rest.contains('/') {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad key\n");
+                        return;
+                    }
+                    self.propose_cmd(
+                        req_id,
+                        Command::KvDelete {
+                            key: rest.to_string(),
+                            expected_version,
+                        },
+                        ProposalKind::KvDelete,
+                        batch,
+                    );
+                }
+                _ => {
+                    let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+                }
+            }
+            return;
+        }
+
+        if let Some(rest) = path.strip_prefix("/raft/lease/") {
+            if method == "GET" {
+                if rest.is_empty() || rest.contains('/') {
+                    let _ = batch.push_reply_http(req_id, 400, b"bad lease name\n");
+                    return;
+                }
+                self.start_read_index(
+                    req_id,
+                    ReadKind::LeaseGet {
+                        name: rest.to_string(),
+                    },
+                    batch,
+                );
+                return;
+            }
+            if method == "POST" {
+                let segs: Vec<&str> = rest.split('/').collect();
+                match segs.as_slice() {
+                    ["acquire", name, holder, ttl_s] => {
+                        let Ok(ttl_ms) = ttl_s.parse::<u64>() else {
+                            let _ = batch.push_reply_http(req_id, 400, b"bad ttl\n");
+                            return;
+                        };
+                        self.propose_cmd(
+                            req_id,
+                            Command::AcquireLease {
+                                name: (*name).to_string(),
+                                holder: (*holder).to_string(),
+                                ttl_ms,
+                                now_ms: self.now_ms,
+                                generation: None,
+                            },
+                            ProposalKind::AcquireLease,
+                            batch,
+                        );
+                        return;
+                    }
+                    ["acquire", name, holder, ttl_s, gen_s] => {
+                        let (Ok(ttl_ms), Ok(lease_gen)) =
+                            (ttl_s.parse::<u64>(), gen_s.parse::<u64>())
+                        else {
+                            let _ = batch.push_reply_http(req_id, 400, b"bad acquire args\n");
+                            return;
+                        };
+                        self.propose_cmd(
+                            req_id,
+                            Command::AcquireLease {
+                                name: (*name).to_string(),
+                                holder: (*holder).to_string(),
+                                ttl_ms,
+                                now_ms: self.now_ms,
+                                generation: Some(lease_gen),
+                            },
+                            ProposalKind::AcquireLease,
+                            batch,
+                        );
+                        return;
+                    }
+                    ["renew", name, holder, fence_s, ttl_s] => {
+                        let (Ok(fence_token), Ok(ttl_ms)) =
+                            (fence_s.parse::<u64>(), ttl_s.parse::<u64>())
+                        else {
+                            let _ = batch.push_reply_http(req_id, 400, b"bad renew args\n");
+                            return;
+                        };
+                        self.propose_cmd(
+                            req_id,
+                            Command::RenewLease {
+                                name: (*name).to_string(),
+                                holder: (*holder).to_string(),
+                                fence_token,
+                                ttl_ms,
+                                now_ms: self.now_ms,
+                            },
+                            ProposalKind::RenewLease,
+                            batch,
+                        );
+                        return;
+                    }
+                    ["release", name, holder, fence_s] => {
+                        let Ok(fence_token) = fence_s.parse::<u64>() else {
+                            let _ = batch.push_reply_http(req_id, 400, b"bad fence\n");
+                            return;
+                        };
+                        self.propose_cmd(
+                            req_id,
+                            Command::ReleaseLease {
+                                name: (*name).to_string(),
+                                holder: (*holder).to_string(),
+                                fence_token,
+                            },
+                            ProposalKind::ReleaseLease,
+                            batch,
+                        );
+                        return;
+                    }
+                    _ => {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad lease route\n");
+                        return;
+                    }
+                }
+            }
+            let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+            return;
+        }
+
+        let _ = batch.push_reply_http(req_id, 404, b"not found\n");
+    }
+
+    fn handle_input(&mut self, input: ActorInput<'_>, out: &mut [u8; MAX_ACTOR_IO_LEN]) -> usize {
+        let mut batch = CmdBatchWriter::new(out);
+
+        match input {
+            ActorInput::Tick { now_ms } => {
+                if now_ms > self.now_ms {
+                    self.now_ms = now_ms;
+                }
+                match self.phase {
+                    BootPhase::Uninitialized => self.start_boot_recovery(&mut batch),
+                    BootPhase::Recovering { .. } => {}
+                    BootPhase::Running => {
+                        if let Some(raft) = self.raft.as_mut() {
+                            let effs = raft.step(RaftEvent::Tick);
+                            self.ingest_raft_effects(effs);
+                        }
+                        self.pump(&mut batch);
+                    }
+                }
+            }
+            ActorInput::HttpReq {
+                req_id,
+                method,
+                path,
+            } => {
+                let (Ok(m), Ok(p)) = (core::str::from_utf8(method), core::str::from_utf8(path))
+                else {
+                    let _ = batch.push_reply_http(req_id, 400, b"non-utf8 request\n");
+                    return batch.finish().unwrap_or(0);
+                };
+                if self.queued_reqs.len() >= MAX_QUEUED_REQS {
+                    let _ = batch.push_reply_http(req_id, 503, b"raft queue full\n");
+                    return batch.finish().unwrap_or(0);
+                }
+                self.queued_reqs
+                    .push_back((req_id, m.to_string(), p.to_string()));
+                if matches!(self.phase, BootPhase::Uninitialized) {
+                    self.start_boot_recovery(&mut batch);
+                } else {
+                    self.pump(&mut batch);
+                }
+            }
+            ActorInput::BlockReadDone { io_id, ok, data } => {
+                let Some((exp_id, op)) = self.io_inflight else {
+                    return batch.finish().unwrap_or(0);
+                };
+                if exp_id != io_id {
+                    return batch.finish().unwrap_or(0);
+                }
+                self.io_inflight = None;
+
+                if !ok {
+                    self.phase = BootPhase::Uninitialized;
+                    self.fail_all_pending(b"wal read error\n", &mut batch);
+                    return batch.finish().unwrap_or(0);
+                }
+
+                match op {
+                    IoOp::ReadHardA => {
+                        if let BootPhase::Recovering { hard_a, .. } = &mut self.phase {
+                            *hard_a = wal::decode_hard_state(data);
+                        }
+                        let next_id = self.alloc_io_id();
+                        self.io_inflight = Some((next_id, IoOp::ReadHardB));
+                        let _ = batch.push_blk_read(next_id, wal::HARD_STATE_LBA_B);
+                    }
+                    IoOp::ReadHardB => {
+                        if let BootPhase::Recovering {
+                            hard_a,
+                            hard_b,
+                            hard_state,
+                            ..
+                        } = &mut self.phase
+                        {
+                            *hard_b = wal::decode_hard_state(data);
+                            let (seq, hs) = wal::pick_latest_hard_state(hard_a.clone(), hard_b.clone());
+                            self.hard_state_seq = seq;
+                            *hard_state = hs;
+                        }
+                        let next_id = self.alloc_io_id();
+                        self.io_inflight = Some((next_id, IoOp::ScanLog { next_idx: 1 }));
+                        let _ = batch.push_blk_read(next_id, wal::LOG_BASE_LBA);
+                    }
+                    IoOp::ScanLog { next_idx } => {
+                        let done = if let BootPhase::Recovering {
+                            hard_state,
+                            entries,
+                            ..
+                        } = &mut self.phase
+                        {
+                            match wal::decode_entry(data) {
+                                Some(e)
+                                    if e.index == next_idx
+                                        && e.term <= hard_state.current_term =>
+                                {
+                                    entries.push(e);
+                                    if let Some(next_lba) = wal::entry_lba(next_idx + 1) {
+                                        let next_id = self.alloc_io_id();
+                                        self.io_inflight = Some((
+                                            next_id,
+                                            IoOp::ScanLog {
+                                                next_idx: next_idx + 1,
+                                            },
+                                        ));
+                                        let _ = batch.push_blk_read(next_id, next_lba);
+                                        None
+                                    } else {
+                                        Some((
+                                            hard_state.clone(),
+                                            core::mem::take(entries),
+                                        ))
+                                    }
+                                }
+                                _ => Some((hard_state.clone(), core::mem::take(entries))),
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some((hs, entries)) = done {
+                            self.finish_boot_recovery(hs, entries);
+                            self.pump(&mut batch);
+                        }
+                    }
+                    IoOp::Write | IoOp::Flush => {}
+                }
+            }
+            ActorInput::BlockWriteDone { io_id, ok } => {
+                if self.io_inflight != Some((io_id, IoOp::Write)) {
+                    return batch.finish().unwrap_or(0);
+                }
+                self.io_inflight = None;
+                if !ok {
+                    self.fail_all_pending(b"wal write error\n", &mut batch);
+                } else {
+                    self.pump(&mut batch);
+                }
+            }
+            ActorInput::BlockFlushDone { io_id, ok } => {
+                if self.io_inflight != Some((io_id, IoOp::Flush)) {
+                    return batch.finish().unwrap_or(0);
+                }
+                self.io_inflight = None;
+                if !ok {
+                    self.fail_all_pending(b"wal flush error\n", &mut batch);
+                } else {
+                    self.pump(&mut batch);
+                }
+            }
+        }
+
+        batch.finish().unwrap_or(0)
+    }
+}
+
+fn parse_cas_query(q: &str) -> Option<u64> {
+    let val = q.strip_prefix("cas=")?;
+    val.parse::<u64>().ok()
+}
+
+fn reply_proposal(
+    prop: PendingProposal,
+    log_idx: u64,
+    outcome: CommandOutcome,
+    batch: &mut CmdBatchWriter<'_>,
+) {
+    let mut buf = FmtBuf::<256>::new();
+    match (prop.kind, outcome) {
+        (ProposalKind::KvCas { key }, CommandOutcome::Kv(entry)) => {
+            let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
+            let _ = writeln!(buf, "kv key={key} val={val} ver={} idx={log_idx}", entry.version);
+            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
+        }
+        (ProposalKind::KvDelete, CommandOutcome::Ok) => {
+            let _ = writeln!(buf, "deleted idx={log_idx}");
+            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
+        }
+        (ProposalKind::AcquireLease | ProposalKind::RenewLease, CommandOutcome::Lease(lease)) => {
+            let _ = writeln!(
+                buf,
+                "lease name={} holder={} fence={} exp={} idx={log_idx}",
+                lease.name, lease.holder, lease.fence_token, lease.expires_at_ms
+            );
+            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
+        }
+        (ProposalKind::ReleaseLease, CommandOutcome::Ok) => {
+            let _ = writeln!(buf, "released idx={log_idx}");
+            let _ = batch.push_reply_http(prop.req_id, 200, buf.as_bytes());
+        }
+        (_, CommandOutcome::LeaseStale { high_water_mark }) => {
+            let _ = writeln!(buf, "stale hwm={high_water_mark}");
+            let _ = batch.push_reply_http(prop.req_id, 409, buf.as_bytes());
+        }
+        (_, CommandOutcome::Conflict) => {
+            let _ = batch.push_reply_http(prop.req_id, 409, b"conflict\n");
+        }
+        _ => {
+            let _ = batch.push_reply_http(prop.req_id, 500, b"unexpected outcome\n");
+        }
+    }
+}
+
+struct WasmCell<T>(UnsafeCell<T>);
+// Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
+unsafe impl<T> Sync for WasmCell<T> {}
+
+static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> = WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
+static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
+    WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
+static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell(UnsafeCell::new(None));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_alloc(len: u32) -> u32 {
+    if (len as usize) > MAX_ACTOR_IO_LEN {
+        return 0;
+    }
+    IN_BUF.0.get() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
+    let expected_ptr = IN_BUF.0.get() as u32;
+    let len_usize = len as usize;
+    let out = unsafe { &mut *OUT_BUF.0.get() };
+
+    if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
+        let batch = CmdBatchWriter::new(out);
+        let n = batch.finish().unwrap_or(0);
+        return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
+    }
+
+    let input_bytes = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
+    let actor_slot = unsafe { &mut *ACTOR.0.get() };
+    let actor = actor_slot.get_or_insert_with(CoreRaftActor::new);
+
+    let out_len = match decode_input(input_bytes) {
+        Some(ev) => actor.handle_input(ev, out),
+        None => {
+            let batch = CmdBatchWriter::new(out);
+            batch.finish().unwrap_or(0)
+        }
+    };
+    ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64)
+}
+
+/// Export minimal 48-byte snapshot (durable state lives on the Raft WAL and replays on start).
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_export_state() -> u64 {
+    let out = unsafe { &mut *OUT_BUF.0.get() };
+    out[0..48].fill(0);
+    out[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ((out.as_ptr() as u32 as u64) << 32) | 48u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
+    let expected_ptr = IN_BUF.0.get() as u32;
+    if ptr != expected_ptr || len != 48 {
+        return 0;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alakir_healthcheck() -> u32 {
+    1
+}

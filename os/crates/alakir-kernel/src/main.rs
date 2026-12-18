@@ -136,7 +136,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     }
 
     kprintln!(
-        "EL1: ALL SLICE 07 CHECKS PASSED (total_preempt_irqs={})",
+        "EL1: ALL SLICE 08 CHECKS PASSED (total_preempt_irqs={})",
         proc::preempt_irq_count()
     );
     psci::system_off();

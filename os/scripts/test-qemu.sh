@@ -17,14 +17,22 @@ BIN_DIR="$TEST_TARGET_DIR/aarch64-unknown-none/$PROFILE"
 CWASM_PATH="$TEST_TARGET_DIR/counter_actor.test-hooks.cwasm"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring)..."
+    echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-ring, core-raft)..."
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-ring
+    cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building wasm-aot host tool ($HOST_TRIPLE)..."
     cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml \
         --target "$HOST_TRIPLE" --release
 
-    echo "==> Verifying production (no test-hooks) actors (v1/v2/v3) + netd + kernel compile..."
+    echo "==> Building core-raft Wasm actor (reusing alakir-core::raft + ClusterState)..."
+    cargo build --offline --manifest-path actors/core-raft/Cargo.toml \
+        --target wasm32-unknown-unknown --release
+    "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
+        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/core_raft.wasm" \
+        "$CARGO_TARGET_DIR/core_raft.cwasm"
+
+    echo "==> Verifying production (no test-hooks) actors (v1/v2/v3 + core-raft) + netd + kernel compile..."
     cargo build --offline --manifest-path actors/counter-actor/Cargo.toml \
         --target wasm32-unknown-unknown --release
     "$CARGO_TARGET_DIR/$HOST_TRIPLE/release/wasm-aot" \
@@ -43,6 +51,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_CWASM="$CARGO_TARGET_DIR/counter_actor.cwasm" \
     ALAKIR_COUNTER_V2_CWASM="$CARGO_TARGET_DIR/counter_actor_v2.cwasm" \
     ALAKIR_COUNTER_V3_CWASM="$CARGO_TARGET_DIR/counter_actor_v3.cwasm" \
+    ALAKIR_CORE_RAFT_CWASM="$CARGO_TARGET_DIR/core_raft.cwasm" \
         cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
     PROD_BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
@@ -82,6 +91,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
     ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
+    ALAKIR_CORE_RAFT_CWASM="$CARGO_TARGET_DIR/core_raft.cwasm" \
         cargo build --offline -p alakir-wasm-sys --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
@@ -350,6 +360,65 @@ def run_boot(
             print(f"    HTTP GET / (after v3 rollback) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and body == "alakir-os wasm-v2 counter=12 (swaps=1)\n", f"post-rollback got {body!r}"
 
+            # 11. Slice 08: Resident core-raft Wasm actor (alakir-core::raft + Chubby leases + CAS-KV)
+            st, body = http_req(port, "GET", "/raft/status")
+            print(f"    HTTP GET /raft/status -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "role=Leader term=1 " in body and "node=1 kv=0 leases=0" in body, f"bad raft status: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/kv/cluster/alakir-os?cas=0")
+            print(f"    HTTP POST /raft/kv/cluster/alakir-os?cas=0 -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body.startswith("kv key=cluster val=alakir-os ver=1 "), f"kv create failed: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/kv/cluster/wrong?cas=0")
+            assert st == 409 and body == "conflict\n", f"expected CAS conflict, got {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/kv/cluster/v2?cas=1")
+            assert st == 200 and body.startswith("kv key=cluster val=v2 ver=2 "), f"kv cas update failed: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/raft/kv/cluster")
+            assert st == 200 and body == "kv key=cluster val=v2 ver=2\n", f"kv get failed: {st} {body!r}"
+
+            # Chubby leases with strictly monotonic fencing tokens & generation high-water marks
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-1/60000/10")
+            print(f"    HTTP POST /raft/lease/acquire (gen=10) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "lease name=pg-main holder=node-1 fence=1 " in body, f"lease1 failed: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-2/60000/11")
+            assert st == 409 and body == "conflict\n", f"expected lease conflict, got {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/release/pg-main/node-1/1")
+            assert st == 200 and body.startswith("released idx="), f"lease release failed: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-2/60000/9")
+            assert st == 409 and body == "stale hwm=10\n", f"expected stale hwm=10, got {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-2/60000/11")
+            print(f"    HTTP POST /raft/lease/acquire (gen=11) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "lease name=pg-main holder=node-2 fence=2 " in body, f"lease2 failed: {st} {body!r}"
+        else:
+            # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + Chubby leases & fencing tokens!
+            st, body = http_req(port, "GET", "/raft/status")
+            print(f"    HTTP GET /raft/status (after reboot) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "role=Leader term=2 " in body and "kv=1 leases=1" in body, f"reboot raft status bad: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/raft/kv/cluster")
+            print(f"    HTTP GET /raft/kv/cluster (after reboot) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and body == "kv key=cluster val=v2 ver=2\n", f"reboot kv lost: {st} {body!r}"
+
+            st, body = http_req(port, "GET", "/raft/lease/pg-main")
+            print(f"    HTTP GET /raft/lease/pg-main (after reboot) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "lease name=pg-main holder=node-2 fence=2 " in body, f"reboot lease lost: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-3/60000/10")
+            assert st == 409 and body == "stale hwm=11\n", f"reboot hwm lost: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/release/pg-main/node-2/2")
+            assert st == 200 and body.startswith("released idx="), f"reboot release failed: {st} {body!r}"
+
+            st, body = http_req(port, "POST", "/raft/lease/acquire/pg-main/node-3/60000/12")
+            print(f"    HTTP POST /raft/lease/acquire (reboot gen=12) -> {st} {body.strip()!r}", flush=True)
+            assert st == 200 and "lease name=pg-main holder=node-3 fence=3 " in body, f"reboot monotonic fence failed: {st} {body!r}"
+
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
         assert status == 200 and body == "bye\n", f"unexpected shutdown response: {status} {body!r}"
@@ -381,7 +450,7 @@ def run_boot(
         out,
         re.M,
     )
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft, zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) — resetting Store", out, re.M)
@@ -397,12 +466,12 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 07 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 08 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
 run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01..07 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..08 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft) verified in QEMU!")
 PY
