@@ -28,6 +28,12 @@ pub const SYS_YIELD: u64 = 15;
 pub const SYS_NOTIFY: u64 = 16;
 pub const SYS_START: u64 = 17;
 pub const SYS_GETRANDOM: u64 = 18;
+pub const SYS_MAP_ANON: u64 = 19;
+pub const SYS_UNMAP_ANON: u64 = 20;
+
+/// Strict W^X protection flags for `SYS_MAP_ANON` (never executable, never device).
+pub const ANON_PROT_RO: u64 = 1;
+pub const ANON_PROT_RW: u64 = 2;
 
 /// Maximum bytes returned by a single `SYS_GETRANDOM` call.
 pub const MAX_GETRANDOM_LEN: usize = 64;
@@ -69,6 +75,10 @@ pub const USER_STACK_PAGES: u64 = 32;
 pub const USER_STACK_GUARD_VA: u64 = USER_STACK_BASE - 4096;
 pub const USER_STACK_END: u64 = USER_STACK_BASE + USER_STACK_PAGES * 4096;
 pub const USER_ANON_HEAP_BASE: u64 = 0x0000_0000_1000_0000;
+/// Upper half of the anonymous heap window (`0x3000_0000..0x5000_0000`), used by EL1 when
+/// `SYS_MAP_ANON` is invoked with `va_hint == 0` so direct large allocations never collide with
+/// the contiguous `brk`-style small-object arena growing upward from `USER_ANON_HEAP_BASE`.
+pub const USER_ANON_LARGE_BASE: u64 = 0x0000_0000_3000_0000;
 pub const USER_ANON_HEAP_END: u64 = 0x0000_0000_5000_0000;
 pub const USER_VA_MAX: u64 = 1u64 << 39;
 
@@ -302,6 +312,7 @@ pub const INIT_MODE_FAULT_KERNEL_READ: u64 = 1;
 pub const INIT_MODE_FAULT_WX_WRITE: u64 = 2;
 pub const INIT_MODE_PREEMPT_SPIN: u64 = 3;
 pub const INIT_MODE_EXIT_SILENT: u64 = 4;
+pub const INIT_MODE_ANON_MEM_TEST: u64 = 5;
 
 /// Well-known capability slots handed to PID 1 (`supervisor`) by EL1.
 pub const SUP_CAP_ROOT: CapSlot = CapSlot(0);
@@ -741,6 +752,42 @@ pub mod user {
             );
         }
         SysError::from_raw(ret).map(PhysAddr)
+    }
+
+    /// Map `pages` zeroed private anonymous 4 KiB pages inside `USER_ANON_HEAP_BASE..USER_ANON_HEAP_END`.
+    /// Passing `va_hint == VirtAddr(0)` lets EL1 choose an unmapped VA in `USER_ANON_LARGE_BASE..`.
+    /// `prot` must be `ANON_PROT_RO` or `ANON_PROT_RW` (strict W^X: never executable).
+    #[inline(always)]
+    pub fn map_anon(va_hint: VirtAddr, pages: u64, prot: u64) -> Result<VirtAddr, SysError> {
+        let ret: i64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_MAP_ANON,
+                inlateout("x0") va_hint.0 => ret,
+                in("x1") pages,
+                in("x2") prot,
+                options(nostack),
+            );
+        }
+        SysError::from_raw(ret).map(VirtAddr)
+    }
+
+    /// Unmap `pages` private anonymous 4 KiB pages previously mapped by `map_anon`, returning
+    /// their physical frames to the EL1 4 KiB PMM zone and crediting the process quota back.
+    #[inline(always)]
+    pub fn unmap_anon(va: VirtAddr, pages: u64) -> Result<(), SysError> {
+        let ret: i64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_UNMAP_ANON,
+                inlateout("x0") va.0 => ret,
+                in("x1") pages,
+                options(nostack),
+            );
+        }
+        SysError::from_raw(ret).map(|_| ())
     }
 
     #[inline(always)]

@@ -19,9 +19,10 @@ use alakir_ring::{
     TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
-    MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0,
-    NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP,
-    NETD_CAP_WORKER1_EP, PhysAddr, SysError, VirtAddr, WORKER_COUNT, uprintln, user,
+    ANON_PROT_RW, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
+    NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP,
+    NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr, SysError, VirtAddr, WORKER_COUNT, uprintln,
+    user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -756,7 +757,8 @@ fn run() -> Result<(), SysError> {
     let mut worker_dead = [false; WORKER_COUNT];
     let mut worker_rr = 0usize;
 
-    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty).
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty),
+    // and ZERO anonymous heap quota (strictly heapless).
     user::verify_cap_hygiene(
         TAG,
         9,
@@ -764,6 +766,12 @@ fn run() -> Result<(), SysError> {
         VirtAddr(0x0051_0000),
         VirtAddr(0x0080_0000),
         VirtAddr(0x0070_0000),
+    )?;
+    user::expect_err(
+        user::map_anon(VirtAddr(0), 1, ANON_PROT_RW),
+        SysError::NoMem,
+        TAG,
+        "heapless netd zero anon quota",
     )?;
 
     let dma_pa = user::alloc_dma(NET_DMA_PAGES, DMA_VA)?;

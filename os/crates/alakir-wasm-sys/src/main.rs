@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::panic::PanicInfo;
 
-use alakir_heap::El0Heap;
+use alakir_heap::OsHeap;
 use alakir_os_abi::{
     ActorCmd, ActorInput, BLOCK_SIZE, CmdBatchIter, EGRESS_TARGET_S3, MAX_ACTOR_IO_LEN,
     MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
@@ -33,7 +33,7 @@ use wasmtime::{Engine, Module, Trap};
 const TAG: &str = "EL0[wasm-sys]";
 
 #[global_allocator]
-static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: OsHeap = OsHeap::new_os();
 
 static COUNTER_V1_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"));

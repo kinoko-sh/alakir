@@ -25,7 +25,7 @@ use core::fmt::Write as _;
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 
-use alakir_heap::El0Heap;
+use alakir_heap::OsHeap;
 use alakir_os_abi::{
     APP_FORMAT_AP01, APP_FORMAT_WM01, AppFloorWire, EGRESS_TARGET_S3, MAX_APP_BUNDLE_BYTES,
     MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN,
@@ -68,7 +68,7 @@ use crate::session::{
 pub(crate) const TAG: &str = "EL0[tlsd]";
 
 #[global_allocator]
-static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: OsHeap = OsHeap::new_os();
 
 // Above `USER_STACK_BASE` (0x0200_0000..0x0202_0000).
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);

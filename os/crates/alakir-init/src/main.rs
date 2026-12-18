@@ -4,8 +4,10 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO,
-    INIT_MODE_PREEMPT_SPIN, KERNEL_VMA_BASE, SysError, VirtAddr, uprintln, user,
+    ANON_PROT_RO, ANON_PROT_RW, INIT_MODE_ANON_MEM_TEST, INIT_MODE_EXIT_SILENT,
+    INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
+    KERNEL_VMA_BASE, SysError, USER_ANON_HEAP_BASE, USER_ANON_HEAP_END, USER_ANON_LARGE_BASE,
+    USER_STACK_BASE, VirtAddr, uprintln, user,
 };
 
 fn run(mode: u64) -> Result<(), SysError> {
@@ -62,6 +64,103 @@ fn run(mode: u64) -> Result<(), SysError> {
             Ok(())
         }
         INIT_MODE_EXIT_SILENT => Ok(()),
+        INIT_MODE_ANON_MEM_TEST => {
+            // 1. Negative bounds, W^X, and overlap checks.
+            user::expect_err(
+                user::map_anon(VirtAddr(0), 0, ANON_PROT_RW),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon zero pages",
+            )?;
+            user::expect_err(
+                user::map_anon(VirtAddr(0), 1, 0),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon invalid prot 0",
+            )?;
+            user::expect_err(
+                user::map_anon(VirtAddr(0), 1, 4),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon invalid prot exec",
+            )?;
+            user::expect_err(
+                user::map_anon(VirtAddr(USER_STACK_BASE), 1, ANON_PROT_RW),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon outside window (stack)",
+            )?;
+            user::expect_err(
+                user::map_anon(VirtAddr(USER_ANON_HEAP_END), 1, ANON_PROT_RW),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon at window end",
+            )?;
+            user::expect_err(
+                user::unmap_anon(VirtAddr(USER_STACK_BASE), 1),
+                SysError::InvalidArg,
+                "EL0",
+                "unmap_anon stack rejected",
+            )?;
+
+            // 2. Contiguous explicit-VA mapping at `USER_ANON_HEAP_BASE` + zero-init check + double-map rejection.
+            let base = user::map_anon(VirtAddr(USER_ANON_HEAP_BASE), 16, ANON_PROT_RW)?;
+            if base.as_u64() != USER_ANON_HEAP_BASE {
+                return Err(SysError::Fault);
+            }
+            user::expect_err(
+                user::map_anon(VirtAddr(USER_ANON_HEAP_BASE), 1, ANON_PROT_RW),
+                SysError::InvalidArg,
+                "EL0",
+                "map_anon double-map",
+            )?;
+            let slice = unsafe { core::slice::from_raw_parts_mut(base.as_usize() as *mut u8, 16 * 4096) };
+            if slice.iter().any(|&b| b != 0) {
+                return Err(SysError::Fault);
+            }
+            slice[0] = 0x5A;
+            slice[16 * 4096 - 1] = 0xA5;
+
+            // 3. Auto-VA (`va_hint == 0`) lands inside `USER_ANON_LARGE_BASE..USER_ANON_HEAP_END`.
+            let auto_va = user::map_anon(VirtAddr(0), 32, ANON_PROT_RW)?;
+            if auto_va.as_u64() < USER_ANON_LARGE_BASE || auto_va.as_u64() >= USER_ANON_HEAP_END {
+                return Err(SysError::Fault);
+            }
+            let ro_va = user::map_anon(VirtAddr(0), 1, ANON_PROT_RO)?;
+            user::verify_ro_shm("EL0", ro_va, "map_anon UserRo check")?;
+
+            // 4. Committed quota check (`ElfId::Init` quota = 512 pages = 2 MiB; 49 pages mapped so far).
+            user::expect_err(
+                user::map_anon(VirtAddr(0), 464, ANON_PROT_RW),
+                SysError::NoMem,
+                "EL0",
+                "map_anon over quota",
+            )?;
+            // Exact remaining quota (463 pages) must succeed!
+            let fill_va = user::map_anon(VirtAddr(0), 463, ANON_PROT_RW)?;
+            // 1 more page must fail with NoMem.
+            user::expect_err(
+                user::map_anon(VirtAddr(0), 1, ANON_PROT_RW),
+                SysError::NoMem,
+                "EL0",
+                "map_anon quota full",
+            )?;
+
+            // 5. Unmap credits quota back & rejects double-unmap.
+            user::unmap_anon(fill_va, 463)?;
+            user::expect_err(
+                user::unmap_anon(fill_va, 463),
+                SysError::InvalidArg,
+                "EL0",
+                "unmap_anon double-unmap",
+            )?;
+            let reuse_va = user::map_anon(VirtAddr(0), 64, ANON_PROT_RW)?;
+            user::unmap_anon(reuse_va, 64)?;
+            user::unmap_anon(ro_va, 1)?;
+            user::unmap_anon(auto_va, 32)?;
+            // Leave `base` (16 pages) intentionally mapped on exit to prove exit reclamation frees it!
+            Ok(())
+        }
         _ => Err(SysError::InvalidArg),
     }
 }

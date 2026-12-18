@@ -17,8 +17,8 @@ Slice 16 removes these walls incrementally across six verifiable sub-slices (`16
 
 ## Sub-Slice Roadmap
 
-1. **`16a-1` — EL1 PMM Zones, Ownership State Machine & Safe Exit Reclamation** *(this milestone)*
-2. **`16a-2` — Committed-Quota `SYS_MAP_ANON` / `SYS_UNMAP_ANON`, Growing Single-VA `El0Heap` & Heapless `netd` Buffer Pool**
+1. **`16a-1` — EL1 PMM Zones, Ownership State Machine & Safe Exit Reclamation** *(done)*
+2. **`16a-2` — Committed-Quota `SYS_MAP_ANON` / `SYS_UNMAP_ANON`, Growing Single-VA `El0Heap` & Heapless `netd`** *(this milestone)*
 3. **`16b-1` — Shared-Memory Slab-Pool IPC** (`<= 1 KiB` inline fast path + `(slot, gen, len)` descriptors for large HTTP/PG/S3 payloads)
 4. **`16b-2` — Dynamic Wasm Guest I/O ABI** (guest `alloc`/`free` or dynamic I/O buffer, `<= max_memory / 4`, host copies metered against fuel, off-stack `out_buf`)
 5. **`16c` — Mini-Neon Variable-Length 4 KiB Slotted Pages, Multi-Block WAL & Flushability Invariant**
@@ -37,7 +37,8 @@ Single-source-of-truth constants live in `os/crates/alakir-syscall/src/lib.rs` a
 | `0x01FF_F000 .. 0x0200_0000` | 4 KiB | **Unmapped EL0 stack guard page** (overflow traps immediately) | Unmapped |
 | `0x0200_0000 .. 0x0202_0000` | 128 KiB | EL0 stack (`USER_STACK_PAGES = 32`) | Private (`PTE_SW_OWNED`) |
 | `0x0202_0000 .. 0x1000_0000` | ~224 MiB | Dynamic SHM / MMIO / DMA mappings (`tlsd`/`wasm-sys`/`wasm-worker`) | Borrowed (never `PTE_SW_OWNED`) |
-| `0x1000_0000 .. 0x5000_0000` | 1 GiB | **Reserved anonymous heap window** (`SYS_MAP_ANON` / `SYS_UNMAP_ANON` in `16a-2`) | Private (`PTE_SW_OWNED` + `PTE_SW_ANON`) |
+| `0x1000_0000 .. 0x3000_0000` | 512 MiB | **Anonymous small-object arena** (`SYS_MAP_ANON` explicit `va_hint`, contiguous `brk`-style growth) | Private (`PTE_SW_OWNED` \| `PTE_SW_ANON`) |
+| `0x3000_0000 .. 0x5000_0000` | 512 MiB | **Anonymous direct large mappings** (`SYS_MAP_ANON(0, ...)`, `>= 64 KiB`, guard-page separated) | Private (`PTE_SW_OWNED` \| `PTE_SW_ANON`) |
 | `0x5000_0000 .. 0x0080_0000_0000` | ~510 GiB | Available upper user VA space (below `1 << 39`) | Reserved |
 
 **Disjointness rule:** ELF loading and `SYS_MAP_MMIO`/`SYS_MAP_SHARED`/`SYS_ALLOC_DMA` MUST reject any range overlapping `USER_STACK_GUARD_VA..USER_STACK_END` or `USER_ANON_HEAP_BASE..USER_ANON_HEAP_END`. Conversely, `16a-2`'s `SYS_MAP_ANON`/`SYS_UNMAP_ANON` MUST only accept ranges strictly within `USER_ANON_HEAP_BASE..USER_ANON_HEAP_END`.
@@ -110,13 +111,30 @@ ARMv8 Stage-1 L3 descriptor bit 55 (`PTE_SW_OWNED = 1 << 55`, within software-de
 
 ---
 
-## 4. Planned Subsequent Sub-Slices (`16a-2` – `16d`)
+## 4. Committed-Quota Anonymous Memory & Growing Single-VA `DynamicEl0Heap` (`16a-2`)
 
-### `16a-2` — Committed-Quota Anon Memory & Growing Single-VA `El0Heap`
-- Add `SYS_MAP_ANON(va_hint_or_0, pages, prot)` and `SYS_UNMAP_ANON(va, pages)` restricted strictly to `USER_ANON_HEAP_BASE..USER_ANON_HEAP_END`, setting `PTE_SW_OWNED | PTE_SW_ANON` (`UserRw` / `UserRo` only, never `UserRx`).
-- **No overcommit:** per-process committed page quotas (`wasm-sys` 24 MiB, `wasm-worker` 24 MiB, `tlsd` 16 MiB, `blkd`/`supervisor`/`client` 2 MiB; sum bounded strictly under physical 4 KiB zone capacity) checked before allocation and credited back on `SYS_UNMAP_ANON` / exit.
-- Replace static 8–12 MiB `.bss` heaps in `alakir-wasm-sys`, `alakir-wasm-worker`, and `alakir-tlsd` with a growing single-VA `El0Heap`: contiguous `brk`-style arena growth for `< 64 KiB` allocations, direct `SYS_MAP_ANON`/`SYS_UNMAP_ANON` for `>= 64 KiB` allocations (eliminating fragmentation when Wasm `Store`s or deploy buffers are allocated and dropped), and in-place `realloc`.
-- **Keep `alakir-netd` heapless:** `netd` continues using zero `alloc` and zero general heap; its payload buffers use a fixed pre-mapped pool instead.
+### EL1 Syscalls & PTE Tagging
+- `SYS_MAP_ANON(va_hint, pages, prot)` (`nr = 19`) and `SYS_UNMAP_ANON(va, pages)` (`nr = 20`) live in `os/crates/alakir-syscall` and `os/crates/alakir-kernel/src/proc/mem_sys.rs`, restricted strictly to `USER_ANON_HEAP_BASE..USER_ANON_HEAP_END` (`0x1000_0000..0x5000_0000`).
+- **Strict W^X:** `prot` accepts ONLY `ANON_PROT_RO` (`PagePerm::UserRo`) or `ANON_PROT_RW` (`PagePerm::UserRw`); executable or device anonymous mappings are rejected with `InvalidArg`.
+- **Separate PTE Bit (`PTE_SW_ANON = 1 << 56`):** Anonymous mappings set `PTE_SW_OWNED | PTE_SW_ANON`. `SYS_UNMAP_ANON` validates every page in the range has BOTH bits before mutating anything, so EL0 can never unmap ELF segments, stack, MMIO, SHM, or DMA.
+- **SMP Break-Before-Make:** `PageTable::unmap_anon_range_and_free` clears L3 PTEs in 64-page batches, broadcasts `dsb ishst; tlbi vae1is/vmalle1is; dsb ish; isb`, and ONLY THEN returns physical frames to the 4 KiB PMM zone. Partial-allocation OOM rolls back atomically via the same helper.
+- **No-Overcommit Committed Quotas:** Per-`ElfId` quotas are enforced in EL1 before frame allocation and credited back on `SYS_UNMAP_ANON` / process exit:
+  - `wasm-sys`: **24 MiB** (6,144 pages)
+  - `wasm-worker` (×2): **24 MiB** each (48 MiB total)
+  - `tlsd`: **16 MiB** (4,096 pages)
+  - `init`: **2 MiB** (512 pages, boot self-tests)
+  - `supervisor`, `blkd`, `client`, `netd`: **0 MiB** (strictly heapless; `netd` explicitly verifies `map_anon` returns `NoMem` at boot)
+  - Production worst-case committed sum (**88 MiB**) plus static ELF/stacks/PTs stays strictly below the ~113 MiB physical 4 KiB PMM zone.
+- **Auto-VA Window Bound:** `va_hint == 0` allocates in `USER_ANON_LARGE_BASE .. USER_ANON_LARGE_BASE + 128 MiB` (`0x3000_0000..0x3800_0000`, 1-page unmapped guard separation), bounding worst-case L3 page-table overhead to <= 64 tables (256 KiB) per daemon.
+
+### Two-Tier `DynamicEl0Heap<P: PageSource>` (`os/crates/alakir-heap`)
+- Eliminates **40 MiB** of static wired `.bss` heaps (`wasm-sys` 12 MiB, 2× `wasm-worker` 24 MiB, `tlsd` 4 MiB); each daemon now uses `static HEAP: OsHeap = OsHeap::new_os();`.
+- **Small tier (`< 64 KiB` or `align > 4 KiB`):** grows contiguously (`brk`-style) upward from `USER_ANON_HEAP_BASE` in `>= 64 KiB` increments, coalesces adjacent free blocks, supports in-place `realloc`, and shrinks trailing free arena pages back to EL1 whenever `>= 128 KiB` accumulate above the `64 KiB` floor.
+- **Large tier (`>= 64 KiB` and `align <= 4 KiB`):** zero-header direct `SYS_MAP_ANON(0, pages)` / `SYS_UNMAP_ANON`, immediate physical reclamation on `drop()`, and zero-copy in-place `realloc` extend/shrink.
+
+---
+
+## 5. Planned Subsequent Sub-Slices (`16b-1` – `16d`)
 
 ### `16b-1` — Shared-Memory Slab-Pool IPC
 - Keep `<= 1 KiB` payloads inline in existing ring records (fast path, zero extra indirection).

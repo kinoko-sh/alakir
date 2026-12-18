@@ -28,6 +28,9 @@ dependencies = [
 [[package]]
 name = "alakir-heap"
 version = "0.1.0"
+dependencies = [
+ "alakir-syscall",
+]
 
 [[package]]
 name = "alakir-init"

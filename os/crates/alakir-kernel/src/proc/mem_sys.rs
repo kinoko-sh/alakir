@@ -1,9 +1,12 @@
 //! EL1 memory-mapping & user-buffer syscalls (`SYS_WRITE`, `SYS_GETRANDOM`,
-//! `SYS_MAP_MMIO`, `SYS_MAP_SHARED`, `SYS_ALLOC_DMA`).
+//! `SYS_MAP_MMIO`, `SYS_MAP_SHARED`, `SYS_ALLOC_DMA`, `SYS_MAP_ANON`, `SYS_UNMAP_ANON`).
+
+use core::arch::asm;
 
 use alakir_syscall::{
-    CapSlot, MAX_GETRANDOM_LEN, PhysAddr, SysError, USER_ANON_HEAP_BASE, USER_ANON_HEAP_END,
-    USER_STACK_END, USER_STACK_GUARD_VA, USER_VA_MAX, USER_VA_MIN, VirtAddr,
+    ANON_PROT_RO, ANON_PROT_RW, CapSlot, MAX_GETRANDOM_LEN, PhysAddr, SysError,
+    USER_ANON_HEAP_BASE, USER_ANON_HEAP_END, USER_ANON_LARGE_BASE, USER_STACK_END,
+    USER_STACK_GUARD_VA, USER_VA_MAX, USER_VA_MIN, VirtAddr,
 };
 
 use crate::cap::KernelCap;
@@ -12,7 +15,15 @@ use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
 use crate::rng;
 use crate::uart::Uart;
 
-use super::{MAX_ALLOC_PAGES, MAX_DYNAMIC_MAPPED_PAGES, MAX_SHARED_PAGES, MAX_WRITE_LEN, Scheduler};
+use super::{
+    MAX_ALLOC_PAGES, MAX_DYNAMIC_MAPPED_PAGES, MAX_MAP_ANON_PAGES, MAX_SHARED_PAGES, MAX_WRITE_LEN,
+    Scheduler,
+};
+
+/// Upper bound of the `va_hint == 0` auto-allocation wrap window (`128 MiB`, 64 L3 tables max =
+/// 256 KiB worst-case page-table overhead per process, >5x the max 24 MiB anon quota).
+const ANON_AUTO_WINDOW_END: u64 = USER_ANON_LARGE_BASE + 128 * 1024 * 1024;
+const _: () = assert!(ANON_AUTO_WINDOW_END <= USER_ANON_HEAP_END);
 
 pub(super) fn validate_free_user_va_range(
     pt: &PageTable,
@@ -237,4 +248,169 @@ pub(super) fn handle_sys_alloc_dma(
     let paddr = pmm::alloc_contiguous_dma_zeroed(pages as usize).ok_or(SysError::NoMem)?;
     map_contiguous_user_range(s, cur, target_va, paddr, pages, PagePerm::UserRw)?;
     Ok(paddr.as_u64())
+}
+
+fn scan_unmapped_anon_run(pt: &PageTable, from_idx: u64, to_idx: u64, pages: u64) -> Option<VirtAddr> {
+    let mut i = from_idx;
+    while i.saturating_add(pages) <= to_idx {
+        let mut run = 0u64;
+        while run < pages {
+            let va = VirtAddr(USER_ANON_LARGE_BASE + (i + run) * PAGE_SIZE);
+            if pt.is_user_mapped(va) {
+                i = i + run + 1;
+                break;
+            }
+            run += 1;
+        }
+        if run == pages {
+            return Some(VirtAddr(USER_ANON_LARGE_BASE + i * PAGE_SIZE));
+        }
+    }
+    None
+}
+
+fn advance_anon_cursor(cursor: u64, mapped_start: u64, mapped_end: u64) -> u64 {
+    let guard_end = mapped_end.saturating_add(PAGE_SIZE);
+    if cursor >= mapped_start && cursor < guard_end {
+        if guard_end >= ANON_AUTO_WINDOW_END {
+            USER_ANON_LARGE_BASE
+        } else {
+            guard_end
+        }
+    } else {
+        cursor
+    }
+}
+
+pub(super) fn handle_sys_map_anon(
+    s: &mut Scheduler,
+    cur: usize,
+    va_hint: VirtAddr,
+    pages: u64,
+    prot: u64,
+) -> Result<u64, SysError> {
+    if pages == 0 || pages > MAX_MAP_ANON_PAGES {
+        return Err(SysError::InvalidArg);
+    }
+    let perm = match prot {
+        ANON_PROT_RO => PagePerm::UserRo,
+        ANON_PROT_RW => PagePerm::UserRw,
+        _ => return Err(SysError::InvalidArg),
+    };
+    let mapped = s.procs[cur].anon_mapped_pages;
+    let quota = s.procs[cur].anon_quota_pages;
+    if mapped.checked_add(pages).is_none_or(|t| t > quota) {
+        return Err(SysError::NoMem);
+    }
+
+    let target_va = {
+        let pt = s.procs[cur].page_table.as_ref().unwrap();
+        if va_hint.as_u64() == 0 {
+            let window_pages = (ANON_AUTO_WINDOW_END - USER_ANON_LARGE_BASE) / PAGE_SIZE;
+            if pages > window_pages {
+                return Err(SysError::NoMem);
+            }
+            let cur_va = s.procs[cur]
+                .anon_next_va
+                .clamp(USER_ANON_LARGE_BASE, ANON_AUTO_WINDOW_END);
+            let start_idx = ((cur_va - USER_ANON_LARGE_BASE) / PAGE_SIZE) % window_pages;
+            scan_unmapped_anon_run(pt, start_idx, window_pages, pages)
+                .or_else(|| scan_unmapped_anon_run(pt, 0, start_idx, pages))
+                .ok_or(SysError::NoMem)?
+        } else {
+            let start = va_hint.as_u64();
+            if !va_hint.is_aligned(PAGE_SIZE) || start < USER_ANON_HEAP_BASE {
+                return Err(SysError::InvalidArg);
+            }
+            let end = start
+                .checked_add(pages * PAGE_SIZE)
+                .ok_or(SysError::InvalidArg)?;
+            if end > USER_ANON_HEAP_END {
+                return Err(SysError::InvalidArg);
+            }
+            for i in 0..pages {
+                if pt.is_user_mapped(va_hint.add(i * PAGE_SIZE)) {
+                    return Err(SysError::InvalidArg);
+                }
+            }
+            va_hint
+        }
+    };
+
+    let owner_pid = cur as u16;
+    let pt = s.procs[cur].page_table.as_mut().unwrap();
+    let mut done = 0u64;
+    let mut map_err: Option<SysError> = None;
+    for i in 0..pages {
+        let Some(pa) = pmm::alloc_owned_zeroed(owner_pid) else {
+            map_err = Some(SysError::NoMem);
+            break;
+        };
+        if let Err(e) = pt.map_anon_page(target_va.add(i * PAGE_SIZE), pa, perm) {
+            pmm::free_owned_or_pt(pa, owner_pid);
+            map_err = Some(e);
+            break;
+        }
+        done += 1;
+    }
+    if let Some(e) = map_err {
+        if done > 0 {
+            pt.unmap_anon_range_and_free(target_va, done);
+        }
+        return Err(e);
+    }
+
+    // Ensure all newly installed L1/L2/L3 PTEs are visible to the hardware page-table walker.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    s.procs[cur].anon_mapped_pages = mapped + pages;
+    let mapped_start = target_va.as_u64();
+    let mapped_end = mapped_start + pages * PAGE_SIZE;
+    if va_hint.as_u64() == 0 {
+        let next = mapped_end.saturating_add(PAGE_SIZE);
+        s.procs[cur].anon_next_va = if next >= ANON_AUTO_WINDOW_END {
+            USER_ANON_LARGE_BASE
+        } else {
+            next
+        };
+    } else if (USER_ANON_LARGE_BASE..ANON_AUTO_WINDOW_END).contains(&mapped_start) {
+        s.procs[cur].anon_next_va =
+            advance_anon_cursor(s.procs[cur].anon_next_va, mapped_start, mapped_end);
+    }
+    Ok(mapped_start)
+}
+
+pub(super) fn handle_sys_unmap_anon(
+    s: &mut Scheduler,
+    cur: usize,
+    va: VirtAddr,
+    pages: u64,
+) -> Result<u64, SysError> {
+    if pages == 0 || pages > MAX_MAP_ANON_PAGES || !va.is_aligned(PAGE_SIZE) {
+        return Err(SysError::InvalidArg);
+    }
+    let start = va.as_u64();
+    if start < USER_ANON_HEAP_BASE {
+        return Err(SysError::InvalidArg);
+    }
+    let end = start
+        .checked_add(pages * PAGE_SIZE)
+        .ok_or(SysError::InvalidArg)?;
+    if end > USER_ANON_HEAP_END {
+        return Err(SysError::InvalidArg);
+    }
+
+    let pt = s.procs[cur].page_table.as_mut().unwrap();
+    // Pass 1: strict all-or-nothing check that every page is an owned anonymous page.
+    for i in 0..pages {
+        if !pt.is_anon_mapped(va.add(i * PAGE_SIZE)) {
+            return Err(SysError::InvalidArg);
+        }
+    }
+    // Pass 2: clear PTEs -> SMP TLBI -> free physical frames back to PMM.
+    pt.unmap_anon_range_and_free(va, pages);
+    s.procs[cur].anon_mapped_pages = s.procs[cur]
+        .anon_mapped_pages
+        .checked_sub(pages)
+        .expect("anon_mapped_pages underflow");
+    Ok(0)
 }

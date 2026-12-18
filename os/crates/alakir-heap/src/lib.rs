@@ -1,23 +1,55 @@
 #![no_std]
 
-//! Minimal first-fit coalescing free-list `#[global_allocator]` over a static EL0 arena.
+//! Growing single-VA EL0 `#[global_allocator]` backed by EL1 `SYS_MAP_ANON` / `SYS_UNMAP_ANON`.
 //!
-//! - Zero external dependencies; usable in both bare-metal `aarch64-unknown-none` EL0 binaries
-//!   and host `cargo test` suites.
-//! - Offset-based free list (`usize`, `NONE = usize::MAX`): zero self-referential pointers,
-//!   completely safe to move by value.
-//! - Strict-provenance pointer derivation: `dealloc` re-derives `AllocHeader` from
-//!   `self.arena_base()` via `.addr()` (never stepping outside caller-narrowed `Unique<T>` provenance)
-//!   and bounds-checks the pointer against the arena.
-//! - Guarded by an `AtomicBool` re-entrancy lock so re-entrant calls never alias `&mut FreeListState`.
+//! Two-tier design eliminating both static `.bss` megabyte arenas and large-object fragmentation:
+//! 1. **Small-object contiguous arena (`< 64 KiB`, or rare `align > 4 KiB`)**:
+//!    - Grows contiguously (`brk`-style) from `USER_ANON_HEAP_BASE` (`0x1000_0000`) in `>= 64 KiB`
+//!      page-aligned increments via explicit `va_hint` calls to `PageSource::map_pages`.
+//!    - Offset-based first-fit coalescing free-list (`usize`, `NONE = usize::MAX`), strict-provenance
+//!      header lookup from `arena_base_ptr`, in-place `realloc`, and automatic tail shrinking when
+//!      `>= 128 KiB` of trailing free pages accumulate above the `64 KiB` floor.
+//! 2. **Large direct mappings (`>= 64 KiB` and `align <= 4 KiB`)**:
+//!    - Mapped directly from EL1 (`va_hint == 0`, upper anon window `0x3000_0000..`) with zero
+//!      header overhead, unmapped immediately on `dealloc`, and extended/shrunk in-place on `realloc`.
+//!
+//! Zero external dependencies; 100% unit-testable on any host architecture via a custom `PageSource`.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+pub const PAGE_SIZE: usize = 4096;
+pub const LARGE_THRESHOLD: usize = 64 * 1024;
 const HEADER_ALIGN: usize = 16;
 const NONE: usize = usize::MAX;
+const ARENA_GROW_MIN_BYTES: usize = 64 * 1024;
+const ARENA_KEEP_MIN_BYTES: usize = 64 * 1024;
+const ARENA_SHRINK_MIN_BYTES: usize = 128 * 1024;
+const ARENA_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Backing anonymous page source (implemented by `SyscallPageSource` on AlakirOS EL0 and by
+/// deterministic quota-enforcing mocks in host `cargo test` suites).
+pub trait PageSource: Sync {
+    /// Preferred base address for the contiguous small-object arena (must be `PAGE_SIZE`-aligned
+    /// and non-zero).
+    fn arena_base_hint(&self) -> usize;
+
+    /// Map `pages` zeroed 4 KiB pages.
+    /// - `va_hint == 0`: choose any unmapped VA disjoint from the contiguous small-object arena.
+    /// - `va_hint != 0`: map strictly at `va_hint`, or return null if unavailable/over-quota.
+    ///
+    /// # Safety
+    /// Caller guarantees `pages > 0` and any non-zero `va_hint` is `PAGE_SIZE`-aligned.
+    unsafe fn map_pages(&self, va_hint: usize, pages: usize) -> *mut u8;
+
+    /// Unmap `pages` 4 KiB pages previously returned by `map_pages` starting at `ptr`.
+    ///
+    /// # Safety
+    /// Caller guarantees `ptr..ptr + pages * PAGE_SIZE` is currently mapped and no longer referenced.
+    unsafe fn unmap_pages(&self, ptr: *mut u8, pages: usize);
+}
 
 #[repr(C, align(16))]
 struct FreeNode {
@@ -31,24 +63,21 @@ struct AllocHeader {
     block_size: usize,   // Total bytes owned by this allocation
 }
 
-#[repr(C, align(4096))]
-struct Arena<const N: usize>([u8; N]);
-
-struct FreeListState {
-    initialized: bool,
-    head: usize, // Arena byte offset of first FreeNode, or `NONE`
+struct HeapState {
+    arena_base: *mut u8,
+    arena_committed: usize,
+    head: usize, // Arena byte offset of first FreeNode, or `NONE` (0 when `arena_committed == 0`)
 }
 
-/// Static first-fit coalescing free-list allocator backed by an `N`-byte page-aligned arena.
-pub struct El0Heap<const N: usize> {
+/// Growing single-VA EL0 allocator parameterized over a [`PageSource`].
+pub struct DynamicEl0Heap<P: PageSource> {
     in_use: AtomicBool,
-    state: UnsafeCell<FreeListState>,
-    arena: UnsafeCell<Arena<N>>,
+    state: UnsafeCell<HeapState>,
+    source: P,
 }
 
-// Safety: `El0Heap` serializes all access to `state` and `arena` via the `in_use` `AtomicBool`
-// guard (no aliasing `&mut FreeListState` is ever constructed concurrently or re-entrantly).
-unsafe impl<const N: usize> Sync for El0Heap<N> {}
+// Safety: all mutable access to `state` and arena metadata is serialized by `in_use`.
+unsafe impl<P: PageSource> Sync for DynamicEl0Heap<P> {}
 
 struct ReentrancyGuard<'a>(&'a AtomicBool);
 
@@ -66,78 +95,76 @@ const fn align_up(v: usize, align: usize) -> Option<usize> {
     }
 }
 
-impl<const N: usize> Default for El0Heap<N> {
-    fn default() -> Self {
-        Self::new()
+#[inline]
+const fn pages_for_bytes(bytes: usize) -> Option<usize> {
+    match align_up(bytes, PAGE_SIZE) {
+        Some(aligned) => Some(aligned / PAGE_SIZE),
+        None => None,
     }
 }
 
-impl<const N: usize> El0Heap<N> {
-    pub const fn new() -> Self {
-        assert!(N >= 4096 && N.is_multiple_of(HEADER_ALIGN));
+#[inline]
+const fn is_large_layout(size: usize, align: usize) -> bool {
+    size >= LARGE_THRESHOLD && align <= PAGE_SIZE
+}
+
+impl<P: PageSource> DynamicEl0Heap<P> {
+    /// Construct a new empty heap. All state fields are zero so `static` instances live in `.bss`
+    /// with zero ELF file size overhead.
+    pub const fn new(source: P) -> Self {
         Self {
             in_use: AtomicBool::new(false),
-            // Keep all fields all-zero so static `El0Heap<N>` arenas live in `.bss` (`filesz = 0`)
-            // rather than inflating every EL0 ELF's `.data` segment by megabytes of zero bytes.
-            // `ensure_init` initializes `head` and the root `FreeNode` on first allocation.
-            state: UnsafeCell::new(FreeListState {
-                initialized: false,
+            state: UnsafeCell::new(HeapState {
+                arena_base: ptr::null_mut(),
+                arena_committed: 0,
                 head: 0,
             }),
-            arena: UnsafeCell::new(Arena([0; N])),
+            source,
         }
     }
 
     #[inline]
-    fn arena_base(&self) -> *mut u8 {
-        self.arena.get().cast::<u8>()
+    fn is_in_arena(state: &HeapState, ptr: *mut u8) -> bool {
+        if state.arena_committed == 0 {
+            return false;
+        }
+        let base = state.arena_base.addr();
+        let addr = ptr.addr();
+        addr >= base && addr < base + state.arena_committed
     }
 
     #[inline]
-    unsafe fn node_at(&self, offset: usize) -> *mut FreeNode {
-        unsafe { self.arena_base().add(offset).cast::<FreeNode>() }
+    unsafe fn node_at(state: &HeapState, offset: usize) -> *mut FreeNode {
+        unsafe { state.arena_base.add(offset).cast::<FreeNode>() }
     }
 
-    unsafe fn ensure_init(&self, state: &mut FreeListState) {
-        if !state.initialized {
-            let start = unsafe { self.node_at(0) };
-            unsafe {
-                (*start).size = N;
-                (*start).next = NONE;
-            }
-            state.head = 0;
-            state.initialized = true;
-        }
-    }
-
-    unsafe fn insert_free(&self, state: &mut FreeListState, start_off: usize, size: usize) {
+    unsafe fn insert_free(&self, state: &mut HeapState, start_off: usize, size: usize) {
         if size < core::mem::size_of::<FreeNode>() {
             return;
         }
-        let node = unsafe { self.node_at(start_off) };
+        let node = unsafe { Self::node_at(state, start_off) };
         unsafe {
             (*node).size = size;
             (*node).next = NONE;
         }
 
-        // Insert sorted by arena offset and coalesce adjacent free blocks.
         let mut prev = NONE;
         let mut cur = state.head;
         while cur != NONE && cur < start_off {
             prev = cur;
-            cur = unsafe { (*self.node_at(cur)).next };
+            cur = unsafe { (*Self::node_at(state, cur)).next };
         }
 
         unsafe { (*node).next = cur };
         if prev == NONE {
             state.head = start_off;
         } else {
-            unsafe { (*self.node_at(prev)).next = start_off };
+            unsafe { (*Self::node_at(state, prev)).next = start_off };
         }
 
         // Coalesce with next block.
         if cur != NONE && start_off + size == cur {
-            let cur_node = unsafe { self.node_at(cur) };
+            let cur_node = unsafe { Self::node_at(state, cur) };
             unsafe {
                 (*node).size += (*cur_node).size;
                 (*node).next = (*cur_node).next;
@@ -146,7 +173,7 @@ impl<const N: usize> El0Heap<N> {
 
         // Coalesce with previous block.
         if prev != NONE {
-            let prev_node = unsafe { self.node_at(prev) };
+            let prev_node = unsafe { Self::node_at(state, prev) };
             let prev_end = prev + unsafe { (*prev_node).size };
             if prev_end == start_off {
                 unsafe {
@@ -156,35 +183,29 @@ impl<const N: usize> El0Heap<N> {
             }
         }
     }
-}
 
-unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if self.in_use.swap(true, Ordering::Acquire) {
-            // Re-entrant or concurrent allocation attempt: fail safely instead of aliasing UB.
+    unsafe fn alloc_from_freelist(
+        &self,
+        state: &mut HeapState,
+        size: usize,
+        align: usize,
+    ) -> *mut u8 {
+        if state.arena_committed == 0 {
             return ptr::null_mut();
         }
-        let _guard = ReentrancyGuard(&self.in_use);
-
-        let state = unsafe { &mut *self.state.get() };
-        unsafe { self.ensure_init(state) };
-
-        let align = layout.align().max(HEADER_ALIGN);
-        let size = layout.size().max(1);
+        let align = align.max(HEADER_ALIGN);
         let hdr_size = core::mem::size_of::<AllocHeader>();
         let min_free = core::mem::size_of::<FreeNode>();
-        let base_addr = self.arena_base().addr();
+        let base_addr = state.arena_base.addr();
 
         let mut prev = NONE;
         let mut cur = state.head;
-
         while cur != NONE {
-            let cur_node = unsafe { self.node_at(cur) };
+            let cur_node = unsafe { Self::node_at(state, cur) };
             let blk_off = cur;
             let blk_size = unsafe { (*cur_node).size };
             let blk_end_off = blk_off + blk_size;
 
-            // Compute payload alignment against the real base address, then translate back to offset.
             let Some(min_payload_addr) = base_addr
                 .checked_add(blk_off)
                 .and_then(|v| v.checked_add(hdr_size))
@@ -220,13 +241,11 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
                     (blk_end_off - own_start_off, None)
                 };
 
-                // Unlink `cur` from free list before re-inserting split fragments.
                 if prev == NONE {
                     state.head = next;
                 } else {
-                    unsafe { (*self.node_at(prev)).next = next };
+                    unsafe { (*Self::node_at(state, prev)).next = next };
                 }
-
                 if let Some((lo, ls)) = lead_free {
                     unsafe { self.insert_free(state, lo, ls) };
                 }
@@ -234,163 +253,702 @@ unsafe impl<const N: usize> GlobalAlloc for El0Heap<N> {
                     unsafe { self.insert_free(state, to, ts) };
                 }
 
-                let hdr = unsafe { self.arena_base().add(hdr_off).cast::<AllocHeader>() };
+                let hdr = unsafe { state.arena_base.add(hdr_off).cast::<AllocHeader>() };
                 unsafe {
                     (*hdr).block_offset = own_start_off;
                     (*hdr).block_size = own_size;
                 }
-                return unsafe { self.arena_base().add(payload_off) };
+                return unsafe { state.arena_base.add(payload_off) };
             }
 
             prev = cur;
             cur = unsafe { (*cur_node).next };
         }
-
         ptr::null_mut()
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn grow_arena(&self, state: &mut HeapState, min_bytes: usize) -> bool {
+        let Some(grow_bytes) = align_up(min_bytes.max(ARENA_GROW_MIN_BYTES), PAGE_SIZE) else {
+            return false;
+        };
+        if state
+            .arena_committed
+            .checked_add(grow_bytes)
+            .is_none_or(|total| total > ARENA_MAX_BYTES)
+        {
+            return false;
+        }
+        let pages = grow_bytes / PAGE_SIZE;
+        let hint = if state.arena_committed == 0 {
+            self.source.arena_base_hint()
+        } else {
+            let Some(next_va) = state.arena_base.addr().checked_add(state.arena_committed) else {
+                return false;
+            };
+            next_va
+        };
+        let mapped = unsafe { self.source.map_pages(hint, pages) };
+        if mapped.is_null() {
+            return false;
+        }
+        if state.arena_committed == 0 {
+            state.arena_base = mapped;
+            state.head = NONE;
+        } else if mapped.addr() != hint {
+            unsafe { self.source.unmap_pages(mapped, pages) };
+            return false;
+        }
+        let old_committed = state.arena_committed;
+        state.arena_committed += grow_bytes;
+        unsafe { self.insert_free(state, old_committed, grow_bytes) };
+        true
+    }
+
+    unsafe fn maybe_shrink_arena(&self, state: &mut HeapState) {
+        if state.arena_committed <= ARENA_KEEP_MIN_BYTES || state.head == NONE {
+            return;
+        }
+        let mut prev = NONE;
+        let mut cur = state.head;
+        loop {
+            let next = unsafe { (*Self::node_at(state, cur)).next };
+            if next == NONE {
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        let last_node = unsafe { Self::node_at(state, cur) };
+        let last_size = unsafe { (*last_node).size };
+        if cur + last_size != state.arena_committed {
+            return;
+        }
+        let Some(keep_end) = align_up(cur.max(ARENA_KEEP_MIN_BYTES), PAGE_SIZE) else {
+            return;
+        };
+        if state.arena_committed < keep_end.saturating_add(ARENA_SHRINK_MIN_BYTES) {
+            return;
+        }
+        let shrink_bytes = state.arena_committed - keep_end;
+        if keep_end == cur {
+            if prev == NONE {
+                state.head = NONE;
+            } else {
+                unsafe { (*Self::node_at(state, prev)).next = NONE };
+            }
+        } else {
+            // Both `keep_end` (4 KiB multiple) and `cur` (16 B multiple) are 16 B aligned,
+            // so `keep_end - cur >= 16 == size_of::<FreeNode>()`.
+            unsafe { (*last_node).size = keep_end - cur };
+        }
+        state.arena_committed = keep_end;
+        unsafe {
+            self.source
+                .unmap_pages(state.arena_base.add(keep_end), shrink_bytes / PAGE_SIZE);
+        }
+    }
+
+    unsafe fn alloc_small_inner(&self, state: &mut HeapState, size: usize, align: usize) -> *mut u8 {
+        let p = unsafe { self.alloc_from_freelist(state, size, align) };
+        if !p.is_null() {
+            return p;
+        }
+        let req_bytes = size
+            .saturating_add(align.max(HEADER_ALIGN))
+            .saturating_add(core::mem::size_of::<AllocHeader>())
+            .saturating_add(core::mem::size_of::<FreeNode>());
+        if !unsafe { self.grow_arena(state, req_bytes) } {
+            return ptr::null_mut();
+        }
+        unsafe { self.alloc_from_freelist(state, size, align) }
+    }
+
+    unsafe fn alloc_inner(&self, state: &mut HeapState, size: usize, align: usize) -> *mut u8 {
+        if is_large_layout(size, align) {
+            let Some(pages) = pages_for_bytes(size) else {
+                return ptr::null_mut();
+            };
+            return unsafe { self.source.map_pages(0, pages) };
+        }
+        unsafe { self.alloc_small_inner(state, size.max(1), align) }
+    }
+
+    unsafe fn dealloc_small_inner(&self, state: &mut HeapState, ptr: *mut u8) {
+        let hdr_size = core::mem::size_of::<AllocHeader>();
+        let payload_off = ptr
+            .addr()
+            .checked_sub(state.arena_base.addr())
+            .expect("DynamicEl0Heap::dealloc pointer below arena");
+        assert!(
+            payload_off >= hdr_size && payload_off <= state.arena_committed,
+            "DynamicEl0Heap::dealloc pointer out of arena bounds"
+        );
+        // Re-derive AllocHeader from arena base provenance (never step backward off caller's ptr).
+        let hdr = unsafe {
+            state
+                .arena_base
+                .add(payload_off - hdr_size)
+                .cast::<AllocHeader>()
+        };
+        let (blk_off, blk_size) = unsafe { ((*hdr).block_offset, (*hdr).block_size) };
+        unsafe {
+            self.insert_free(state, blk_off, blk_size);
+            self.maybe_shrink_arena(state);
+        }
+    }
+
+    unsafe fn dealloc_inner(&self, state: &mut HeapState, ptr: *mut u8, layout: Layout) {
+        if Self::is_in_arena(state, ptr) {
+            unsafe { self.dealloc_small_inner(state, ptr) };
+        } else {
+            assert!(
+                ptr.addr().is_multiple_of(PAGE_SIZE)
+                    && is_large_layout(layout.size(), layout.align()),
+                "DynamicEl0Heap::dealloc invalid large pointer or layout"
+            );
+            let pages = pages_for_bytes(layout.size()).expect("large layout overflow");
+            unsafe { self.source.unmap_pages(ptr, pages) };
+        }
+    }
+
+    /// Try to resize a small-arena allocation in place (shrink or absorb adjacent next free block).
+    unsafe fn try_realloc_small_in_place(
+        &self,
+        state: &mut HeapState,
+        ptr: *mut u8,
+        new_size: usize,
+    ) -> bool {
+        let hdr_size = core::mem::size_of::<AllocHeader>();
+        let min_free = core::mem::size_of::<FreeNode>();
+        let payload_off = ptr.addr() - state.arena_base.addr();
+        let hdr_off = payload_off - hdr_size;
+        let hdr = unsafe { state.arena_base.add(hdr_off).cast::<AllocHeader>() };
+        let (blk_off, blk_size) = unsafe { ((*hdr).block_offset, (*hdr).block_size) };
+        let blk_end = blk_off + blk_size;
+
+        let Some(new_end) = payload_off
+            .checked_add(new_size.max(1))
+            .and_then(|v| align_up(v, HEADER_ALIGN))
+        else {
+            return false;
+        };
+
+        if new_end <= blk_end {
+            // Already fits — optionally split off trailing free space on shrink.
+            let rem = blk_end - new_end;
+            if rem >= min_free {
+                unsafe {
+                    (*hdr).block_size = new_end - blk_off;
+                    self.insert_free(state, new_end, rem);
+                    self.maybe_shrink_arena(state);
+                }
+            }
+            return true;
+        }
+
+        // Check if the immediately following free block starts at `blk_end` and covers the delta.
+        let need = new_end - blk_end;
+        let mut prev = NONE;
+        let mut cur = state.head;
+        while cur != NONE && cur < blk_end {
+            prev = cur;
+            cur = unsafe { (*Self::node_at(state, cur)).next };
+        }
+        if cur != blk_end {
+            return false;
+        }
+        let next_node = unsafe { Self::node_at(state, cur) };
+        let next_size = unsafe { (*next_node).size };
+        if next_size < need {
+            return false;
+        }
+        let after = unsafe { (*next_node).next };
+        if prev == NONE {
+            state.head = after;
+        } else {
+            unsafe { (*Self::node_at(state, prev)).next = after };
+        }
+        let rem = next_size - need;
+        if rem >= min_free {
+            unsafe {
+                (*hdr).block_size = new_end - blk_off;
+                self.insert_free(state, new_end, rem);
+            }
+        } else {
+            unsafe {
+                (*hdr).block_size = (blk_end + next_size) - blk_off;
+            }
+        }
+        true
+    }
+}
+
+unsafe impl<P: PageSource> GlobalAlloc for DynamicEl0Heap<P> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if self.in_use.swap(true, Ordering::Acquire) {
+            return ptr::null_mut();
+        }
+        let _guard = ReentrancyGuard(&self.in_use);
+        let state = unsafe { &mut *self.state.get() };
+        unsafe { self.alloc_inner(state, layout.size(), layout.align()) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
         assert!(
             !self.in_use.swap(true, Ordering::Acquire),
-            "re-entrant El0Heap::dealloc"
+            "re-entrant DynamicEl0Heap::dealloc"
         );
         let _guard = ReentrancyGuard(&self.in_use);
-
         let state = unsafe { &mut *self.state.get() };
-        let hdr_size = core::mem::size_of::<AllocHeader>();
-        let base = self.arena_base();
-        let payload_off = ptr
-            .addr()
-            .checked_sub(base.addr())
-            .expect("El0Heap::dealloc pointer below arena");
-        assert!(
-            payload_off >= hdr_size && payload_off <= N,
-            "El0Heap::dealloc pointer out of arena bounds"
-        );
-        // Re-derive AllocHeader from arena base provenance (never step backward off caller's narrowed ptr).
-        let hdr = unsafe { base.add(payload_off - hdr_size).cast::<AllocHeader>() };
-        let (blk_off, blk_size) = unsafe { ((*hdr).block_offset, (*hdr).block_size) };
-        unsafe { self.insert_free(state, blk_off, blk_size) };
+        unsafe { self.dealloc_inner(state, ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return match Layout::from_size_align(new_size, layout.align()) {
+                Ok(l) => unsafe { self.alloc(l) },
+                Err(_) => ptr::null_mut(),
+            };
+        }
+        if self.in_use.swap(true, Ordering::Acquire) {
+            return ptr::null_mut();
+        }
+        let _guard = ReentrancyGuard(&self.in_use);
+        let state = unsafe { &mut *self.state.get() };
+
+        let in_arena = Self::is_in_arena(state, ptr);
+        let want_large = is_large_layout(new_size, layout.align());
+
+        if in_arena && !want_large {
+            if unsafe { self.try_realloc_small_in_place(state, ptr, new_size) } {
+                return ptr;
+            }
+        } else if !in_arena && want_large {
+            let Some(old_pages) = pages_for_bytes(layout.size()) else {
+                return ptr::null_mut();
+            };
+            let Some(new_pages) = pages_for_bytes(new_size) else {
+                return ptr::null_mut();
+            };
+            if new_pages == old_pages {
+                return ptr;
+            }
+            if new_pages < old_pages {
+                let tail = unsafe { ptr.add(new_pages * PAGE_SIZE) };
+                unsafe { self.source.unmap_pages(tail, old_pages - new_pages) };
+                return ptr;
+            }
+            // Try zero-copy in-place extension right after the current large mapping.
+            if let Some(ext_hint) = ptr.addr().checked_add(old_pages * PAGE_SIZE) {
+                let ext = unsafe { self.source.map_pages(ext_hint, new_pages - old_pages) };
+                if !ext.is_null() {
+                    if ext.addr() == ext_hint {
+                        return ptr;
+                    }
+                    unsafe { self.source.unmap_pages(ext, new_pages - old_pages) };
+                }
+            }
+        }
+
+        // Fallback: allocate new block, copy preserved bytes, free old block.
+        let new_ptr = unsafe { self.alloc_inner(state, new_size, layout.align()) };
+        if !new_ptr.is_null() {
+            let copy_len = layout.size().min(new_size);
+            if copy_len > 0 {
+                unsafe { ptr::copy_nonoverlapping(ptr, new_ptr, copy_len) };
+            }
+            unsafe { self.dealloc_inner(state, ptr, layout) };
+        }
+        new_ptr
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+mod os_backend {
+    use core::ptr;
+
+    use alakir_syscall::{ANON_PROT_RW, USER_ANON_HEAP_BASE, VirtAddr, user};
+
+    use super::{DynamicEl0Heap, PageSource};
+
+    /// Bare-metal AlakirOS EL0 page source backed by `SYS_MAP_ANON` / `SYS_UNMAP_ANON`.
+    pub struct SyscallPageSource;
+
+    impl PageSource for SyscallPageSource {
+        #[inline]
+        fn arena_base_hint(&self) -> usize {
+            USER_ANON_HEAP_BASE as usize
+        }
+
+        #[inline]
+        unsafe fn map_pages(&self, va_hint: usize, pages: usize) -> *mut u8 {
+            match user::map_anon(VirtAddr(va_hint as u64), pages as u64, ANON_PROT_RW) {
+                Ok(va) => va.as_usize() as *mut u8,
+                Err(_) => ptr::null_mut(),
+            }
+        }
+
+        #[inline]
+        unsafe fn unmap_pages(&self, ptr: *mut u8, pages: usize) {
+            let _ = user::unmap_anon(VirtAddr(ptr.addr() as u64), pages as u64);
+        }
+    }
+
+    pub type OsHeap = DynamicEl0Heap<SyscallPageSource>;
+
+    impl OsHeap {
+        pub const fn new_os() -> Self {
+            Self::new(SyscallPageSource)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use os_backend::{OsHeap, SyscallPageSource};
 
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use core::alloc::{GlobalAlloc, Layout};
+    use std::boxed::Box;
+    use std::sync::Mutex;
+    use std::vec;
     use std::vec::Vec;
 
     use super::*;
 
-    fn free_stats<const N: usize>(heap: &El0Heap<N>) -> (usize, usize) {
+    /// Deterministic host mock of EL1's `SYS_MAP_ANON` / `SYS_UNMAP_ANON`:
+    /// - Backing memory is split into a contiguous small-arena VA window and a separate large-object
+    ///   VA window, both 4 KiB-aligned.
+    /// - Enforces an exact page quota, zeroes newly mapped pages, poisons unmapped pages, and
+    ///   rejects double-map / double-unmap via assertions!
+    struct MockPageSource {
+        arena_mem: Box<[u8]>,
+        large_mem: Box<[u8]>,
+        arena_base: usize,
+        large_base: usize,
+        arena_pages: usize,
+        large_pages: usize,
+        quota_pages: usize,
+        inner: Mutex<MockInner>,
+    }
+
+    struct MockInner {
+        arena_mapped: Vec<bool>,
+        large_mapped: Vec<bool>,
+        mapped_total: usize,
+        large_cursor: usize,
+        map_calls: usize,
+        unmap_calls: usize,
+    }
+
+    unsafe impl Sync for MockPageSource {}
+
+    impl MockPageSource {
+        fn new(arena_pages: usize, large_pages: usize, quota_pages: usize) -> Self {
+            // Over-allocate by 1 page so we can align base strictly to `PAGE_SIZE`.
+            let arena_mem = vec![0u8; (arena_pages + 1) * PAGE_SIZE].into_boxed_slice();
+            let large_mem = vec![0u8; (large_pages + 1) * PAGE_SIZE].into_boxed_slice();
+            let arena_base = align_up(arena_mem.as_ptr().addr(), PAGE_SIZE).unwrap();
+            let large_base = align_up(large_mem.as_ptr().addr(), PAGE_SIZE).unwrap();
+            Self {
+                arena_mem,
+                large_mem,
+                arena_base,
+                large_base,
+                arena_pages,
+                large_pages,
+                quota_pages,
+                inner: Mutex::new(MockInner {
+                    arena_mapped: vec![false; arena_pages],
+                    large_mapped: vec![false; large_pages],
+                    mapped_total: 0,
+                    large_cursor: 0,
+                    map_calls: 0,
+                    unmap_calls: 0,
+                }),
+            }
+        }
+
+        fn mapped_pages(&self) -> usize {
+            self.inner.lock().unwrap().mapped_total
+        }
+
+        fn stats(&self) -> (usize, usize, usize) {
+            let g = self.inner.lock().unwrap();
+            (g.mapped_total, g.map_calls, g.unmap_calls)
+        }
+
+        fn ptr_for_arena(&self, page_idx: usize) -> *mut u8 {
+            let off = (self.arena_base - self.arena_mem.as_ptr().addr()) + page_idx * PAGE_SIZE;
+            unsafe { (self.arena_mem.as_ptr() as *mut u8).add(off) }
+        }
+
+        fn ptr_for_large(&self, page_idx: usize) -> *mut u8 {
+            let off = (self.large_base - self.large_mem.as_ptr().addr()) + page_idx * PAGE_SIZE;
+            unsafe { (self.large_mem.as_ptr() as *mut u8).add(off) }
+        }
+    }
+
+    impl PageSource for MockPageSource {
+        fn arena_base_hint(&self) -> usize {
+            self.arena_base
+        }
+
+        unsafe fn map_pages(&self, va_hint: usize, pages: usize) -> *mut u8 {
+            assert!(pages > 0);
+            let mut g = self.inner.lock().unwrap();
+            if g.mapped_total + pages > self.quota_pages {
+                return ptr::null_mut();
+            }
+            if va_hint == 0 {
+                // Scan large window with wrap-around, leaving 1 guard page after allocation.
+                let mut found = None;
+                for pass in 0..2 {
+                    let (start, end) = if pass == 0 {
+                        (g.large_cursor, self.large_pages)
+                    } else {
+                        (0, g.large_cursor)
+                    };
+                    let mut i = start;
+                    while i + pages <= end {
+                        if g.large_mapped[i..i + pages].iter().all(|&m| !m) {
+                            found = Some(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                let Some(idx) = found else {
+                    return ptr::null_mut();
+                };
+                for m in &mut g.large_mapped[idx..idx + pages] {
+                    *m = true;
+                }
+                g.mapped_total += pages;
+                g.map_calls += 1;
+                g.large_cursor = if idx + pages + 1 >= self.large_pages {
+                    0
+                } else {
+                    idx + pages + 1
+                };
+                let p = self.ptr_for_large(idx);
+                unsafe { ptr::write_bytes(p, 0, pages * PAGE_SIZE) };
+                p
+            } else if va_hint >= self.arena_base
+                && va_hint < self.arena_base + self.arena_pages * PAGE_SIZE
+            {
+                assert!(va_hint.is_multiple_of(PAGE_SIZE));
+                let idx = (va_hint - self.arena_base) / PAGE_SIZE;
+                if idx + pages > self.arena_pages
+                    || g.arena_mapped[idx..idx + pages].iter().any(|&m| m)
+                {
+                    return ptr::null_mut();
+                }
+                for m in &mut g.arena_mapped[idx..idx + pages] {
+                    *m = true;
+                }
+                g.mapped_total += pages;
+                g.map_calls += 1;
+                let p = self.ptr_for_arena(idx);
+                unsafe { ptr::write_bytes(p, 0, pages * PAGE_SIZE) };
+                p
+            } else if va_hint >= self.large_base
+                && va_hint < self.large_base + self.large_pages * PAGE_SIZE
+            {
+                assert!(va_hint.is_multiple_of(PAGE_SIZE));
+                let idx = (va_hint - self.large_base) / PAGE_SIZE;
+                if idx + pages > self.large_pages
+                    || g.large_mapped[idx..idx + pages].iter().any(|&m| m)
+                {
+                    return ptr::null_mut();
+                }
+                for m in &mut g.large_mapped[idx..idx + pages] {
+                    *m = true;
+                }
+                g.mapped_total += pages;
+                g.map_calls += 1;
+                let p = self.ptr_for_large(idx);
+                unsafe { ptr::write_bytes(p, 0, pages * PAGE_SIZE) };
+                p
+            } else {
+                ptr::null_mut()
+            }
+        }
+
+        unsafe fn unmap_pages(&self, ptr: *mut u8, pages: usize) {
+            assert!(pages > 0 && ptr.addr().is_multiple_of(PAGE_SIZE));
+            let mut g = self.inner.lock().unwrap();
+            let addr = ptr.addr();
+            if addr >= self.arena_base && addr < self.arena_base + self.arena_pages * PAGE_SIZE {
+                let idx = (addr - self.arena_base) / PAGE_SIZE;
+                assert!(idx + pages <= self.arena_pages);
+                for m in &mut g.arena_mapped[idx..idx + pages] {
+                    assert!(*m, "double unmap in arena");
+                    *m = false;
+                }
+                unsafe { ptr::write_bytes(self.ptr_for_arena(idx), 0xFE, pages * PAGE_SIZE) };
+            } else if addr >= self.large_base
+                && addr < self.large_base + self.large_pages * PAGE_SIZE
+            {
+                let idx = (addr - self.large_base) / PAGE_SIZE;
+                assert!(idx + pages <= self.large_pages);
+                for m in &mut g.large_mapped[idx..idx + pages] {
+                    assert!(*m, "double unmap in large region");
+                    *m = false;
+                }
+                unsafe { ptr::write_bytes(self.ptr_for_large(idx), 0xFE, pages * PAGE_SIZE) };
+            } else {
+                panic!("unmap_pages out of range: {addr:#x}");
+            }
+            g.mapped_total = g.mapped_total.checked_sub(pages).unwrap();
+            g.unmap_calls += 1;
+        }
+    }
+
+    fn free_stats(heap: &DynamicEl0Heap<MockPageSource>) -> (usize, usize, usize) {
         let state = unsafe { &*heap.state.get() };
         let mut blocks = 0usize;
         let mut total = 0usize;
-        let mut cur = state.head;
+        let mut cur = if state.arena_committed == 0 {
+            NONE
+        } else {
+            state.head
+        };
         while cur != NONE {
             blocks += 1;
-            let node = unsafe { heap.node_at(cur) };
+            let node = unsafe { DynamicEl0Heap::<MockPageSource>::node_at(state, cur) };
             total += unsafe { (*node).size };
             cur = unsafe { (*node).next };
         }
-        (blocks, total)
+        (blocks, total, state.arena_committed)
     }
 
     #[test]
-    fn coalesce_all_four_neighbor_orders_and_reclaim_full_arena() {
-        const N: usize = 64 * 1024;
-        let heap = El0Heap::<N>::new();
-        let l = Layout::from_size_align(1024, 16).unwrap();
+    fn small_arena_grows_coalesces_and_shrinks_tail() {
+        let heap = DynamicEl0Heap::new(MockPageSource::new(256, 256, 256));
+        assert_eq!(heap.source.mapped_pages(), 0);
 
-        let p1 = unsafe { heap.alloc(l) };
-        let p2 = unsafe { heap.alloc(l) };
-        let p3 = unsafe { heap.alloc(l) };
-        assert!(!p1.is_null() && !p2.is_null() && !p3.is_null());
-
-        // Exercise narrowed `&mut [u8]` retagging before dealloc (Stacked/Tree Borrows).
-        unsafe {
-            core::slice::from_raw_parts_mut(p1, 1024).fill(0xAA);
-            core::slice::from_raw_parts_mut(p2, 1024).fill(0xBB);
-            core::slice::from_raw_parts_mut(p3, 1024).fill(0xCC);
-            heap.dealloc(p2, l);
-            heap.dealloc(p1, l);
-            heap.dealloc(p3, l);
+        let l = Layout::from_size_align(16 * 1024, 16).unwrap();
+        let mut ptrs = Vec::new();
+        for i in 0..20u8 {
+            let p = unsafe { heap.alloc(l) };
+            assert!(!p.is_null());
+            unsafe { core::slice::from_raw_parts_mut(p, l.size()).fill(i) };
+            ptrs.push(p);
         }
-        assert_eq!(free_stats(&heap), (1, N));
-    }
+        let peak_pages = heap.source.mapped_pages();
+        assert!(peak_pages >= 80, "expected >=80 mapped pages, got {peak_pages}");
 
-    #[test]
-    fn movable_heap_stays_valid_after_move() {
-        const N: usize = 16 * 1024;
-        let heap = El0Heap::<N>::new();
-        let l = Layout::from_size_align(64, 16).unwrap();
-        let p = unsafe { heap.alloc(l) };
-        unsafe { heap.dealloc(p, l) };
-
-        // Move initialized heap into a Box (different address) and allocate again.
-        let moved = std::boxed::Box::new(heap);
-        let q = unsafe { moved.alloc(l) };
-        assert!(!q.is_null());
-        unsafe {
-            core::slice::from_raw_parts_mut(q, 64).fill(0x55);
-            moved.dealloc(q, l);
+        for (i, p) in ptrs.drain(..).enumerate() {
+            let s = unsafe { core::slice::from_raw_parts(p, l.size()) };
+            assert!(s.iter().all(|&b| b == i as u8));
+            unsafe { heap.dealloc(p, l) };
         }
-        assert_eq!(free_stats(&moved), (1, N));
+        // Tail shrink must have returned excess pages back down to the 64 KiB floor!
+        assert_eq!(heap.source.mapped_pages(), ARENA_KEEP_MIN_BYTES / PAGE_SIZE);
+        assert_eq!(free_stats(&heap), (1, ARENA_KEEP_MIN_BYTES, ARENA_KEEP_MIN_BYTES));
     }
 
     #[test]
-    fn large_alignment_splits_leading_padding_and_reclaims() {
-        const N: usize = 64 * 1024;
-        let heap = El0Heap::<N>::new();
-        let small = Layout::from_size_align(32, 16).unwrap();
-        let page = Layout::from_size_align(4096, 4096).unwrap();
+    fn large_allocations_map_and_unmap_directly_with_zero_leak() {
+        let heap = DynamicEl0Heap::new(MockPageSource::new(128, 512, 256));
+        let l = Layout::from_size_align(248 * 1024, 4096).unwrap();
 
-        let a = unsafe { heap.alloc(small) };
-        let b = unsafe { heap.alloc(page) };
-        assert!(!a.is_null() && !b.is_null());
-        assert_eq!(b.addr() % 4096, 0);
-
-        // Leading gap between `a` and `b` should be usable for small allocations.
-        let c = unsafe { heap.alloc(small) };
-        assert!(!c.is_null());
-        assert!(c.addr() > a.addr() && c.addr() < b.addr());
-
-        unsafe {
-            heap.dealloc(c, small);
-            heap.dealloc(b, page);
-            heap.dealloc(a, small);
+        for round in 0..8u8 {
+            let p = unsafe { heap.alloc(l) };
+            assert!(!p.is_null());
+            assert_eq!(p.addr() % PAGE_SIZE, 0);
+            assert_eq!(heap.source.mapped_pages(), 62);
+            unsafe {
+                core::slice::from_raw_parts_mut(p, l.size()).fill(round ^ 0xA5);
+                heap.dealloc(p, l);
+            }
+            assert_eq!(heap.source.mapped_pages(), 0);
         }
-        assert_eq!(free_stats(&heap), (1, N));
     }
 
     #[test]
-    fn zero_size_and_oom_and_reentrancy_handled_safely() {
-        const N: usize = 8192;
-        let heap = El0Heap::<N>::new();
-        let z = Layout::from_size_align(0, 1).unwrap();
-        let p = unsafe { heap.alloc(z) };
-        assert!(!p.is_null());
-        unsafe { heap.dealloc(p, z) };
-        assert_eq!(free_stats(&heap), (1, N));
+    fn realloc_handles_in_place_small_large_and_cross_tier() {
+        let heap = DynamicEl0Heap::new(MockPageSource::new(256, 512, 512));
 
-        let huge = Layout::from_size_align(N, 16).unwrap();
-        assert!(unsafe { heap.alloc(huge) }.is_null());
+        // 1. Small -> larger small (in-place!) -> large -> extended large (in-place!) -> shrunk large -> small.
+        let l1 = Layout::from_size_align(1024, 16).unwrap();
+        let p1 = unsafe { heap.alloc(l1) };
+        assert!(!p1.is_null());
+        unsafe { core::slice::from_raw_parts_mut(p1, 1024).fill(0x11) };
 
-        // Simulate re-entrancy: alloc must fail cleanly with null instead of UB.
+        let p2 = unsafe { heap.realloc(p1, l1, 8192) };
+        assert_eq!(p2, p1, "small realloc with adjacent free tail should stay in-place");
+        assert!(unsafe { core::slice::from_raw_parts(p2, 1024) }.iter().all(|&b| b == 0x11));
+
+        // Cross into large tier (8 KiB -> 96 KiB).
+        let l2 = Layout::from_size_align(8192, 16).unwrap();
+        let p3 = unsafe { heap.realloc(p2, l2, 96 * 1024) };
+        assert!(!p3.is_null() && p3 != p2);
+        assert_eq!(p3.addr() % PAGE_SIZE, 0);
+        assert!(unsafe { core::slice::from_raw_parts(p3, 1024) }.iter().all(|&b| b == 0x11));
+        unsafe { core::slice::from_raw_parts_mut(p3, 96 * 1024).fill(0x22) };
+
+        // Extend large in-place (96 KiB -> 160 KiB).
+        let l3 = Layout::from_size_align(96 * 1024, 16).unwrap();
+        let p4 = unsafe { heap.realloc(p3, l3, 160 * 1024) };
+        assert_eq!(p4, p3, "large realloc into free successor pages should extend in-place");
+        assert!(unsafe { core::slice::from_raw_parts(p4, 96 * 1024) }.iter().all(|&b| b == 0x22));
+
+        // Shrink large in-place (160 KiB -> 80 KiB) releases 20 pages immediately.
+        let l4 = Layout::from_size_align(160 * 1024, 16).unwrap();
+        let mapped_before = heap.source.mapped_pages();
+        let p5 = unsafe { heap.realloc(p4, l4, 80 * 1024) };
+        assert_eq!(p5, p4);
+        assert_eq!(heap.source.mapped_pages(), mapped_before - 20);
+        assert!(unsafe { core::slice::from_raw_parts(p5, 80 * 1024) }.iter().all(|&b| b == 0x22));
+
+        // Shrink back to small tier (80 KiB -> 2048 B).
+        let l5 = Layout::from_size_align(80 * 1024, 16).unwrap();
+        let p6 = unsafe { heap.realloc(p5, l5, 2048) };
+        assert!(!p6.is_null() && p6 != p5);
+        assert!(unsafe { core::slice::from_raw_parts(p6, 2048) }.iter().all(|&b| b == 0x22));
+
+        unsafe { heap.dealloc(p6, Layout::from_size_align(2048, 16).unwrap()) };
+        assert_eq!(heap.source.mapped_pages(), ARENA_KEEP_MIN_BYTES / PAGE_SIZE);
+    }
+
+    #[test]
+    fn quota_oom_and_reentrancy_fail_cleanly() {
+        // Strict 32-page (128 KiB) quota.
+        let heap = DynamicEl0Heap::new(MockPageSource::new(64, 64, 32));
+        let l_big = Layout::from_size_align(96 * 1024, 16).unwrap();
+        let p1 = unsafe { heap.alloc(l_big) };
+        assert!(!p1.is_null());
+        // Second 96 KiB exceeds 128 KiB quota -> must return null without panicking.
+        assert!(unsafe { heap.alloc(l_big) }.is_null());
+
+        // Releasing first frees all 24 pages -> second succeeds!
+        unsafe { heap.dealloc(p1, l_big) };
+        assert_eq!(heap.source.mapped_pages(), 0);
+        let p2 = unsafe { heap.alloc(l_big) };
+        assert!(!p2.is_null());
+        unsafe { heap.dealloc(p2, l_big) };
+        assert_eq!(heap.source.mapped_pages(), 0);
+
+        // Re-entrancy guard returns null cleanly.
+        let z = Layout::from_size_align(32, 16).unwrap();
         heap.in_use.store(true, Ordering::SeqCst);
         assert!(unsafe { heap.alloc(z) }.is_null());
         heap.in_use.store(false, Ordering::SeqCst);
-        assert_eq!(free_stats(&heap), (1, N));
     }
 
     #[test]
-    fn randomized_stress_no_overlap_no_corruption_full_reclaim() {
-        const N: usize = 256 * 1024;
-        let heap = El0Heap::<N>::new();
+    fn randomized_mixed_small_large_stress_zero_corruption_and_reclaim() {
+        let heap = DynamicEl0Heap::new(MockPageSource::new(512, 1024, 512));
         let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
         let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABE;
         let mut next_rng = || {
@@ -400,46 +958,76 @@ mod tests {
             rng
         };
 
-        for step in 0..10_000u64 {
-            let do_alloc = live.is_empty() || (live.len() < 64 && next_rng() % 3 != 0);
-            if do_alloc {
-                let align = 1usize << (next_rng() % 13); // 1 ..= 4096
-                let size = (next_rng() as usize) % 4096;
+        for step in 0..800 {
+            let op = next_rng() % 10;
+            if op < 5 && live.len() < 48 {
+                let is_large = (next_rng() % 5) == 0;
+                let size = if is_large {
+                    LARGE_THRESHOLD + ((next_rng() as usize) % (96 * 1024))
+                } else {
+                    1 + ((next_rng() as usize) % 8192)
+                };
+                let align = 1usize << ((next_rng() % 13) as usize); // 1 ..= 4096
                 let layout = Layout::from_size_align(size, align).unwrap();
-                let ptr = unsafe { heap.alloc(layout) };
-                if !ptr.is_null() {
-                    assert_eq!(ptr.addr() % align, 0);
-                    let start = ptr.addr();
-                    let end = start + size.max(1);
-                    for &(op, ol, _) in &live {
-                        let os = op.addr();
-                        let oe = os + ol.size().max(1);
-                        assert!(end <= os || oe <= start, "overlap detected");
-                    }
-                    let tag = (step & 0xFF) as u8;
-                    if size > 0 {
-                        unsafe { core::slice::from_raw_parts_mut(ptr, size).fill(tag) };
-                    }
-                    live.push((ptr, layout, tag));
+                let p = unsafe { heap.alloc(layout) };
+                if !p.is_null() {
+                    assert_eq!(p.addr() % align, 0);
+                    let tag = (step as u8).wrapping_mul(37).wrapping_add(1);
+                    unsafe { core::slice::from_raw_parts_mut(p, size).fill(tag) };
+                    live.push((p, layout, tag));
                 }
-            } else {
+            } else if op < 7 && !live.is_empty() {
                 let idx = (next_rng() as usize) % live.len();
-                let (ptr, layout, tag) = live.swap_remove(idx);
-                if layout.size() > 0 {
-                    let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
-                    assert!(slice.iter().all(|&b| b == tag), "memory corruption");
+                let (p, old_l, tag) = live.swap_remove(idx);
+                let new_size = if (next_rng() % 3) == 0 {
+                    LARGE_THRESHOLD + ((next_rng() as usize) % (64 * 1024))
+                } else {
+                    1 + ((next_rng() as usize) % 12_000)
+                };
+                let q = unsafe { heap.realloc(p, old_l, new_size) };
+                if !q.is_null() {
+                    let check = old_l.size().min(new_size);
+                    assert!(unsafe { core::slice::from_raw_parts(q, check) }
+                        .iter()
+                        .all(|&b| b == tag));
+                    unsafe { core::slice::from_raw_parts_mut(q, new_size).fill(tag) };
+                    live.push((q, Layout::from_size_align(new_size, old_l.align()).unwrap(), tag));
+                } else {
+                    // OOM on realloc must leave original block intact!
+                    assert!(unsafe { core::slice::from_raw_parts(p, old_l.size()) }
+                        .iter()
+                        .all(|&b| b == tag));
+                    live.push((p, old_l, tag));
                 }
-                unsafe { heap.dealloc(ptr, layout) };
+            } else if !live.is_empty() {
+                let idx = (next_rng() as usize) % live.len();
+                let (p, l, tag) = live.swap_remove(idx);
+                assert!(unsafe { core::slice::from_raw_parts(p, l.size()) }
+                    .iter()
+                    .all(|&b| b == tag));
+                unsafe { heap.dealloc(p, l) };
             }
         }
 
-        for (ptr, layout, tag) in live.drain(..) {
-            if layout.size() > 0 {
-                let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
-                assert!(slice.iter().all(|&b| b == tag));
-            }
-            unsafe { heap.dealloc(ptr, layout) };
+        for (p, l, tag) in live.drain(..) {
+            assert!(unsafe { core::slice::from_raw_parts(p, l.size()) }
+                .iter()
+                .all(|&b| b == tag));
+            unsafe { heap.dealloc(p, l) };
         }
-        assert_eq!(free_stats(&heap), (1, N));
+        let (mapped, maps, unmaps) = heap.source.stats();
+        let (free_blocks, free_bytes, committed) = free_stats(&heap);
+        assert!(maps > 0 && unmaps > 0);
+        assert_eq!(free_blocks, 1, "small arena must coalesce into 1 free block");
+        assert_eq!(free_bytes, committed, "zero leaked small-arena bytes");
+        assert_eq!(
+            mapped,
+            committed / PAGE_SIZE,
+            "zero leaked large direct mappings"
+        );
+        assert!(
+            committed < ARENA_KEEP_MIN_BYTES + ARENA_SHRINK_MIN_BYTES,
+            "arena tail must stay bounded by shrink hysteresis (got {committed})"
+        );
     }
 }

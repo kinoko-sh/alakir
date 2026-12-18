@@ -21,8 +21,9 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_syscall::{
-    INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO,
-    INIT_MODE_PREEMPT_SPIN, VirtAddr, pack_boot_cluster_cfg,
+    INIT_MODE_ANON_MEM_TEST, INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ,
+    INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN, VirtAddr,
+    pack_boot_cluster_cfg,
 };
 
 use crate::cap::KernelCap;
@@ -156,6 +157,23 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         baseline_4k,
         "PMM leaked frames across single-ELF isolation/fault checks"
     );
+
+    // Slice 16a-2 gate proof: verify `SYS_MAP_ANON` / `SYS_UNMAP_ANON`, W^X/bounds/quota checks,
+    // credit-back on unmap, and 100% zero-leak reclamation of lingering anon pages on process exit.
+    match proc::run_single_elf(INIT_ELF, INIT_MODE_ANON_MEM_TEST) {
+        ProcessOutcome::Exited(0) => {
+            let after_anon = pmm::free_4k_frames();
+            assert_eq!(
+                after_anon, baseline_4k,
+                "PMM leaked frames across INIT_MODE_ANON_MEM_TEST: before={baseline_4k}, after={after_anon}"
+            );
+            kprintln!(
+                "EL1: SYS_MAP_ANON/SYS_UNMAP_ANON + quota + zero-leak verified (free_4k_frames={})",
+                after_anon
+            );
+        }
+        other => panic!("anon mem test unexpected outcome: {other:?}"),
+    }
 
     // Slice 16a-1 gate proof: 1,000x EL0 spawn/exit must reclaim 100% of owned + PT frames
     // (>35,000 frame alloc/free cycles, exceeding the entire 32,768-frame 128 MiB physical RAM).

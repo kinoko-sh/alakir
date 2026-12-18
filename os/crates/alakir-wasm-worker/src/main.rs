@@ -35,7 +35,7 @@ use core::sync::atomic::{Ordering, fence};
 use alakir_app_manifest::{
     ObjectCaps, ObjectKind, ObjectLimits, parse_app_bundle, validate_manifest,
 };
-use alakir_heap::El0Heap;
+use alakir_heap::OsHeap;
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_WM01, ActorCmd, CMD_ERR_CAP_DENIED,
     CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES, OS_DEFAULT_TURNS,
@@ -57,10 +57,10 @@ use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signatu
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
 use wasmtime::{Engine, Module, Trap};
 
-// 12 MiB `.bss` heap: comfortably fits 4 live 512 KiB apps + 1 staged 2PC candidate + per-Store
-// 64 KiB Pulley stacks & `MallocMemory` growth headroom with zero kernel ELF filesz bloat.
+// Growing single-VA EL0 heap backed by EL1 `SYS_MAP_ANON` / `SYS_UNMAP_ANON` (24 MiB committed quota;
+// zero static `.bss` megabyte arena, immediate physical reclamation of >= 64 KiB Wasm/deploy buffers).
 #[global_allocator]
-static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: OsHeap = OsHeap::new_os();
 
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 

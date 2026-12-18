@@ -9,9 +9,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alakir_syscall::{
     Badge, CapSlot, ELF_COUNT, ElfId, PhysAddr, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT,
     SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV,
-    SYS_IPC_REPLY, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_NOTIFY,
-    SYS_SPAWN, SYS_START, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD, SysError, USER_STACK_BASE,
-    USER_STACK_END, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_VA_MAX, USER_VA_MIN, VirtAddr,
+    SYS_IPC_REPLY, SYS_MAP_ANON, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED,
+    SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_UNMAP_ANON, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD,
+    SysError, USER_ANON_LARGE_BASE, USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA,
+    USER_STACK_PAGES, USER_VA_MAX, USER_VA_MIN, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_SEND};
@@ -32,6 +33,21 @@ pub(super) const MAX_ALLOC_PAGES: u64 = 32;
 pub(super) const MAX_SHARED_PAGES: u64 = 64; // 256 KiB max per SYS_NEW_SHARED (DeployShm)
 const MAX_ELF_IMAGE_PAGES: u64 = 5120; // Per-process static ELF image quota (20 MiB)
 pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA quota (2 MiB)
+pub(super) const MAX_MAP_ANON_PAGES: u64 = 4096; // Max 16 MiB per single SYS_MAP_ANON / SYS_UNMAP_ANON
+
+/// Committed no-overcommit anonymous memory quota per EL0 binary:
+/// production sum = `wasm-sys` (24 MiB) + 2x `wasm-worker` (48 MiB) + `tlsd` (16 MiB) = 88 MiB,
+/// strictly bounded below the ~113 MiB physical 4 KiB PMM zone.
+/// Heapless services (`supervisor`, `blkd`, `client`, `netd`) receive zero anonymous quota.
+const fn anon_quota_pages_for(elf: ElfId) -> u64 {
+    match elf {
+        ElfId::WasmSys => 6144,    // 24 MiB
+        ElfId::WasmWorker => 6144, // 24 MiB
+        ElfId::Tlsd => 4096,       // 16 MiB
+        ElfId::Init => 512,        // 2 MiB (EL1/EL0 self-tests)
+        ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd => 0,
+    }
+}
 
 const PREEMPT_QUANTUM_MS: u64 = 5;
 
@@ -111,6 +127,9 @@ pub(super) struct ProcSlot {
     pub(super) notify_word: u64,
     pub(super) prefer_sync_ipc: bool,
     pub(super) dynamic_mapped_pages: u64,
+    pub(super) anon_mapped_pages: u64,
+    pub(super) anon_quota_pages: u64,
+    pub(super) anon_next_va: u64,
     pub(super) ipc_scan_cursor: usize,
 }
 
@@ -126,6 +145,9 @@ impl ProcSlot {
             notify_word: 0,
             prefer_sync_ipc: false,
             dynamic_mapped_pages: 0,
+            anon_mapped_pages: 0,
+            anon_quota_pages: 0,
+            anon_next_va: USER_ANON_LARGE_BASE,
             ipc_scan_cursor: 1,
         }
     }
@@ -321,6 +343,9 @@ impl Scheduler {
             notify_word: 0,
             prefer_sync_ipc: false,
             dynamic_mapped_pages: 0,
+            anon_mapped_pages: 0,
+            anon_quota_pages: anon_quota_pages_for(elf),
+            anon_next_va: USER_ANON_LARGE_BASE,
             ipc_scan_cursor: 1,
         };
         Ok(pid)
@@ -867,6 +892,10 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                         }
                         SYS_NEW_SHARED => ipc::handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
                         SYS_ALLOC_DMA => mem_sys::handle_sys_alloc_dma(s, cur, a0, VirtAddr(a1)),
+                        SYS_MAP_ANON => {
+                            mem_sys::handle_sys_map_anon(s, cur, VirtAddr(a0), a1, a2)
+                        }
+                        SYS_UNMAP_ANON => mem_sys::handle_sys_unmap_anon(s, cur, VirtAddr(a0), a1),
                         SYS_IPC_REPLY => {
                             let r = ipc::handle_sys_ipc_reply(s, cur);
                             if r.is_ok() {

@@ -31,6 +31,10 @@ const UXN: u64 = 1 << 54;
 /// ARMv8 Stage-1 software-defined L3 PTE bit `[55]` marking private EL0 frames owned by this process
 /// (ELF segments, stack, and anonymous heap). Borrowed mappings (MMIO, SHM, DMA) NEVER set this bit.
 const PTE_SW_OWNED: u64 = 1 << 55;
+/// ARMv8 Stage-1 software-defined L3 PTE bit `[56]` marking private anonymous pages allocated via
+/// `SYS_MAP_ANON`. Strictly disjoint from ELF/stack/MMIO/SHM/DMA so `SYS_UNMAP_ANON` can NEVER
+/// unmap non-anonymous pages.
+const PTE_SW_ANON: u64 = 1 << 56;
 
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
@@ -155,7 +159,7 @@ impl PageTable {
         self.map_page_inner(va, pa, perm, 0)
     }
 
-    /// Map a private EL0 4 KiB page (`ELF`, stack, anon heap) tagged with `PTE_SW_OWNED`
+    /// Map a private EL0 4 KiB page (`ELF`, stack) tagged with `PTE_SW_OWNED`
     /// so `reclaim_user_address_space` frees it deterministically on process termination.
     pub fn map_owned_page(
         &mut self,
@@ -165,6 +169,103 @@ impl PageTable {
     ) -> Result<(), SysError> {
         assert!(self.owner_pid != 0, "map_owned_page requires a user PageTable");
         self.map_page_inner(va, pa, perm, PTE_SW_OWNED)
+    }
+
+    /// Map a private anonymous EL0 4 KiB page (`SYS_MAP_ANON`) tagged with `PTE_SW_OWNED | PTE_SW_ANON`.
+    /// Enforces strict W^X: only `UserRo` or `UserRw` permissions are permitted (never executable).
+    pub fn map_anon_page(
+        &mut self,
+        va: VirtAddr,
+        pa: PhysAddr,
+        perm: PagePerm,
+    ) -> Result<(), SysError> {
+        assert!(self.owner_pid != 0, "map_anon_page requires a user PageTable");
+        assert!(
+            matches!(perm, PagePerm::UserRo | PagePerm::UserRw),
+            "anonymous pages must be strictly non-executable Normal RAM"
+        );
+        self.map_page_inner(va, pa, perm, PTE_SW_OWNED | PTE_SW_ANON)
+    }
+
+    /// Returns true iff `va` is mapped with `PTE_SW_OWNED | PTE_SW_ANON`.
+    pub fn is_anon_mapped(&self, va: VirtAddr) -> bool {
+        self.lookup_l3_entry(va)
+            .is_some_and(|e| (e & (PTE_SW_OWNED | PTE_SW_ANON)) == (PTE_SW_OWNED | PTE_SW_ANON))
+    }
+
+    fn clear_l3_pte_if_anon(&mut self, va: VirtAddr) -> Option<u64> {
+        let raw_va = va.as_u64();
+        if !va.is_aligned(PAGE_SIZE) || raw_va >= (1u64 << 39) {
+            return None;
+        }
+        let l1_idx = ((raw_va >> 30) & 0x1FF) as usize;
+        let l2_idx = ((raw_va >> 21) & 0x1FF) as usize;
+        let l3_idx = ((raw_va >> 12) & 0x1FF) as usize;
+
+        let l1_e = self.table_ref(self.root)[l1_idx];
+        if l1_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+            return None;
+        }
+        let l2_e = self.table_ref(PhysAddr(l1_e & ADDR_MASK))[l2_idx];
+        if l2_e & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE) {
+            return None;
+        }
+        let l3_pa = PhysAddr(l2_e & ADDR_MASK);
+        let old = self.table_ref(l3_pa)[l3_idx];
+        if old & (DESC_VALID | DESC_TABLE) != (DESC_VALID | DESC_TABLE)
+            || (old & (PTE_SW_OWNED | PTE_SW_ANON)) != (PTE_SW_OWNED | PTE_SW_ANON)
+        {
+            return None;
+        }
+        self.table_mut(l3_pa)[l3_idx] = 0;
+        Some(old)
+    }
+
+    /// Clear a contiguous range of `PTE_SW_OWNED | PTE_SW_ANON` 4 KiB pages, broadcast SMP TLBI
+    /// (`dsb ishst; tlbi ...; dsb ish; isb`), and ONLY THEN free their physical frames back to PMM.
+    pub fn unmap_anon_range_and_free(&mut self, va: VirtAddr, pages: u64) {
+        let owner_pid = self.owner_pid;
+        assert!(owner_pid != 0, "unmap_anon_range_and_free requires user PageTable");
+        let mut offset = 0u64;
+        while offset < pages {
+            let batch = (pages - offset).min(64) as usize;
+            let mut freed_pas = [PhysAddr(0); 64];
+            let mut count = 0usize;
+            for i in 0..batch {
+                let page_va = va.add((offset + i as u64) * PAGE_SIZE);
+                if let Some(old) = self.clear_l3_pte_if_anon(page_va) {
+                    freed_pas[count] = PhysAddr(old & ADDR_MASK);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                if count <= 8 {
+                    unsafe { asm!("dsb ishst", options(nostack)) };
+                    for i in 0..batch {
+                        let page_va = va.add((offset + i as u64) * PAGE_SIZE);
+                        let va_operand = (page_va.as_u64() >> 12) & 0x0FFF_FFFF_FFFF;
+                        unsafe {
+                            asm!("tlbi vae1is, {va}", va = in(reg) va_operand, options(nostack))
+                        };
+                    }
+                    unsafe { asm!("dsb ish", "isb", options(nostack)) };
+                } else {
+                    unsafe {
+                        asm!(
+                            "dsb ishst",
+                            "tlbi vmalle1is",
+                            "dsb ish",
+                            "isb",
+                            options(nostack),
+                        );
+                    }
+                }
+                for pa in &freed_pas[..count] {
+                    pmm::free_owned_or_pt(*pa, owner_pid);
+                }
+            }
+            offset += batch as u64;
+        }
     }
 
     /// Clear a single 4 KiB L3 PTE and broadcast Inner-Shareable TLB invalidation (`tlbi vae1is`).
