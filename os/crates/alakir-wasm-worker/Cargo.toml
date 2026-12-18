@@ -8,8 +8,8 @@ license.workspace = true
 alakir-heap = { path = "../alakir-heap" }
 alakir-app-manifest = { path = "../alakir-app-manifest" }
 alakir-os-abi = { path = "../alakir-os-abi" }
-alakir-pulley-cfg = { path = "../alakir-pulley-cfg" }
 alakir-ring = { path = "../alakir-ring" }
 alakir-syscall = { path = "../alakir-syscall" }
 alakir-tls-crypto = { path = "../alakir-tls-crypto" }
+alakir-wasm-host = { path = "../alakir-wasm-host" }
 wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

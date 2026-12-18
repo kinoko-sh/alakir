@@ -11,11 +11,10 @@
 //! - Native PostgreSQL v3 wire protocol (`:5432`) and HTTP `/pg/*` control endpoints
 
 mod codec;
+mod page_store;
 mod pgwire;
 mod sql;
 
-#[cfg(target_arch = "wasm32")]
-use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -25,8 +24,6 @@ use alakir_core::pageserver::{
 use alakir_core::raft::{RaftConfig, RaftEvent};
 use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, SafekeeperGroup, WalEntry, WalRecord};
 use alakir_core::types::NodeId;
-#[cfg(target_arch = "wasm32")]
-use alakir_os_abi::decode_input;
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
     MAX_HTTP_BODY_LEN, is_valid_app_name,
@@ -37,21 +34,18 @@ use codec::{
     decode_meta_block, decode_s3_delta_layer, decode_wal_block, encode_meta_block,
     encode_s3_delta_layer, encode_wal_block, pick_latest_meta,
 };
-use pgwire::PgWireBuf;
-use sql::{
-    CATALOG_PAGE, MAX_TABLES, SLOT_BYTES, Stmt, decode_catalog, decode_rows, encode_catalog_slot,
-    encode_deleted_row_slot, encode_row_slot, find_free_row_slot, parse_sql,
+use page_store::{
+    CATALOG_PAGE, MAX_TABLES, SLOT_BYTES, decode_catalog, decode_rows, encode_catalog_slot,
+    encode_deleted_row_slot, encode_row_slot, find_free_row_slot,
 };
+use pgwire::PgWireBuf;
+use sql::{Stmt, parse_sql};
 
 const MAX_QUEUED_REQS: usize = 8;
 const MAX_WAL_RECORDS_PER_ENTRY: usize = 6;
 const MAX_LAYER_CACHE_ENTRIES: usize = 16;
 const MIN_PUMP_BATCH_BYTES: usize = BLOCK_SIZE + 64;
 const TASK_WATCHDOG_MS: u64 = 4_750;
-
-fn fmt_str<const N: usize>(b: &FmtBuf<N>) -> &str {
-    core::str::from_utf8(b.as_bytes()).unwrap_or("")
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyKind {
@@ -521,7 +515,7 @@ impl MiniNeonActor {
                 }
                 let mut tag = FmtBuf::<32>::new();
                 let _ = write!(tag, "SELECT {}", rows.len());
-                ok = ok && w.push_cmd_complete(fmt_str(&tag)) && w.push_ready();
+                ok = ok && w.push_cmd_complete(tag.as_str()) && w.push_ready();
                 if ok {
                     let _ = batch.push_reply_http(req.req_id, 200, &w.into_bytes());
                 } else {
@@ -664,7 +658,7 @@ impl MiniNeonActor {
                     "FLUSHED chunks={chunks_flushed} lsn={}",
                     prev_timeline.disk_consistent_lsn
                 );
-                self.reply_cmd_ok(&req, fmt_str(&tag), batch);
+                self.reply_cmd_ok(&req, tag.as_str(), batch);
             }
             return;
         }
@@ -879,7 +873,7 @@ impl MiniNeonActor {
                 "stale fence token {} < {}",
                 rej.attempted_token, rej.current_token
             );
-            self.reply_error(&req, "40001", fmt_str(&msg), batch);
+            self.reply_error(&req, "40001", msg.as_str(), batch);
             return;
         }
         let Some(committed) = step_out.newly_committed.into_iter().next() else {
@@ -932,7 +926,7 @@ impl MiniNeonActor {
                 if tok < self.active_fence {
                     let mut msg = FmtBuf::<96>::new();
                     let _ = write!(msg, "stale fence token {tok} < {}", self.active_fence);
-                    self.reply_error(req, "40001", fmt_str(&msg), batch);
+                    self.reply_error(req, "40001", msg.as_str(), batch);
                     None
                 } else {
                     Some(tok)
@@ -948,7 +942,7 @@ impl MiniNeonActor {
                         "missing fence token (active fence is {})",
                         self.active_fence
                     );
-                    self.reply_error(req, "40001", fmt_str(&msg), batch);
+                    self.reply_error(req, "40001", msg.as_str(), batch);
                     None
                 } else {
                     Some(self.active_fence)
@@ -1046,13 +1040,13 @@ impl MiniNeonActor {
                 let n = self.clear_cache();
                 let mut tag = FmtBuf::<48>::new();
                 let _ = write!(tag, "EVICTED {n}");
-                self.reply_cmd_ok(&req, fmt_str(&tag), batch);
+                self.reply_cmd_ok(&req, tag.as_str(), batch);
             }
             Stmt::Fence { token } => {
                 if token < self.active_fence {
                     let mut msg = FmtBuf::<96>::new();
                     let _ = write!(msg, "stale fence token {token} < {}", self.active_fence);
-                    self.reply_error(&req, "40001", fmt_str(&msg), batch);
+                    self.reply_error(&req, "40001", msg.as_str(), batch);
                     return;
                 }
                 let mut tag = FmtBuf::<32>::new();
@@ -1061,7 +1055,7 @@ impl MiniNeonActor {
                     req,
                     token,
                     vec![WalRecord::EpochMarker { fence_token: token }],
-                    fmt_str(&tag).to_string(),
+                    tag.as_str().to_string(),
                     batch,
                 );
             }
@@ -1071,7 +1065,7 @@ impl MiniNeonActor {
                 {
                     let mut msg = FmtBuf::<96>::new();
                     let _ = write!(msg, "stale fence token {tok} < {}", self.active_fence);
-                    self.reply_error(&req, "40001", fmt_str(&msg), batch);
+                    self.reply_error(&req, "40001", msg.as_str(), batch);
                     return;
                 }
                 let fork_lsn = match self
@@ -1082,7 +1076,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "42P04", fmt_str(&msg), batch);
+                        self.reply_error(&req, "42P04", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1094,7 +1088,7 @@ impl MiniNeonActor {
                 let _ = write!(tag, "BRANCH {new_branch} {fork_lsn}");
                 self.start_meta_commit(
                     req,
-                    fmt_str(&tag).to_string(),
+                    tag.as_str().to_string(),
                     MetaRollback::Branch { new_branch },
                     batch,
                 );
@@ -1105,7 +1099,7 @@ impl MiniNeonActor {
                 {
                     let mut msg = FmtBuf::<96>::new();
                     let _ = write!(msg, "stale fence token {tok} < {}", self.active_fence);
-                    self.reply_error(&req, "40001", fmt_str(&msg), batch);
+                    self.reply_error(&req, "40001", msg.as_str(), batch);
                     return;
                 }
                 let timeline = req.branch.clone();
@@ -1130,7 +1124,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1180,7 +1174,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1203,7 +1197,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1246,7 +1240,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1274,7 +1268,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1314,7 +1308,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1346,7 +1340,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1376,7 +1370,7 @@ impl MiniNeonActor {
                 }
                 let mut tag = FmtBuf::<32>::new();
                 let _ = write!(tag, "UPDATE {}", records.len());
-                self.propose_and_write_wal(req, fence_token, records, fmt_str(&tag).to_string(), batch);
+                self.propose_and_write_wal(req, fence_token, records, tag.as_str().to_string(), batch);
             }
             Stmt::Delete { table, filter } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
@@ -1397,7 +1391,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1425,7 +1419,7 @@ impl MiniNeonActor {
                     Err(e) => {
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
-                        self.reply_error(&req, "58000", fmt_str(&msg), batch);
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
                         return;
                     }
                 };
@@ -1448,7 +1442,7 @@ impl MiniNeonActor {
                 }
                 let mut tag = FmtBuf::<32>::new();
                 let _ = write!(tag, "DELETE {}", records.len());
-                self.propose_and_write_wal(req, fence_token, records, fmt_str(&tag).to_string(), batch);
+                self.propose_and_write_wal(req, fence_token, records, tag.as_str().to_string(), batch);
             }
         }
     }
@@ -1799,7 +1793,7 @@ impl MiniNeonActor {
                         {
                             let mut msg = FmtBuf::<96>::new();
                             let _ = write!(msg, "pageserver ingest: {e}");
-                            self.reply_error(&req, "58000", fmt_str(&msg), &mut batch);
+                            self.reply_error(&req, "58000", msg.as_str(), &mut batch);
                             self.phase = BootPhase::Uninitialized;
                             self.start_boot_recovery(&mut batch);
                             return batch.finish().unwrap_or(0);
@@ -1872,7 +1866,7 @@ impl MiniNeonActor {
                             self.pageserver.timelines.insert(timeline, *prev_timeline);
                             let mut msg = FmtBuf::<96>::new();
                             let _ = write!(msg, "s3 PUT failed (status={status})");
-                            self.reply_error(&req, "58030", fmt_str(&msg), &mut batch);
+                            self.reply_error(&req, "58030", msg.as_str(), &mut batch);
                             self.pump(&mut batch);
                             return batch.finish().unwrap_or(0);
                         }
@@ -1895,7 +1889,7 @@ impl MiniNeonActor {
                         let _ = write!(tag, "FLUSHED {lid} lsn={end_lsn}");
                         self.start_meta_commit(
                             req,
-                            fmt_str(&tag).to_string(),
+                            tag.as_str().to_string(),
                             MetaRollback::FlushS3 {
                                 timeline,
                                 prev_timeline,
@@ -1916,7 +1910,7 @@ impl MiniNeonActor {
                         if !(200..300).contains(&status) {
                             let mut msg = FmtBuf::<96>::new();
                             let _ = write!(msg, "s3 GET failed (status={status})");
-                            self.reply_error(&req, "58030", fmt_str(&msg), &mut batch);
+                            self.reply_error(&req, "58030", msg.as_str(), &mut batch);
                             self.pump(&mut batch);
                             return batch.finish().unwrap_or(0);
                         }
@@ -1995,57 +1989,27 @@ impl MiniNeonActor {
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports {
     use super::*;
+    use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
+    use alakir_os_abi::{decode_input, export_guest_alloc, export_noop_snapshot_and_health};
 
-    struct WasmCell<T>(UnsafeCell<T>);
-    // Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
-    unsafe impl<T> Sync for WasmCell<T> {}
+    static IO: GuestIoBufs = GuestIoBufs::new();
+    static ACTOR: WasmCell<Option<MiniNeonActor>> = WasmCell::new(None);
 
-    static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-    static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-    static SNAP_BUF: WasmCell<[u8; 48]> = WasmCell(UnsafeCell::new([0; 48]));
-    static ACTOR: WasmCell<Option<MiniNeonActor>> = WasmCell(UnsafeCell::new(None));
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_alloc(len: u32) -> u32 {
-        if (len as usize) > MAX_ACTOR_IO_LEN {
-            return 0;
-        }
-        IN_BUF.0.get() as u32
-    }
+    export_guest_alloc!(IO);
+    export_noop_snapshot_and_health!(IO);
 
     #[unsafe(no_mangle)]
     pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
-        let expected_ptr = IN_BUF.0.get() as u32;
-        let len_usize = len as usize;
-        let out = unsafe { &mut *OUT_BUF.0.get() };
-        if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
-            return ((OUT_BUF.0.get() as u64) << 32) | 0;
-        }
-        let inp = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
-        let Some(event) = decode_input(inp) else {
-            return ((OUT_BUF.0.get() as u64) << 32) | 0;
+        let Some(inp) = (unsafe { IO.validated_in(ptr, len) }) else {
+            return IO.pack_out(0);
         };
-        let slot = unsafe { &mut *ACTOR.0.get() };
+        let Some(event) = decode_input(inp) else {
+            return IO.pack_out(0);
+        };
+        let slot = unsafe { &mut *ACTOR.get() };
         let actor = slot.get_or_insert_with(MiniNeonActor::new);
-        let out_len = actor.step(event, out);
-        ((OUT_BUF.0.get() as u64) << 32) | (out_len as u64)
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_export_state() -> u64 {
-        ((SNAP_BUF.0.get() as u64) << 32) | 48u64
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_import_state(_ptr: u32, len: u32) -> u32 {
-        u32::from(len == 48)
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_healthcheck() -> u32 {
-        1
+        let out_len = unsafe { IO.with_out_mut(|out| actor.step(event, out)) };
+        IO.pack_out(out_len)
     }
 }
 

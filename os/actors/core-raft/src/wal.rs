@@ -12,9 +12,10 @@ use alakir_core::raft::{
 };
 use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{KvEntry, Lease, NodeId};
+pub use alakir_os_abi::APP_FLOOR_WIRE_LEN;
 use alakir_os_abi::{
-    APP_FORMAT_AP01, APP_FORMAT_WM01, BLOCK_SIZE, MAX_DEPLOY_APP_NAME_LEN, crc32c, crc32c_update,
-    is_valid_app_name,
+    APP_FORMAT_AP01, APP_FORMAT_WM01, AppFloorWire, BLOCK_SIZE, MAX_DEPLOY_APP_NAME_LEN,
+    ab_lba_for_seq, crc32c, crc32c_update, is_valid_app_name, pick_latest_ab,
 };
 
 pub const HARD_STATE_LBA_A: u64 = 0;
@@ -42,45 +43,8 @@ const PAYLOAD_RENEW_LEASE: u8 = 5;
 const PAYLOAD_RELEASE_LEASE: u8 = 6;
 const PAYLOAD_SET_APP_FLOOR: u8 = 7;
 
-pub const APP_FLOOR_WIRE_LEN: usize = 8 + 1 + 32; // version: u64 + format: u8 + body_sha256: [u8; 32]
-
 /// Persisted monotonic per-app deployment version floor replicated in `core-raft`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppFloorEntry {
-    pub version: u64,
-    pub format: u8,
-    pub body_sha256: [u8; 32],
-}
-
-impl AppFloorEntry {
-    pub fn encode_wire(&self) -> [u8; APP_FLOOR_WIRE_LEN] {
-        let mut out = [0u8; APP_FLOOR_WIRE_LEN];
-        out[0..8].copy_from_slice(&self.version.to_le_bytes());
-        out[8] = self.format;
-        out[9..41].copy_from_slice(&self.body_sha256);
-        out
-    }
-
-    pub fn decode_wire(buf: &[u8]) -> Option<Self> {
-        if buf.len() != APP_FLOOR_WIRE_LEN {
-            return None;
-        }
-        let version = u64::from_le_bytes(buf[0..8].try_into().ok()?);
-        let format = buf[8];
-        if version == 0
-            || version > u64::from(u32::MAX)
-            || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
-        {
-            return None;
-        }
-        let body_sha256: [u8; 32] = buf[9..41].try_into().ok()?;
-        Some(Self {
-            version,
-            format,
-            body_sha256,
-        })
-    }
-}
+pub type AppFloorEntry = AppFloorWire;
 
 /// Replicated command envelope for `core-raft` (wrapping `alakir_core::state::Command` plus
 /// internal authenticated `AppFloor` CAS mutations).
@@ -171,19 +135,11 @@ pub fn validate_command(cmd: &Command) -> bool {
 }
 
 pub const fn hard_state_lba_for_seq(seq: u64) -> u64 {
-    if seq & 1 == 1 {
-        HARD_STATE_LBA_A
-    } else {
-        HARD_STATE_LBA_B
-    }
+    ab_lba_for_seq(HARD_STATE_LBA_A, HARD_STATE_LBA_B, seq)
 }
 
 pub const fn snapshot_lba_for_seq(seq: u64) -> u64 {
-    if seq & 1 == 1 {
-        SNAPSHOT_LBA_A
-    } else {
-        SNAPSHOT_LBA_B
-    }
+    ab_lba_for_seq(SNAPSHOT_LBA_A, SNAPSHOT_LBA_B, seq)
 }
 
 /// Map any non-zero Raft log index into its ring-buffer LBA in `4..64`.
@@ -245,18 +201,7 @@ pub fn pick_latest_hard_state(
     a: Option<(u64, HardState)>,
     b: Option<(u64, HardState)>,
 ) -> (u64, HardState) {
-    match (a, b) {
-        (Some(xa), Some(xb)) => {
-            if xb.0 > xa.0 {
-                xb
-            } else {
-                xa
-            }
-        }
-        (Some(xa), None) => xa,
-        (None, Some(xb)) => xb,
-        (None, None) => (0, HardState::default()),
-    }
+    pick_latest_ab(a, b, |x| x.0).unwrap_or_else(|| (0, HardState::default()))
 }
 
 struct Enc<'a> {
@@ -673,7 +618,7 @@ pub fn state_digest(state: &ClusterState, app_floors: &BTreeMap<String, AppFloor
         for (app, floor) in app_floors {
             crc = crc32c_update(crc, &(app.len() as u16).to_le_bytes());
             crc = crc32c_update(crc, app.as_bytes());
-            crc = crc32c_update(crc, &floor.encode_wire());
+            crc = crc32c_update(crc, &floor.encode());
         }
     }
     !crc
@@ -723,7 +668,7 @@ pub fn encode_cluster_state(
         enc.put_u16(u16::try_from(app_floors.len()).ok()?)?;
         for (app, floor) in app_floors {
             enc.put_bytes(app.as_bytes(), MAX_DEPLOY_APP_NAME_LEN)?;
-            for &b in &floor.encode_wire() {
+            for &b in &floor.encode() {
                 enc.put_u8(b)?;
             }
         }
@@ -798,7 +743,7 @@ pub fn decode_cluster_state(
             for b in &mut raw {
                 *b = dec.get_u8()?;
             }
-            let entry = AppFloorEntry::decode_wire(&raw)?;
+            let entry = AppFloorEntry::decode(&raw)?;
             if !is_valid_app_name(app.as_bytes()) {
                 return None;
             }
@@ -898,12 +843,7 @@ pub fn pick_latest_snapshot(
     a: Option<(u64, Snapshot<Vec<u8>>)>,
     b: Option<(u64, Snapshot<Vec<u8>>)>,
 ) -> Option<(u64, Snapshot<Vec<u8>>)> {
-    match (a, b) {
-        (Some(xa), Some(xb)) => Some(if xb.0 > xa.0 { xb } else { xa }),
-        (Some(xa), None) => Some(xa),
-        (None, Some(xb)) => Some(xb),
-        (None, None) => None,
-    }
+    pick_latest_ab(a, b, |x| x.0)
 }
 
 #[cfg(test)]

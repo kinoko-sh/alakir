@@ -5,8 +5,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::panic::PanicInfo;
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
@@ -30,28 +28,13 @@ use alakir_syscall::{
     WASM_COUNTER_BLOCKS, WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS,
     uprintln, user,
 };
-use wasmtime::{
-    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
-};
+use alakir_wasm_host::{GuestInstance, StepError, build_engine};
+use wasmtime::{Engine, Module, Trap};
 
 const TAG: &str = "EL0[wasm-sys]";
 
 #[global_allocator]
 static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
-
-static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
-
-// Safety: `alakir-wasm-sys` is strictly single-threaded in EL0 with no signal/upcall re-entrancy.
-// If multi-threading is ever added, migrate this slot to AArch64 `TPIDR_EL0`.
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_tls_get() -> *mut u8 {
-    WASMTIME_TLS.load(Ordering::Relaxed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
-    WASMTIME_TLS.store(p, Ordering::Relaxed);
-}
 
 static COUNTER_V1_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_CWASM"));
 static COUNTER_V2_CWASM: &[u8] = include_bytes!(env!("ALAKIR_COUNTER_V2_CWASM"));
@@ -189,13 +172,7 @@ impl Release {
 }
 
 struct ActorInstance {
-    store: Store<StoreLimits>,
-    memory: Memory,
-    alloc_fn: TypedFunc<u32, u32>,
-    step_fn: TypedFunc<(u32, u32), u64>,
-    export_fn: TypedFunc<(), u64>,
-    import_fn: TypedFunc<(u32, u32), u32>,
-    health_fn: TypedFunc<(), u32>,
+    guest: GuestInstance,
     step_fuel: u64,
 }
 
@@ -206,105 +183,28 @@ impl ActorInstance {
         max_mem_bytes: usize,
         step_fuel: u64,
     ) -> Result<Self, SysError> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(max_mem_bytes)
-            .memories(1)
-            .tables(4)
-            .table_elements(1024)
-            .instances(1)
-            .build();
-        let mut store = Store::new(engine, limits);
-        store.limiter(|l| l);
-        store.set_fuel(step_fuel).map_err(|e| {
-            uprintln!("{TAG}: set_fuel err: {e}");
-            SysError::Io
-        })?;
-
-        // Zero host imports (`&[]`): Wasm actors have zero ambient I/O.
-        let instance = Instance::new(&mut store, module, &[]).map_err(|e| {
-            uprintln!("{TAG}: Instance::new err: {e}");
-            SysError::Io
-        })?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or(SysError::InvalidArg)?;
-        let alloc_fn = instance
-            .get_typed_func::<u32, u32>(&mut store, "alakir_alloc")
-            .map_err(|_| SysError::InvalidArg)?;
-        let step_fn = instance
-            .get_typed_func::<(u32, u32), u64>(&mut store, "alakir_step")
-            .map_err(|_| SysError::InvalidArg)?;
-        let export_fn = instance
-            .get_typed_func::<(), u64>(&mut store, "alakir_export_state")
-            .map_err(|_| SysError::InvalidArg)?;
-        let import_fn = instance
-            .get_typed_func::<(u32, u32), u32>(&mut store, "alakir_import_state")
-            .map_err(|_| SysError::InvalidArg)?;
-        let health_fn = instance
-            .get_typed_func::<(), u32>(&mut store, "alakir_healthcheck")
-            .map_err(|_| SysError::InvalidArg)?;
-        Ok(Self {
-            store,
-            memory,
-            alloc_fn,
-            step_fn,
-            export_fn,
-            import_fn,
-            health_fn,
+        let guest = GuestInstance::instantiate(
+            engine,
+            module,
+            max_mem_bytes,
             step_fuel,
-        })
+            "alakir_step",
+            "alakir_healthcheck",
+            true,
+        )?;
+        Ok(Self { guest, step_fuel })
     }
 
     fn export_state(&mut self) -> Result<[u8; STATE_SNAPSHOT_LEN], SysError> {
-        self.store
-            .set_fuel(self.step_fuel)
-            .map_err(|_| SysError::Io)?;
-        let packed = self
-            .export_fn
-            .call(&mut self.store, ())
-            .map_err(|_| SysError::Fault)?;
-        let ptr = (packed >> 32) as usize;
-        let len = (packed & 0xFFFF_FFFF) as usize;
-        if len != STATE_SNAPSHOT_LEN {
-            return Err(SysError::Fault);
-        }
-        let mut snap = [0u8; STATE_SNAPSHOT_LEN];
-        self.memory
-            .read(&self.store, ptr, &mut snap)
-            .map_err(|_| SysError::Fault)?;
-        Ok(snap)
+        self.guest.export_state(self.step_fuel)
     }
 
     fn import_state(&mut self, snap: &[u8; STATE_SNAPSHOT_LEN]) -> Result<(), SysError> {
-        self.store
-            .set_fuel(self.step_fuel)
-            .map_err(|_| SysError::Io)?;
-        let ptr = self
-            .alloc_fn
-            .call(&mut self.store, STATE_SNAPSHOT_LEN as u32)
-            .map_err(|_| SysError::Fault)?;
-        if ptr == 0 {
-            return Err(SysError::NoMem);
-        }
-        self.memory
-            .write(&mut self.store, ptr as usize, snap)
-            .map_err(|_| SysError::Fault)?;
-        let ok = self
-            .import_fn
-            .call(&mut self.store, (ptr, STATE_SNAPSHOT_LEN as u32))
-            .map_err(|_| SysError::Fault)?;
-        if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
+        self.guest.import_state(self.step_fuel, snap)
     }
 
     fn healthcheck(&mut self) -> Result<(), SysError> {
-        self.store
-            .set_fuel(self.step_fuel)
-            .map_err(|_| SysError::Io)?;
-        let ok = self
-            .health_fn
-            .call(&mut self.store, ())
-            .map_err(|_| SysError::Fault)?;
-        if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
+        self.guest.healthcheck(self.step_fuel)
     }
 
     fn step(
@@ -312,35 +212,7 @@ impl ActorInstance {
         in_buf: &[u8],
         out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
     ) -> Result<usize, StepError> {
-        self.store
-            .set_fuel(self.step_fuel)
-            .map_err(|_| StepError::Host)?;
-        let len_u32 = u32::try_from(in_buf.len()).map_err(|_| StepError::Host)?;
-        let in_ptr = self
-            .alloc_fn
-            .call(&mut self.store, len_u32)
-            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
-        if in_ptr == 0 {
-            return Err(StepError::Bounds);
-        }
-        self.memory
-            .write(&mut self.store, in_ptr as usize, in_buf)
-            .map_err(|_| StepError::Bounds)?;
-
-        let packed = self
-            .step_fn
-            .call(&mut self.store, (in_ptr, len_u32))
-            .map_err(|e| StepError::Trap(e.downcast_ref::<Trap>().copied()))?;
-        let out_ptr = (packed >> 32) as usize;
-        let out_len = (packed & 0xFFFF_FFFF) as usize;
-        if out_len > MAX_ACTOR_IO_LEN {
-            return Err(StepError::Bounds);
-        }
-
-        self.memory
-            .read(&self.store, out_ptr, &mut out_buf[..out_len])
-            .map_err(|_| StepError::Bounds)?;
-        Ok(out_len)
+        self.guest.step_with_fuel(self.step_fuel, in_buf, out_buf)
     }
 }
 
@@ -350,12 +222,6 @@ struct Scratch {
     out_buf: [u8; MAX_ACTOR_IO_LEN],
     blk_tmp: [u8; BLOCK_SIZE],
     egress_wire: [u8; NET_PAYLOAD_BYTES],
-}
-
-enum StepError {
-    Trap(Option<Trap>),
-    Bounds,
-    Host,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -488,17 +354,6 @@ impl ActorSlot {
         self.release = target;
         self.hot_swaps = swaps;
     }
-}
-
-fn build_engine() -> Result<Engine, SysError> {
-    let cfg = alakir_pulley_cfg::build_pulley_config().map_err(|e| {
-        uprintln!("{TAG}: cfg err: {e}");
-        SysError::Io
-    })?;
-    Engine::new(&cfg).map_err(|e| {
-        uprintln!("{TAG}: Engine::new err: {e}");
-        SysError::Io
-    })
 }
 
 fn deserialize_cwasm(engine: &Engine, label: &str, bytes: &[u8]) -> Result<Module, SysError> {

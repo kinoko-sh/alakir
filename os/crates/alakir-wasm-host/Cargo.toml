@@ -1,0 +1,11 @@
+[package]
+name = "alakir-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alakir-os-abi = { path = "../alakir-os-abi" }
+alakir-pulley-cfg = { path = "../alakir-pulley-cfg" }
+alakir-syscall = { path = "../alakir-syscall" }
+wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

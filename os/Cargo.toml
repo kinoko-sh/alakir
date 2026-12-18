@@ -5,6 +5,7 @@ members = [
     "crates/alakir-os-abi",
     "crates/alakir-app-manifest",
     "crates/alakir-pulley-cfg",
+    "crates/alakir-wasm-host",
     "crates/alakir-heap",
     "crates/alakir-ring",
     "crates/alakir-tls-crypto",

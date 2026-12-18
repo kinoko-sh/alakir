@@ -165,7 +165,7 @@ pub fn encode_floor_req(corr_id: u64, app: &str, set: Option<AppFloorEntry>) -> 
     put_u8(&mut out, app.len() as u8);
     out.extend_from_slice(app.as_bytes());
     if let Some(entry) = set {
-        out.extend_from_slice(&entry.encode_wire());
+        out.extend_from_slice(&entry.encode());
     }
     (out.len() <= MAX_PEER_MSG_LEN).then_some(out)
 }
@@ -207,7 +207,7 @@ pub fn decode_peer_wire_msg(buf: &[u8]) -> Option<PeerWireMsg> {
             let fend = pos.checked_add(APP_FLOOR_WIRE_LEN)?;
             let slice = buf.get(pos..fend)?;
             pos = fend;
-            Some(AppFloorEntry::decode_wire(slice)?)
+            Some(AppFloorEntry::decode(slice)?)
         } else {
             None
         };

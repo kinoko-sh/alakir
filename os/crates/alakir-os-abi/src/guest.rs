@@ -129,24 +129,30 @@ macro_rules! export_guest_alloc {
     };
 }
 
-/// Export no-op snapshot & healthcheck ABI symbols (`alakir_export_state`, `alakir_import_state`,
-/// `alakir_healthcheck`) for stateful system actors whose state persists via raw-block WAL.
+/// Export minimal 48-byte no-op snapshot & healthcheck ABI symbols (`alakir_export_state`,
+/// `alakir_import_state`, `alakir_healthcheck`) for WAL-backed system actors (`core-raft`, `mini-neon`).
 #[macro_export]
 macro_rules! export_noop_snapshot_and_health {
     ($io:ident) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn alakir_export_state() -> u64 {
-            $io.pack_out(0)
+            unsafe {
+                $io.with_out_mut(|out| {
+                    out[0..48].fill(0);
+                    out[0..4].copy_from_slice(&1u32.to_le_bytes());
+                });
+            }
+            $io.pack_out(48)
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> i32 {
-            if ptr == $io.in_ptr() && len == 0 { 0 } else { -1 }
+        pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
+            u32::from(ptr == $io.in_ptr() && len == 48)
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn alakir_healthcheck() -> i32 {
-            0
+        pub extern "C" fn alakir_healthcheck() -> u32 {
+            1
         }
     };
 }

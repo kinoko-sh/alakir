@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use alakir_core::pageserver::{DeltaLayer, DeltaLayerMeta, PageOp, Timeline};
 use alakir_core::safekeeper::{CommittedWalEntry, Lsn, PageId, WalRecord};
-use alakir_os_abi::{BLOCK_SIZE, MAX_EGRESS_BODY_LEN, crc32c};
+use alakir_os_abi::{BLOCK_SIZE, MAX_EGRESS_BODY_LEN, ab_lba_for_seq, crc32c, pick_latest_ab};
 
 pub const META_LBA_A: u64 = 0;
 pub const META_LBA_B: u64 = 1;
@@ -38,8 +38,40 @@ pub struct MetaSnapshot {
 
 impl MetaSnapshot {
     pub const fn target_lba_for_seq(seq: u64) -> u64 {
-        if seq & 1 == 1 { META_LBA_A } else { META_LBA_B }
+        ab_lba_for_seq(META_LBA_A, META_LBA_B, seq)
     }
+}
+
+/// Seal `[magic:8 | payload_len:u32 | payload | crc32c:u32]` into a zeroed 4 KiB block.
+fn seal_crc_block(magic: &[u8; 8], payload: &[u8], block: &mut [u8; BLOCK_SIZE]) -> bool {
+    let total = 12usize.saturating_add(payload.len()).saturating_add(4);
+    if total > BLOCK_SIZE {
+        return false;
+    }
+    block.fill(0);
+    block[0..8].copy_from_slice(magic);
+    block[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    block[12..12 + payload.len()].copy_from_slice(payload);
+    let crc = crc32c(&block[0..12 + payload.len()]);
+    block[12 + payload.len()..16 + payload.len()].copy_from_slice(&crc.to_le_bytes());
+    true
+}
+
+/// Verify magic + length + CRC32C on a 4 KiB block and return its payload slice.
+fn open_crc_block<'a>(magic: &[u8; 8], block: &'a [u8; BLOCK_SIZE]) -> Option<&'a [u8]> {
+    if &block[0..8] != magic {
+        return None;
+    }
+    let plen = u32::from_le_bytes(block[8..12].try_into().ok()?) as usize;
+    let crc_off = 12usize.checked_add(plen)?;
+    if crc_off.checked_add(4)? > BLOCK_SIZE {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes(block[crc_off..crc_off + 4].try_into().ok()?);
+    if crc32c(&block[0..crc_off]) != expected_crc {
+        return None;
+    }
+    Some(&block[12..crc_off])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,33 +211,11 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
         }
     }
 
-    let total = 12usize.saturating_add(payload.len()).saturating_add(4);
-    if total > BLOCK_SIZE {
-        return false;
-    }
-    block.fill(0);
-    block[0..8].copy_from_slice(META_MAGIC);
-    block[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    block[12..12 + payload.len()].copy_from_slice(&payload);
-    let crc = crc32c(&block[0..12 + payload.len()]);
-    block[12 + payload.len()..16 + payload.len()].copy_from_slice(&crc.to_le_bytes());
-    true
+    seal_crc_block(META_MAGIC, &payload, block)
 }
 
 pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
-    if &block[0..8] != META_MAGIC {
-        return None;
-    }
-    let plen = u32::from_le_bytes(block[8..12].try_into().ok()?) as usize;
-    let crc_off = 12usize.checked_add(plen)?;
-    if crc_off.checked_add(4)? > BLOCK_SIZE {
-        return None;
-    }
-    let expected_crc = u32::from_le_bytes(block[crc_off..crc_off + 4].try_into().ok()?);
-    if crc32c(&block[0..crc_off]) != expected_crc {
-        return None;
-    }
-    let mut cur = Cursor::new(&block[12..crc_off]);
+    let mut cur = Cursor::new(open_crc_block(META_MAGIC, block)?);
     let seq = cur.u64()?;
     if seq == 0 {
         return None;
@@ -280,12 +290,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
 }
 
 pub fn pick_latest_meta(a: Option<MetaSnapshot>, b: Option<MetaSnapshot>) -> Option<MetaSnapshot> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if y.seq > x.seq { y } else { x }),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
-    }
+    pick_latest_ab(a, b, |m| m.seq)
 }
 
 pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> bool {
@@ -336,33 +341,11 @@ pub fn encode_wal_block(rec: &WalBlockRecord, block: &mut [u8; BLOCK_SIZE]) -> b
         }
     }
 
-    let total = 12usize.saturating_add(payload.len()).saturating_add(4);
-    if total > BLOCK_SIZE {
-        return false;
-    }
-    block.fill(0);
-    block[0..8].copy_from_slice(WAL_MAGIC);
-    block[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    block[12..12 + payload.len()].copy_from_slice(&payload);
-    let crc = crc32c(&block[0..12 + payload.len()]);
-    block[12 + payload.len()..16 + payload.len()].copy_from_slice(&crc.to_le_bytes());
-    true
+    seal_crc_block(WAL_MAGIC, &payload, block)
 }
 
 pub fn decode_wal_block(block: &[u8; BLOCK_SIZE]) -> Option<WalBlockRecord> {
-    if &block[0..8] != WAL_MAGIC {
-        return None;
-    }
-    let plen = u32::from_le_bytes(block[8..12].try_into().ok()?) as usize;
-    let crc_off = 12usize.checked_add(plen)?;
-    if crc_off.checked_add(4)? > BLOCK_SIZE {
-        return None;
-    }
-    let expected_crc = u32::from_le_bytes(block[crc_off..crc_off + 4].try_into().ok()?);
-    if crc32c(&block[0..crc_off]) != expected_crc {
-        return None;
-    }
-    let mut cur = Cursor::new(&block[12..crc_off]);
+    let mut cur = Cursor::new(open_crc_block(WAL_MAGIC, block)?);
     let wal_seq = cur.u64()?;
     if wal_seq == 0 {
         return None;

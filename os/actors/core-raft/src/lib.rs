@@ -10,8 +10,6 @@
 mod rpc;
 mod wal;
 
-#[cfg(target_arch = "wasm32")]
-use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -21,8 +19,6 @@ use alakir_core::raft::{
 };
 use alakir_core::state::{ClusterState, Command, CommandOutcome};
 use alakir_core::types::NodeId;
-#[cfg(target_arch = "wasm32")]
-use alakir_os_abi::decode_input;
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
     MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, is_valid_app_name,
@@ -987,7 +983,7 @@ impl CoreRaftActor {
             }
             ReadKind::AppFloorGet { app } => {
                 if let Some(floor) = self.app_floors.get(&app) {
-                    let wire = floor.encode_wire();
+                    let wire = floor.encode();
                     self.queue_dest_reply(pr.dest, 200, &wire);
                 } else {
                     self.queue_dest_reply(pr.dest, 404, b"not found\n");
@@ -1027,7 +1023,7 @@ impl CoreRaftActor {
             }
             (ProposalKind::SetAppFloor { app }, CommandOutcome::Ok) => {
                 if let Some(floor) = self.app_floors.get(&app) {
-                    let wire = floor.encode_wire();
+                    let wire = floor.encode();
                     self.queue_dest_reply(prop.dest, 200, &wire);
                 } else {
                     self.queue_dest_reply(prop.dest, 500, b"floor missing after apply\n");
@@ -1291,7 +1287,7 @@ impl CoreRaftActor {
             let set_entry = match method {
                 "GET" => None,
                 "POST" => {
-                    let Some(e) = AppFloorEntry::decode_wire(body) else {
+                    let Some(e) = AppFloorEntry::decode(body) else {
                         self.queue_reply(req_id, 400, b"bad app floor payload\n");
                         return;
                     };
@@ -2072,73 +2068,31 @@ fn parse_cas_query(q: &str) -> Option<u64> {
 #[cfg(target_arch = "wasm32")]
 mod wasm_exports {
     use super::*;
-    use alakir_os_abi::{APP_FORMAT_AP01, APP_FORMAT_WM01};
+    use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
+    use alakir_os_abi::{decode_input, export_guest_alloc, export_noop_snapshot_and_health};
 
-    struct WasmCell<T>(UnsafeCell<T>);
-    // Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
-    unsafe impl<T> Sync for WasmCell<T> {}
+    static IO: GuestIoBufs = GuestIoBufs::new();
+    static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell::new(None);
 
-    static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-    static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-        WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-    static ACTOR: WasmCell<Option<CoreRaftActor>> = WasmCell(UnsafeCell::new(None));
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_alloc(len: u32) -> u32 {
-        if (len as usize) > MAX_ACTOR_IO_LEN {
-            return 0;
-        }
-        IN_BUF.0.get() as u32
-    }
+    export_guest_alloc!(IO);
+    export_noop_snapshot_and_health!(IO);
 
     #[unsafe(no_mangle)]
     pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
-        let expected_ptr = IN_BUF.0.get() as u32;
-        let len_usize = len as usize;
-        let out = unsafe { &mut *OUT_BUF.0.get() };
-
-        if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
-            let batch = CmdBatchWriter::new(out);
-            let n = batch.finish().unwrap_or(0);
-            return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
-        }
-
-        let input_bytes = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
-        let actor_slot = unsafe { &mut *ACTOR.0.get() };
+        let actor_slot = unsafe { &mut *ACTOR.get() };
         let actor = actor_slot.get_or_insert_with(CoreRaftActor::new);
-
-        let out_len = match decode_input(input_bytes) {
-            Some(ev) => actor.handle_input(ev, out),
-            None => {
-                let batch = CmdBatchWriter::new(out);
-                batch.finish().unwrap_or(0)
-            }
+        let out_len = unsafe {
+            IO.with_out_mut(|out| {
+                if let Some(in_bytes) = IO.validated_in(ptr, len)
+                    && let Some(ev) = decode_input(in_bytes)
+                {
+                    actor.handle_input(ev, out)
+                } else {
+                    CmdBatchWriter::new(out).finish().unwrap_or(0)
+                }
+            })
         };
-        ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64)
-    }
-
-    /// Export minimal 48-byte snapshot (durable state lives on the Raft WAL and replays on start).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_export_state() -> u64 {
-        let out = unsafe { &mut *OUT_BUF.0.get() };
-        out[0..48].fill(0);
-        out[0..4].copy_from_slice(&1u32.to_le_bytes());
-        ((out.as_ptr() as u32 as u64) << 32) | 48u64
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
-        let expected_ptr = IN_BUF.0.get() as u32;
-        if ptr != expected_ptr || len != 48 {
-            return 0;
-        }
-        1
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn alakir_healthcheck() -> u32 {
-        1
+        IO.pack_out(out_len)
     }
 }
 
@@ -2666,15 +2620,15 @@ mod tests {
             format: APP_FORMAT_AP01,
             body_sha256: [0x11; 32],
         };
-        let (st1, b1) = h.http_raw(2, "POST", "/_internal/app-floor/multi", &e1.encode_wire());
+        let (st1, b1) = h.http_raw(2, "POST", "/_internal/app-floor/multi", &e1.encode());
         assert_eq!(st1, 200);
-        assert_eq!(AppFloorEntry::decode_wire(&b1), Some(e1));
+        assert_eq!(AppFloorEntry::decode(&b1), Some(e1));
 
         // Idempotent same-version same-hash redeploy -> 200.
         let (st_idem, b_idem) =
-            h.http_raw(3, "POST", "/_internal/app-floor/multi", &e1.encode_wire());
+            h.http_raw(3, "POST", "/_internal/app-floor/multi", &e1.encode());
         assert_eq!(st_idem, 200);
-        assert_eq!(AppFloorEntry::decode_wire(&b_idem), Some(e1));
+        assert_eq!(AppFloorEntry::decode(&b_idem), Some(e1));
 
         // Same version with different hash -> 409!
         let e1_bad = AppFloorEntry {
@@ -2686,7 +2640,7 @@ mod tests {
             4,
             "POST",
             "/_internal/app-floor/multi",
-            &e1_bad.encode_wire(),
+            &e1_bad.encode(),
         );
         assert_eq!(st_mis, 409, "same version different hash must fail 409");
 
@@ -2696,12 +2650,12 @@ mod tests {
             format: APP_FORMAT_AP01,
             body_sha256: [0x33; 32],
         };
-        let (st2, b2) = h.http_raw(5, "POST", "/_internal/app-floor/multi", &e2.encode_wire());
+        let (st2, b2) = h.http_raw(5, "POST", "/_internal/app-floor/multi", &e2.encode());
         assert_eq!(st2, 200);
-        assert_eq!(AppFloorEntry::decode_wire(&b2), Some(e2));
+        assert_eq!(AppFloorEntry::decode(&b2), Some(e2));
 
         // Replay v1 -> 409!
-        let (st_old, _) = h.http_raw(6, "POST", "/_internal/app-floor/multi", &e1.encode_wire());
+        let (st_old, _) = h.http_raw(6, "POST", "/_internal/app-floor/multi", &e1.encode());
         assert_eq!(st_old, 409, "version downgrade must fail 409");
 
         // Downgrade AP01 -> WM01 even at v3 -> 409!
@@ -2710,7 +2664,7 @@ mod tests {
             format: APP_FORMAT_WM01,
             body_sha256: [0x33; 32],
         };
-        let (st_dg, _) = h.http_raw(7, "POST", "/_internal/app-floor/multi", &e_wm.encode_wire());
+        let (st_dg, _) = h.http_raw(7, "POST", "/_internal/app-floor/multi", &e_wm.encode());
         assert_eq!(st_dg, 409, "AP01->WM01 downgrade must fail 409");
 
         // Push enough writes to trigger ALKRCS02 snapshot compaction and cold-reboot!
@@ -2725,7 +2679,7 @@ mod tests {
         let (st_r, b_r) = rebooted.http_raw(100, "GET", "/_internal/app-floor/multi", b"");
         assert_eq!(st_r, 200);
         assert_eq!(
-            AppFloorEntry::decode_wire(&b_r),
+            AppFloorEntry::decode(&b_r),
             Some(e2),
             "AppFloor lost after ALKRCS02 snapshot reboot"
         );
@@ -2798,7 +2752,7 @@ mod tests {
             req_id: 501,
             method: b"POST",
             path: b"/_internal/app-floor/multi",
-            body: &e1.encode_wire(),
+            body: &e1.encode(),
         });
         pump(&mut nodes);
         let reply_post = nodes[1]
@@ -2808,7 +2762,7 @@ mod tests {
             .cloned()
             .expect("follower must reply to forwarded POST app-floor");
         assert_eq!(reply_post.1, 200);
-        assert_eq!(AppFloorEntry::decode_wire(&reply_post.2), Some(e1));
+        assert_eq!(AppFloorEntry::decode(&reply_post.2), Some(e1));
 
         // Send GET /_internal/app-floor/multi to FOLLOWER node 3!
         nodes[2].step(ActorInput::HttpReq {
@@ -2825,6 +2779,6 @@ mod tests {
             .cloned()
             .expect("follower must reply to forwarded GET app-floor");
         assert_eq!(reply_get.1, 200);
-        assert_eq!(AppFloorEntry::decode_wire(&reply_get.2), Some(e1));
+        assert_eq!(AppFloorEntry::decode(&reply_get.2), Some(e1));
     }
 }

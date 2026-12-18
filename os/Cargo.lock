@@ -124,14 +124,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-wasm-host"
+version = "0.1.0"
+dependencies = [
+ "alakir-os-abi",
+ "alakir-pulley-cfg",
+ "alakir-syscall",
+ "wasmtime",
+]
+
+[[package]]
 name = "alakir-wasm-sys"
 version = "0.1.0"
 dependencies = [
  "alakir-heap",
  "alakir-os-abi",
- "alakir-pulley-cfg",
  "alakir-ring",
  "alakir-syscall",
+ "alakir-wasm-host",
  "wasmtime",
 ]
 
@@ -142,10 +152,10 @@ dependencies = [
  "alakir-app-manifest",
  "alakir-heap",
  "alakir-os-abi",
- "alakir-pulley-cfg",
  "alakir-ring",
  "alakir-syscall",
  "alakir-tls-crypto",
+ "alakir-wasm-host",
  "wasmtime",
 ]
 

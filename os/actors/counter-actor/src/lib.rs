@@ -14,12 +14,12 @@
 //!     Write+Flush into the next batch — replying unique `{c+1..c+K}` only AFTER Flush completes!
 //!   - Requests to DIFFERENT LBAs (`0..3`) run concurrently in parallel against `blkd`'s queue!
 
-use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::panic::PanicInfo;
 
+use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, decode_input,
+    export_guest_alloc, wasm_trap_panic_handler,
 };
 
 const MAGIC: &[u8; 8] = b"ALKRWSM1";
@@ -135,14 +135,11 @@ impl ActorState {
     }
 }
 
-struct WasmCell<T>(UnsafeCell<T>);
-// Safety: `wasm32-unknown-unknown` without atomics is strictly single-threaded.
-unsafe impl<T> Sync for WasmCell<T> {}
+static IO: GuestIoBufs = GuestIoBufs::new();
+static STATE: WasmCell<ActorState> = WasmCell::new(ActorState::new());
 
-static IN_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> = WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-static OUT_BUF: WasmCell<[u8; MAX_ACTOR_IO_LEN]> =
-    WasmCell(UnsafeCell::new([0; MAX_ACTOR_IO_LEN]));
-static STATE: WasmCell<ActorState> = WasmCell(UnsafeCell::new(ActorState::new()));
+export_guest_alloc!(IO);
+wasm_trap_panic_handler!();
 
 fn parse_counter_lba(path: &[u8]) -> Option<usize> {
     match path {
@@ -359,46 +356,32 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
     StepOut::BatchLen(batch.finish().unwrap_or(0))
 }
 
-/// Host writes encoded `ActorInput` bytes into the returned pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn alakir_alloc(len: u32) -> u32 {
-    if (len as usize) > MAX_ACTOR_IO_LEN {
-        return 0;
-    }
-    IN_BUF.0.get() as u32
-}
-
-/// Pure state transition: validates `(ptr, len)` against `IN_BUF`, decodes `ActorInput`,
+/// Pure state transition: validates `(ptr, len)`, decodes `ActorInput`,
 /// writes framed `ActorCmd` batch into `OUT_BUF`, and returns `(out_ptr << 32) | out_len`.
 #[unsafe(no_mangle)]
 pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
-    let expected_ptr = IN_BUF.0.get() as u32;
-    let len_usize = len as usize;
-    let out = unsafe { &mut *OUT_BUF.0.get() };
-
-    if ptr != expected_ptr || len_usize > MAX_ACTOR_IO_LEN {
-        let mut batch = CmdBatchWriter::new(out);
-        let _ = batch.push_reply_http(0, 400, b"bad input ptr");
-        let n = batch.finish().unwrap_or(0);
-        return ((out.as_ptr() as u32 as u64) << 32) | (n as u64);
-    }
-
-    let input_bytes = unsafe { &(&*IN_BUF.0.get())[..len_usize] };
-    let state = unsafe { &mut *STATE.0.get() };
-
-    let res = match decode_input(input_bytes) {
-        Some(ev) => handle_input(state, ev, out),
-        None => {
-            let mut batch = CmdBatchWriter::new(out);
-            let _ = batch.push_reply_http(0, 400, b"bad actor input");
-            StepOut::BatchLen(batch.finish().unwrap_or(0))
-        }
-    };
-
-    match res {
-        StepOut::BatchLen(out_len) => ((out.as_ptr() as u32 as u64) << 32) | (out_len as u64),
-        #[cfg(feature = "test-hooks")]
-        StepOut::RawPacked(packed) => packed,
+    let state = unsafe { &mut *STATE.get() };
+    unsafe {
+        IO.with_out_mut(|out| {
+            let Some(input_bytes) = IO.validated_in(ptr, len) else {
+                let mut batch = CmdBatchWriter::new(out);
+                let _ = batch.push_reply_http(0, 400, b"bad input ptr");
+                return IO.pack_out(batch.finish().unwrap_or(0));
+            };
+            let res = match decode_input(input_bytes) {
+                Some(ev) => handle_input(state, ev, out),
+                None => {
+                    let mut batch = CmdBatchWriter::new(out);
+                    let _ = batch.push_reply_http(0, 400, b"bad actor input");
+                    StepOut::BatchLen(batch.finish().unwrap_or(0))
+                }
+            };
+            match res {
+                StepOut::BatchLen(out_len) => IO.pack_out(out_len),
+                #[cfg(feature = "test-hooks")]
+                StepOut::RawPacked(packed) => packed,
+            }
+        })
     }
 }
 
@@ -407,23 +390,26 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
 /// and returns `(out_ptr << 32) | 48`.
 #[unsafe(no_mangle)]
 pub extern "C" fn alakir_export_state() -> u64 {
-    let state = unsafe { &*STATE.0.get() };
-    let out = unsafe { &mut *OUT_BUF.0.get() };
+    let state = unsafe { &*STATE.get() };
     let mut loaded_mask = 0u32;
     for i in 0..NUM_LBAS {
         if state.lbas[i].loaded {
             loaded_mask |= 1u32 << i;
         }
     }
-    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-    out[4..8].copy_from_slice(&state.hot_swaps.to_le_bytes());
-    out[8..12].copy_from_slice(&loaded_mask.to_le_bytes());
-    out[12..16].copy_from_slice(&0u32.to_le_bytes());
-    for i in 0..NUM_LBAS {
-        let off = 16 + i * 8;
-        out[off..off + 8].copy_from_slice(&state.lbas[i].value.to_le_bytes());
+    unsafe {
+        IO.with_out_mut(|out| {
+            out[0..4].copy_from_slice(&1u32.to_le_bytes());
+            out[4..8].copy_from_slice(&state.hot_swaps.to_le_bytes());
+            out[8..12].copy_from_slice(&loaded_mask.to_le_bytes());
+            out[12..16].copy_from_slice(&0u32.to_le_bytes());
+            for i in 0..NUM_LBAS {
+                let off = 16 + i * 8;
+                out[off..off + 8].copy_from_slice(&state.lbas[i].value.to_le_bytes());
+            }
+        });
     }
-    ((out.as_ptr() as u32 as u64) << 32) | 48u64
+    IO.pack_out(48)
 }
 
 /// Erlang-style live state migration: imports 48-byte snapshot from `IN_BUF`.
@@ -432,11 +418,12 @@ pub extern "C" fn alakir_export_state() -> u64 {
 /// Returns `1` on success, `0` on invalid snapshot.
 #[unsafe(no_mangle)]
 pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
-    let expected_ptr = IN_BUF.0.get() as u32;
-    if ptr != expected_ptr || len != 48 {
+    if len != 48 {
         return 0;
     }
-    let buf = unsafe { &(&*IN_BUF.0.get())[..48] };
+    let Some(buf) = (unsafe { IO.validated_in(ptr, len) }) else {
+        return 0;
+    };
     let version = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     let prev_swaps = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let loaded_mask = u32::from_le_bytes(buf[8..12].try_into().unwrap());
@@ -444,7 +431,7 @@ pub extern "C" fn alakir_import_state(ptr: u32, len: u32) -> u32 {
         return 0;
     }
 
-    let state = unsafe { &mut *STATE.0.get() };
+    let state = unsafe { &mut *STATE.get() };
     state.hot_swaps = match version {
         1 => prev_swaps.saturating_add(1),
         2 => prev_swaps,
@@ -473,9 +460,4 @@ pub extern "C" fn alakir_healthcheck() -> u32 {
     {
         1
     }
-}
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
 }

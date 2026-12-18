@@ -5,14 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Enables unauthenticated HTTP `/admin/upgrade/*` triggers for QEMU integration testing
-# until Slice 09 (`tlsd` mTLS / signed admin control plane) replaces them.
+# Enables the embedded `v3-broken` counter `.cwasm` fixture for mTLS rollback testing.
 test-hooks = []
 
 [dependencies]
 alakir-heap = { path = "../alakir-heap" }
 alakir-os-abi = { path = "../alakir-os-abi" }
-alakir-pulley-cfg = { path = "../alakir-pulley-cfg" }
 alakir-ring = { path = "../alakir-ring" }
 alakir-syscall = { path = "../alakir-syscall" }
+alakir-wasm-host = { path = "../alakir-wasm-host" }
 wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }

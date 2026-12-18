@@ -30,7 +30,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
 
 use alakir_app_manifest::{
     ObjectCaps, ObjectKind, ObjectLimits, parse_app_bundle, validate_manifest,
@@ -54,27 +54,13 @@ use alakir_syscall::{
     WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
-use wasmtime::{
-    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
-};
+use alakir_wasm_host::{GuestInstance, StepError, build_engine};
+use wasmtime::{Engine, Module, Trap};
 
 // 12 MiB `.bss` heap: comfortably fits 4 live 512 KiB apps + 1 staged 2PC candidate + per-Store
 // 64 KiB Pulley stacks & `MallocMemory` growth headroom with zero kernel ELF filesz bloat.
 #[global_allocator]
 static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
-
-static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
-
-// Safety: Each `alakir-wasm-worker` EL0 process is strictly single-threaded with no signal re-entrancy.
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_tls_get() -> *mut u8 {
-    WASMTIME_TLS.load(Ordering::Relaxed)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasmtime_tls_set(p: *mut u8) {
-    WASMTIME_TLS.store(p, Ordering::Relaxed);
-}
 
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 
@@ -87,114 +73,6 @@ const USER_STEP_FUEL: u64 = 2_000_000;
 const USER_MAX_MEM_KIB: u32 = 512;
 const MAX_USER_CAPS_PER_BATCH: usize = 4;
 const MAX_QUEUED_CMD_ERRS: usize = 16;
-
-fn build_engine() -> Result<Engine, SysError> {
-    let cfg = alakir_pulley_cfg::build_pulley_config().map_err(|_| SysError::Io)?;
-    Engine::new(&cfg).map_err(|_| SysError::Io)
-}
-
-enum StepErr {
-    Trap(Option<Trap>),
-    Bounds,
-    Host,
-}
-
-struct WorkerInstance {
-    store: Store<StoreLimits>,
-    memory: Memory,
-    alloc_fn: TypedFunc<u32, u32>,
-    step_fn: TypedFunc<(u32, u32), u64>,
-    health_fn: TypedFunc<(), u32>,
-}
-
-impl WorkerInstance {
-    fn instantiate(
-        engine: &Engine,
-        module: &Module,
-        max_memory_bytes: usize,
-        init_fuel: u64,
-        step_export: &str,
-        health_export: &str,
-    ) -> Result<Self, SysError> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(max_memory_bytes)
-            .memories(1)
-            .tables(4)
-            .table_elements(1024)
-            .instances(1)
-            .build();
-        let mut store = Store::new(engine, limits);
-        store.limiter(|l| l);
-        store.set_fuel(init_fuel).map_err(|_| SysError::Io)?;
-
-        // Zero host imports: user Wasm has zero ambient I/O.
-        let instance = Instance::new(&mut store, module, &[]).map_err(|_| SysError::Io)?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or(SysError::InvalidArg)?;
-        let alloc_fn = instance
-            .get_typed_func::<u32, u32>(&mut store, "alakir_alloc")
-            .map_err(|_| SysError::InvalidArg)?;
-        let step_fn = instance
-            .get_typed_func::<(u32, u32), u64>(&mut store, step_export)
-            .map_err(|_| SysError::InvalidArg)?;
-        let health_fn = instance
-            .get_typed_func::<(), u32>(&mut store, health_export)
-            .map_err(|_| SysError::InvalidArg)?;
-        Ok(Self {
-            store,
-            memory,
-            alloc_fn,
-            step_fn,
-            health_fn,
-        })
-    }
-
-    fn healthcheck(&mut self, fuel: u64) -> Result<(), SysError> {
-        self.store.set_fuel(fuel).map_err(|_| SysError::Io)?;
-        let ok = self
-            .health_fn
-            .call(&mut self.store, ())
-            .map_err(|_| SysError::Fault)?;
-        if ok == 1 { Ok(()) } else { Err(SysError::Fault) }
-    }
-
-    fn set_request_fuel(&mut self, fuel: u64) -> Result<(), StepErr> {
-        self.store.set_fuel(fuel).map_err(|_| StepErr::Host)
-    }
-
-    /// Execute one turn without resetting fuel (fuel is a total per-request budget set on Turn 1).
-    fn step_turn(
-        &mut self,
-        in_buf: &[u8],
-        out_buf: &mut [u8; MAX_ACTOR_IO_LEN],
-    ) -> Result<usize, StepErr> {
-        let len_u32 = u32::try_from(in_buf.len()).map_err(|_| StepErr::Host)?;
-        let in_ptr = self
-            .alloc_fn
-            .call(&mut self.store, len_u32)
-            .map_err(|e| StepErr::Trap(e.downcast_ref::<Trap>().copied()))?;
-        if in_ptr == 0 {
-            return Err(StepErr::Bounds);
-        }
-        self.memory
-            .write(&mut self.store, in_ptr as usize, in_buf)
-            .map_err(|_| StepErr::Bounds)?;
-        let packed = self
-            .step_fn
-            .call(&mut self.store, (in_ptr, len_u32))
-            .map_err(|e| StepErr::Trap(e.downcast_ref::<Trap>().copied()))?;
-        let out_ptr = (packed >> 32) as usize;
-        let out_len = (packed & 0xFFFF_FFFF) as usize;
-        if out_len > MAX_ACTOR_IO_LEN {
-            return Err(StepErr::Bounds);
-        }
-        self.memory
-            .read(&self.store, out_ptr, &mut out_buf[..out_len])
-            .map_err(|_| StepErr::Bounds)?;
-        Ok(out_len)
-    }
-}
 
 fn export_names(export: &str) -> (String, String) {
     if export.is_empty() {
@@ -218,7 +96,7 @@ struct LiveObject {
     limits: ObjectLimits,
     caps: ObjectCaps,
     /// `None` if re-instantiation after a trap failed (fails closed with 503; never reuses poisoned Store).
-    inst: Option<WorkerInstance>,
+    inst: Option<GuestInstance>,
 }
 
 impl LiveObject {
@@ -226,13 +104,14 @@ impl LiveObject {
         let module = modules.get(self.module_idx).ok_or(SysError::InvalidArg)?;
         let (step_name, health_name) = export_names(&self.export);
         let max_mem = (self.limits.max_memory_kib as usize).saturating_mul(1024);
-        let inst = WorkerInstance::instantiate(
+        let inst = GuestInstance::instantiate(
             engine,
             module,
             max_mem,
             self.limits.max_fuel,
             &step_name,
             &health_name,
+            false,
         )?;
         self.inst = Some(inst);
         Ok(())
@@ -906,13 +785,14 @@ fn prepare_alkrap01(
         let module = modules.get(module_idx).ok_or(ACK_ERR_PARSE)?;
         let (step_name, health_name) = export_names(&spec.export);
         let max_mem = (spec.limits.max_memory_kib as usize).saturating_mul(1024);
-        let mut inst = WorkerInstance::instantiate(
+        let mut inst = GuestInstance::instantiate(
             engine,
             module,
             max_mem,
             spec.limits.max_fuel,
             &step_name,
             &health_name,
+            false,
         )
         .map_err(|e| {
             uprintln!(
@@ -1015,13 +895,14 @@ fn prepare_alkrwm01(
         max_turns: OS_DEFAULT_TURNS,
         reply_timeout_ms: 4_000,
     };
-    let mut inst = WorkerInstance::instantiate(
+    let mut inst = GuestInstance::instantiate(
         engine,
         &module,
         (limits.max_memory_kib as usize) * 1024,
         limits.max_fuel,
         "alakir_step",
         "alakir_healthcheck",
+        false,
     )
     .map_err(|e| {
         uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' instantiate failed ({e})");
@@ -1134,7 +1015,7 @@ fn dispatch_request(
             .inst
             .as_mut()
             .expect("inst checked Some")
-            .set_request_fuel(max_fuel)
+            .set_fuel(max_fuel)
             .is_err()
         {
             reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Fuel");
@@ -1204,7 +1085,7 @@ fn run_multi_turn(
 
         let out_len = match step_res {
             Ok(n) => n,
-            Err(StepErr::Trap(trap)) => {
+            Err(StepError::Trap(trap)) => {
                 let reason = match trap {
                     Some(Trap::OutOfFuel) => "OutOfFuel",
                     Some(Trap::UnreachableCodeReached) => "Unreachable",
@@ -1213,11 +1094,11 @@ fn run_multi_turn(
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, reason);
                 return make_cqe(req_id, 500, b"worker trap\n");
             }
-            Err(StepErr::Bounds) => {
+            Err(StepError::Bounds) => {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Bounds");
                 return make_cqe(req_id, 500, b"worker bounds\n");
             }
-            Err(StepErr::Host) => {
+            Err(StepError::Host) => {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Host");
                 return make_cqe(req_id, 500, b"worker error\n");
             }
