@@ -18,6 +18,7 @@ fn main() {
         ("ALAKIR_BLKD_ELF", "alakir-blkd"),
         ("ALAKIR_CLIENT_ELF", "alakir-client"),
         ("ALAKIR_NETD_ELF", "alakir-netd"),
+        ("ALAKIR_WASM_SYS_ELF", "alakir-wasm-sys"),
     ];
 
     for (env_key, bin_name) in bins {

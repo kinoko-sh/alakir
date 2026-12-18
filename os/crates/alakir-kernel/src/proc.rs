@@ -17,13 +17,13 @@ use crate::uart::Uart;
 
 pub const MAX_PROCS: usize = 8;
 
-const USER_STACK_BASE: VirtAddr = VirtAddr(0x0000_0000_0080_0000);
-const USER_STACK_PAGES: u64 = 16; // 64 KiB EL0 stack
+const USER_STACK_BASE: VirtAddr = VirtAddr(0x0000_0000_0200_0000);
+const USER_STACK_PAGES: u64 = 32; // 128 KiB EL0 stack
 const USER_VA_MIN: u64 = 0x0000_0000_0010_0000;
 const USER_VA_MAX: u64 = 1u64 << 39;
 const MAX_WRITE_LEN: usize = 4096;
 const MAX_ALLOC_PAGES: u64 = 32;
-const MAX_USER_MAPPED_PAGES: u64 = 512; // Hard per-process page-table & mapping cap
+const MAX_USER_MAPPED_PAGES: u64 = 4096; // Hard per-process page-table & mapping cap (16 MiB)
 const MAX_BADGE: u64 = (1u64 << 63) - 1; // Bit 63 reserved for negative SysError encoding
 
 /// ESR_EL1 Exception Class (bits [31:26]).
@@ -115,7 +115,7 @@ struct Scheduler {
     root_pid: usize,
     next_gen: u64,
     root_outcome: Option<ProcessOutcome>,
-    elfs: [&'static [u8]; 5],
+    elfs: [&'static [u8]; 6],
 }
 
 impl Scheduler {
@@ -126,11 +126,11 @@ impl Scheduler {
             root_pid: 0,
             next_gen: 1,
             root_outcome: None,
-            elfs: [&[]; 5],
+            elfs: [&[]; 6],
         }
     }
 
-    fn reset(&mut self, elfs: [&'static [u8]; 5]) {
+    fn reset(&mut self, elfs: [&'static [u8]; 6]) {
         self.procs = [ProcSlot::empty(); MAX_PROCS];
         self.current = 0;
         self.root_pid = 0;
@@ -293,7 +293,7 @@ const fn encode_result(res: Result<u64, SysError>) -> u64 {
 /// Run a single standalone EL0 binary to completion (used by Slice 01 isolation checks).
 pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
     let (root_paddr, frame) = with_sched(|s| {
-        s.reset([elf_bytes, &[], &[], &[], &[]]);
+        s.reset([elf_bytes, &[], &[], &[], &[], &[]]);
         let pid = s
             .spawn(ElfId::Init, arg0)
             .expect("failed to spawn single ELF");
@@ -314,7 +314,7 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
 
 /// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + PCIe MMIO BARs.
 pub fn run_system(
-    elfs: [&'static [u8]; 5],
+    elfs: [&'static [u8]; 6],
     blk_mmio: Option<KernelCap>,
     net_mmio: Option<KernelCap>,
 ) -> ProcessOutcome {

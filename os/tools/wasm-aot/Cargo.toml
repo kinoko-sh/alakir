@@ -1,0 +1,10 @@
+[package]
+name = "wasm-aot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+wasmtime = { version = "42", default-features = false, features = ["cranelift", "pulley", "std"] }

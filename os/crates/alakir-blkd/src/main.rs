@@ -5,7 +5,7 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_NETD, Badge, BlkReq, MappedMmio,
+    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, Badge, BlkReq, MappedMmio,
     PhysAddr, SysError, VirtAddr, uprintln,
     user::{self, SharedPage},
 };
@@ -16,7 +16,7 @@ use alakir_virtio::{
 
 const MMIO_VA: VirtAddr = VirtAddr(0x0050_0000);
 const SHM_CLIENT_VA: VirtAddr = VirtAddr(0x0060_0000);
-const SHM_NETD_VA: VirtAddr = VirtAddr(0x0060_1000);
+const SHM_WASM_VA: VirtAddr = VirtAddr(0x0060_1000);
 const DMA_VA: VirtAddr = VirtAddr(0x0070_0000);
 const BLOCK_SIZE: usize = 4096;
 const SECTORS_PER_BLOCK: u64 = 8; // 8 * 512B = 4 KiB
@@ -232,7 +232,7 @@ impl ClientBinding {
 fn binding_for_badge(
     badge: Badge,
     shm_client: SharedPage,
-    shm_netd: SharedPage,
+    shm_wasm: SharedPage,
 ) -> Result<ClientBinding, SysError> {
     match badge {
         Badge(1) => Ok(ClientBinding {
@@ -243,7 +243,7 @@ fn binding_for_badge(
         Badge(2) => Ok(ClientBinding {
             start_lba: 4,
             blocks: 4,
-            shm: shm_netd,
+            shm: shm_wasm,
         }),
         _ => Err(SysError::Perm),
     }
@@ -285,7 +285,7 @@ fn run() -> Result<(), SysError> {
     }
 
     let shm_client = user::map_shared(BLKD_CAP_SHM_CLIENT, SHM_CLIENT_VA)?;
-    let shm_netd = user::map_shared(BLKD_CAP_SHM_NETD, SHM_NETD_VA)?;
+    let shm_wasm = user::map_shared(BLKD_CAP_SHM_WASM, SHM_WASM_VA)?;
     let dma_pa = user::alloc_dma(2, DMA_VA)?;
 
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;
@@ -297,7 +297,7 @@ fn run() -> Result<(), SysError> {
 
     loop {
         let (badge, words) = user::ipc_recv(BLKD_CAP_EP)?;
-        let status = match binding_for_badge(badge, shm_client, shm_netd)
+        let status = match binding_for_badge(badge, shm_client, shm_wasm)
             .and_then(|binding| handle_request(&mut blk, binding, words))
         {
             Ok(()) => 0u64,

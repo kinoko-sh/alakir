@@ -148,6 +148,7 @@ pub enum ElfId {
     Blkd = 2,
     Client = 3,
     Netd = 4,
+    WasmSys = 5,
 }
 
 impl ElfId {
@@ -158,6 +159,7 @@ impl ElfId {
             2 => Ok(Self::Blkd),
             3 => Ok(Self::Client),
             4 => Ok(Self::Netd),
+            5 => Ok(Self::WasmSys),
             _ => Err(SysError::InvalidArg),
         }
     }
@@ -252,16 +254,22 @@ pub const SUP_CAP_NET_MMIO: CapSlot = CapSlot(2);
 pub const BLKD_CAP_MMIO: CapSlot = CapSlot(0);
 pub const BLKD_CAP_EP: CapSlot = CapSlot(1);
 pub const BLKD_CAP_SHM_CLIENT: CapSlot = CapSlot(2);
-pub const BLKD_CAP_SHM_NETD: CapSlot = CapSlot(3);
+pub const BLKD_CAP_SHM_WASM: CapSlot = CapSlot(3);
 
 /// Well-known capability slots granted by `supervisor` to `client`.
 pub const CLIENT_CAP_BLK_EP: CapSlot = CapSlot(0);
 pub const CLIENT_CAP_SHM: CapSlot = CapSlot(1);
 
-/// Well-known capability slots granted by `supervisor` to `netd`.
+/// Well-known capability slots granted by `supervisor` to `netd` (ZERO disk caps!).
 pub const NETD_CAP_MMIO: CapSlot = CapSlot(0);
-pub const NETD_CAP_BLK_EP: CapSlot = CapSlot(1);
-pub const NETD_CAP_SHM: CapSlot = CapSlot(2);
+pub const NETD_CAP_WASM_EP: CapSlot = CapSlot(1);
+pub const NETD_CAP_SHM_WASM: CapSlot = CapSlot(2);
+
+/// Well-known capability slots granted by `supervisor` to `wasm-sys` (ZERO MMIO caps!).
+pub const WASM_CAP_EP: CapSlot = CapSlot(0);
+pub const WASM_CAP_SHM_NET: CapSlot = CapSlot(1);
+pub const WASM_CAP_BLK_EP: CapSlot = CapSlot(2);
+pub const WASM_CAP_SHM_BLK: CapSlot = CapSlot(3);
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

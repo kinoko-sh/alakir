@@ -12,9 +12,20 @@ if [ "$PROFILE" = "release" ]; then
 fi
 
 BIN_DIR="$CARGO_TARGET_DIR/aarch64-unknown-none/$PROFILE"
+CWASM_PATH="$CARGO_TARGET_DIR/counter_actor.cwasm"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> Building EL0 binaries (init, supervisor, blkd, client, netd)..."
-    cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd $CARGO_FLAG
+    echo "==> Building counter-actor.wasm (wasm32-unknown-unknown)..."
+    cargo build --offline --manifest-path actors/counter-actor/Cargo.toml --target wasm32-unknown-unknown --release
+
+    echo "==> Building wasm-aot host tool & precompiling pulley64 .cwasm..."
+    cargo build --offline --manifest-path tools/wasm-aot/Cargo.toml --release
+    "$CARGO_TARGET_DIR/release/wasm-aot" \
+        "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/counter_actor.wasm" \
+        "$CWASM_PATH"
+
+    echo "==> Building EL0 binaries (init, supervisor, blkd, client, netd, wasm-sys)..."
+    ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys $CARGO_FLAG
 
     echo "==> Building EL1 microkernel (alakir-kernel)..."
     ALAKIR_INIT_ELF="$BIN_DIR/alakir-init" \
@@ -22,6 +33,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_BLKD_ELF="$BIN_DIR/alakir-blkd" \
     ALAKIR_CLIENT_ELF="$BIN_DIR/alakir-client" \
     ALAKIR_NETD_ELF="$BIN_DIR/alakir-netd" \
+    ALAKIR_WASM_SYS_ELF="$BIN_DIR/alakir-wasm-sys" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 fi
 
@@ -119,12 +131,18 @@ def run_boot(
             print(f"    HTTP GET /favicon.ico -> {st}", flush=True)
             assert st == 404, f"expected 404 on /favicon.ico, got {st}"
 
+            # 4. Infinite loop in Wasm actor must hit Wasmtime out-of-fuel trap -> HTTP 500
+            #    and reset Store cleanly so subsequent requests succeed.
+            st, body = http_req(port, "GET", "/loop")
+            print(f"    HTTP GET /loop -> {st} {body.strip()!r}", flush=True)
+            assert st == 500 and body == "wasm trap\n", f"expected 500 wasm trap, got {st} {body!r}"
+
         for expected in expected_http_counts:
             status, body = http_req(port, "GET", "/")
             print(f"    HTTP GET / -> {status} {body.strip()!r}", flush=True)
             assert status == 200, f"expected 200, got {status}"
-            assert body == f"alakir-os counter={expected}\n", (
-                f"expected 'alakir-os counter={expected}\\n', got {body!r}"
+            assert body == f"alakir-os wasm counter={expected}\n", (
+                f"expected 'alakir-os wasm counter={expected}\\n', got {body!r}"
             )
 
         status, body = http_req(port, "POST", "/shutdown")
@@ -157,14 +175,17 @@ def run_boot(
         out,
         re.M,
     )
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok\)", out, re.M)
+    if run_dos_checks:
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor trapped \(fuel/fault\) — resetting Store", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 03 CHECKS PASSED$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 04 CHECKS PASSED$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
 run_boot(2, client_prev=1, client_next=2, expected_http_counts=[3], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01 + 02 + 03 + Hardening verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01 + 02 + 03 + 04 (EL0 Wasmtime Pulley) verified in QEMU!")
 PY

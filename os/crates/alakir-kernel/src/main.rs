@@ -30,6 +30,7 @@ static SUPERVISOR_ELF: &[u8] = include_bytes!(env!("ALAKIR_SUPERVISOR_ELF"));
 static BLKD_ELF: &[u8] = include_bytes!(env!("ALAKIR_BLKD_ELF"));
 static CLIENT_ELF: &[u8] = include_bytes!(env!("ALAKIR_CLIENT_ELF"));
 static NETD_ELF: &[u8] = include_bytes!(env!("ALAKIR_NETD_ELF"));
+static WASM_SYS_ELF: &[u8] = include_bytes!(env!("ALAKIR_WASM_SYS_ELF"));
 
 unsafe extern "C" {
     static __kernel_end: u8;
@@ -104,13 +105,20 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         _ => panic!("no modern virtio-net-pci device found on PCIe bus 0"),
     }
 
-    let elfs = [INIT_ELF, SUPERVISOR_ELF, BLKD_ELF, CLIENT_ELF, NETD_ELF];
+    let elfs = [
+        INIT_ELF,
+        SUPERVISOR_ELF,
+        BLKD_ELF,
+        CLIENT_ELF,
+        NETD_ELF,
+        WASM_SYS_ELF,
+    ];
     match proc::run_system(elfs, devs.blk, devs.net) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
 
-    kprintln!("EL1: ALL SLICE 03 CHECKS PASSED");
+    kprintln!("EL1: ALL SLICE 04 CHECKS PASSED");
     psci::system_off();
 }
 

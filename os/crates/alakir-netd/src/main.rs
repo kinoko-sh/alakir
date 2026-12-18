@@ -7,9 +7,10 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use alakir_os_abi::WASM_OP_HTTP;
 use alakir_syscall::{
-    BlkReq, MappedMmio, NETD_CAP_BLK_EP, NETD_CAP_MMIO, NETD_CAP_SHM, PhysAddr, SysError, VirtAddr,
-    uprintln,
+    CapSlot, ElfId, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP, PhysAddr,
+    SysError, VirtAddr, uprintln,
     user::{self, SharedPage},
 };
 use alakir_virtio::{
@@ -35,9 +36,9 @@ const VIRTIO_NET_HDR_LEN: usize = 12;
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const HTTP_PORT: u16 = 8080;
-const HTTP_MAGIC: &[u8; 8] = b"ALKRNET1";
 const MAX_CONNS: usize = 4;
 const CONN_IDLE_TIMEOUT_MS: u64 = 2_000;
+const MAX_HTTP_BODY_LEN: usize = 768;
 
 #[repr(C, align(4096))]
 struct NetDmaMeta {
@@ -379,6 +380,12 @@ impl<const N: usize> FmtBuf<N> {
     fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let take = bytes.len().min(N - self.len);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+    }
 }
 
 impl<const N: usize> core::fmt::Write for FmtBuf<N> {
@@ -394,77 +401,108 @@ impl<const N: usize> core::fmt::Write for FmtBuf<N> {
     }
 }
 
-fn increment_persisted_counter(shm: SharedPage) -> Result<u64, SysError> {
-    user::blk_call(NETD_CAP_BLK_EP, BlkReq::Read { lba: 0 })?;
-    let mut hdr = [0u8; 16];
-    shm.read_into(0, &mut hdr);
-    let prev = if &hdr[0..8] == HTTP_MAGIC {
-        u64::from_le_bytes(hdr[8..16].try_into().unwrap())
-    } else {
-        0
-    };
-    let next = prev.saturating_add(1);
-
-    shm.zero();
-    shm.write_from(0, HTTP_MAGIC);
-    shm.write_from(8, &next.to_le_bytes());
-
-    user::blk_call(NETD_CAP_BLK_EP, BlkReq::Write { lba: 0 })?;
-    user::blk_call(NETD_CAP_BLK_EP, BlkReq::Flush)?;
-    Ok(next)
-}
-
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn format_http_response(
+fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
+    let first_line = req.split(|&b| b == b'\r' || b == b'\n').next()?;
+    let mut parts = first_line.split(|&b| b == b' ');
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some()
+        || method.is_empty()
+        || path.is_empty()
+        || !version.starts_with(b"HTTP/1.")
+    {
+        return None;
+    }
+    Some((method, path))
+}
+
+const fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    }
+}
+
+/// Forward parsed HTTP request `(method, path)` to isolated EL0 `alakir-wasm-sys` over `#wasm`.
+/// `netd` holds ZERO disk / `#blk` capabilities.
+fn dispatch_to_wasm(
     req: &[u8],
     shm: SharedPage,
     now_ms: u64,
     shutdown_deadline_ms: &mut Option<u64>,
-) -> FmtBuf<256> {
-    let mut resp = FmtBuf::<256>::new();
-    let first_line = req
-        .split(|&b| b == b'\r' || b == b'\n')
-        .next()
-        .unwrap_or(&[]);
-
-    if first_line.starts_with(b"POST /shutdown HTTP/1.") {
+) -> FmtBuf<1024> {
+    let mut resp = FmtBuf::<1024>::new();
+    let Some((method, path)) = parse_request_line(req) else {
         let _ = write!(
             resp,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbye\n"
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
         );
-        *shutdown_deadline_ms = Some(now_ms.saturating_add(150));
-    } else if first_line.starts_with(b"GET / HTTP/1.") {
-        match increment_persisted_counter(shm) {
-            Ok(count) => {
-                let mut body = FmtBuf::<64>::new();
-                let _ = writeln!(body, "alakir-os counter={count}");
-                let _ = write!(
-                    resp,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\nalakir-os counter={count}\n",
-                    body.as_bytes().len()
-                );
+        return resp;
+    };
+
+    let Some(total_len) = 4usize
+        .checked_add(method.len())
+        .and_then(|v| v.checked_add(path.len()))
+    else {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
+        );
+        return resp;
+    };
+    if total_len > 1024 {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return resp;
+    }
+
+    let mut hdr = [0u8; 4];
+    hdr[0..2].copy_from_slice(&(method.len() as u16).to_le_bytes());
+    hdr[2..4].copy_from_slice(&(path.len() as u16).to_le_bytes());
+    shm.write_from(0, &hdr);
+    shm.write_from(4, method);
+    shm.write_from(4 + method.len(), path);
+
+    match user::ipc_call(NETD_CAP_WASM_EP, [WASM_OP_HTTP, total_len as u64, 0, 0]) {
+        Ok(reply) => {
+            let status = (reply[0] as u16).clamp(100, 599);
+            let body_len = (reply[1] as usize).min(MAX_HTTP_BODY_LEN);
+            let shutdown = reply[2] != 0;
+
+            let mut body = [0u8; MAX_HTTP_BODY_LEN];
+            if body_len > 0 {
+                shm.read_into(0, &mut body[..body_len]);
             }
-            Err(e) => {
-                uprintln!("EL0[netd]: blkd error {e}");
-                let _ = write!(
-                    resp,
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"
-                );
+
+            let _ = write!(
+                resp,
+                "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status,
+                reason_phrase(status),
+                body_len
+            );
+            resp.write_bytes(&body[..body_len]);
+            if shutdown {
+                *shutdown_deadline_ms = Some(now_ms.saturating_add(150));
             }
         }
-    } else if first_line.starts_with(b"GET ") {
-        let _ = write!(
-            resp,
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-        );
-    } else {
-        let _ = write!(
-            resp,
-            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 18\r\nConnection: close\r\n\r\nmethod not allowed"
-        );
+        Err(e) => {
+            uprintln!("EL0[netd]: wasm-sys IPC error {e}");
+            let _ = write!(
+                resp,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\nConnection: close\r\n\r\nipc error"
+            );
+        }
     }
     resp
 }
@@ -477,10 +515,12 @@ fn run() -> Result<(), SysError> {
         return Err(SysError::Fault);
     }
 
-    let shm = user::map_shared(NETD_CAP_SHM, SHM_VA)?;
-    // Verify badge=2 region isolation: netd only owns 4 blocks (relative LBA 0..4).
-    if user::blk_call(NETD_CAP_BLK_EP, BlkReq::Write { lba: 4 }) != Err(SysError::OutOfBounds) {
-        uprintln!("EL0[netd]: FAIL out-of-bounds block write was not denied");
+    let shm = user::map_shared(NETD_CAP_SHM_WASM, SHM_VA)?;
+    // Verify netd has ZERO Root or disk capabilities (slot 3+ is empty; spawn/new_shared denied).
+    if user::spawn(ElfId::Init, 0) != Err(SysError::Perm)
+        || user::ipc_call(CapSlot(3), [0; 4]) != Err(SysError::Perm)
+    {
+        uprintln!("EL0[netd]: FAIL unexpected privilege on netd");
         return Err(SysError::Fault);
     }
 
@@ -594,7 +634,7 @@ fn run() -> Result<(), SysError> {
 
             if !conn.replied {
                 if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
-                    let resp = format_http_response(
+                    let resp = dispatch_to_wasm(
                         &conn.req_buf[..conn.req_len],
                         shm,
                         now_ms,
