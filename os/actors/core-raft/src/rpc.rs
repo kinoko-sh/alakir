@@ -217,6 +217,9 @@ pub fn decode_peer_wire_msg(buf: &[u8]) -> Option<PeerWireMsg> {
         let mut pos = 1usize;
         let corr_id = get_u64(buf, &mut pos)?;
         let status = get_u16(buf, &mut pos)?;
+        if !matches!(status, 200 | 400 | 404 | 409 | 413 | 500 | 503 | 504) {
+            return None;
+        }
         let blen = get_u16(buf, &mut pos)? as usize;
         if blen > 256 {
             return None;

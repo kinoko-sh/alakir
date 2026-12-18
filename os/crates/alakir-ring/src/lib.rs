@@ -289,13 +289,19 @@ pub const ACK_ERR_STALE_SEQ: u32 = 9;
 
 pub const MAX_WORKER_ACK_APPS: usize = 4;
 
+/// Bit 62 tags internal `tlsd` -> `wasm-sys` (`/_internal/app-floor/*`) requests so external
+/// `:8443` admin sessions (`conn_id < 1<<62`) can NEVER forge internal AppFloor mutations.
+pub const INTERNAL_WASM_REQ_BIT: u64 = 1u64 << 62;
+
 #[repr(C, align(4096))]
 pub struct DeployShm {
     pub seq: AtomicU64,
     pub op: u32,
     pub app_len: u32,
     pub bundle_len: u32,
-    pub _pad0: u32,
+    /// Bitmask of workers quarantined by `tlsd` (`bit w == 1` -> `wasm-worker-{w}` must halt
+    /// cleanly so `netd` observes `SysError::Fault` and stops routing `/w/*` traffic to it).
+    pub quarantined_mask: AtomicU32,
     /// For `DEPLOY_OP_COMMIT` / `DEPLOY_OP_ABORT`, binds the phase to the exact `prepare_seq`
     /// and `version` being finalized (`0` on `DEPLOY_OP_PREPARE`).
     pub target_seq: u64,
@@ -306,6 +312,7 @@ pub struct DeployShm {
 
 /// Atomic per-app live telemetry slot published inside `WorkerAckShm` (`ReadWrite` in worker,
 /// strictly `ReadOnly` in `tlsd` for `GET /admin/apps` without new SHM channels).
+/// Protected by even/odd per-slot seqlock `seq` so ARM64 SMP readers never observe ABA/torn state.
 #[repr(C)]
 pub struct AppSlotSummary {
     pub app_name: [core::sync::atomic::AtomicU8; DEPLOY_SHM_APP_NAME_CAP],
@@ -313,7 +320,7 @@ pub struct AppSlotSummary {
     pub format: core::sync::atomic::AtomicU8,
     pub object_count: core::sync::atomic::AtomicU8,
     pub active: core::sync::atomic::AtomicU8,
-    pub _pad: u32,
+    pub seq: AtomicU32,
     pub version: AtomicU64,
     pub reqs: AtomicU64,
     pub traps: AtomicU64,
@@ -328,6 +335,8 @@ pub struct WorkerAckShm {
     pub ack_code: AtomicU32,
     pub worker_id: AtomicU32,
     pub deployed_apps: AtomicU32,
+    pub desynced: AtomicU32,
+    pub _pad0: u32,
     pub reqs_served: AtomicU64,
     pub traps_total: AtomicU64,
     pub staged_version: AtomicU64,

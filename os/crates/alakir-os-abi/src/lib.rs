@@ -285,6 +285,8 @@ pub fn is_valid_route_path_prefix(path: &[u8]) -> bool {
         b"/raft".as_slice(),
         b"/admin".as_slice(),
         b"/w".as_slice(),
+        b"/pg".as_slice(),
+        b"/_internal".as_slice(),
         b"/__alakir".as_slice(),
     ] {
         if path == reserved || (path.starts_with(reserved) && path[reserved.len()] == b'/') {
@@ -2271,6 +2273,10 @@ mod tests {
         assert!(!is_valid_route_path_prefix(b"/admin/deploy"));
         assert!(!is_valid_route_path_prefix(b"/w"));
         assert!(!is_valid_route_path_prefix(b"/w/demo"));
+        assert!(!is_valid_route_path_prefix(b"/pg"));
+        assert!(!is_valid_route_path_prefix(b"/pg/sql"));
+        assert!(!is_valid_route_path_prefix(b"/_internal"));
+        assert!(!is_valid_route_path_prefix(b"/_internal/app-floor/a"));
         assert!(!is_valid_route_path_prefix(b"/__alakir"));
         assert!(!is_valid_route_path_prefix(b"/a/../b"));
         assert!(!is_valid_route_path_prefix(b"/a%2fb"));

@@ -121,6 +121,7 @@ struct PendingRead {
 
 struct PendingFloorForward {
     req_id: u64,
+    leader: u64,
     deadline_ms: u64,
 }
 
@@ -240,9 +241,16 @@ impl CoreRaftActor {
     }
 
     fn alloc_floor_corr_id(&mut self) -> u64 {
-        let id = self.next_floor_corr_id;
-        self.next_floor_corr_id = self.next_floor_corr_id.wrapping_add(1).max(1);
-        id
+        let seq = self.next_floor_corr_id & 0xFFFF_FFFF;
+        self.next_floor_corr_id = seq.wrapping_add(1).max(1);
+        // Mix current Raft term, last_applied, and uptime into the high 32 bits so an actor
+        // Store reset can never collide with an in-flight leader FloorResp!
+        let term = self.raft.as_ref().map_or(0, RaftNode::current_term);
+        let hi = (term.wrapping_mul(0x9E37_79B9)
+            ^ self.last_applied.wrapping_mul(0x85EB_CA6B)
+            ^ self.raw_uptime_ms)
+            & 0xFFFF_FFFF;
+        (hi << 32) | seq
     }
 
     fn queue_reply(&mut self, req_id: u64, status: u16, body: &[u8]) {
@@ -1045,6 +1053,10 @@ impl CoreRaftActor {
         kind: ReadKind,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        if self.pending_reads.len() >= MAX_QUEUED_REQS {
+            self.queue_dest_reply(dest, 503, b"read backlog full\n");
+            return;
+        }
         let read_id = self.alloc_read_id();
         let Some(raft) = self.raft.as_mut() else {
             self.queue_dest_reply(dest, 503, b"not ready\n");
@@ -1133,7 +1145,9 @@ impl CoreRaftActor {
         if !is_shrink {
             let mut preview = self.state.clone();
             let mut preview_floors = self.app_floors.clone();
-            let mut preview_clk = self.committed_clock_ms.max(self.now_ms);
+            // Prune strictly at `committed_clock_ms` (exact match with real `apply`, preventing
+            // preview/apply divergence that could overshoot `MAX_SNAPSHOT_DATA_LEN`!).
+            let mut preview_clk = self.committed_clock_ms;
             for idx in self.last_applied.saturating_add(1)..=raft.last_log_index() {
                 if let Some(LogEntry {
                     payload: LogPayload::Command(c),
@@ -1157,18 +1171,44 @@ impl CoreRaftActor {
                     }
                 }
             }
-            wal::prune_expired_leases(&mut preview, preview_clk);
             match &cmd {
                 RaftCmd::Core(core_cmd) => {
+                    if let Command::KvCas { now_ms, .. }
+                        | Command::AcquireLease { now_ms, .. }
+                        | Command::RenewLease { now_ms, .. } = core_cmd
+                    {
+                        preview_clk = preview_clk.max(*now_ms);
+                    }
+                    wal::prune_expired_leases(&mut preview, preview_clk);
                     preview.apply_mut(core_cmd);
+                    // Reserve `APP_FLOORS_RESERVED_BYTES` so public `:8080` KV/leases can never
+                    // starve authenticated `:8443` AppFloor proposals!
+                    let empty_floors = BTreeMap::new();
+                    let core_ok = wal::encode_cluster_state(&preview, &empty_floors, preview_clk)
+                        .is_some_and(|b| {
+                            b.len() <= wal::MAX_SNAPSHOT_DATA_LEN - wal::APP_FLOORS_RESERVED_BYTES
+                        });
+                    if !core_ok
+                        || wal::encode_cluster_state(&preview, &preview_floors, preview_clk)
+                            .is_none()
+                    {
+                        self.queue_dest_reply(dest, 413, b"state budget exceeded\n");
+                        return;
+                    }
                 }
                 RaftCmd::SetAppFloor { app, entry } => {
+                    if !preview_floors.contains_key(app)
+                        && preview_floors.len() >= wal::MAX_APP_FLOORS
+                    {
+                        self.queue_dest_reply(dest, 413, b"app floor quota exceeded\n");
+                        return;
+                    }
                     let _ = wal::apply_app_floor(&mut preview_floors, app, *entry);
+                    if wal::encode_cluster_state(&preview, &preview_floors, preview_clk).is_none() {
+                        self.queue_dest_reply(dest, 413, b"state budget exceeded\n");
+                        return;
+                    }
                 }
-            }
-            if wal::encode_cluster_state(&preview, &preview_floors, preview_clk).is_none() {
-                self.queue_dest_reply(dest, 413, b"state budget exceeded\n");
-                return;
             }
         }
 
@@ -1296,6 +1336,7 @@ impl CoreRaftActor {
             if let (Some(ldr), Some(me)) = (leader, self_id)
                 && ldr != me
                 && self.pending_sends.len() < MAX_PENDING_SENDS
+                && self.pending_floor_forwards.len() < MAX_QUEUED_REQS
             {
                 let corr_id = self.alloc_floor_corr_id();
                 if let Some(wire) = rpc::encode_floor_req(corr_id, app, set_entry) {
@@ -1303,6 +1344,7 @@ impl CoreRaftActor {
                         corr_id,
                         PendingFloorForward {
                             req_id,
+                            leader: ldr.0,
                             deadline_ms,
                         },
                     );
@@ -1687,7 +1729,12 @@ impl CoreRaftActor {
                             status,
                             body,
                         } => {
-                            if let Some(fwd) = self.pending_floor_forwards.remove(&corr_id) {
+                            if self
+                                .pending_floor_forwards
+                                .get(&corr_id)
+                                .is_some_and(|fwd| fwd.leader == from)
+                                && let Some(fwd) = self.pending_floor_forwards.remove(&corr_id)
+                            {
                                 self.queue_reply(fwd.req_id, status, &body);
                             }
                             self.pump(&mut batch);

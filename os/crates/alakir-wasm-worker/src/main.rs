@@ -58,10 +58,10 @@ use wasmtime::{
     Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
 };
 
-// 8 MiB `.bss` heap: fits 4 live 512 KiB apps + 1 staged 2PC candidate + Pulley module metadata
-// with zero kernel ELF filesz bloat.
+// 12 MiB `.bss` heap: comfortably fits 4 live 512 KiB apps + 1 staged 2PC candidate + per-Store
+// 64 KiB Pulley stacks & `MallocMemory` growth headroom with zero kernel ELF filesz bloat.
 #[global_allocator]
-static HEAP: El0Heap<{ 8 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: El0Heap<{ 12 * 1024 * 1024 }> = El0Heap::new();
 
 static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
@@ -389,7 +389,11 @@ fn publish_app_summaries(ack_ptr: *const WorkerAckShm, apps: &BTreeMap<String, A
     let mut idx = 0usize;
     for (name, slot) in apps.iter().take(MAX_WORKER_ACK_APPS) {
         let entry = unsafe { &(*ack_ptr).apps[idx] };
-        entry.active.store(0, Ordering::Release);
+        let cur = entry.seq.load(Ordering::Relaxed);
+        let odd = cur.wrapping_add(1) | 1;
+        let even = odd.wrapping_add(1);
+        entry.seq.store(odd, Ordering::Release);
+        fence(Ordering::Release);
         let bytes = name.as_bytes();
         let copy_len = bytes.len().min(DEPLOY_SHM_APP_NAME_CAP);
         for (i, b) in bytes[..copy_len].iter().enumerate() {
@@ -406,18 +410,25 @@ fn publish_app_summaries(ack_ptr: *const WorkerAckShm, apps: &BTreeMap<String, A
         entry.version.store(slot.version, Ordering::Relaxed);
         entry.reqs.store(slot.reqs, Ordering::Relaxed);
         entry.traps.store(slot.traps, Ordering::Relaxed);
-        entry.active.store(1, Ordering::Release);
+        entry.active.store(1, Ordering::Relaxed);
+        entry.seq.store(even, Ordering::Release);
         idx += 1;
     }
     while idx < MAX_WORKER_ACK_APPS {
         let entry = unsafe { &(*ack_ptr).apps[idx] };
-        entry.active.store(0, Ordering::Release);
+        let cur = entry.seq.load(Ordering::Relaxed);
+        let odd = cur.wrapping_add(1) | 1;
+        let even = odd.wrapping_add(1);
+        entry.seq.store(odd, Ordering::Release);
+        fence(Ordering::Release);
+        entry.active.store(0, Ordering::Relaxed);
         entry.app_len.store(0, Ordering::Relaxed);
         entry.format.store(0, Ordering::Relaxed);
         entry.object_count.store(0, Ordering::Relaxed);
         entry.version.store(0, Ordering::Relaxed);
         entry.reqs.store(0, Ordering::Relaxed);
         entry.traps.store(0, Ordering::Relaxed);
+        entry.seq.store(even, Ordering::Release);
         idx += 1;
     }
     unsafe {
@@ -524,6 +535,8 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let mut apps: BTreeMap<String, AppSlot> = BTreeMap::new();
     let mut staged: Option<StagedDeploy> = None;
     let mut last_deploy_seq = 0u64;
+    let mut desynced = false;
+    let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
     let mut in_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
     let mut out_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
     // Pre-allocated private deploy staging buffer (zero per-deploy 248 KiB heap allocation/fragmentation).
@@ -538,6 +551,20 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     loop {
         let mut did_work = false;
 
+        // 0. If `tlsd` quarantined this worker (e.g. after 30 s deploy timeout), evict all live
+        //    Stores and exit cleanly so `netd` observes `SysError::Fault` and stops routing `/w/*`
+        //    to us (zero stale/revoked version split-brain!).
+        if (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit) != 0 {
+            drop(staged.take());
+            apps.clear();
+            publish_app_summaries(ack_ptr, &apps);
+            unsafe {
+                (*ack_ptr).desynced.store(1, Ordering::Release);
+            }
+            uprintln!("EL0[wasm-worker-{worker_id}]: quarantined by tlsd -- exiting cleanly");
+            return Ok(());
+        }
+
         // 1. Check for a new 2-phase seqlock deploy command (`PREPARE` / `COMMIT` / `ABORT`).
         if let Some(cap) = try_read_deploy_seqlock(
             deploy_shm,
@@ -545,87 +572,108 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             &mut deploy_name_buf,
             &mut deploy_bundle_buf,
         ) {
+            let seq_gap = last_deploy_seq != 0 && cap.seq != last_deploy_seq.wrapping_add(2);
             last_deploy_seq = cap.seq;
             did_work = true;
-            let ack_code = match cap.op {
-                DEPLOY_OP_PREPARE => {
-                    staged = None;
-                    if cap.app_len == 0 || cap.bundle_len == 0 {
-                        ACK_ERR_PARSE
-                    } else {
-                        match prepare_deploy(
-                            worker_id,
-                            cap.seq,
-                            &engine,
-                            &deploy_pubkey,
-                            &deploy_name_buf[..cap.app_len],
-                            &deploy_bundle_buf[..cap.bundle_len],
-                            &apps,
-                        ) {
-                            Ok(st) => {
-                                staged = Some(st);
-                                ACK_OK
+            let ack_code = if seq_gap || desynced {
+                desynced = true;
+                staged = None;
+                apps.clear();
+                publish_app_summaries(ack_ptr, &apps);
+                unsafe {
+                    (*ack_ptr).desynced.store(1, Ordering::Release);
+                }
+                ACK_ERR_STALE_SEQ
+            } else {
+                match cap.op {
+                    DEPLOY_OP_PREPARE => {
+                        staged = None;
+                        if cap.app_len == 0 || cap.bundle_len == 0 {
+                            ACK_ERR_PARSE
+                        } else {
+                            match prepare_deploy(
+                                worker_id,
+                                cap.seq,
+                                &engine,
+                                &deploy_pubkey,
+                                &deploy_name_buf[..cap.app_len],
+                                &deploy_bundle_buf[..cap.bundle_len],
+                                &apps,
+                            ) {
+                                Ok(st) => {
+                                    staged = Some(st);
+                                    ACK_OK
+                                }
+                                Err(code) => code,
                             }
-                            Err(code) => code,
                         }
                     }
-                }
-                DEPLOY_OP_COMMIT => {
-                    let target_app = &deploy_name_buf[..cap.app_len];
-                    let matches_staged = staged.as_ref().is_some_and(|st| {
-                        st.prepare_seq == cap.target_seq
-                            && st.version == cap.target_version
-                            && st.app_name.as_bytes() == target_app
-                    });
-                    if matches_staged {
-                        let st = staged.take().expect("checked Some");
-                        let ver = st.version;
-                        let name = st.app_name;
-                        match st.action {
-                            StagedAction::Swap(slot) => {
-                                let objs = slot.objects.len();
-                                let fmt = if slot.format == APP_FORMAT_AP01 {
-                                    "ALKRAP01"
-                                } else {
-                                    "ALKRWM01"
-                                };
-                                apps.insert(name.clone(), slot);
-                                publish_app_summaries(ack_ptr, &apps);
-                                uprintln!(
-                                    "EL0[wasm-worker-{worker_id}]: loaded user app '{name}' v{ver} ({fmt}, objects={objs})"
-                                );
+                    DEPLOY_OP_COMMIT => {
+                        let target_app = &deploy_name_buf[..cap.app_len];
+                        let matches_staged = staged.as_ref().is_some_and(|st| {
+                            st.prepare_seq == cap.target_seq
+                                && st.version == cap.target_version
+                                && st.app_name.as_bytes() == target_app
+                        });
+                        if matches_staged {
+                            let st = staged.take().expect("checked Some");
+                            let ver = st.version;
+                            let name = st.app_name;
+                            match st.action {
+                                StagedAction::Swap(slot) => {
+                                    let objs = slot.objects.len();
+                                    let fmt = if slot.format == APP_FORMAT_AP01 {
+                                        "ALKRAP01"
+                                    } else {
+                                        "ALKRWM01"
+                                    };
+                                    apps.insert(name.clone(), slot);
+                                    publish_app_summaries(ack_ptr, &apps);
+                                    uprintln!(
+                                        "EL0[wasm-worker-{worker_id}]: loaded user app '{name}' v{ver} ({fmt}, objects={objs})"
+                                    );
+                                }
+                                StagedAction::Noop => {
+                                    publish_app_summaries(ack_ptr, &apps);
+                                    uprintln!(
+                                        "EL0[wasm-worker-{worker_id}]: idempotent commit '{name}' v{ver} (unchanged)"
+                                    );
+                                }
                             }
-                            StagedAction::Noop => {
-                                publish_app_summaries(ack_ptr, &apps);
-                                uprintln!(
-                                    "EL0[wasm-worker-{worker_id}]: idempotent commit '{name}' v{ver} (unchanged)"
-                                );
+                            ACK_OK
+                        } else {
+                            uprintln!(
+                                "EL0[wasm-worker-{worker_id}]: rejected stale COMMIT target_seq={} target_ver={} -- marking desynced",
+                                cap.target_seq,
+                                cap.target_version
+                            );
+                            desynced = true;
+                            staged = None;
+                            apps.clear();
+                            publish_app_summaries(ack_ptr, &apps);
+                            unsafe {
+                                (*ack_ptr).desynced.store(1, Ordering::Release);
                             }
+                            ACK_ERR_STALE_SEQ
+                        }
+                    }
+                    DEPLOY_OP_ABORT => {
+                        let target_app = &deploy_name_buf[..cap.app_len];
+                        let should_drop = cap.target_seq == 0
+                            || staged.as_ref().is_some_and(|st| {
+                                st.prepare_seq == cap.target_seq
+                                    && (cap.target_version == 0
+                                        || st.version == cap.target_version)
+                                    && (target_app.is_empty()
+                                        || st.app_name.as_bytes() == target_app)
+                            });
+                        if should_drop {
+                            staged = None;
                         }
                         ACK_OK
-                    } else {
-                        uprintln!(
-                            "EL0[wasm-worker-{worker_id}]: rejected stale COMMIT target_seq={} target_ver={}",
-                            cap.target_seq,
-                            cap.target_version
-                        );
-                        ACK_ERR_STALE_SEQ
                     }
+                    _ => ACK_ERR_PARSE,
                 }
-                DEPLOY_OP_ABORT => {
-                    let target_app = &deploy_name_buf[..cap.app_len];
-                    let should_drop = cap.target_seq == 0
-                        || staged.as_ref().is_some_and(|st| {
-                            st.prepare_seq == cap.target_seq
-                                && (cap.target_version == 0 || st.version == cap.target_version)
-                                && (target_app.is_empty() || st.app_name.as_bytes() == target_app)
-                        });
-                    if should_drop {
-                        staged = None;
-                    }
-                    ACK_OK
-                }
-                _ => ACK_ERR_PARSE,
             };
             unsafe {
                 (*ack_ptr)
@@ -662,8 +710,14 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         }
 
         // 3. Process inbound HTTP requests routed to `/w/<app>[/<object>][/<subpath>]`.
+        //    Check `DeployShm` between EVERY request so an unauthenticated `/w/*` flood can
+        //    never delay `DEPLOY_OP_PREPARE` / quarantine behind a 16-request batch!
         for _ in 0..NET_RING_CAP {
-            if pending_cqes.len() >= NET_RING_CAP {
+            if pending_cqes.len() >= NET_RING_CAP
+                || unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } != last_deploy_seq
+                || (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit)
+                    != 0
+            {
                 break;
             }
             let sqe = match net_sq.try_pop() {
@@ -675,16 +729,20 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 }
             };
             did_work = true;
-            let cqe = dispatch_request(
-                worker_id,
-                &engine,
-                &mut apps,
-                ack_ptr,
-                sqe.req_id,
-                &sqe.data[..(sqe.len as usize).min(NET_PAYLOAD_BYTES)],
-                &mut in_buf,
-                &mut out_buf,
-            );
+            let cqe = if desynced {
+                make_cqe(sqe.req_id, 503, b"worker desynced\n")
+            } else {
+                dispatch_request(
+                    worker_id,
+                    &engine,
+                    &mut apps,
+                    ack_ptr,
+                    sqe.req_id,
+                    &sqe.data[..(sqe.len as usize).min(NET_PAYLOAD_BYTES)],
+                    &mut in_buf,
+                    &mut out_buf,
+                )
+            };
             match net_cq.try_push(cqe) {
                 Ok(()) => {}
                 Err(RingErr::Full) => pending_cqes.push_back(cqe),
@@ -1118,9 +1176,15 @@ fn run_multi_turn(
 ) -> NetCqe {
     let mut cmd_errs: VecDeque<(u64, u8)> = VecDeque::new();
     let mut cur_in_len = first_in_len;
+    let req_start_ms = user::clock_ms();
+    let reply_timeout_ms = u64::from(slot.objects[obj_idx].limits.reply_timeout_ms);
 
     for turn in 0..max_turns {
         if turn > 0 {
+            if user::clock_ms().saturating_sub(req_start_ms) > reply_timeout_ms {
+                reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Timeout");
+                return make_cqe(req_id, 504, b"worker timeout\n");
+            }
             let Some((io_id, code)) = cmd_errs.pop_front() else {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "NoReply");
                 return make_cqe(req_id, 500, b"worker bad cmd\n");

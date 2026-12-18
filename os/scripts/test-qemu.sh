@@ -23,7 +23,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
-    cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
+    ALAKIR_CARGO_OFFLINE=1 cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."
     cargo build --offline --manifest-path tools/gen-pki/Cargo.toml \
@@ -1187,6 +1187,13 @@ def run_boot(
             assert st == 403, f"public :8080 GET /_internal/app-floor/multi must 403, got {st} {b!r}"
             st, b = http_req(port, "POST", "/_internal/app-floor/multi", body=b"X" * 41)
             assert st == 403, f"public :8080 POST /_internal/app-floor/multi must 403, got {st} {b!r}"
+            # Dual-review H1 regression: even authenticated :8443 admin.pem MUST NOT mutate `/_internal/app-floor/*`!
+            poison_floor = struct.pack("<QB32s", 999999, 2, b"\x00" * 32)
+            st, b = https_mtls_req(
+                admin_port, "POST", "/_internal/app-floor/multi", admin_cert, admin_key, body=poison_floor
+            )
+            print(f"    mTLS :8443 POST /_internal/app-floor/multi (admin.pem bypass attempt) -> {st} {b.strip()!r}", flush=True)
+            assert st == 403, f"admin.pem :8443 POST /_internal/app-floor/* must 403, got {st} {b!r}"
 
             # Idempotent same-hash v2 redeploy -> 200!
             st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v2)

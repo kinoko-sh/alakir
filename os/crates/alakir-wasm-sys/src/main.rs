@@ -20,8 +20,8 @@ use alakir_os_abi::{
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
-    Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
-    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
+    Consumer, INTERNAL_WASM_REQ_BIT, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe,
+    NetWasmChannel, Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError,
@@ -1495,9 +1495,16 @@ impl Dispatcher {
             return;
         };
 
-        // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>`, strictly
-        // over `SHM_TLS_WASM`, routed to `CoreRaft` with `reply_to_tls = true`).
-        if path.starts_with(b"/_internal/app-floor/") {
+        // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>`):
+        // ONLY accepted when tagged with `INTERNAL_WASM_REQ_BIT` by `tlsd` itself (external `:8443`
+        // `admin.pem` sessions have `conn_id < 1<<62` and MUST NEVER mutate AppFloor directly!).
+        if path.starts_with(b"/_internal/") {
+            if (sqe.req_id & INTERNAL_WASM_REQ_BIT) == 0
+                || !path.starts_with(b"/_internal/app-floor/")
+            {
+                self.push_tls_cqe(make_cqe(sqe.req_id, 403, b"forbidden\n"));
+                return;
+            }
             if self.core_raft.resetting {
                 self.push_tls_cqe(make_cqe(sqe.req_id, 503, b"raft resetting\n"));
                 return;

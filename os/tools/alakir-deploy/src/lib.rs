@@ -772,6 +772,14 @@ pub fn validate_wasm_module(
     Ok(())
 }
 
+fn is_safe_cargo_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Build a single Rust crate to `wasm32-unknown-unknown` via `cargo build` and return `.wasm` bytes.
 fn build_cargo_wasm(
     manifest_dir: &Path,
@@ -780,6 +788,25 @@ fn build_cargo_wasm(
     features: &[String],
     no_default_features: bool,
 ) -> Result<Vec<u8>, String> {
+    if !is_safe_cargo_ident(pkg) {
+        return Err(format!("invalid cargo crate name `{pkg}`"));
+    }
+    if let Some(b) = bin
+        && !is_safe_cargo_ident(b)
+    {
+        return Err(format!("invalid cargo bin name `{b}`"));
+    }
+    for f in features {
+        if f.is_empty()
+            || f.starts_with('-')
+            || !f
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':'))
+        {
+            return Err(format!("invalid cargo feature name `{f}`"));
+        }
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.current_dir(manifest_dir)
         .arg("build")
@@ -787,19 +814,18 @@ fn build_cargo_wasm(
         .arg("--target")
         .arg("wasm32-unknown-unknown")
         .arg("--message-format=json-render-diagnostics")
-        .arg("-p")
-        .arg(pkg);
+        .arg(format!("--package={pkg}"));
     if std::env::var("ALAKIR_CARGO_OFFLINE").as_deref() == Ok("1") {
         cmd.arg("--offline");
     }
     if let Some(b) = bin {
-        cmd.arg("--bin").arg(b);
+        cmd.arg(format!("--bin={b}"));
     }
     if no_default_features {
         cmd.arg("--no-default-features");
     }
     if !features.is_empty() {
-        cmd.arg("--features").arg(features.join(","));
+        cmd.arg(format!("--features={}", features.join(",")));
     }
 
     let output = cmd
@@ -1044,11 +1070,24 @@ pub fn load_deploy_key(key_path: &Path) -> Result<([u8; 32], Option<[u8; 32]>), 
             key_path.display()
         )
     })?;
-    let pub_opt = key_path.parent().and_then(|dir| {
+    let pub_opt = if let Some(dir) = key_path.parent() {
         let p = dir.join("deploy.pub");
-        let b = fs::read(p).ok()?;
-        b.try_into().ok()
-    });
+        if p.exists() {
+            let b = fs::read(&p)
+                .map_err(|e| format!("failed to read sibling {}: {e}", p.display()))?;
+            let arr: [u8; 32] = b.try_into().map_err(|_| {
+                format!(
+                    "sibling {} is corrupt (must be exactly 32 bytes)",
+                    p.display()
+                )
+            })?;
+            Some(arr)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok((seed, pub_opt))
 }
 
@@ -1136,8 +1175,8 @@ pub fn https_mtls_request(
 
     let tcp = TcpStream::connect(&addr)
         .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(25)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(25)));
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(45)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(45)));
 
     let mut tls = StreamOwned::new(conn, tcp);
     let mut req = format!(
@@ -1163,27 +1202,61 @@ pub fn https_mtls_request(
     let mut buf = [0u8; 4096];
     loop {
         match tls.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+            Ok(0) => break, // Authenticated TLS 1.3 close_notify EOF
+            Ok(n) => {
+                if raw.len() + n > 64 * 1024 {
+                    return Err(String::from("HTTP response exceeded 64 KiB cap"));
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            // Never accept unauthenticated UnexpectedEof truncation (RFC 8446 §6.1).
             Err(e) => return Err(format!("TLS read response failed: {e}")),
         }
     }
 
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
-        return Err(format!("incomplete HTTP response: {text:?}"));
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(String::from("incomplete HTTP response (missing header terminator)"));
     };
-    let status_line = head.lines().next().unwrap_or("");
+    let head = std::str::from_utf8(&raw[..hdr_end])
+        .map_err(|_| String::from("non-UTF8 HTTP response headers"))?;
+    let resp_body = &raw[hdr_end + 4..];
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("malformed HTTP status line: {status_line:?}"))?;
-    Ok((status, String::from(resp_body)))
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(String::from("unsupported Transfer-Encoding in response"));
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                let parsed: usize = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid Content-Length `{v}`"))?;
+                if content_len.replace(parsed).is_some() {
+                    return Err(String::from("duplicate Content-Length header"));
+                }
+            }
+        }
+    }
+    let Some(cl) = content_len else {
+        return Err(String::from("missing Content-Length in admin HTTP response"));
+    };
+    if resp_body.len() != cl {
+        return Err(format!(
+            "truncated HTTP response body: got {} bytes, expected Content-Length={cl}",
+            resp_body.len()
+        ));
+    }
+    Ok((status, String::from_utf8_lossy(resp_body).into_owned()))
 }
 
-/// Query `GET /admin/apps/<app>` over `:8443` mTLS to resolve next version (`floor_version + 1` or `1` on 404).
+/// Query `GET /admin/apps/<app>` over `:8443` mTLS to resolve next version (`max(floor, w0, w1) + 1` or `1` on 404).
 pub fn resolve_next_version(client: &MtlsClient<'_>, app_name: &str) -> Result<u64, String> {
     let path = format!("/admin/apps/{app_name}");
     let (status, body) = https_mtls_request(client, "GET", &path, b"")?;
@@ -1196,16 +1269,30 @@ pub fn resolve_next_version(client: &MtlsClient<'_>, app_name: &str) -> Result<u
             body.trim()
         ));
     }
+    let mut saw_floor = false;
+    let mut max_ver = 0u64;
     for tok in body.split_whitespace() {
-        if let Some(val) = tok.strip_prefix("floor_version=")
-            && let Ok(v) = val.parse::<u64>()
-        {
-            return Ok(v.saturating_add(1).max(1));
+        for prefix in ["floor_version=", "w0_ver=", "w1_ver="] {
+            if let Some(val) = tok.strip_prefix(prefix)
+                && let Ok(v) = val.parse::<u64>()
+            {
+                if prefix == "floor_version=" {
+                    saw_floor = true;
+                }
+                max_ver = max_ver.max(v);
+            }
         }
     }
-    Err(format!(
-        "GET {path} returned 200 without `floor_version=`: {body:?}"
-    ))
+    if !saw_floor {
+        return Err(format!(
+            "GET {path} returned 200 without `floor_version=`: {body:?}"
+        ));
+    }
+    let next = max_ver
+        .checked_add(1)
+        .filter(|&v| v <= u64::from(u32::MAX))
+        .ok_or_else(|| format!("app `{app_name}` version {max_ver} reached u32::MAX ceiling"))?;
+    Ok(next.max(1))
 }
 
 #[cfg(test)]
@@ -1358,6 +1445,62 @@ limits = { max_memory_kib = 256 }
         big_mem.extend_from_slice(&[7, 10, 1, 6, b'm', b'e', b'm', b'o', b'r', b'y', 2, 0]);
         let err = validate_wasm_module(&big_mem, &[&obj]).unwrap_err();
         assert!(err.contains("exceeding object max_memory_kib=128"), "got: {err}");
+
+        // 3. Missing required exports (memory ok, missing alakir_alloc/step/healthcheck).
+        let mut missing_exp = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        missing_exp.extend_from_slice(&[5, 3, 1, 0, 1]); // 1 page memory
+        missing_exp.extend_from_slice(&[7, 10, 1, 6, b'm', b'e', b'm', b'o', b'r', b'y', 2, 0]);
+        let err = validate_wasm_module(&missing_exp, &[&obj]).unwrap_err();
+        assert!(err.contains("missing required export"), "got: {err}");
+
+        // 4. Unexpected extra function export rejected (all 3 required exports + extra `sneaky`).
+        let mut extra_exp = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section (id=1): 4 types: (i32)->i32, (i32,i32)->i64, ()->i32, ()->()
+        let type_body: &[u8] = &[
+            4,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 2, 0x7F, 0x7F, 1, 0x7E,
+            0x60, 0, 1, 0x7F,
+            0x60, 0, 0,
+        ];
+        extra_exp.push(1);
+        extra_exp.push(type_body.len() as u8);
+        extra_exp.extend_from_slice(type_body);
+        // Function section (id=3): 4 funcs with types 0, 1, 2, 3
+        extra_exp.extend_from_slice(&[3, 5, 4, 0, 1, 2, 3]);
+        // Memory section (id=5): 1 page
+        extra_exp.extend_from_slice(&[5, 3, 1, 0, 1]);
+        // Export section (id=7): memory + alakir_alloc + alakir_step + alakir_healthcheck + sneaky
+        let mut exp_body = Vec::new();
+        exp_body.push(5); // count
+        for (name, kind, idx) in [
+            ("memory", 2u8, 0u8),
+            ("alakir_alloc", 0, 0),
+            ("alakir_step", 0, 1),
+            ("alakir_healthcheck", 0, 2),
+            ("sneaky", 0, 3),
+        ] {
+            exp_body.push(name.len() as u8);
+            exp_body.extend_from_slice(name.as_bytes());
+            exp_body.push(kind);
+            exp_body.push(idx);
+        }
+        extra_exp.push(7);
+        extra_exp.push(exp_body.len() as u8);
+        extra_exp.extend_from_slice(&exp_body);
+        // Code section (id=10): 4 minimal valid bodies matching the 4 function types
+        let code_body: &[u8] = &[
+            4,
+            4, 0, 0x41, 0, 0x0B, // (i32)->i32: i32.const 0; end
+            4, 0, 0x42, 0, 0x0B, // (i32,i32)->i64: i64.const 0; end
+            4, 0, 0x41, 1, 0x0B, // ()->i32: i32.const 1; end
+            2, 0, 0x0B,          // ()->(): end
+        ];
+        extra_exp.push(10);
+        extra_exp.push(code_body.len() as u8);
+        extra_exp.extend_from_slice(code_body);
+        let err = validate_wasm_module(&extra_exp, &[&obj]).unwrap_err();
+        assert!(err.contains("unexpected extra function export `sneaky`"), "got: {err}");
     }
 
     #[test]
@@ -1365,12 +1508,6 @@ limits = { max_memory_kib = 256 }
         let manifest_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actors/multi-app/alakir.toml");
         let seed = [0x55u8; 32];
-        let sk = alakir_tls_crypto::sha256_bytes(&seed);
-        let _ = sk;
-        // Ensure offline builds work inside sandbox tests too.
-        unsafe {
-            std::env::set_var("ALAKIR_CARGO_OFFLINE", "1");
-        }
         let built = build_app_bundle(&manifest_path, &seed, None, 1, &[], false)
             .expect("build multi-app ALKRAP01 bundle");
         assert_eq!(built.app_name, "multi");

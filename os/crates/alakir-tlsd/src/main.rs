@@ -38,11 +38,11 @@ use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, Consumer,
     DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
-    DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe,
-    NetTlsChannel, NetWasmChannel, Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE,
-    TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
-    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA,
-    TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, INTERNAL_WASM_REQ_BIT, MAX_WORKER_ACK_APPS,
+    NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, Producer, RingErr,
+    TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
+    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP,
@@ -86,14 +86,11 @@ const INITIAL_ADMIN_PLAIN_CAP: usize = 18 * 1024;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
-const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 25_000;
+const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 40_000;
 const EGRESS_TIMEOUT_MS: u64 = 3_500;
 const DEPLOY_PHASE_TIMEOUT_MS: u64 = 5_000;
 const DEPLOY_QUARANTINE_TIMEOUT_MS: u64 = 30_000;
 const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
-/// Bit 62 tags internal `tlsd` -> `wasm-sys` (`/_internal/app-floor/*`) requests so their `req_id`
-/// can NEVER collide with `netd` `conn_id`s (`< 1<<62`) or `ClientEgress` IDs (`1<<63`).
-const INTERNAL_WASM_REQ_BIT: u64 = 1u64 << 62;
 const APP_FLOOR_WIRE_LEN: usize = 8 + 1 + 32;
 
 const _: () = assert!(WORKER_COUNT == 2);
@@ -314,32 +311,33 @@ struct WorkerAppSnapshot {
 fn read_worker_app_slot(ack: *const WorkerAckShm, target: &str) -> Option<WorkerAppSnapshot> {
     for i in 0..MAX_WORKER_ACK_APPS {
         let entry = unsafe { &(*ack).apps[i] };
-        if entry.active.load(Ordering::Acquire) != 1 {
-            continue;
-        }
-        let len = (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
-        if len != target.len() {
-            continue;
-        }
-        let mut name_match = true;
-        for (j, &tb) in target.as_bytes().iter().enumerate() {
-            if entry.app_name[j].load(Ordering::Relaxed) != tb {
-                name_match = false;
-                break;
+        for _ in 0..4 {
+            let s1 = entry.seq.load(Ordering::Acquire);
+            if (s1 & 1) == 1 {
+                continue;
             }
-        }
-        if !name_match {
-            continue;
-        }
-        let snap = WorkerAppSnapshot {
-            format: entry.format.load(Ordering::Relaxed),
-            object_count: entry.object_count.load(Ordering::Relaxed),
-            version: entry.version.load(Ordering::Relaxed),
-            reqs: entry.reqs.load(Ordering::Relaxed),
-            traps: entry.traps.load(Ordering::Relaxed),
-        };
-        if entry.active.load(Ordering::Acquire) == 1 {
-            return Some(snap);
+            let active = entry.active.load(Ordering::Relaxed);
+            let len = (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
+            let mut name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
+            for (j, slot) in name_buf[..len].iter_mut().enumerate() {
+                *slot = entry.app_name[j].load(Ordering::Relaxed);
+            }
+            let snap = WorkerAppSnapshot {
+                format: entry.format.load(Ordering::Relaxed),
+                object_count: entry.object_count.load(Ordering::Relaxed),
+                version: entry.version.load(Ordering::Relaxed),
+                reqs: entry.reqs.load(Ordering::Relaxed),
+                traps: entry.traps.load(Ordering::Relaxed),
+            };
+            fence(Ordering::Acquire);
+            let s2 = entry.seq.load(Ordering::Relaxed);
+            if s1 != s2 {
+                continue;
+            }
+            if active == 1 && &name_buf[..len] == target.as_bytes() {
+                return Some(snap);
+            }
+            break;
         }
     }
     None
@@ -350,22 +348,31 @@ fn list_worker_apps(wacks: [*const WorkerAckShm; WORKER_COUNT]) -> Vec<String> {
     for ack in wacks {
         for i in 0..MAX_WORKER_ACK_APPS {
             let entry = unsafe { &(*ack).apps[i] };
-            if entry.active.load(Ordering::Acquire) != 1 {
-                continue;
-            }
-            let len = (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
-            if len == 0 {
-                continue;
-            }
-            let mut buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
-            for (j, slot) in buf[..len].iter_mut().enumerate() {
-                *slot = entry.app_name[j].load(Ordering::Relaxed);
-            }
-            if entry.active.load(Ordering::Acquire) == 1
-                && let Ok(s) = core::str::from_utf8(&buf[..len])
-                && !names.iter().any(|n| n == s)
-            {
-                names.push(String::from(s));
+            for _ in 0..4 {
+                let s1 = entry.seq.load(Ordering::Acquire);
+                if (s1 & 1) == 1 {
+                    continue;
+                }
+                let active = entry.active.load(Ordering::Relaxed);
+                let len =
+                    (entry.app_len.load(Ordering::Relaxed) as usize).min(DEPLOY_SHM_APP_NAME_CAP);
+                let mut buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
+                for (j, slot) in buf[..len].iter_mut().enumerate() {
+                    *slot = entry.app_name[j].load(Ordering::Relaxed);
+                }
+                fence(Ordering::Acquire);
+                let s2 = entry.seq.load(Ordering::Relaxed);
+                if s1 != s2 {
+                    continue;
+                }
+                if active == 1
+                    && is_valid_app_name(&buf[..len])
+                    && let Ok(s) = core::str::from_utf8(&buf[..len])
+                    && !names.iter().any(|n| n == s)
+                {
+                    names.push(String::from(s));
+                }
+                break;
             }
         }
     }
@@ -1306,12 +1313,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         did_work = true;
                     }
                 } else if now_ms.saturating_sub(fw.started_ms) >= DEPLOY_QUARANTINE_TIMEOUT_MS {
+                    let eps = [TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP];
                     for w in 0..WORKER_COUNT {
                         if !worker_dead[w] {
                             let s = unsafe { (*wacks[w]).ack_seq.load(Ordering::Acquire) };
                             if s < fw.prepare_seq {
                                 uprintln!("{TAG}: quarantining wedged wasm-worker-{w} after 30s deploy timeout");
                                 worker_dead[w] = true;
+                                unsafe {
+                                    (*deploy_shm)
+                                        .quarantined_mask
+                                        .fetch_or(1u32 << w, Ordering::Release);
+                                }
+                                let _ = user::notify(eps[w]);
                             }
                         }
                     }
@@ -1337,12 +1351,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 fence_wait = None;
                 did_work = true;
             } else if now_ms.saturating_sub(fw.started_ms) >= DEPLOY_QUARANTINE_TIMEOUT_MS {
+                let eps = [TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP];
                 for w in 0..WORKER_COUNT {
                     if !worker_dead[w] {
                         let s = unsafe { (*wacks[w]).ack_seq.load(Ordering::Acquire) };
                         if s < fenced_seq {
                             uprintln!("{TAG}: quarantining wedged wasm-worker-{w} after 30s abort timeout");
                             worker_dead[w] = true;
+                            unsafe {
+                                (*deploy_shm)
+                                    .quarantined_mask
+                                    .fetch_or(1u32 << w, Ordering::Release);
+                            }
+                            let _ = user::notify(eps[w]);
                         }
                     }
                 }
@@ -1464,8 +1485,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         if now_ms.saturating_sub(dep.phase_started_ms) >= DEPLOY_PHASE_TIMEOUT_MS {
                             DeployAction::SendAbort {
                                 prepare_seq: *prepare_seq,
-                                status: 503,
-                                msg: String::from("raft floor commit timeout\n"),
+                                status: 504,
+                                msg: String::from(
+                                    "deploy floor outcome unknown (retry same bundle)\n",
+                                ),
                             }
                         } else {
                             DeployAction::None
@@ -1675,6 +1698,15 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 DeployAction::PhaseTimeoutFence => {
                     let dep = active_deploy.take().unwrap();
                     fenced_seq = dep.phase_seq;
+                    // Arm `fence_wait` with `abort_sent: true` so the 30 s quarantine timer
+                    // ALWAYS releases the fence if a worker wedged during COMMIT or ABORT!
+                    fence_wait = Some(FenceWaitAbort {
+                        prepare_seq: dep.phase_seq,
+                        app: dep.app,
+                        version: dep.version,
+                        started_ms: now_ms,
+                        abort_sent: true,
+                    });
                     reply_admin_session(
                         &mut sessions,
                         dep.conn_id,
@@ -2116,7 +2148,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             handled_deploy = true;
                             let pseq = *prepare_seq;
                             let dep = active_deploy.as_mut().unwrap();
-                            if cqe.status == 200 {
+                            let floor_matched = cqe.status == 200
+                                && AppFloorWire::decode(resp_body).is_some_and(|f| {
+                                    f.version == dep.version
+                                        && f.format == dep.format
+                                        && f.body_sha256 == dep.body_sha256
+                                });
+                            if floor_matched {
                                 if let Some(cseq) = publish_deploy_seqlock(
                                     deploy_shm,
                                     &mut deploy_seqlock,
@@ -2142,11 +2180,15 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     );
                                 }
                             } else {
-                                let abort_status = if cqe.status == 409 { 409 } else { 503 };
-                                let abort_msg = if cqe.status == 409 {
-                                    String::from("app floor conflict\n")
-                                } else {
-                                    String::from("raft floor commit unavailable\n")
+                                let (abort_status, abort_msg) = match cqe.status {
+                                    409 => (409, String::from("app floor conflict\n")),
+                                    413 => (413, String::from("app floor quota exceeded\n")),
+                                    _ => (
+                                        504,
+                                        String::from(
+                                            "deploy floor outcome unknown (retry same bundle)\n",
+                                        ),
+                                    ),
                                 };
                                 if let Some(aseq) = publish_deploy_seqlock(
                                     deploy_shm,
@@ -2726,6 +2768,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             }
                                                         }
                                                     }
+                                                } else if path.starts_with(b"/_internal/") {
+                                                    // External `:8443` `admin.pem` sessions MUST NEVER reach
+                                                    // internal `tlsd`-only endpoints (bypasses Ed25519 deploy key!).
+                                                    sess.tx_plain.push_back(format_http_response(
+                                                        403,
+                                                        b"forbidden\n",
+                                                    ));
+                                                    sess.close_after_tx = true;
                                                 } else {
                                                     let mut sqe = NetSqe {
                                                         req_id: sess.conn_id,
@@ -2902,15 +2952,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         // Sleep in `ipc_recv` only when completely idle (zero pending TX, zero active handshakes/egress/deploys).
         let has_pending_work = active_deploy.is_some()
             || fence_wait.is_some()
+            || deploy_upload_conn.is_some()
             || !pending_app_inspects.is_empty()
             || !pending_net_cq.is_empty()
             || pending_cluster_cfg.is_some()
             || !pending_egress_replies.is_empty()
             || sessions.iter().flatten().any(|s| {
                 !s.tx_cipher.is_empty()
+                    || !s.tx_plain.is_empty()
                     || s.closing
                     || s.close_after_tx
                     || s.authed.is_none()
+                    || s.role == TlsRole::ServerAdmin
                     || matches!(s.role, TlsRole::ClientEgress { .. })
             });
         if !did_work {

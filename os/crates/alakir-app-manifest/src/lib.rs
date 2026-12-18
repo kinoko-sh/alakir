@@ -127,22 +127,21 @@ impl ObjectCaps {
                         .any(|d| d.target.as_bytes() == target && (d.ops & CAP_DO_CAST) != 0)
             }
             TAG_CMD_QUERY_DB => {
-                let valid_mask = CAP_DB_RO | CAP_DB_RW | CAP_DB_BRANCH;
-                op != 0
-                    && (op & !valid_mask) == 0
+                // SQL queries require `RO` or `RO | RW` (never `BRANCH` alone via query).
+                let valid_op = op == CAP_DB_RO || op == (CAP_DB_RO | CAP_DB_RW);
+                valid_op
                     && self
                         .dbs
                         .iter()
                         .any(|d| d.target.as_bytes() == target && (d.ops & op) == op)
             }
             TAG_CMD_STREAM_APPEND => {
-                let valid_mask = CAP_STREAM_PRODUCE | CAP_STREAM_CONSUME;
-                op != 0
-                    && (op & !valid_mask) == 0
+                // Stream append strictly requires `CAP_STREAM_PRODUCE` (never `CONSUME` alone).
+                op == CAP_STREAM_PRODUCE
                     && self
                         .streams
                         .iter()
-                        .any(|s| s.target.as_bytes() == target && (s.ops & op) == op)
+                        .any(|s| s.target.as_bytes() == target && (s.ops & CAP_STREAM_PRODUCE) != 0)
             }
             TAG_CMD_CAS_OP => {
                 let valid_mask = CAP_CAS_READ | CAP_CAS_WRITE;
@@ -758,6 +757,7 @@ pub fn validate_manifest(m: &ManifestBody) -> Result<(), ManifestError> {
 
     let mut module_used = [false; MAX_APP_MODULES];
     let mut total_mem_kib: u32 = 0;
+    let mut seen_routes: Vec<(&[u8], &[u8])> = Vec::new();
 
     for obj in &m.objects {
         if !is_valid_app_name(obj.name.as_bytes()) {
@@ -810,6 +810,11 @@ pub fn validate_manifest(m: &ManifestBody) -> Result<(), ManifestError> {
             {
                 return Err(ManifestError::InvalidRoute);
             }
+            let key = (r.host.as_bytes(), r.path_prefix.as_bytes());
+            if seen_routes.contains(&key) {
+                return Err(ManifestError::UnsortedOrDuplicate);
+            }
+            seen_routes.push(key);
         }
         if !obj.crons.is_empty() {
             return Err(ManifestError::CronsNotImplemented);

@@ -23,7 +23,9 @@ pub const SNAPSHOT_LBA_A: u64 = 2;
 pub const SNAPSHOT_LBA_B: u64 = 3;
 pub const LOG_BASE_LBA: u64 = 4;
 pub const WAL_SLOTS: u64 = 60; // LBAs 4..64 (ring buffer compacted via A/B Snapshot!)
-pub const MAX_SNAPSHOT_DATA_LEN: usize = 800; // Fits inside 960B InstallSnapshot RPC frame
+pub const MAX_SNAPSHOT_DATA_LEN: usize = 890; // Fits inside 960B InstallSnapshot RPC frame (37B hdr)
+pub const APP_FLOORS_RESERVED_BYTES: usize = 300; // Guarantees 4 max-len (32B) AppFloor entries
+pub const MAX_APP_FLOORS: usize = 4;
 
 const HARD_STATE_MAGIC: &[u8; 8] = b"ALKRRF01";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"ALKRSN01";
@@ -65,7 +67,10 @@ impl AppFloorEntry {
         }
         let version = u64::from_le_bytes(buf[0..8].try_into().ok()?);
         let format = buf[8];
-        if version == 0 || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01) {
+        if version == 0
+            || version > u64::from(u32::MAX)
+            || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+        {
             return None;
         }
         let body_sha256: [u8; 32] = buf[9..41].try_into().ok()?;
@@ -98,6 +103,7 @@ pub fn apply_app_floor(
     new: AppFloorEntry,
 ) -> bool {
     if new.version == 0
+        || new.version > u64::from(u32::MAX)
         || !matches!(new.format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
         || !is_valid_app_name(app.as_bytes())
     {
@@ -115,6 +121,8 @@ pub fn apply_app_floor(
                 && new.format == existing.format
                 && new.body_sha256 == existing.body_sha256
         }
+    } else if floors.len() >= MAX_APP_FLOORS {
+        false
     } else {
         floors.insert(String::from(app), new);
         true
