@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alakir-syscall",
+    "crates/alakir-init",
+    "crates/alakir-kernel",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
