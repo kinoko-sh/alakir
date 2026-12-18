@@ -421,14 +421,14 @@ fn run_cpu_loop() {
     let cpu = me.cpu_idx as usize;
 
     loop {
-        if SHUTDOWN_FLAG.load(Ordering::Acquire) {
+        if SHUTDOWN_FLAG.load(Ordering::Acquire) || FINAL_HALT.load(Ordering::Acquire) {
             break;
         }
 
-        let (picked, wake) = with_sched(|s| {
+        let (picked, shutting_down, wake) = with_sched(|s| {
             if s.shutdown {
                 me.idle.store(false, Ordering::Release);
-                return (None, WakeAction::None);
+                return (None, true, WakeAction::None);
             }
             if let Some(pid) = s.pick_next_ready(cpu, None) {
                 s.procs[pid].state = ProcState::Running { _cpu: cpu };
@@ -444,7 +444,7 @@ fn run_cpu_loop() {
                 } else {
                     WakeAction::None
                 };
-                (Some((root_paddr, frame)), wake)
+                (Some((root_paddr, frame)), false, wake)
             } else {
                 // No Ready process for this CPU right now. Check global deadlock atomically.
                 me.current_pid.store(0, Ordering::Relaxed);
@@ -456,10 +456,10 @@ fn run_cpu_loop() {
                     s.shutdown = true;
                     SHUTDOWN_FLAG.store(true, Ordering::Release);
                     me.idle.store(false, Ordering::Release);
-                    return (None, WakeAction::Broadcast);
+                    return (None, true, WakeAction::Broadcast);
                 }
                 me.idle.store(true, Ordering::Release);
-                (None, WakeAction::None)
+                (None, false, WakeAction::None)
             }
         });
         wake.fire();
@@ -475,7 +475,10 @@ fn run_cpu_loop() {
             me.current_pt_root.store(0, Ordering::Relaxed);
             me.in_el0.store(false, Ordering::Release);
         } else {
-            if SHUTDOWN_FLAG.load(Ordering::Acquire) {
+            if shutting_down
+                || SHUTDOWN_FLAG.load(Ordering::Acquire)
+                || FINAL_HALT.load(Ordering::Acquire)
+            {
                 break;
             }
             // Keep DAIF.I permanently masked in EL1: GICv3 still wakes `wfi` on a pending SGI 0,
@@ -625,7 +628,8 @@ pub fn run_system(
         s.quiesce_all_mmio();
         s.root_outcome.expect("supervisor returned without outcome")
     });
-    SHUTDOWN_FLAG.store(false, Ordering::Release);
+    // Keep `SHUTDOWN_FLAG` set until a future `run_system()` / `run_single_elf()` clears it so
+    // any secondary waking late from `wfi` inside `run_cpu_loop()` always observes shutdown.
     outcome
 }
 
