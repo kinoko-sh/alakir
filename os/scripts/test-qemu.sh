@@ -342,14 +342,17 @@ def run_boot(
     client_next: int,
     expected_http_counts: list[int],
     run_dos_checks: bool = False,
+    smp_cpus: int = 4,
 ):
     port = free_port()
     admin_port = free_port()
-    print(f"==> QEMU Boot #{boot_num} (http :{port}->:8080, mTLS admin :{admin_port}->:8443)...", flush=True)
+    print(f"==> QEMU Boot #{boot_num} (gic-v3, smp={smp_cpus}, http :{port}->:8080, mTLS admin :{admin_port}->:8443)...", flush=True)
     cmd = [
         "qemu-system-aarch64",
-        "-machine", "virt,gic-version=2",
+        "-machine", "virt,gic-version=3",
         "-cpu", "cortex-a72",
+        "-smp", str(smp_cpus),
+        "-accel", "tcg,thread=multi" if smp_cpus > 1 else "tcg,thread=single",
         "-m", "128M",
         "-nographic",
         "-serial", "mon:stdio",
@@ -695,10 +698,11 @@ def run_boot(
 
     out = "".join(lines)
     # Unforgeable anchored EL1 assertions (EL0 output is always prefixed with "U| ")
-    assert re.search(r"^EL1: strict 4 KiB W\^X TTBR1_EL1 active", out, re.M)
+    assert re.search(r"^EL1: strict 4 KiB W\^X TTBR1_EL1 \+ GICv3 active", out, re.M)
     assert re.search(r"^EL1: trapped EL0 kernel-read fault \(pid=2, ec=0x24", out, re.M)
     assert re.search(r"^EL1: trapped EL0 W\^X violation \(pid=3, ec=0x24", out, re.M)
-    assert re.search(r"^EL1: GICv2 \+ ARM timer preemption verified \(preempt_irqs=[1-9]\d*, quantum_ms=5\)", out, re.M)
+    assert re.search(r"^EL1: GICv3 \+ ARM timer preemption verified \(preempt_irqs=[1-9]\d*, quantum_ms=5\)", out, re.M)
+    assert re.search(rf"^EL1: GICv3 SMP active \({smp_cpus}/{smp_cpus} CPUs online via PSCI CPU_ON,", out, re.M)
 
     blk_m = re.search(r"^EL1: discovered virtio-blk-pci BAR at (0x[0-9a-f]+)", out, re.M)
     net_m = re.search(r"^EL1: discovered virtio-net-pci BAR at (0x[0-9a-f]+)", out, re.M)
@@ -732,12 +736,22 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 10 CHECKS PASSED \(total_preempt_irqs=[1-9]\d*\)$", out, re.M)
+    m_pass = re.search(
+        r"^EL1: ALL SLICE 11 CHECKS PASSED \(online_cpus=(\d+), smp_active_cpus=(\d+), total_preempt_irqs=(\d+), total_ipis=(\d+)\)$",
+        out,
+        re.M,
+    )
+    assert m_pass, f"missing Slice 11 pass summary line"
+    assert int(m_pass.group(1)) == smp_cpus, f"expected online_cpus={smp_cpus}, got {m_pass.group(1)}"
+    if smp_cpus > 1:
+        assert int(m_pass.group(2)) >= 2, f"expected >=2 active EL0 CPUs under SMP, got {m_pass.group(2)}"
+        assert int(m_pass.group(4)) >= 1, f"expected >=1 cross-core SGI IPI under SMP, got {m_pass.group(4)}"
+    assert int(m_pass.group(3)) >= 1, f"expected >=1 timer preemption IRQ, got {m_pass.group(3)}"
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
-run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
-run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False)
+run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True, smp_cpus=4)
+run_boot(2, client_prev=1, client_next=2, expected_http_counts=[13], run_dos_checks=False, smp_cpus=1)
 
-print("==> PASS: AlakirOS Slice 01..10 (Async Rings + GICv2 Preemption + Erlang Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS + HTTP Bodies + AWS SigV4 S3 Egress) verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..11 (GICv3 + AArch64 SMP + Async Rings + Hot Upgrades + Core-Raft + Ring-3 TLS 1.3 mTLS + AWS SigV4 S3 Egress) verified in QEMU!")
 PY

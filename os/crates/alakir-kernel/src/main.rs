@@ -3,18 +3,22 @@
 
 mod cap;
 mod elf;
+mod fdt;
 mod gic;
 mod mmu;
 mod pci;
+mod percpu;
 mod pmm;
 mod proc;
 mod psci;
 mod rng;
+mod spin;
 mod timer;
 mod uart;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alakir_syscall::{
     INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
@@ -22,8 +26,10 @@ use alakir_syscall::{
 };
 
 use crate::cap::KernelCap;
+use crate::fdt::PsciConduit;
 use crate::pmm::virt_to_phys;
 use crate::proc::ProcessOutcome;
+use crate::uart::Uart;
 
 global_asm!(include_str!("boot.S"));
 global_asm!(include_str!("vectors.S"));
@@ -36,28 +42,62 @@ static NETD_ELF: &[u8] = include_bytes!(env!("ALAKIR_NETD_ELF"));
 static WASM_SYS_ELF: &[u8] = include_bytes!(env!("ALAKIR_WASM_SYS_ELF"));
 static TLSD_ELF: &[u8] = include_bytes!(env!("ALAKIR_TLSD_ELF"));
 
+static MAPPED_GICR_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 unsafe extern "C" {
     static __kernel_end: u8;
+    static __stack_top: u8;
+    fn secondary_start_phys() -> u64;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn secondary_main(cpu_idx: u64) -> ! {
+    let idx = cpu_idx as usize;
+    let gicr_bytes = MAPPED_GICR_BYTES.load(Ordering::Acquire);
+    gic::init_cpu(gicr_bytes);
+    percpu::slot(idx).online.store(true, Ordering::Release);
+    proc::secondary_entry_loop();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
+    let boot_mpidr = percpu::read_mpidr_affinity();
+    percpu::init_bsp(boot_mpidr, (&raw const __stack_top) as u64);
+
+    // Parse DTB while the boot 1 GiB RAM mapping covers `0x4000_0000..0x7FFF_FFFF`.
+    // When booted as a bare ELF (`x0 == 0`, no DTB in RAM), discover hardware CPU MPIDRs
+    // directly from the GICv3 Redistributor `GICR_TYPER` table (`0x080A_0000`).
+    let mut topo = fdt::parse(dtb_paddr, boot_mpidr);
+    if !topo.from_dtb {
+        gic::discover_cpus_from_gicr(&mut topo);
+    }
+    psci::set_conduit(topo.psci_conduit);
+    let conduit_str = match topo.psci_conduit {
+        PsciConduit::Hvc => "hvc",
+        PsciConduit::Smc => "smc",
+    };
+
     kprintln!(
-        "EL1: AlakirOS microkernel booted (dtb={:#x}, timer_hz={})",
+        "EL1: AlakirOS microkernel booted (dtb={:#x}, timer_hz={}, cpus={}, src={}, psci={})",
         dtb_paddr,
-        timer::freq_hz()
+        timer::freq_hz(),
+        topo.cpu_count,
+        if topo.from_dtb { "dtb" } else { "gicr" },
+        conduit_str
     );
 
     let kernel_end_phys = virt_to_phys(VirtAddr((&raw const __kernel_end) as u64));
     pmm::init(kernel_end_phys);
-    mmu::install_kernel_wx_tables();
-    gic::init();
+    let (gicr_bytes, stack_tops) = mmu::install_kernel_wx_tables(topo.cpu_count);
+    MAPPED_GICR_BYTES.store(gicr_bytes, Ordering::Release);
+    gic::init_distributor();
+    gic::init_cpu(gicr_bytes);
     kprintln!(
-        "EL1: strict 4 KiB W^X TTBR1_EL1 active (free_ram_start={:#x})",
+        "EL1: strict 4 KiB W^X TTBR1_EL1 + GICv3 active (free_ram_start={:#x})",
         kernel_end_phys.as_u64()
     );
 
-    // Slice 01 regression checks: EL0 hello + kernel-read fault + W^X write fault.
+    // Run single-core Slice 01/06 isolation & timer-preemption checks BEFORE bringing secondaries online.
     match proc::run_single_elf(INIT_ELF, INIT_MODE_HELLO) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: process 1 exited cleanly (code=0)"),
         other => panic!("process 1 unexpected outcome: {other:?}"),
@@ -91,21 +131,20 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("process 3 expected EC=0x24 W^X fault, got: {other:?}"),
     }
 
-    // Slice 06: Verify GICv2 + ARM Generic Timer preempts a zero-syscall EL0 CPU loop cleanly.
     let before_irqs = proc::preempt_irq_count();
     match proc::run_single_elf(INIT_ELF, INIT_MODE_PREEMPT_SPIN) {
         ProcessOutcome::Exited(0) => {
             let delta = proc::preempt_irq_count().saturating_sub(before_irqs);
             assert!(delta >= 1, "expected >=1 timer preemption IRQ during spin loop");
             kprintln!(
-                "EL1: GICv2 + ARM timer preemption verified (preempt_irqs={}, quantum_ms=5)",
+                "EL1: GICv3 + ARM timer preemption verified (preempt_irqs={}, quantum_ms=5)",
                 delta
             );
         }
         other => panic!("preempt spin unexpected outcome: {other:?}"),
     }
 
-    // Slice 03+10b: Discover page-isolated VirtIO-PCI devices (blk, net, rng) over PCIe ECAM Bus 0.
+    // Discover page-isolated VirtIO-PCI devices (blk, net, rng) over PCIe ECAM Bus 0.
     let devs = pci::probe_virtio_pci();
     match devs.blk {
         Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
@@ -139,6 +178,51 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         cluster_size
     );
 
+    // Bring secondary CPUs online via PSCI CPU_ON (all TTBR1_EL1 mappings & stacks are already frozen).
+    percpu::set_discovered_count(topo.cpu_count);
+    let entry_phys = unsafe { secondary_start_phys() };
+    let mut online = 1usize;
+    for (i, &stack_top) in stack_tops.iter().enumerate().take(topo.cpu_count).skip(1) {
+        percpu::init_secondary_slot(i, topo.cpus[i], stack_top);
+        unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+        match psci::cpu_on(topo.cpus[i], entry_phys, i as u64) {
+            Ok(()) => {
+                let mut ready = false;
+                let deadline_ms = timer::uptime_ms().saturating_add(1000);
+                while timer::uptime_ms() < deadline_ms {
+                    if percpu::slot(i).online.load(Ordering::Acquire) {
+                        ready = true;
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if ready {
+                    online += 1;
+                } else {
+                    kprintln!(
+                        "EL1: WARN secondary CPU {} (mpidr={:#x}) timed out waiting for online",
+                        i,
+                        topo.cpus[i]
+                    );
+                }
+            }
+            Err(code) => {
+                kprintln!(
+                    "EL1: WARN PSCI CPU_ON failed for CPU {} (mpidr={:#x}, err={})",
+                    i,
+                    topo.cpus[i],
+                    code
+                );
+            }
+        }
+    }
+    kprintln!(
+        "EL1: GICv3 SMP active ({}/{} CPUs online via PSCI CPU_ON, entry={:#x})",
+        online,
+        topo.cpu_count,
+        entry_phys
+    );
+
     let elfs = [
         INIT_ELF,
         SUPERVISOR_ELF,
@@ -153,34 +237,44 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
     rng::quiesce();
+    let peak_online = percpu::online_count();
+    proc::shutdown_secondaries();
+    assert_eq!(
+        percpu::online_count(),
+        1,
+        "secondary CPUs must be offline after shutdown_secondaries"
+    );
 
     kprintln!(
-        "EL1: ALL SLICE 10 CHECKS PASSED (total_preempt_irqs={})",
-        proc::preempt_irq_count()
+        "EL1: ALL SLICE 11 CHECKS PASSED (online_cpus={}, smp_active_cpus={}, total_preempt_irqs={}, total_ipis={})",
+        peak_online,
+        percpu::active_el0_cpus(),
+        proc::preempt_irq_count(),
+        percpu::total_ipi_irqs()
     );
     psci::system_off();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn el1_trap_handler(esr: u64, far: u64, elr: u64) -> ! {
-    kprintln!(
+    Uart::write_panic_line(format_args!(
         "EL1 FATAL SYNC TRAP: esr={:#x} far={:#x} elr={:#x}",
         esr, far, elr
-    );
+    ));
     psci::system_off();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn el1_unhandled_handler(esr: u64, far: u64, elr: u64) -> ! {
-    kprintln!(
+    Uart::write_panic_line(format_args!(
         "EL1 FATAL UNHANDLED VECTOR: esr={:#x} far={:#x} elr={:#x}",
         esr, far, elr
-    );
+    ));
     psci::system_off();
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    kprintln!("EL1 PANIC: {}", info);
+    Uart::write_panic_line(format_args!("EL1 PANIC: {}", info));
     psci::system_off();
 }

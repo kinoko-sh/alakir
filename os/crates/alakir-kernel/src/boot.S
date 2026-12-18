@@ -1,21 +1,25 @@
 .section .text.boot, "ax"
 .global _start
+.global _secondary_start
 
 _start:
     // Preserve DTB pointer passed by QEMU in x0.
     mov x19, x0
 
-    // If QEMU started us in EL2 (e.g. virtualization=on), drop to EL1.
+    // If QEMU started us in EL2 (e.g. virtualization=on), drop to EL1 with GICv3 SRE enabled.
     mrs x0, CurrentEL
     lsr x0, x0, #2
     cmp x0, #2
     b.ne 1f
 
-    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1)
+    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, IMO=0, FMO=0)
     msr hcr_el2, x0
     mov x0, #3                  // CNTHCTL_EL2: allow EL1 physical timer/counter
     msr cnthctl_el2, x0
     msr cntvoff_el2, xzr
+    mov x0, #0x9                // ICC_SRE_EL2: SRE=1 | Enable=1 (allow EL1 ICC_* access)
+    msr S3_4_C12_C9_5, x0
+    isb
     mov x0, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
     msr spsr_el2, x0
     adr x0, 1f
@@ -46,6 +50,7 @@ _start:
 
 3:
     // Populate temporary 1 GiB L1 block mappings for TTBR0 (identity) and TTBR1 (higher half).
+    // Written with MMU off so secondary CPUs read coherent tables straight from RAM.
     // Entry 0: 0x0000_0000 .. 0x3FFF_FFFF -> Device-nGnRnE, UXN=1, PXN=1, AF=1
     // Entry 1: 0x4000_0000 .. 0x7FFF_FFFF -> Normal WBWA, IS, UXN=1, AF=1
     ldr x2, =0x0060000000000401
@@ -79,14 +84,82 @@ _start:
     dsb ish
     isb
 
-    // Explicitly initialize SCTLR_EL1 to clean ARMv8 RES1 baseline + M | C | I
-    // (clears any stale/UNKNOWN firmware bits like WXN, EE, E0E, A).
+    // Explicitly initialize SCTLR_EL1 to clean ARMv8 RES1 baseline + M | C | I.
     ldr x4, =0x30D01805
     msr sctlr_el1, x4
     isb
 
     // Jump to higher-half virtual address space (TTBR1_EL1).
     ldr x4, =__high_entry
+    br  x4
+
+// Physical entry point passed to PSCI_0_2_FN64_CPU_ON(mpidr, _secondary_start, cpu_idx).
+// Runs with MMU initially off; receives logical `cpu_idx` in x0.
+_secondary_start:
+    mov x19, x0
+
+    mrs x0, CurrentEL
+    lsr x0, x0, #2
+    cmp x0, #2
+    b.ne 10f
+
+    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, IMO=0, FMO=0)
+    msr hcr_el2, x0
+    mov x0, #3                  // CNTHCTL_EL2: allow EL1 physical timer/counter
+    msr cnthctl_el2, x0
+    msr cntvoff_el2, xzr
+    mov x0, #0x9                // ICC_SRE_EL2: SRE=1 | Enable=1
+    msr S3_4_C12_C9_5, x0
+    isb
+    mov x0, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
+    msr spsr_el2, x0
+    adr x0, 10f
+    msr elr_el2, x0
+    eret
+
+10:
+    msr daifset, #0xf
+    msr cntkctl_el1, xzr
+    isb
+
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+
+    ldr x4, =0x000000000000FF00
+    msr mair_el1, x4
+
+    ldr x4, =0x00000002B5193519
+    msr tcr_el1, x4
+
+    // Enable MMU using boot L1 tables (written by CPU 0 with MMU off -> coherent in RAM).
+    adrp x0, __boot_l1_low
+    add  x0, x0, :lo12:__boot_l1_low
+    adrp x1, __boot_l1_high
+    add  x1, x1, :lo12:__boot_l1_high
+    msr ttbr0_el1, x0
+    msr ttbr1_el1, x1
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+
+    ldr x4, =0x30D01805
+    msr sctlr_el1, x4
+    isb
+
+    // MMU is now ON (cache-coherent!) while executing from TTBR0 identity map.
+    // Load CPU 0's frozen W^X TTBR1_EL1 root through cacheable memory and switch TTBR1_EL1
+    // BEFORE jumping high (eliminates TLB-conflict abort on real ARMv8 cores).
+    ldr x0, =KERNEL_TTBR1_PA
+    ldr x0, [x0]
+    msr ttbr1_el1, x0
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+
+    ldr x4, =__secondary_high_entry
     br  x4
 
 .section .text, "ax"
@@ -128,6 +201,45 @@ __high_entry:
 6:
     wfi
     b 6b
+
+__secondary_high_entry:
+    // Load this CPU's PerCpu pointer into TPIDR_EL1 and switch to its guarded 64 KiB EL1 stack.
+    ldr x1, =SECONDARY_PERCPU_PTRS
+    ldr x0, [x1, x19, lsl #3]
+    msr tpidr_el1, x0
+    isb
+    ldr x2, [x0, #8]            // PerCpu::stack_top (offset 8)
+    mov sp, x2
+
+    ldr x0, =__exception_vectors
+    msr vbar_el1, x0
+    isb
+
+    // Disable TTBR0 walks (EPD0=1) BEFORE zeroing TTBR0_EL1.
+    mrs x0, tcr_el1
+    orr x0, x0, #(1 << 7)
+    msr tcr_el1, x0
+    isb
+    msr ttbr0_el1, xzr
+    isb
+    tlbi vmalle1
+    dsb ish
+    isb
+
+    // Enter Rust secondary_main(cpu_idx: u64).
+    mov x0, x19
+    bl  secondary_main
+
+11:
+    wfi
+    b 11b
+
+// Return the 64-bit physical address of `_secondary_start` via an ABS64 literal pool entry
+// (avoids PC-relative ADRP overflow between high-half `.text` and low-half `.text.boot`).
+.global secondary_start_phys
+secondary_start_phys:
+    ldr x0, =_secondary_start
+    ret
 
 .section .bss.boot, "aw", @nobits
 .balign 4096

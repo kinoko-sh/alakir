@@ -176,8 +176,8 @@ el0_restore_and_eret:
 el0_exit_to_kernel:
     // Restore default EL1 FPCR + callee-saved GPRs (x19..x30) + FP regs (d8..d15).
     msr fpcr, xzr
-    ldr x1, =KERNEL_SAVED_SP
-    ldr x1, [x1]
+    mrs x1, tpidr_el1
+    ldr x1, [x1, #0]            // PerCpu::saved_sp (offset 0)
     mov sp, x1
 
     ldp x19, x20, [sp, #0]
@@ -209,9 +209,9 @@ enter_el0:
     stp d12, d13, [sp, #128]
     stp d14, d15, [sp, #144]
 
-    ldr x1, =KERNEL_SAVED_SP
+    mrs x1, tpidr_el1
     mov x2, sp
-    str x2, [x1]
+    str x2, [x1, #0]            // PerCpu::saved_sp (offset 0)
 
     // Load full EL0 state from TrapFrame pointer in x9 (zeroes SIMD/tpidr on fresh proc).
     mov x9, x0
@@ -260,9 +260,3 @@ enter_el0:
     ldr x8,       [x9, #64]
     ldr x9,       [x9, #72]
     eret
-
-.section .bss, "aw", @nobits
-.balign 8
-.global KERNEL_SAVED_SP
-KERNEL_SAVED_SP:
-    .quad 0

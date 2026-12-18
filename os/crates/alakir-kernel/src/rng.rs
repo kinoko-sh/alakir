@@ -5,13 +5,13 @@
 //! or unresponsive—never silently falls back to predictable boot uptime.
 
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::mem::offset_of;
 
 use alakir_syscall::{MAX_GETRANDOM_LEN, PhysAddr, SysError};
 
 use crate::cap::KernelCap;
 use crate::pmm::{self, phys_to_virt};
+use crate::spin::SpinLock;
 
 const QUEUE_SIZE: usize = 4;
 const STATUS_ACK: u8 = 1;
@@ -75,10 +75,10 @@ struct VirtioRng {
     used_idx: u16,
 }
 
-struct SyncRng(UnsafeCell<Option<VirtioRng>>);
-unsafe impl Sync for SyncRng {}
+// Safety: VirtioRng is exclusively accessed under `RNG` spinlock across EL1 cores.
+unsafe impl Send for VirtioRng {}
 
-static RNG: SyncRng = SyncRng(UnsafeCell::new(None));
+static RNG: SpinLock<Option<VirtioRng>> = SpinLock::new(None);
 
 #[inline(always)]
 fn dmb_sy() {
@@ -201,16 +201,14 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
         STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
     );
 
-    unsafe {
-        *RNG.0.get() = Some(VirtioRng {
-            common_va,
-            notify_va,
-            dma,
-            dma_pa,
-            avail_idx: 0,
-            used_idx: 0,
-        });
-    }
+    *RNG.lock() = Some(VirtioRng {
+        common_va,
+        notify_va,
+        dma,
+        dma_pa,
+        avail_idx: 0,
+        used_idx: 0,
+    });
     Ok(())
 }
 
@@ -220,8 +218,8 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
     if out.is_empty() || out.len() > MAX_GETRANDOM_LEN {
         return Err(SysError::InvalidArg);
     }
-    // Safety: Single-core EL1 with interrupts masked during SVC handling.
-    let Some(dev) = (unsafe { &mut *RNG.0.get() }).as_mut() else {
+    let mut guard = RNG.lock();
+    let Some(dev) = guard.as_mut() else {
         return Err(SysError::Io);
     };
 
@@ -289,7 +287,8 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
 
 /// Quiesce VirtIO-RNG DMA cleanly before system power-off.
 pub fn quiesce() {
-    if let Some(dev) = unsafe { &mut *RNG.0.get() }.as_mut() {
+    let mut guard = RNG.lock();
+    if let Some(dev) = guard.as_mut() {
         w8(dev.common_va + 0x14, 0);
     }
 }

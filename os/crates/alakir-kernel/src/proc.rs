@@ -1,8 +1,8 @@
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alakir_syscall::{
-    Badge, CapSlot, ELF_COUNT, ElfId, MAX_GETRANDOM_LEN, MAX_GRANT_BADGE, NOTIFY_BADGE,
+    Badge, CapSlot, ELF_COUNT, ElfId, MAX_GETRANDOM_LEN, MAX_GRANT_BADGE, NOTIFY_BADGE, PhysAddr,
     SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT, SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT,
     SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV, SYS_IPC_REPLY, SYS_MAP_MMIO,
     SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START,
@@ -11,11 +11,14 @@ use alakir_syscall::{
 
 use crate::cap::{CapTable, KernelCap, RIGHT_RECV, RIGHT_SEND};
 use crate::elf;
-use crate::gic::{self, IRQ_EL1_PHYS_TIMER};
+use crate::gic::{self, IRQ_EL1_VIRT_TIMER, IRQ_SGI_RESCHED};
 use crate::mmu::{self, PagePerm, PageTable};
 use crate::pci;
+use crate::percpu;
 use crate::pmm::{self, PAGE_SIZE, phys_to_virt};
+use crate::psci;
 use crate::rng;
+use crate::spin::SpinLock;
 use crate::timer;
 use crate::uart::Uart;
 
@@ -32,11 +35,13 @@ const MAX_DYNAMIC_MAPPED_PAGES: u64 = 512; // Per-process dynamic MMIO/SHM/DMA m
 
 const PREEMPT_QUANTUM_MS: u64 = 5;
 
-static PREEMPT_IRQS: AtomicU64 = AtomicU64::new(0);
+static SYSTEM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+static FINAL_HALT: AtomicBool = AtomicBool::new(false);
 
-/// Total hardware ARM Generic Timer preemption IRQs handled while running EL0.
+/// Total hardware ARM Generic Timer preemption IRQs handled across all online CPUs.
 pub fn preempt_irq_count() -> u64 {
-    PREEMPT_IRQS.load(Ordering::Relaxed)
+    percpu::total_timer_irqs()
 }
 
 /// ESR_EL1 Exception Class (bits [31:26]).
@@ -86,6 +91,7 @@ enum ProcState {
     Free,
     Suspended,
     Ready,
+    Running { _cpu: usize },
     BlockedRecv,
     BlockedCall { target_pid: usize, badge: Badge, msg: [u64; 4] },
     BlockedReply { target_pid: usize },
@@ -127,10 +133,10 @@ impl ProcSlot {
 
 struct Scheduler {
     procs: [ProcSlot; MAX_PROCS],
-    current: usize,
     root_pid: usize,
     next_gen: u64,
     root_outcome: Option<ProcessOutcome>,
+    shutdown: bool,
     elfs: [&'static [u8]; ELF_COUNT],
 }
 
@@ -138,26 +144,76 @@ impl Scheduler {
     const fn new() -> Self {
         Self {
             procs: [ProcSlot::empty(); MAX_PROCS],
-            current: 0,
             root_pid: 0,
             next_gen: 1,
             root_outcome: None,
+            shutdown: false,
             elfs: [&[]; ELF_COUNT],
         }
     }
 
     fn reset(&mut self, elfs: [&'static [u8]; ELF_COUNT]) {
         self.procs = [ProcSlot::empty(); MAX_PROCS];
-        self.current = 0;
         self.root_pid = 0;
         self.next_gen = 1;
         self.root_outcome = None;
+        self.shutdown = false;
         self.elfs = elfs;
     }
 
-    fn has_other_ready(&self, exclude: usize) -> bool {
-        (1..MAX_PROCS)
-            .any(|i| i != exclude && matches!(self.procs[i].state, ProcState::Ready))
+    /// True if any PID other than `exclude` is runnable (`Ready`) or currently `Running` on another CPU.
+    fn has_other_active(&self, exclude: usize) -> bool {
+        (1..MAX_PROCS).any(|i| {
+            i != exclude
+                && matches!(
+                    self.procs[i].state,
+                    ProcState::Ready | ProcState::Running { .. }
+                )
+        })
+    }
+
+    fn any_active(&self) -> bool {
+        (1..MAX_PROCS).any(|i| {
+            matches!(
+                self.procs[i].state,
+                ProcState::Ready | ProcState::Running { .. }
+            )
+        })
+    }
+
+    fn any_ready(&self) -> bool {
+        (1..MAX_PROCS).any(|i| matches!(self.procs[i].state, ProcState::Ready))
+    }
+
+    /// True if any OTHER live process holds a `RIGHT_SEND` capability to `(owner, owner_gen)`.
+    /// Prevents a process from blocking forever in `ipc_recv` on an unshared self-endpoint
+    /// even when other cores are actively running unrelated processes under SMP.
+    fn has_external_sender(&self, owner: usize, owner_gen: u64) -> bool {
+        for i in 1..MAX_PROCS {
+            if i == owner
+                || matches!(
+                    self.procs[i].state,
+                    ProcState::Free | ProcState::Exited(_) | ProcState::Faulted
+                )
+            {
+                continue;
+            }
+            for cap in self.procs[i].caps.iter() {
+                if let KernelCap::Endpoint {
+                    owner: cap_owner,
+                    owner_gen: cap_gen,
+                    rights,
+                    ..
+                } = *cap
+                    && cap_owner == owner
+                    && cap_gen == owner_gen
+                    && (rights & RIGHT_SEND) != 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn quiesce_mmio(&self, pid: usize) {
@@ -245,23 +301,32 @@ impl Scheduler {
         Ok(pid)
     }
 
-    fn pick_next_ready(&self, prefer: Option<usize>) -> Option<usize> {
+    fn pick_next_ready(&self, cpu: usize, prefer: Option<usize>) -> Option<usize> {
         if let Some(p) = prefer
+            && p > 0
             && p < MAX_PROCS
             && matches!(self.procs[p].state, ProcState::Ready)
         {
             return Some(p);
         }
-        for offset in 1..=MAX_PROCS {
-            let idx = (self.current + offset) % MAX_PROCS;
+        let cursor = percpu::slot(cpu).scan_cursor.load(Ordering::Relaxed) as usize;
+        for offset in 0..MAX_PROCS {
+            let idx = (cursor + offset) % MAX_PROCS;
             if idx != 0 && matches!(self.procs[idx].state, ProcState::Ready) {
+                percpu::slot(cpu)
+                    .scan_cursor
+                    .store(((idx + 1) % MAX_PROCS) as u32, Ordering::Relaxed);
                 return Some(idx);
             }
         }
         None
     }
 
-    fn wake_waiters_on_termination(&mut self, pid: usize, exit_result: Result<u64, SysError>) {
+    fn wake_waiters_on_termination(
+        &mut self,
+        pid: usize,
+        exit_result: Result<u64, SysError>,
+    ) -> bool {
         let wait_encoded = encode_result(exit_result);
         let ipc_err = if exit_result.is_err() {
             SysError::Fault
@@ -269,12 +334,14 @@ impl Scheduler {
             SysError::NotFound
         };
         let mut reaped = false;
+        let mut woke_any = false;
         for i in 1..MAX_PROCS {
             match self.procs[i].state {
                 ProcState::BlockedWaitExit { target_pid } if target_pid == pid => {
                     self.procs[i].frame.x[0] = wait_encoded;
                     self.procs[i].state = ProcState::Ready;
                     reaped = true;
+                    woke_any = true;
                 }
                 ProcState::BlockedCall { target_pid, .. }
                 | ProcState::BlockedReply { target_pid }
@@ -282,6 +349,7 @@ impl Scheduler {
                 {
                     self.procs[i].frame.x[0] = encode_result(Err(ipc_err));
                     self.procs[i].state = ProcState::Ready;
+                    woke_any = true;
                 }
                 _ => {}
             }
@@ -289,25 +357,53 @@ impl Scheduler {
         if reaped && pid != self.root_pid {
             self.procs[pid] = ProcSlot::empty();
         }
+        woke_any
     }
 }
 
-struct SyncScheduler(core::cell::UnsafeCell<Scheduler>);
-unsafe impl Sync for SyncScheduler {}
-
-static SCHED: SyncScheduler = SyncScheduler(core::cell::UnsafeCell::new(Scheduler::new()));
+static SCHED: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 
 unsafe extern "C" {
     fn enter_el0(frame: &TrapFrame) -> u64;
 }
 
-/// Scoped exclusive access to the single-core EL1 scheduler.
-/// Guarantees no `&mut Scheduler` is ever live across `enter_el0`.
+/// Scoped exclusive access to the SMP EL1 scheduler under `SCHED` ticket spinlock.
+#[inline]
 fn with_sched<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
-    // Safety: AlakirOS EL1 runs single-core with interrupts masked during trap handling,
-    // and this helper never re-enters across `enter_el0`.
-    let s = unsafe { &mut *SCHED.0.get() };
-    f(s)
+    let mut guard = SCHED.lock();
+    f(&mut guard)
+}
+
+#[derive(Clone, Copy)]
+enum WakeAction {
+    None,
+    One(u64),
+    Broadcast,
+}
+
+impl WakeAction {
+    #[inline]
+    fn fire(self) {
+        match self {
+            Self::None => {}
+            Self::One(mpidr) => gic::send_resched_ipi_to(mpidr),
+            Self::Broadcast => gic::broadcast_resched_ipi(),
+        }
+    }
+}
+
+fn find_idle_cpu_mpidr(exclude_cpu: usize) -> Option<u64> {
+    let n = percpu::discovered_count();
+    for i in 0..n {
+        if i == exclude_cpu {
+            continue;
+        }
+        let s = percpu::slot(i);
+        if s.online.load(Ordering::Acquire) && s.idle.load(Ordering::Acquire) {
+            return Some(s.mpidr.load(Ordering::Relaxed));
+        }
+    }
+    None
 }
 
 #[inline]
@@ -318,9 +414,152 @@ const fn encode_result(res: Result<u64, SysError>) -> u64 {
     }
 }
 
-/// Run a single standalone EL0 binary to completion (used by Slice 01 isolation checks).
+/// Per-CPU scheduling loop executed by CPU 0 (during `run_single_elf` / `run_system`) and
+/// concurrently by all online secondary CPUs (during `run_system`).
+fn run_cpu_loop() {
+    let me = percpu::current();
+    let cpu = me.cpu_idx as usize;
+
+    loop {
+        if SHUTDOWN_FLAG.load(Ordering::Acquire) {
+            break;
+        }
+
+        let (picked, wake) = with_sched(|s| {
+            if s.shutdown {
+                me.idle.store(false, Ordering::Release);
+                return (None, WakeAction::None);
+            }
+            if let Some(pid) = s.pick_next_ready(cpu, None) {
+                s.procs[pid].state = ProcState::Running { _cpu: cpu };
+                let root_paddr = s.procs[pid].page_table.unwrap().root_paddr();
+                let frame = s.procs[pid].frame;
+                me.current_pid.store(pid as u32, Ordering::Relaxed);
+                me.current_pt_root
+                    .store(root_paddr.as_u64(), Ordering::Relaxed);
+                me.idle.store(false, Ordering::Release);
+                me.in_el0.store(true, Ordering::Release);
+                let wake = if s.any_ready() {
+                    find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One)
+                } else {
+                    WakeAction::None
+                };
+                (Some((root_paddr, frame)), wake)
+            } else {
+                // No Ready process for this CPU right now. Check global deadlock atomically.
+                me.current_pid.store(0, Ordering::Relaxed);
+                me.current_pt_root.store(0, Ordering::Relaxed);
+                if !s.any_active() {
+                    if s.root_outcome.is_none() {
+                        s.root_outcome = Some(ProcessOutcome::Exited(255));
+                    }
+                    s.shutdown = true;
+                    SHUTDOWN_FLAG.store(true, Ordering::Release);
+                    me.idle.store(false, Ordering::Release);
+                    return (None, WakeAction::Broadcast);
+                }
+                me.idle.store(true, Ordering::Release);
+                (None, WakeAction::None)
+            }
+        });
+        wake.fire();
+
+        if let Some((root_paddr, frame)) = picked {
+            me.el0_entries.fetch_add(1, Ordering::Relaxed);
+            mmu::switch_user_ttbr0(Some(root_paddr));
+            timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
+            let _ = unsafe { enter_el0(&frame) };
+            timer::disarm();
+            mmu::switch_user_ttbr0(None);
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            me.in_el0.store(false, Ordering::Release);
+        } else {
+            if SHUTDOWN_FLAG.load(Ordering::Acquire) {
+                break;
+            }
+            // Keep DAIF.I permanently masked in EL1: GICv3 still wakes `wfi` on a pending SGI 0,
+            // eliminating both EL1 IRQ preemption complexity and the unmask-before-WFI race.
+            timer::disarm();
+            mmu::switch_user_ttbr0(None);
+            unsafe { asm!("wfi", options(nomem, nostack)) };
+            gic::drain_pending();
+        }
+    }
+    me.idle.store(false, Ordering::Release);
+    me.in_el0.store(false, Ordering::Release);
+}
+
+/// Entry loop for secondary CPUs once their GICv3 redistributor and CPU interface are live.
+pub fn secondary_entry_loop() -> ! {
+    let me = percpu::current();
+    loop {
+        if FINAL_HALT.load(Ordering::Acquire) {
+            me.idle.store(false, Ordering::Release);
+            me.in_el0.store(false, Ordering::Release);
+            me.online.store(false, Ordering::Release);
+            psci::cpu_off();
+        }
+        if SYSTEM_ACTIVE.load(Ordering::Acquire) && !SHUTDOWN_FLAG.load(Ordering::Acquire) {
+            run_cpu_loop();
+            continue;
+        }
+        me.idle.store(true, Ordering::Release);
+        if FINAL_HALT.load(Ordering::Acquire)
+            || (SYSTEM_ACTIVE.load(Ordering::Acquire) && !SHUTDOWN_FLAG.load(Ordering::Acquire))
+        {
+            me.idle.store(false, Ordering::Release);
+            continue;
+        }
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+        gic::drain_pending();
+    }
+}
+
+/// Park all online secondary CPUs via SGI 0 + `PSCI_CPU_OFF` before `PSCI_SYSTEM_OFF`.
+pub fn shutdown_secondaries() {
+    let n = percpu::discovered_count();
+    if n <= 1 {
+        return;
+    }
+    FINAL_HALT.store(true, Ordering::Release);
+    gic::broadcast_resched_ipi();
+    let deadline_ms = timer::uptime_ms().saturating_add(1000);
+    let mut next_kick_ms = timer::uptime_ms().saturating_add(5);
+    while timer::uptime_ms() < deadline_ms {
+        let mut all_offline = true;
+        for i in 1..n {
+            let s = percpu::slot(i);
+            if s.online.load(Ordering::Acquire) {
+                all_offline = false;
+            }
+        }
+        if all_offline {
+            break;
+        }
+        let now = timer::uptime_ms();
+        if now >= next_kick_ms {
+            gic::broadcast_resched_ipi();
+            next_kick_ms = now.saturating_add(5);
+        }
+        core::hint::spin_loop();
+    }
+    // Best-effort confirm each secondary has reached PSCI AFFINITY_OFF before SYSTEM_OFF.
+    let psci_deadline = timer::uptime_ms().saturating_add(100);
+    for i in 1..n {
+        let mpidr = percpu::slot(i).mpidr.load(Ordering::Relaxed);
+        while timer::uptime_ms() < psci_deadline
+            && psci::affinity_info(mpidr) != psci::AFFINITY_OFF
+        {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Run a single standalone EL0 binary to completion on CPU 0 (before secondary CPUs are brought online).
 pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
-    let (root_paddr, frame) = with_sched(|s| {
+    SHUTDOWN_FLAG.store(false, Ordering::Release);
+    with_sched(|s| {
         let mut elfs: [&'static [u8]; ELF_COUNT] = [&[]; ELF_COUNT];
         elfs[ElfId::Init as usize] = elf_bytes;
         s.reset(elfs);
@@ -328,31 +567,27 @@ pub fn run_single_elf(elf_bytes: &'static [u8], arg0: u64) -> ProcessOutcome {
             .spawn(ElfId::Init, arg0, true)
             .expect("failed to spawn single ELF");
         s.root_pid = pid;
-        s.current = pid;
-        (
-            s.procs[pid].page_table.unwrap().root_paddr(),
-            s.procs[pid].frame,
-        )
     });
 
-    mmu::switch_user_ttbr0(Some(root_paddr));
-    timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
-    let _ = unsafe { enter_el0(&frame) };
-    timer::disarm();
-    mmu::switch_user_ttbr0(None);
+    run_cpu_loop();
 
-    with_sched(|s| s.root_outcome.expect("EL0 returned without outcome"))
+    let outcome = with_sched(|s| {
+        s.quiesce_all_mmio();
+        s.root_outcome.expect("EL0 returned without outcome")
+    });
+    SHUTDOWN_FLAG.store(false, Ordering::Release);
+    outcome
 }
 
-/// Boot the multi-process system with PID 1 (`supervisor`) holding `Root` + PCIe MMIO BARs
-/// and trusted `(node_id, cluster_size)` packed into `boot_cfg_arg0`.
+/// Boot the multi-process system across all online SMP cores with PID 1 (`supervisor`).
 pub fn run_system(
     elfs: [&'static [u8]; ELF_COUNT],
     blk_mmio: Option<KernelCap>,
     net_mmio: Option<KernelCap>,
     boot_cfg_arg0: u64,
 ) -> ProcessOutcome {
-    let (root_paddr, frame) = with_sched(|s| {
+    SHUTDOWN_FLAG.store(false, Ordering::Release);
+    with_sched(|s| {
         s.reset(elfs);
         let sup_pid = s
             .spawn(ElfId::Supervisor, boot_cfg_arg0, true)
@@ -369,20 +604,29 @@ pub fn run_system(
             s.procs[sup_pid].caps.set(SUP_CAP_NET_MMIO, mmio).unwrap();
         }
         s.root_pid = sup_pid;
-        s.current = sup_pid;
-        (
-            s.procs[sup_pid].page_table.unwrap().root_paddr(),
-            s.procs[sup_pid].frame,
-        )
     });
 
-    mmu::switch_user_ttbr0(Some(root_paddr));
-    timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
-    let _ = unsafe { enter_el0(&frame) };
-    timer::disarm();
-    mmu::switch_user_ttbr0(None);
+    SYSTEM_ACTIVE.store(true, Ordering::Release);
+    gic::broadcast_resched_ipi();
+    run_cpu_loop();
 
-    with_sched(|s| s.root_outcome.expect("supervisor returned without outcome"))
+    // Wait until every secondary core has exited EL0 before quiescing PCI DMA devices.
+    let n = percpu::discovered_count();
+    for i in 1..n {
+        let s = percpu::slot(i);
+        while s.in_el0.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+    unsafe { asm!("dsb ish", options(nostack)) };
+
+    SYSTEM_ACTIVE.store(false, Ordering::Release);
+    let outcome = with_sched(|s| {
+        s.quiesce_all_mmio();
+        s.root_outcome.expect("supervisor returned without outcome")
+    });
+    SHUTDOWN_FLAG.store(false, Ordering::Release);
+    outcome
 }
 
 fn validate_free_user_va_range(
@@ -438,19 +682,21 @@ fn handle_sys_write(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64,
         check_rem -= chunk;
     }
 
-    // Pass 2: Emit validated bytes to UART with global column-0 `U| ` prefix.
-    let mut remaining = len;
-    let mut va = user_ptr;
-    while remaining > 0 {
-        let pa = pt.translate_user_ram(va).ok_or(SysError::Fault)?;
-        let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
-        let chunk = remaining.min(page_rem);
-        let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
-        Uart::write_user_bytes(slice);
-        va = va.add(chunk as u64);
-        remaining -= chunk;
-    }
-    Ok(len as u64)
+    // Pass 2: Emit all validated page chunks atomically under one `UART_LOCK` acquisition.
+    Uart::with_user_writer(|writer| {
+        let mut remaining = len;
+        let mut va = user_ptr;
+        while remaining > 0 {
+            let pa = pt.translate_user_ram(va).ok_or(SysError::Fault)?;
+            let page_rem = (PAGE_SIZE - (va.as_u64() & (PAGE_SIZE - 1))) as usize;
+            let chunk = remaining.min(page_rem);
+            let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(pa), chunk) };
+            writer.write_user_bytes(slice);
+            va = va.add(chunk as u64);
+            remaining -= chunk;
+        }
+        Ok(len as u64)
+    })
 }
 
 fn handle_sys_getrandom(pt: &PageTable, user_ptr: VirtAddr, len: u64) -> Result<u64, SysError> {
@@ -779,8 +1025,8 @@ fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize> {
             Some(cur)
         }
         _ => {
-            // Never deadlock the entire system if no other process is Ready.
-            if !s.has_other_ready(cur) {
+            // Never deadlock the entire system if no other process is Ready or Running on another core.
+            if !s.has_other_active(cur) {
                 s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
                 return Some(cur);
             }
@@ -863,8 +1109,9 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         return Some(cur);
     }
 
-    // Never allow an unprivileged process to deadlock the last runnable slot and panic EL1.
-    if !s.has_other_ready(cur) {
+    // Never allow a process to deadlock the last runnable/running slot or block forever on an
+    // unshared self-endpoint that no other live process holds a `RIGHT_SEND` capability to.
+    if !s.has_other_active(cur) || !s.has_external_sender(cur, owner_gen) {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
         return Some(cur);
     }
@@ -961,7 +1208,7 @@ fn handle_sys_wait_exit(s: &mut Scheduler, cur: usize, target_pid: u64) -> Optio
             Some(cur)
         }
         _ => {
-            if !s.has_other_ready(cur) {
+            if !s.has_other_active(cur) {
                 s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
                 return Some(cur);
             }
@@ -981,12 +1228,53 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack));
     }
 
-    with_sched(|s| {
-        let cur = s.current;
+    let me = percpu::current();
+    let cpu = me.cpu_idx as usize;
+    let ec = (esr >> 26) & 0x3F;
+
+    // Fast-path I/O & clock syscalls run WITHOUT holding `SCHED_LOCK`:
+    // while `cur` is `Running { cpu }`, this core has exclusive ownership of `frame` and its `PageTable`.
+    if ec == EC_SVC_AARCH64 && !SHUTDOWN_FLAG.load(Ordering::Acquire) {
+        match frame.x[8] {
+            SYS_CLOCK_MS => {
+                frame.x[0] = timer::uptime_ms();
+                return 0;
+            }
+            SYS_WRITE => {
+                let pt = PageTable::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
+                let res = handle_sys_write(&pt, VirtAddr(frame.x[0]), frame.x[1]);
+                frame.x[0] = encode_result(res);
+                if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
+                    return 0;
+                }
+            }
+            SYS_GETRANDOM => {
+                let pt = PageTable::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
+                let res = handle_sys_getrandom(&pt, VirtAddr(frame.x[0]), frame.x[1]);
+                frame.x[0] = encode_result(res);
+                if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (ret_code, wake) = with_sched(|s| {
+        let cur = me.current_pid.load(Ordering::Relaxed) as usize;
         s.procs[cur].frame = *frame;
 
-        let ec = (esr >> 26) & 0x3F;
+        if s.shutdown {
+            if matches!(s.procs[cur].state, ProcState::Running { .. }) {
+                s.procs[cur].state = ProcState::Ready;
+            }
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            return (1u64, WakeAction::None);
+        }
+
         let prefer_next: Option<usize>;
+        let mut woke_another = false;
 
         if ec != EC_SVC_AARCH64 {
             let outcome = ProcessOutcome::Fault {
@@ -997,15 +1285,18 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
             };
             s.quiesce_mmio(cur);
             s.procs[cur].state = ProcState::Faulted;
-            s.wake_waiters_on_termination(cur, Err(SysError::Fault));
+            woke_another |= s.wake_waiters_on_termination(cur, Err(SysError::Fault));
             if cur == s.root_pid {
-                s.quiesce_all_mmio();
                 s.root_outcome = Some(outcome);
-                return 1;
+                s.shutdown = true;
+                SHUTDOWN_FLAG.store(true, Ordering::Release);
+                me.current_pid.store(0, Ordering::Relaxed);
+                me.current_pt_root.store(0, Ordering::Relaxed);
+                return (1u64, WakeAction::Broadcast);
             }
             crate::kprintln!(
-                "EL1: EL0 process faulted (pid={}, ec={:#x}, esr={:#x}, far={:#x}, elr={:#x})",
-                cur, ec, esr, far, frame.elr_el1
+                "EL1: EL0 process faulted (cpu={}, pid={}, ec={:#x}, esr={:#x}, far={:#x}, elr={:#x})",
+                cpu, cur, ec, esr, far, frame.elr_el1
             );
             prefer_next = None;
         } else {
@@ -1021,19 +1312,26 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     let code = a0 & 0xFFFF_FFFF;
                     s.quiesce_mmio(cur);
                     s.procs[cur].state = ProcState::Exited(code);
-                    s.wake_waiters_on_termination(cur, Ok(code));
+                    woke_another |= s.wake_waiters_on_termination(cur, Ok(code));
                     if cur == s.root_pid {
-                        s.quiesce_all_mmio();
                         s.root_outcome = Some(ProcessOutcome::Exited(code));
-                        return 1;
+                        s.shutdown = true;
+                        SHUTDOWN_FLAG.store(true, Ordering::Release);
+                        me.current_pid.store(0, Ordering::Relaxed);
+                        me.current_pt_root.store(0, Ordering::Relaxed);
+                        return (1u64, WakeAction::Broadcast);
                     }
                     prefer_next = None;
                 }
-                SYS_IPC_CALL => prefer_next = handle_sys_ipc_call(s, cur),
+                SYS_IPC_CALL => {
+                    prefer_next = handle_sys_ipc_call(s, cur);
+                    woke_another = prefer_next.is_some_and(|p| p != cur);
+                }
                 SYS_IPC_RECV => prefer_next = handle_sys_ipc_recv(s, cur),
                 SYS_WAIT_EXIT => prefer_next = handle_sys_wait_exit(s, cur, a0),
                 SYS_YIELD => {
                     s.procs[cur].frame.x[0] = 0;
+                    s.procs[cur].state = ProcState::Ready;
                     prefer_next = None;
                 }
                 SYS_MAP_MMIO => {
@@ -1089,6 +1387,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                                 s.require_runnable_pid(a0).and_then(|tpid| {
                                     if matches!(s.procs[tpid].state, ProcState::Suspended) {
                                         s.procs[tpid].state = ProcState::Ready;
+                                        woke_another = true;
                                         Ok(0)
                                     } else {
                                         Err(SysError::InvalidArg)
@@ -1102,8 +1401,20 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                         }
                         SYS_NEW_SHARED => handle_sys_new_shared(s, cur, a0, CapSlot(a1)),
                         SYS_ALLOC_DMA => handle_sys_alloc_dma(s, cur, a0, VirtAddr(a1)),
-                        SYS_IPC_REPLY => handle_sys_ipc_reply(s, cur),
-                        SYS_NOTIFY => handle_sys_notify(s, cur, CapSlot(a0)),
+                        SYS_IPC_REPLY => {
+                            let r = handle_sys_ipc_reply(s, cur);
+                            if r.is_ok() {
+                                woke_another = true;
+                            }
+                            r
+                        }
+                        SYS_NOTIFY => {
+                            let r = handle_sys_notify(s, cur, CapSlot(a0));
+                            if r.is_ok() {
+                                woke_another = true;
+                            }
+                            r
+                        }
                         _ => Err(SysError::UnknownSyscall),
                     };
                     s.procs[cur].frame.x[0] = encode_result(res);
@@ -1112,57 +1423,121 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
             }
         }
 
-        let Some(next) = s.pick_next_ready(prefer_next) else {
-            s.quiesce_all_mmio();
-            s.root_outcome = Some(ProcessOutcome::Exited(255));
-            return 1;
+        // Fast stay-on-current path when `cur` remains `Running { cpu }`.
+        if prefer_next == Some(cur) && matches!(s.procs[cur].state, ProcState::Running { .. }) {
+            *frame = s.procs[cur].frame;
+            let wake = if woke_another && s.any_ready() {
+                find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One)
+            } else {
+                WakeAction::None
+            };
+            return (0u64, wake);
+        }
+
+        let Some(next) = s.pick_next_ready(cpu, prefer_next) else {
+            // No Ready PID available for this core: exit EL0 so `run_cpu_loop` idles in `wfi`
+            // (or triggers global deadlock shutdown if zero cores remain active).
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            if !s.any_active() {
+                if s.root_outcome.is_none() {
+                    s.root_outcome = Some(ProcessOutcome::Exited(255));
+                }
+                s.shutdown = true;
+                SHUTDOWN_FLAG.store(true, Ordering::Release);
+                return (1u64, WakeAction::Broadcast);
+            }
+            return (1u64, WakeAction::None);
         };
 
+        s.procs[next].state = ProcState::Running { _cpu: cpu };
         if next != cur {
-            let next_pt = s.procs[next].page_table.unwrap();
-            mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
-            s.current = next;
-            // Re-arm a fresh quantum on voluntary context switch so a yielding task
-            // cannot donate a nearly-expired quantum to the next PID.
+            let next_root = s.procs[next].page_table.unwrap().root_paddr();
+            mmu::switch_user_ttbr0(Some(next_root));
+            me.current_pid.store(next as u32, Ordering::Relaxed);
+            me.current_pt_root
+                .store(next_root.as_u64(), Ordering::Relaxed);
             timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
         }
         *frame = s.procs[next].frame;
-        0
-    })
+        let wake = if woke_another && s.any_ready() {
+            find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One)
+        } else {
+            WakeAction::None
+        };
+        (0u64, wake)
+    });
+
+    wake.fire();
+    ret_code
 }
 
 /// Called from `vectors.S` on any IRQ taken while executing in EL0 (DAIF.I is hardware-masked in EL1).
 #[unsafe(no_mangle)]
 extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
-    let iar = gic::ack();
-    let intid = iar & 0x3FF;
+    let intid = gic::ack();
     if intid >= 1020 {
-        // Spurious interrupt: no EOI required.
         return 0;
     }
 
-    let is_timer = intid == IRQ_EL1_PHYS_TIMER;
+    let me = percpu::current();
+    let cpu = me.cpu_idx as usize;
+    let is_timer = intid == IRQ_EL1_VIRT_TIMER;
     if is_timer {
         timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
-        PREEMPT_IRQS.fetch_add(1, Ordering::Relaxed);
+        me.timer_irqs.fetch_add(1, Ordering::Relaxed);
+    } else if intid == IRQ_SGI_RESCHED {
+        me.ipi_irqs.fetch_add(1, Ordering::Relaxed);
     }
-    gic::eoi(iar);
+    gic::eoi(intid);
+
+    if SHUTDOWN_FLAG.load(Ordering::Acquire) {
+        return with_sched(|s| {
+            let cur = me.current_pid.load(Ordering::Relaxed) as usize;
+            if cur != 0 {
+                s.procs[cur].frame = *frame;
+                if matches!(s.procs[cur].state, ProcState::Running { .. }) {
+                    s.procs[cur].state = ProcState::Ready;
+                }
+            }
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            1u64
+        });
+    }
 
     if !is_timer {
         return 0;
     }
 
     with_sched(|s| {
-        let cur = s.current;
+        if s.shutdown {
+            let cur = me.current_pid.load(Ordering::Relaxed) as usize;
+            if cur != 0 {
+                s.procs[cur].frame = *frame;
+                if matches!(s.procs[cur].state, ProcState::Running { .. }) {
+                    s.procs[cur].state = ProcState::Ready;
+                }
+            }
+            me.current_pid.store(0, Ordering::Relaxed);
+            me.current_pt_root.store(0, Ordering::Relaxed);
+            return 1u64;
+        }
+        let cur = me.current_pid.load(Ordering::Relaxed) as usize;
         s.procs[cur].frame = *frame;
-        if let Some(next) = s.pick_next_ready(None)
-            && next != cur
-        {
-            let next_pt = s.procs[next].page_table.unwrap();
-            mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
-            s.current = next;
+        s.procs[cur].state = ProcState::Ready;
+
+        // Rotate to another Ready PID if one is waiting; otherwise resume `cur`.
+        let next = s.pick_next_ready(cpu, None).unwrap_or(cur);
+        s.procs[next].state = ProcState::Running { _cpu: cpu };
+        if next != cur {
+            let next_root = s.procs[next].page_table.unwrap().root_paddr();
+            mmu::switch_user_ttbr0(Some(next_root));
+            me.current_pid.store(next as u32, Ordering::Relaxed);
+            me.current_pt_root
+                .store(next_root.as_u64(), Ordering::Relaxed);
             *frame = s.procs[next].frame;
         }
-        0
+        0u64
     })
 }

@@ -2,7 +2,10 @@ use core::arch::asm;
 
 use alakir_syscall::{KERNEL_VMA_BASE, PhysAddr, SysError, VirtAddr};
 
-use crate::gic::{GICC_PHYS, GICD_PHYS};
+use crate::gic::{GICD_PHYS, GICD_SIZE, GICR_PHYS, GICR_STRIDE};
+use crate::percpu::{
+    CPU_STACK_BYTES, CPU_STACK_PAGES, CPU_STACK_SLOT_STRIDE, CPU_STACK_VA_BASE, MAX_CPUS,
+};
 use crate::pmm::{
     self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys,
 };
@@ -70,6 +73,10 @@ impl PageTable {
     pub fn new() -> Result<Self, SysError> {
         let root = pmm::alloc_zeroed().ok_or(SysError::NoMem)?;
         Ok(Self { root })
+    }
+
+    pub const fn from_root(root: PhysAddr) -> Self {
+        Self { root }
     }
 
     pub const fn root_paddr(&self) -> PhysAddr {
@@ -202,8 +209,14 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-/// Replace the temporary 1 GiB boot table in `TTBR1_EL1` with strict 4 KiB W^X mappings.
-pub fn install_kernel_wx_tables() {
+/// Physical root of the strict 4 KiB W^X `TTBR1_EL1` table published by CPU 0 before `CPU_ON`.
+#[unsafe(no_mangle)]
+pub static mut KERNEL_TTBR1_PA: u64 = 0;
+
+/// Replace the temporary 1 GiB boot table in `TTBR1_EL1` with strict 4 KiB W^X mappings,
+/// map GICv3 `GICD` (64 KiB) + `GICR` (`num_cpus * 128 KiB`), and map guarded 64 KiB EL1 stacks
+/// for all secondary CPUs `1..num_cpus`. All `TTBR1_EL1` mappings are frozen BEFORE `PSCI CPU_ON`.
+pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
     let mut pt = PageTable::new().expect("OOM building kernel page table");
 
     pt.map_page(
@@ -213,20 +226,45 @@ pub fn install_kernel_wx_tables() {
     )
     .expect("map UART");
 
-    // QEMU `virt` GICv2 Distributor (0x0800_0000) & CPU Interface (0x0801_0000), 8 KiB each.
-    for i in 0..2u64 {
+    // QEMU `virt` GICv3 Distributor (0x0800_0000, full 64 KiB).
+    let gicd_pages = GICD_SIZE / PAGE_SIZE;
+    for i in 0..gicd_pages {
         pt.map_page(
             VirtAddr(KERNEL_VMA_BASE + GICD_PHYS + i * PAGE_SIZE),
             PhysAddr(GICD_PHYS + i * PAGE_SIZE),
             PagePerm::KernelDevice,
         )
         .expect("map GICD");
+    }
+
+    // QEMU `virt` GICv3 Redistributors (0x080A_0000, 128 KiB per CPU).
+    let cpus = num_cpus.clamp(1, MAX_CPUS);
+    let gicr_bytes = (cpus as u64) * GICR_STRIDE;
+    let gicr_pages = gicr_bytes / PAGE_SIZE;
+    for i in 0..gicr_pages {
         pt.map_page(
-            VirtAddr(KERNEL_VMA_BASE + GICC_PHYS + i * PAGE_SIZE),
-            PhysAddr(GICC_PHYS + i * PAGE_SIZE),
+            VirtAddr(KERNEL_VMA_BASE + GICR_PHYS + i * PAGE_SIZE),
+            PhysAddr(GICR_PHYS + i * PAGE_SIZE),
             PagePerm::KernelDevice,
         )
-        .expect("map GICC");
+        .expect("map GICR");
+    }
+
+    // Guarded 64 KiB EL1 stacks for secondary CPUs (`1..cpus`), each preceded by a 64 KiB unmapped guard.
+    let mut stack_tops = [0u64; MAX_CPUS];
+    for (i, top_slot) in stack_tops.iter_mut().enumerate().take(cpus).skip(1) {
+        let slot_base = CPU_STACK_VA_BASE + (i as u64) * CPU_STACK_SLOT_STRIDE;
+        let stack_base = slot_base + CPU_STACK_BYTES;
+        for p in 0..CPU_STACK_PAGES {
+            let pa = pmm::alloc_zeroed().expect("OOM allocating secondary CPU stack");
+            pt.map_page(
+                VirtAddr(stack_base + p * PAGE_SIZE),
+                pa,
+                PagePerm::KernelRw,
+            )
+            .expect("map secondary CPU stack");
+        }
+        *top_slot = stack_base + CPU_STACK_BYTES;
     }
 
     // QEMU `virt` PCIe ECAM Bus 0 (2 MiB Device-nGnRnE) for EL1 PCI discovery only.
@@ -278,7 +316,9 @@ pub fn install_kernel_wx_tables() {
         pa += BLOCK_2M;
     }
 
+    let root_pa = pt.root_paddr().as_u64();
     unsafe {
+        core::ptr::write_volatile(&raw mut KERNEL_TTBR1_PA, root_pa);
         asm!(
             "dsb ishst",
             "msr ttbr1_el1, {root}",
@@ -286,10 +326,11 @@ pub fn install_kernel_wx_tables() {
             "tlbi vmalle1",
             "dsb ish",
             "isb",
-            root = in(reg) pt.root_paddr().as_u64(),
+            root = in(reg) root_pa,
             options(nostack),
         );
     }
+    (gicr_bytes as usize, stack_tops)
 }
 
 fn map_range_4k(pt: &mut PageTable, start: VirtAddr, end: VirtAddr, perm: PagePerm) {
@@ -345,21 +386,32 @@ pub fn switch_user_ttbr0(root: Option<PhysAddr>) {
     }
 }
 
-/// Clean D-cache to PoU using architectural `CTR_EL0.DminLine` and invalidate I-cache.
+/// Clean D-cache to PoU and broadcast I-cache invalidation (`ic ivau`) across all Inner-Shareable CPUs.
 pub fn sync_icache_for_range(vaddr: *const u8, len: usize) {
     let ctr: u64;
     unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
     let dmin_words = (ctr >> 16) & 0xF;
-    let line_size = 4u64 << dmin_words;
+    let imin_words = ctr & 0xF;
+    let dline = 4u64 << dmin_words;
+    let iline = 4u64 << imin_words;
 
-    let start = (vaddr as u64) & !(line_size - 1);
-    let end = align_up((vaddr as u64) + (len as u64), line_size);
-    let mut addr = start;
+    let dstart = (vaddr as u64) & !(dline - 1);
+    let dend = align_up((vaddr as u64) + (len as u64), dline);
+    let mut addr = dstart;
     unsafe {
-        while addr < end {
+        while addr < dend {
             asm!("dc cvau, {}", in(reg) addr, options(nostack));
-            addr += line_size;
+            addr += dline;
         }
-        asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
+        asm!("dsb ish", options(nostack));
+
+        let istart = (vaddr as u64) & !(iline - 1);
+        let iend = align_up((vaddr as u64) + (len as u64), iline);
+        let mut iaddr = istart;
+        while iaddr < iend {
+            asm!("ic ivau, {}", in(reg) iaddr, options(nostack));
+            iaddr += iline;
+        }
+        asm!("dsb ish", "isb", options(nostack));
     }
 }

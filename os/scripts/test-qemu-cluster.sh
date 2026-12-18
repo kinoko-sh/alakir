@@ -94,8 +94,10 @@ class QemuNode:
         mac = f"52:54:a1:{hi:02x}:{lo:02x}:{self.node_id:02x}"
         cmd = [
             "qemu-system-aarch64",
-            "-machine", "virt,gic-version=2",
+            "-machine", "virt,gic-version=3",
             "-cpu", "cortex-a72",
+            "-smp", "2",
+            "-accel", "tcg,thread=multi",
             "-m", "128M",
             "-nographic",
             "-serial", "mon:stdio",
