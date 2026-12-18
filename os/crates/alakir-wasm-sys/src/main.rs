@@ -10,17 +10,18 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    ActorCmd, BLOCK_SIZE, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
-    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, decode_cmd, decode_http_input,
-    encode_blk_read_done, encode_blk_status_done,
+    ActorCmd, BLOCK_SIZE, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
+    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, decode_http_wire, encode_blk_read_done,
+    encode_blk_status_done, encode_http_input,
 };
 use alakir_ring::{
+    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer,
+    WasmBlkChannel,
 };
 use alakir_syscall::{
-    BlkReq, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, VirtAddr,
-    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
-    user::{self, SharedPage},
+    BLKD_WASM_BADGE, CapSlot, ElfId, MAX_CAPS, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, VirtAddr,
+    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln, user,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
@@ -55,7 +56,7 @@ const SHM_BLK_VA: VirtAddr = VirtAddr(0x0110_0000);
 
 const STEP_FUEL: u64 = 500_000;
 const ACTOR_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
-const MAX_TURNS_PER_REQ: usize = 8;
+const MAX_CONSECUTIVE_BLK_STEPS: u32 = 24;
 
 struct ActorInstance {
     store: Store<StoreLimits>,
@@ -66,15 +67,28 @@ struct ActorInstance {
 
 /// Reusable scratch buffers allocated once on the heap (zero per-request allocation churn).
 struct Scratch {
-    in_buf: [u8; 2 + BLOCK_SIZE],
+    in_buf: [u8; 16 + BLOCK_SIZE],
     out_buf: [u8; MAX_ACTOR_IO_LEN],
-    blk_buf: [u8; BLOCK_SIZE],
 }
 
 enum StepError {
     Trap(Option<Trap>),
     Bounds,
     Host,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlkIoKind {
+    Read,
+    Write,
+    Flush,
+}
+
+#[derive(Clone, Copy)]
+struct InFlightIo {
+    host_io_id: u64,
+    actor_io_id: u64,
+    kind: BlkIoKind,
 }
 
 struct ActorRuntime {
@@ -116,9 +130,8 @@ impl ActorRuntime {
         })?;
         let inst = Self::instantiate(&engine, &module)?;
         let scratch = Box::new(Scratch {
-            in_buf: [0; 2 + BLOCK_SIZE],
+            in_buf: [0; 16 + BLOCK_SIZE],
             out_buf: [0; MAX_ACTOR_IO_LEN],
-            blk_buf: [0; BLOCK_SIZE],
         });
         Ok(Self {
             engine,
@@ -165,8 +178,11 @@ impl ActorRuntime {
         })
     }
 
-    fn reset(&mut self) -> Result<(), SysError> {
-        // Drop old Store + linear memory before allocating replacement so heap never peaks 2x.
+    fn drop_store(&mut self) {
+        self.inst = None;
+    }
+
+    fn reinstantiate(&mut self) -> Result<(), SysError> {
         self.inst = None;
         self.inst = Some(Self::instantiate(&self.engine, &self.module)?);
         Ok(())
@@ -220,40 +236,117 @@ fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
     cqe
 }
 
-fn abort_and_reset(actor: &mut ActorRuntime, req_id: u64, reason: &str, body: &[u8]) -> NetCqe {
-    uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
-    if actor.reset().is_err() {
-        uprintln!("{TAG}: FAIL actor reset after abort — exiting loudly");
-        user::exit(1);
-    }
-    make_cqe(req_id, 500, body)
+/// Host state coordinating concurrent HTTP requests, in-flight block I/O, and safe reset quiesce.
+struct Dispatcher {
+    actor: ActorRuntime,
+    net_cq: Producer<NetCqe, NET_RING_CAP>,
+    blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
+    active_reqs: [Option<u64>; NET_RING_CAP],
+    inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
+    next_host_io_id: u64,
+    orphaned_ios: usize,
+    resetting: bool,
+    consecutive_blk_steps: u32,
+    blk_pushed: bool,
 }
 
-fn blk_call_or_die(req: BlkReq) -> bool {
-    match user::blk_call(WASM_CAP_BLK_EP, req) {
-        Ok(()) => true,
-        Err(SysError::NotFound | SysError::Fault) => {
-            uprintln!("{TAG}: FAIL blkd died — exiting loudly");
+impl Dispatcher {
+    fn push_net_cqe(&mut self, cqe: NetCqe) {
+        if self.net_cq.try_push(cqe).is_err() {
+            uprintln!("{TAG}: FAIL netd CQ ring full/corrupt — exiting loudly");
             user::exit(1);
         }
-        Err(_) => false,
     }
-}
 
-/// Drive the Wasm actor multi-turn state machine for one HTTP request dequeued from `NetWasmChannel`.
-fn handle_http_sqe(actor: &mut ActorRuntime, shm_blk: SharedPage, sqe: &NetSqe) -> NetCqe {
-    let req_len = sqe.len as usize;
-    if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
-        return make_cqe(sqe.req_id, 400, b"bad ipc\n");
+    fn track_req(&mut self, req_id: u64) -> bool {
+        if let Some(slot) = self.active_reqs.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(req_id);
+            true
+        } else {
+            false
+        }
     }
-    if decode_http_input(&sqe.data[..req_len]).is_none() {
-        return make_cqe(sqe.req_id, 400, b"bad ipc\n");
-    }
-    actor.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
-    let mut in_len = req_len;
 
-    for _ in 0..MAX_TURNS_PER_REQ {
-        let out_len = match actor.step(in_len) {
+    fn untrack_req(&mut self, req_id: u64) {
+        for slot in &mut self.active_reqs {
+            if *slot == Some(req_id) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+
+    fn has_active_req_room(&self) -> bool {
+        self.active_reqs.iter().any(Option::is_none)
+    }
+
+    /// Abort the Wasm Store, fail every currently tracked HTTP request with 500, and enter
+    /// **reset quiesce** so the fresh Store never runs while orphaned VirtIO Writes are in flight.
+    fn abort_and_begin_reset(&mut self, reason: &str, body: &[u8]) {
+        uprintln!("{TAG}: Wasm actor aborted ({reason}) — resetting Store");
+        self.actor.drop_store();
+
+        for i in 0..NET_RING_CAP {
+            if let Some(req_id) = self.active_reqs[i].take() {
+                self.push_net_cqe(make_cqe(req_id, 500, body));
+            }
+        }
+        for slot in &mut self.inflight_ios {
+            if slot.take().is_some() {
+                self.orphaned_ios += 1;
+            }
+        }
+        self.consecutive_blk_steps = 0;
+        self.resetting = true;
+        self.try_finish_reset();
+    }
+
+    fn try_finish_reset(&mut self) {
+        if self.resetting && self.orphaned_ios == 0 {
+            if self.actor.reinstantiate().is_err() {
+                uprintln!("{TAG}: FAIL actor reset after abort — exiting loudly");
+                user::exit(1);
+            }
+            self.resetting = false;
+        }
+    }
+
+    fn submit_blk(&mut self, actor_io_id: u64, kind: BlkIoKind, lba: u64, data: Option<&[u8; BLOCK_SIZE]>) -> bool {
+        let Some(slot_idx) = self.inflight_ios.iter().position(Option::is_none) else {
+            return false;
+        };
+        let host_io_id = self.next_host_io_id;
+        self.next_host_io_id = self.next_host_io_id.wrapping_add(1).max(1);
+
+        let mut sqe = BlkSqe {
+            io_id: host_io_id,
+            lba,
+            op: match kind {
+                BlkIoKind::Read => BLK_OP_READ,
+                BlkIoKind::Write => BLK_OP_WRITE,
+                BlkIoKind::Flush => BLK_OP_FLUSH,
+            },
+            _pad: 0,
+            data: [0; BLK_PAYLOAD_BYTES],
+        };
+        if let Some(bytes) = data {
+            sqe.data.copy_from_slice(bytes);
+        }
+        if self.blk_sq.try_push(sqe).is_err() {
+            return false;
+        }
+        self.inflight_ios[slot_idx] = Some(InFlightIo {
+            host_io_id,
+            actor_io_id,
+            kind,
+        });
+        self.blk_pushed = true;
+        true
+    }
+
+    /// Step the actor with `self.actor.scratch.in_buf[..in_len]` and execute every emitted command.
+    fn step_and_dispatch(&mut self, in_len: usize) {
+        let out_len = match self.actor.step(in_len) {
             Ok(n) => n,
             Err(StepError::Trap(trap)) => {
                 let name = match trap {
@@ -261,58 +354,203 @@ fn handle_http_sqe(actor: &mut ActorRuntime, shm_blk: SharedPage, sqe: &NetSqe) 
                     Some(Trap::UnreachableCodeReached) => "UnreachableCodeReached",
                     _ => "Trap",
                 };
-                return abort_and_reset(actor, sqe.req_id, name, b"wasm trap\n");
+                self.abort_and_begin_reset(name, b"wasm trap\n");
+                return;
             }
             Err(StepError::Bounds) => {
-                return abort_and_reset(actor, sqe.req_id, "Bounds", b"wasm bounds\n");
+                self.abort_and_begin_reset("Bounds", b"wasm bounds\n");
+                return;
             }
             Err(StepError::Host) => {
-                return abort_and_reset(actor, sqe.req_id, "HostErr", b"wasm host err\n");
+                self.abort_and_begin_reset("HostErr", b"wasm host err\n");
+                return;
             }
         };
 
-        let next_in_len = match decode_cmd(&actor.scratch.out_buf[..out_len]) {
-            Some(ActorCmd::BlockRead { lba }) => {
-                let ok = blk_call_or_die(BlkReq::Read { lba });
-                if ok {
-                    shm_blk.read_into(0, &mut actor.scratch.blk_buf);
-                } else {
-                    actor.scratch.blk_buf.fill(0);
-                }
-                encode_blk_read_done(&mut actor.scratch.in_buf, ok, &actor.scratch.blk_buf)
-            }
-            Some(ActorCmd::BlockWrite { lba, data }) => {
-                shm_blk.write_from(0, data);
-                let ok = blk_call_or_die(BlkReq::Write { lba });
-                encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_WRITE_DONE, ok)
-            }
-            Some(ActorCmd::BlockFlush) => {
-                let ok = blk_call_or_die(BlkReq::Flush);
-                encode_blk_status_done(&mut actor.scratch.in_buf, TAG_IN_BLK_FLUSH_DONE, ok)
-            }
-            Some(ActorCmd::ReplyHttp { status, body }) => {
-                if !(200..=599).contains(&status)
-                    || ((status == 204 || status == 304) && !body.is_empty())
-                {
-                    return abort_and_reset(actor, sqe.req_id, "BadStatus", b"bad status\n");
-                }
-                if body.len() > MAX_HTTP_BODY_LEN {
-                    return abort_and_reset(actor, sqe.req_id, "BodyTooLarge", b"body too large\n");
-                }
-                return make_cqe(sqe.req_id, status, body);
-            }
-            None => {
-                return abort_and_reset(actor, sqe.req_id, "BadCmd", b"bad actor cmd\n");
-            }
-        };
+        // Validate entire command batch before executing any side-effecting command.
+        if CmdBatchIter::new(&self.actor.scratch.out_buf[..out_len]).is_none() {
+            self.abort_and_begin_reset("BadCmd", b"bad actor cmd\n");
+            return;
+        }
 
-        let Some(n) = next_in_len else {
-            return abort_and_reset(actor, sqe.req_id, "EncodeErr", b"encode err\n");
-        };
-        in_len = n;
+        // Copy validated out_buf slice into a temporary fixed buffer? No — iterate by offset
+        // without borrowing `&self.actor` across `self.submit_blk` / `self.push_net_cqe`!
+        let count = u16::from_le_bytes([
+            self.actor.scratch.out_buf[0],
+            self.actor.scratch.out_buf[1],
+        ]);
+        let mut pos = 2usize;
+        for _ in 0..count {
+            let clen = u16::from_le_bytes([
+                self.actor.scratch.out_buf[pos],
+                self.actor.scratch.out_buf[pos + 1],
+            ]) as usize;
+            let start = pos + 2;
+            let end = start + clen;
+            pos = end;
+
+            let cmd = match alakir_os_abi::decode_cmd(&self.actor.scratch.out_buf[start..end]) {
+                Some(c) => c,
+                None => {
+                    self.abort_and_begin_reset("BadCmd", b"bad actor cmd\n");
+                    return;
+                }
+            };
+
+            match cmd {
+                ActorCmd::BlockRead { io_id, lba } => {
+                    if !self.submit_blk(io_id, BlkIoKind::Read, lba, None) {
+                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                        return;
+                    }
+                }
+                ActorCmd::BlockWrite { io_id, lba, data } => {
+                    // Copy out of `out_buf` before mutably borrowing `self`.
+                    let mut tmp = [0u8; BLOCK_SIZE];
+                    tmp.copy_from_slice(data);
+                    if !self.submit_blk(io_id, BlkIoKind::Write, lba, Some(&tmp)) {
+                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                        return;
+                    }
+                }
+                ActorCmd::BlockFlush { io_id } => {
+                    if !self.submit_blk(io_id, BlkIoKind::Flush, 0, None) {
+                        self.abort_and_begin_reset("BlkQueueFull", b"blk queue full\n");
+                        return;
+                    }
+                }
+                ActorCmd::ReplyHttp {
+                    req_id,
+                    status,
+                    body,
+                } => {
+                    if !(200..=599).contains(&status)
+                        || ((status == 204 || status == 304) && !body.is_empty())
+                    {
+                        self.abort_and_begin_reset("BadStatus", b"bad status\n");
+                        return;
+                    }
+                    if body.len() > MAX_HTTP_BODY_LEN {
+                        self.abort_and_begin_reset("BodyTooLarge", b"body too large\n");
+                        return;
+                    }
+                    let cqe = make_cqe(req_id, status, body);
+                    self.untrack_req(req_id);
+                    self.consecutive_blk_steps = 0;
+                    self.push_net_cqe(cqe);
+                }
+            }
+        }
     }
 
-    abort_and_reset(actor, sqe.req_id, "TooManyTurns", b"too many turns\n")
+    fn on_blk_cqe(&mut self, cqe: &BlkCqe) {
+        if self.resetting {
+            self.orphaned_ios = self.orphaned_ios.saturating_sub(1);
+            self.try_finish_reset();
+            return;
+        }
+        let Some(idx) = self
+            .inflight_ios
+            .iter()
+            .position(|s| s.is_some_and(|io| io.host_io_id == cqe.io_id))
+        else {
+            return;
+        };
+        let io = self.inflight_ios[idx].take().unwrap();
+        let ok = cqe.status == 0;
+
+        self.consecutive_blk_steps = self.consecutive_blk_steps.saturating_add(1);
+        if self.consecutive_blk_steps > MAX_CONSECUTIVE_BLK_STEPS {
+            self.abort_and_begin_reset("TooManyTurns", b"too many turns\n");
+            return;
+        }
+
+        let encoded = match io.kind {
+            BlkIoKind::Read => {
+                encode_blk_read_done(&mut self.actor.scratch.in_buf, io.actor_io_id, ok, &cqe.data)
+            }
+            BlkIoKind::Write => encode_blk_status_done(
+                &mut self.actor.scratch.in_buf,
+                TAG_IN_BLK_WRITE_DONE,
+                io.actor_io_id,
+                ok,
+            ),
+            BlkIoKind::Flush => encode_blk_status_done(
+                &mut self.actor.scratch.in_buf,
+                TAG_IN_BLK_FLUSH_DONE,
+                io.actor_io_id,
+                ok,
+            ),
+        };
+        let Some(in_len) = encoded else {
+            self.abort_and_begin_reset("EncodeErr", b"encode err\n");
+            return;
+        };
+        self.step_and_dispatch(in_len);
+    }
+
+    fn on_net_sqe(&mut self, sqe: &NetSqe) {
+        let req_len = sqe.len as usize;
+        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            return;
+        }
+        let Some((method, path)) = decode_http_wire(&sqe.data[..req_len]) else {
+            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            return;
+        };
+        if !self.track_req(sqe.req_id) {
+            self.push_net_cqe(make_cqe(sqe.req_id, 503, b"busy\n"));
+            return;
+        }
+        let Some(in_len) = encode_http_input(&mut self.actor.scratch.in_buf, sqe.req_id, method, path)
+        else {
+            self.untrack_req(sqe.req_id);
+            self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            return;
+        };
+        self.step_and_dispatch(in_len);
+    }
+}
+
+/// Startup negative self-check: verify `blkd` rejects out-of-bounds Read & Write (LBA 4) over
+/// the async `WasmBlkChannel` ring before opening the event loop.
+fn verify_blk_bounds(
+    blk_sq: &mut Producer<BlkSqe, BLK_RING_CAP>,
+    blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
+) -> Result<(), SysError> {
+    for (id, op) in [(1u64, BLK_OP_READ), (2u64, BLK_OP_WRITE)] {
+        let sqe = BlkSqe {
+            io_id: id,
+            lba: 4,
+            op,
+            _pad: 0,
+            data: [0; BLK_PAYLOAD_BYTES],
+        };
+        blk_sq.try_push(sqe).map_err(|_| SysError::Fault)?;
+    }
+    user::notify(WASM_CAP_BLK_EP)?;
+
+    let mut checked = 0usize;
+    while checked < 2 {
+        while let Some(cqe) = blk_cq.try_pop().map_err(|_| SysError::Fault)? {
+            if SysError::from_raw(cqe.status) != Err(SysError::OutOfBounds) {
+                uprintln!("{TAG}: FAIL out-of-bounds async blk op not rejected");
+                return Err(SysError::Fault);
+            }
+            checked += 1;
+        }
+        if checked < 2 {
+            let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
+            if badge != NOTIFY_BADGE {
+                let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+            } else if words[0] & BLKD_WASM_BADGE.0 == 0 {
+                // Keep waiting until blkd signals completions.
+                user::yield_now();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), SysError> {
@@ -358,53 +596,89 @@ fn run() -> Result<(), SysError> {
         return Err(SysError::InvalidArg);
     }
     let net_chan = shm_net.as_ptr().cast::<NetWasmChannel>();
-    // Safety: kernel mapped zero-initialized shared region >= size_of::<NetWasmChannel>();
-    // wasm-sys is the sole SQ consumer and sole CQ producer.
     let mut net_sq = unsafe { Consumer::new(&raw const (*net_chan).sq) };
-    let mut net_cq = unsafe { Producer::new(&raw const (*net_chan).cq) };
+    let net_cq = unsafe { Producer::new(&raw const (*net_chan).cq) };
 
     let shm_blk = user::map_shared(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
+    if shm_blk.len() < core::mem::size_of::<WasmBlkChannel>() {
+        return Err(SysError::InvalidArg);
+    }
+    let blk_chan = shm_blk.as_ptr().cast::<WasmBlkChannel>();
+    let mut blk_sq = unsafe { Producer::new(&raw const (*blk_chan).sq) };
+    let mut blk_cq = unsafe { Consumer::new(&raw const (*blk_chan).cq) };
 
-    // Verify badge=2 block region bounds for both reads and writes (relative LBA 0..4 only).
-    user::expect_err(
-        user::blk_call(WASM_CAP_BLK_EP, BlkReq::Read { lba: 4 }),
-        SysError::OutOfBounds,
-        TAG,
-        "out-of-bounds block read",
-    )?;
-    user::expect_err(
-        user::blk_call(WASM_CAP_BLK_EP, BlkReq::Write { lba: 4 }),
-        SysError::OutOfBounds,
-        TAG,
-        "out-of-bounds block write",
-    )?;
+    verify_blk_bounds(&mut blk_sq, &mut blk_cq)?;
 
-    let mut actor = ActorRuntime::new(COUNTER_CWASM)?;
-    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok, async-net-ring)");
+    let actor = ActorRuntime::new(COUNTER_CWASM)?;
+    let mut disp = Dispatcher {
+        actor,
+        net_cq,
+        blk_sq,
+        active_reqs: [None; NET_RING_CAP],
+        inflight_ios: [None; BLK_RING_CAP],
+        next_host_io_id: 100,
+        orphaned_ios: 0,
+        resetting: false,
+        consecutive_blk_steps: 0,
+        blk_pushed: false,
+    };
+
+    uprintln!("{TAG}: wasmtime pulley64 ready in ring 3 (zero MMIO, cap_checks=ok, async-rings)");
 
     loop {
-        let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
-        if badge == NOTIFY_BADGE {
-            if words[0] & NETD_WASM_BADGE.0 != 0 {
-                for _ in 0..NET_RING_CAP {
-                    let sqe = match net_sq.try_pop() {
-                        Ok(Some(s)) => s,
-                        Ok(None) => break,
-                        Err(_) => {
-                            uprintln!("{TAG}: FAIL netd SQ ring corrupt");
-                            return Err(SysError::Fault);
-                        }
-                    };
-                    let cqe = handle_http_sqe(&mut actor, shm_blk, &sqe);
-                    if net_cq.try_push(cqe).is_err() {
-                        uprintln!("{TAG}: FAIL netd CQ ring full/corrupt");
+        let mut did_work = false;
+
+        // 1. Drain completed async block I/Os from `blkd` CQ ring.
+        for _ in 0..BLK_RING_CAP {
+            let cqe = match blk_cq.try_pop() {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    uprintln!("{TAG}: FAIL blkd CQ ring corrupt — exiting loudly");
+                    return Err(SysError::Fault);
+                }
+            };
+            did_work = true;
+            disp.on_blk_cqe(&cqe);
+        }
+
+        // 2. If not quiescing after a reset, drain incoming HTTP requests from `netd` SQ ring.
+        if !disp.resetting {
+            for _ in 0..NET_RING_CAP {
+                if disp.resetting || !disp.has_active_req_room() {
+                    break;
+                }
+                let sqe = match net_sq.try_pop() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break,
+                    Err(_) => {
+                        uprintln!("{TAG}: FAIL netd SQ ring corrupt — exiting loudly");
                         return Err(SysError::Fault);
                     }
-                }
+                };
+                did_work = true;
+                disp.on_net_sqe(&sqe);
             }
-        } else {
-            // Sync IPC on #wasm is disabled (only supervisor's negative Badge(0) probe reaches here).
-            let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+        }
+
+        // 3. Batch-notify `blkd` once if any block SQEs were enqueued this tick.
+        if disp.blk_pushed {
+            disp.blk_pushed = false;
+            if let Err(e) = user::notify(WASM_CAP_BLK_EP) {
+                uprintln!("{TAG}: FAIL blkd notify error {e} — exiting loudly");
+                return Err(e);
+            }
+        }
+
+        // 4. Sleep in `ipc_recv` when both rings are idle (wakes on netd OR blkd notify).
+        if !did_work {
+            let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
+            if badge == NOTIFY_BADGE {
+                let _mask = words[0] & (NETD_WASM_BADGE.0 | BLKD_WASM_BADGE.0);
+            } else {
+                // Sync IPC on #wasm is disabled (only supervisor's negative Badge(0) probe reaches here).
+                let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+            }
         }
     }
 }

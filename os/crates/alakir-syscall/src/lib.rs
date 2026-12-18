@@ -267,6 +267,7 @@ pub const BLKD_CAP_MMIO: CapSlot = CapSlot(0);
 pub const BLKD_CAP_EP: CapSlot = CapSlot(1);
 pub const BLKD_CAP_SHM_CLIENT: CapSlot = CapSlot(2);
 pub const BLKD_CAP_SHM_WASM: CapSlot = CapSlot(3);
+pub const BLKD_CAP_WASM_EP: CapSlot = CapSlot(4);
 
 /// Well-known capability slots granted by `supervisor` to `client`.
 pub const CLIENT_CAP_BLK_EP: CapSlot = CapSlot(0);
@@ -284,9 +285,11 @@ pub const WASM_CAP_BLK_EP: CapSlot = CapSlot(2);
 pub const WASM_CAP_SHM_BLK: CapSlot = CapSlot(3);
 
 /// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
+/// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
 pub const CLIENT_BLK_BADGE: Badge = Badge(1);
 pub const WASM_BLK_BADGE: Badge = Badge(2);
-pub const NETD_WASM_BADGE: Badge = Badge(1);
+pub const NETD_WASM_BADGE: Badge = Badge(1 << 0);
+pub const BLKD_WASM_BADGE: Badge = Badge(1 << 1);
 
 /// Typed IPC request protocol spoken between clients and EL0 `blkd`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

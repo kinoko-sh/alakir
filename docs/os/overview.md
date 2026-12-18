@@ -38,7 +38,9 @@ AlakirOS eliminates Linux kernel and userspace CVE surfaces by running Alakir on
 | **01** | `mcoll/os-01-el1-el0-boot` | AArch64 EL1 boot, exception vectors, W^X MMU (TTBR0/TTBR1), `svc #0` syscalls, `eret` into EL0 init binary + negative fault isolation test in QEMU. |
 | **02** | `mcoll/os-02-ipc-blkd` | Capability Handle Table, multi-process scheduler, synchronous badged IPC, `SharedMem`/`map_mmio`/`alloc_dma`/`spawn`, isolated EL0 `supervisor` + `blkd` (`virtio-blk`) + 3-boot persistence & isolation test. |
 | **03** | `mcoll/os-03-pci-netd-xarxa` | PCIe ECAM + `virtio-pci` (64 KiB-spaced per-device 16 KiB BAR isolation, move-on-grant MMIO), isolated EL0 `netd` (`virtio-net-pci` + `embassy-rs/xarxa`) + 2-boot HTTP-to-`blkd` persistence & DoS checks. |
-| **04** | `mcoll/os-04-el0-wasm` | `alakir-os-abi` (CBOR) + `wasmtime` (`no_std`) inside unprivileged EL0 `wasm-sys` + first resident `hello` Wasm actor handling HTTP & raw-block persistence. |
-| **05** | `mcoll/os-05-erlang-upgrades` | EL0 `supervisor` A/B superblock + `SwapActor` (`ExportState` → `Migrate` → watchdog `Heartbeat`) with live upgrade & broken-v3 rollback QEMU test. |
-| **06** | `mcoll/os-06-core-raft` | 1-node `core-raft` resident Wasm actor (`alakir-core::raft` + Chubby leases) over `blkd` WAL with reboot recovery QEMU test. |
-| **07** | `mcoll/os-07-cluster-tlsd` | Isolated EL0 `tlsd` (`rustls` `no_std`) + 3-node QEMU Raft quorum, leader kill/re-election, and catch-up. |
+| **04** | `mcoll/os-04-el0-wasm` (+ `04b`/`04c`) | `alakir-os-abi` (binary) + `alakir-heap` + `wasmtime` (`no_std`, `pulley64`) inside unprivileged EL0 `wasm-sys` + first pure Wasm actor (`counter-actor`, zero host imports, zero shutdown authority). |
+| **05** | `mcoll/os-05a-async-net-ring` + `mcoll/os-05b-async-blkd-concurrency` | EL1 `SYS_NOTIFY` + `alakir-ring` payload-inline lock-free SPSC rings, non-blocking `netd` (8 sockets), concurrent `blkd` (queue depth 8 + VirtIO Flush Drain Barrier), group-commit `counter-actor` + 8-way parallel QEMU tests. |
+| **06** | `mcoll/os-06-gic-irqs-smp` | ARM GICv3 Timer & VirtIO IRQs (`wfi` idle + preemptive scheduling) + PSCI SMP multi-core (`netd`/`blkd`/`wasm-sys` in parallel). |
+| **07** | `mcoll/os-07-erlang-upgrades` | EL0 `supervisor` A/B superblock + `SwapActor` (`ExportState` → `Migrate` → watchdog `Heartbeat`) with live upgrade & broken-v3 rollback QEMU test. |
+| **08** | `mcoll/os-08-core-raft` | 1-node `core-raft` resident Wasm actor (`alakir-core::raft` + Chubby leases) over `blkd` WAL with reboot recovery QEMU test. |
+| **09** | `mcoll/os-09-cluster-tlsd` | Isolated EL0 `tlsd` (`rustls` `no_std`) + 3-node QEMU Raft quorum, leader kill/re-election, and catch-up. |

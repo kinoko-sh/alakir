@@ -6,6 +6,7 @@ version = 4
 name = "alakir-blkd"
 version = "0.1.0"
 dependencies = [
+ "alakir-ring",
  "alakir-syscall",
  "alakir-virtio",
 ]

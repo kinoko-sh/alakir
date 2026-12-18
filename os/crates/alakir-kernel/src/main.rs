@@ -118,7 +118,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         other => panic!("supervisor unexpected outcome: {other:?}"),
     }
 
-    kprintln!("EL1: ALL SLICE 04 CHECKS PASSED");
+    kprintln!("EL1: ALL SLICE 05 CHECKS PASSED");
     psci::system_off();
 }
 

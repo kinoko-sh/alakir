@@ -7,7 +7,7 @@ use core::mem::offset_of;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_input};
+use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_wire};
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
 };
@@ -548,7 +548,7 @@ fn enqueue_http_request(
         _pad: 0,
         data: [0; NET_PAYLOAD_BYTES],
     };
-    let Some(frame_len) = encode_http_input(&mut sqe.data, method, path) else {
+    let Some(frame_len) = encode_http_wire(&mut sqe.data, method, path) else {
         return Ok(SubmitOutcome::Immediate(431, ""));
     };
     sqe.len = frame_len as u32;

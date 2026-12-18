@@ -3,13 +3,13 @@
 
 use core::panic::PanicInfo;
 
-use alakir_ring::NET_WASM_PAGES;
+use alakir_ring::{NET_WASM_PAGES, WASM_BLK_PAGES};
 use alakir_syscall::{
-    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, CLIENT_BLK_BADGE,
-    CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId, GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM,
-    NETD_CAP_WASM_EP, NETD_WASM_BADGE, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError,
-    WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln,
-    user,
+    BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP,
+    BLKD_WASM_BADGE, CLIENT_BLK_BADGE, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId,
+    GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP, NETD_WASM_BADGE,
+    SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP,
+    WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln, user,
 };
 
 const SUP_CAP_BLK_EP: CapSlot = CapSlot(3);
@@ -26,7 +26,7 @@ fn run() -> Result<(), SysError> {
     user::grant(blkd, SUP_CAP_BLK_MMIO, BLKD_CAP_MMIO, GrantMode::PassThrough)?;
     user::new_endpoint(blkd, SUP_CAP_BLK_EP, BLKD_CAP_EP)?;
     user::new_shared(1, SUP_CAP_SHM_CLIENT)?;
-    user::new_shared(1, SUP_CAP_SHM_WASM_BLK)?;
+    user::new_shared(WASM_BLK_PAGES, SUP_CAP_SHM_WASM_BLK)?;
     user::grant(
         blkd,
         SUP_CAP_SHM_CLIENT,
@@ -67,6 +67,13 @@ fn run() -> Result<(), SysError> {
     let wasm_sys = user::spawn(ElfId::WasmSys, 0)?;
     user::new_endpoint(wasm_sys, SUP_CAP_WASM_EP, WASM_CAP_EP)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_NET_WASM)?;
+    // Grant blkd its badged async completion notify cap BEFORE wasm-sys gets #blk.
+    user::grant(
+        blkd,
+        SUP_CAP_WASM_EP,
+        BLKD_CAP_WASM_EP,
+        GrantMode::Badge(BLKD_WASM_BADGE),
+    )?;
     user::grant(
         wasm_sys,
         SUP_CAP_SHM_NET_WASM,

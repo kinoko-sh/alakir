@@ -2,11 +2,16 @@
 
 //! Compact, zero-dependency binary ABI shared between:
 //!   1. `alakir-wasm-sys` (EL0 Wasmtime host) and `wasm32-unknown-unknown` System Wasm actors
-//!   2. `alakir-netd` and `alakir-wasm-sys` over their dedicated 4 KiB `SharedPage`
+//!   2. `alakir-netd` and `alakir-wasm-sys` over `NetWasmChannel`
 //!
 //! Security boundary: untrusted Wasm guests have ZERO machine-control commands (no shutdown,
 //! no MMIO, no ambient I/O). Every frame decoder enforces exact byte length (no trailing bytes)
 //! and every encoder uses checked arithmetic.
+//!
+//! Async concurrency (Slice 05b):
+//! - Every `ActorInput` carries its correlation ID (`req_id` or `io_id`).
+//! - `alakir_step` returns a framed batch of 0..N `ActorCmd`s (`CmdBatchWriter` / `CmdBatchIter`),
+//!   allowing concurrent requests and group-commit multi-reply batches in one step.
 
 use core::fmt;
 
@@ -17,42 +22,65 @@ pub const MAX_NET_IPC_REQ_LEN: usize = 1024;
 pub const MAX_HTTP_BODY_LEN: usize = 768;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
-/// Tags for `ActorInput` encoded into Wasm linear memory (and `SHM_NET_WASM` for HTTP requests).
+/// Tags for `ActorInput` encoded into Wasm linear memory.
 pub const TAG_IN_HTTP_REQ: u8 = 1;
 pub const TAG_IN_BLK_READ_DONE: u8 = 2;
 pub const TAG_IN_BLK_WRITE_DONE: u8 = 3;
 pub const TAG_IN_BLK_FLUSH_DONE: u8 = 4;
 
-/// Tags for `ActorCmd` returned from `alakir_step`.
+/// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
 pub const TAG_CMD_BLK_WRITE: u8 = 2;
 pub const TAG_CMD_BLK_FLUSH: u8 = 3;
 pub const TAG_CMD_REPLY_HTTP: u8 = 4;
 
-/// IPC opcode from `netd` -> `wasm-sys` over `#wasm`.
-/// Request payload in `SHM_NET_WASM[0..len]` is an `encode_http_input` frame.
-/// Reply words: `[http_status: u64, body_len: u64, 0, 0]`, body in `SHM_NET_WASM[0..body_len]`.
-pub const WASM_OP_HTTP: u64 = 1;
-
 /// Decoded input event delivered to a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorInput<'a> {
-    HttpReq { method: &'a [u8], path: &'a [u8] },
-    BlockReadDone { ok: bool, data: &'a [u8; BLOCK_SIZE] },
-    BlockWriteDone { ok: bool },
-    BlockFlushDone { ok: bool },
+    HttpReq {
+        req_id: u64,
+        method: &'a [u8],
+        path: &'a [u8],
+    },
+    BlockReadDone {
+        io_id: u64,
+        ok: bool,
+        data: &'a [u8; BLOCK_SIZE],
+    },
+    BlockWriteDone {
+        io_id: u64,
+        ok: bool,
+    },
+    BlockFlushDone {
+        io_id: u64,
+        ok: bool,
+    },
 }
 
 /// Decoded command emitted by a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorCmd<'a> {
-    BlockRead { lba: u64 },
-    BlockWrite { lba: u64, data: &'a [u8; BLOCK_SIZE] },
-    BlockFlush,
-    ReplyHttp { status: u16, body: &'a [u8] },
+    BlockRead {
+        io_id: u64,
+        lba: u64,
+    },
+    BlockWrite {
+        io_id: u64,
+        lba: u64,
+        data: &'a [u8; BLOCK_SIZE],
+    },
+    BlockFlush {
+        io_id: u64,
+    },
+    ReplyHttp {
+        req_id: u64,
+        status: u16,
+        body: &'a [u8],
+    },
 }
 
-pub fn encode_http_input(buf: &mut [u8], method: &[u8], path: &[u8]) -> Option<usize> {
+/// Wire encoding used by `netd` inside `NetSqe::data` (`[TAG_IN_HTTP_REQ | mlen:u16 | plen:u16 | m | p]`).
+pub fn encode_http_wire(buf: &mut [u8], method: &[u8], path: &[u8]) -> Option<usize> {
     let mlen = u16::try_from(method.len()).ok()?;
     let plen = u16::try_from(path.len()).ok()?;
     let need = 5usize
@@ -69,7 +97,7 @@ pub fn encode_http_input(buf: &mut [u8], method: &[u8], path: &[u8]) -> Option<u
     Some(need)
 }
 
-pub fn decode_http_input(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn decode_http_wire(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     if buf.len() < 5 || buf[0] != TAG_IN_HTTP_REQ {
         return None;
     }
@@ -82,102 +110,157 @@ pub fn decode_http_input(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&buf[5..5 + mlen], &buf[5 + mlen..expected]))
 }
 
-pub fn encode_blk_read_done(buf: &mut [u8], ok: bool, data: &[u8; BLOCK_SIZE]) -> Option<usize> {
-    let need = 2usize.checked_add(BLOCK_SIZE)?;
+/// Encode `ActorInput::HttpReq` (`[TAG | req_id:u64 | mlen:u16 | plen:u16 | method | path]`).
+pub fn encode_http_input(buf: &mut [u8], req_id: u64, method: &[u8], path: &[u8]) -> Option<usize> {
+    let mlen = u16::try_from(method.len()).ok()?;
+    let plen = u16::try_from(path.len()).ok()?;
+    let need = 13usize
+        .checked_add(method.len())?
+        .checked_add(path.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_IN_HTTP_REQ;
+    buf[1..9].copy_from_slice(&req_id.to_le_bytes());
+    buf[9..11].copy_from_slice(&mlen.to_le_bytes());
+    buf[11..13].copy_from_slice(&plen.to_le_bytes());
+    buf[13..13 + method.len()].copy_from_slice(method);
+    buf[13 + method.len()..need].copy_from_slice(path);
+    Some(need)
+}
+
+pub fn encode_blk_read_done(
+    buf: &mut [u8],
+    io_id: u64,
+    ok: bool,
+    data: &[u8; BLOCK_SIZE],
+) -> Option<usize> {
+    let need = 10usize.checked_add(BLOCK_SIZE)?;
     if buf.len() < need {
         return None;
     }
     buf[0] = TAG_IN_BLK_READ_DONE;
-    buf[1] = ok as u8;
-    buf[2..need].copy_from_slice(data);
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9] = ok as u8;
+    buf[10..need].copy_from_slice(data);
     Some(need)
 }
 
-pub fn encode_blk_status_done(buf: &mut [u8], tag: u8, ok: bool) -> Option<usize> {
-    if buf.len() < 2 || (tag != TAG_IN_BLK_WRITE_DONE && tag != TAG_IN_BLK_FLUSH_DONE) {
+pub fn encode_blk_status_done(buf: &mut [u8], tag: u8, io_id: u64, ok: bool) -> Option<usize> {
+    if buf.len() < 10 || (tag != TAG_IN_BLK_WRITE_DONE && tag != TAG_IN_BLK_FLUSH_DONE) {
         return None;
     }
     buf[0] = tag;
-    buf[1] = ok as u8;
-    Some(2)
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9] = ok as u8;
+    Some(10)
 }
 
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let &tag = buf.first()?;
     match tag {
         TAG_IN_HTTP_REQ => {
-            let (method, path) = decode_http_input(buf)?;
-            Some(ActorInput::HttpReq { method, path })
-        }
-        TAG_IN_BLK_READ_DONE => {
-            if buf.len() != 2 + BLOCK_SIZE {
+            if buf.len() < 13 {
                 return None;
             }
-            let ok = match buf[1] {
+            let req_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let mlen = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+            let plen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+            let expected = 13usize.checked_add(mlen)?.checked_add(plen)?;
+            if buf.len() != expected {
+                return None;
+            }
+            Some(ActorInput::HttpReq {
+                req_id,
+                method: &buf[13..13 + mlen],
+                path: &buf[13 + mlen..expected],
+            })
+        }
+        TAG_IN_BLK_READ_DONE => {
+            if buf.len() != 10 + BLOCK_SIZE {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let ok = match buf[9] {
                 0 => false,
                 1 => true,
                 _ => return None,
             };
-            let data: &[u8; BLOCK_SIZE] = buf[2..2 + BLOCK_SIZE].try_into().ok()?;
-            Some(ActorInput::BlockReadDone { ok, data })
+            let data: &[u8; BLOCK_SIZE] = buf[10..10 + BLOCK_SIZE].try_into().ok()?;
+            Some(ActorInput::BlockReadDone { io_id, ok, data })
         }
         TAG_IN_BLK_WRITE_DONE | TAG_IN_BLK_FLUSH_DONE => {
-            if buf.len() != 2 {
+            if buf.len() != 10 {
                 return None;
             }
-            let ok = match buf[1] {
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let ok = match buf[9] {
                 0 => false,
                 1 => true,
                 _ => return None,
             };
             if tag == TAG_IN_BLK_WRITE_DONE {
-                Some(ActorInput::BlockWriteDone { ok })
+                Some(ActorInput::BlockWriteDone { io_id, ok })
             } else {
-                Some(ActorInput::BlockFlushDone { ok })
+                Some(ActorInput::BlockFlushDone { io_id, ok })
             }
         }
         _ => None,
     }
 }
 
-pub fn encode_cmd_blk_read(buf: &mut [u8], lba: u64) -> Option<usize> {
-    if buf.len() < 9 {
+pub fn encode_cmd_blk_read(buf: &mut [u8], io_id: u64, lba: u64) -> Option<usize> {
+    if buf.len() < 17 {
         return None;
     }
     buf[0] = TAG_CMD_BLK_READ;
-    buf[1..9].copy_from_slice(&lba.to_le_bytes());
-    Some(9)
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9..17].copy_from_slice(&lba.to_le_bytes());
+    Some(17)
 }
 
-pub fn encode_cmd_blk_write(buf: &mut [u8], lba: u64, data: &[u8; BLOCK_SIZE]) -> Option<usize> {
-    let need = 9usize.checked_add(BLOCK_SIZE)?;
+pub fn encode_cmd_blk_write(
+    buf: &mut [u8],
+    io_id: u64,
+    lba: u64,
+    data: &[u8; BLOCK_SIZE],
+) -> Option<usize> {
+    let need = 17usize.checked_add(BLOCK_SIZE)?;
     if buf.len() < need {
         return None;
     }
     buf[0] = TAG_CMD_BLK_WRITE;
-    buf[1..9].copy_from_slice(&lba.to_le_bytes());
-    buf[9..need].copy_from_slice(data);
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    buf[9..17].copy_from_slice(&lba.to_le_bytes());
+    buf[17..need].copy_from_slice(data);
     Some(need)
 }
 
-pub fn encode_cmd_blk_flush(buf: &mut [u8]) -> Option<usize> {
-    if buf.is_empty() {
+pub fn encode_cmd_blk_flush(buf: &mut [u8], io_id: u64) -> Option<usize> {
+    if buf.len() < 9 {
         return None;
     }
     buf[0] = TAG_CMD_BLK_FLUSH;
-    Some(1)
+    buf[1..9].copy_from_slice(&io_id.to_le_bytes());
+    Some(9)
 }
 
-pub fn encode_cmd_reply_http(buf: &mut [u8], status: u16, body: &[u8]) -> Option<usize> {
+pub fn encode_cmd_reply_http(
+    buf: &mut [u8],
+    req_id: u64,
+    status: u16,
+    body: &[u8],
+) -> Option<usize> {
     let blen = u16::try_from(body.len()).ok()?;
-    let need = 5usize.checked_add(body.len())?;
+    let need = 13usize.checked_add(body.len())?;
     if buf.len() < need {
         return None;
     }
     buf[0] = TAG_CMD_REPLY_HTTP;
-    buf[1..3].copy_from_slice(&status.to_le_bytes());
-    buf[3..5].copy_from_slice(&blen.to_le_bytes());
-    buf[5..need].copy_from_slice(body);
+    buf[1..9].copy_from_slice(&req_id.to_le_bytes());
+    buf[9..11].copy_from_slice(&status.to_le_bytes());
+    buf[11..13].copy_from_slice(&blen.to_le_bytes());
+    buf[13..need].copy_from_slice(body);
     Some(need)
 }
 
@@ -185,42 +268,186 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
     let &tag = buf.first()?;
     match tag {
         TAG_CMD_BLK_READ => {
+            if buf.len() != 17 {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let lba = u64::from_le_bytes(buf[9..17].try_into().ok()?);
+            Some(ActorCmd::BlockRead { io_id, lba })
+        }
+        TAG_CMD_BLK_WRITE => {
+            if buf.len() != 17 + BLOCK_SIZE {
+                return None;
+            }
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let lba = u64::from_le_bytes(buf[9..17].try_into().ok()?);
+            let data: &[u8; BLOCK_SIZE] = buf[17..17 + BLOCK_SIZE].try_into().ok()?;
+            Some(ActorCmd::BlockWrite { io_id, lba, data })
+        }
+        TAG_CMD_BLK_FLUSH => {
             if buf.len() != 9 {
                 return None;
             }
-            let lba = u64::from_le_bytes(buf[1..9].try_into().ok()?);
-            Some(ActorCmd::BlockRead { lba })
-        }
-        TAG_CMD_BLK_WRITE => {
-            if buf.len() != 9 + BLOCK_SIZE {
-                return None;
-            }
-            let lba = u64::from_le_bytes(buf[1..9].try_into().ok()?);
-            let data: &[u8; BLOCK_SIZE] = buf[9..9 + BLOCK_SIZE].try_into().ok()?;
-            Some(ActorCmd::BlockWrite { lba, data })
-        }
-        TAG_CMD_BLK_FLUSH => {
-            if buf.len() != 1 {
-                return None;
-            }
-            Some(ActorCmd::BlockFlush)
+            let io_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            Some(ActorCmd::BlockFlush { io_id })
         }
         TAG_CMD_REPLY_HTTP => {
-            if buf.len() < 5 {
+            if buf.len() < 13 {
                 return None;
             }
-            let status = u16::from_le_bytes([buf[1], buf[2]]);
-            let blen = u16::from_le_bytes([buf[3], buf[4]]) as usize;
-            let expected = 5usize.checked_add(blen)?;
+            let req_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let status = u16::from_le_bytes([buf[9], buf[10]]);
+            let blen = u16::from_le_bytes([buf[11], buf[12]]) as usize;
+            let expected = 13usize.checked_add(blen)?;
             if buf.len() != expected {
                 return None;
             }
             Some(ActorCmd::ReplyHttp {
+                req_id,
                 status,
-                body: &buf[5..expected],
+                body: &buf[13..expected],
             })
         }
         _ => None,
+    }
+}
+
+/// Framed batch encoder for `alakir_step` output: `[count: u16 | (cmd_len: u16 | cmd_bytes)*]`.
+pub struct CmdBatchWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+    count: u16,
+    overflowed: bool,
+}
+
+impl<'a> CmdBatchWriter<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        let overflowed = buf.len() < 2;
+        if !overflowed {
+            buf[0] = 0;
+            buf[1] = 0;
+        }
+        Self {
+            buf,
+            pos: 2,
+            count: 0,
+            overflowed,
+        }
+    }
+
+    pub fn push_with(&mut self, f: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let Some(start) = self.pos.checked_add(2) else {
+            self.overflowed = true;
+            return false;
+        };
+        if start > self.buf.len() {
+            self.overflowed = true;
+            return false;
+        }
+        let Some(written) = f(&mut self.buf[start..]) else {
+            self.overflowed = true;
+            return false;
+        };
+        let Ok(len_u16) = u16::try_from(written) else {
+            self.overflowed = true;
+            return false;
+        };
+        let Some(next_count) = self.count.checked_add(1) else {
+            self.overflowed = true;
+            return false;
+        };
+        self.buf[self.pos..start].copy_from_slice(&len_u16.to_le_bytes());
+        self.pos = start + written;
+        self.count = next_count;
+        true
+    }
+
+    pub fn push_blk_read(&mut self, io_id: u64, lba: u64) -> bool {
+        self.push_with(|b| encode_cmd_blk_read(b, io_id, lba))
+    }
+
+    pub fn push_blk_write(&mut self, io_id: u64, lba: u64, data: &[u8; BLOCK_SIZE]) -> bool {
+        self.push_with(|b| encode_cmd_blk_write(b, io_id, lba, data))
+    }
+
+    pub fn push_blk_flush(&mut self, io_id: u64) -> bool {
+        self.push_with(|b| encode_cmd_blk_flush(b, io_id))
+    }
+
+    pub fn push_reply_http(&mut self, req_id: u64, status: u16, body: &[u8]) -> bool {
+        self.push_with(|b| encode_cmd_reply_http(b, req_id, status, body))
+    }
+
+    pub fn finish(self) -> Option<usize> {
+        if self.overflowed {
+            return None;
+        }
+        self.buf[0..2].copy_from_slice(&self.count.to_le_bytes());
+        Some(self.pos)
+    }
+}
+
+/// Validate an entire command batch buffer (exact framing, exact total length, every entry decodes)
+/// before iterating commands.
+pub fn validate_cmd_batch(buf: &[u8]) -> Option<u16> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let count = u16::from_le_bytes([buf[0], buf[1]]);
+    let mut pos = 2usize;
+    for _ in 0..count {
+        let len_end = pos.checked_add(2)?;
+        if len_end > buf.len() {
+            return None;
+        }
+        let clen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+        let cmd_end = len_end.checked_add(clen)?;
+        if cmd_end > buf.len() {
+            return None;
+        }
+        decode_cmd(&buf[len_end..cmd_end])?;
+        pos = cmd_end;
+    }
+    if pos != buf.len() {
+        return None;
+    }
+    Some(count)
+}
+
+/// Zero-allocation iterator over a pre-validated command batch.
+pub struct CmdBatchIter<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    remaining: u16,
+}
+
+impl<'a> CmdBatchIter<'a> {
+    pub fn new(buf: &'a [u8]) -> Option<Self> {
+        let count = validate_cmd_batch(buf)?;
+        Some(Self {
+            buf,
+            pos: 2,
+            remaining: count,
+        })
+    }
+}
+
+impl<'a> Iterator for CmdBatchIter<'a> {
+    type Item = ActorCmd<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let clen = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]) as usize;
+        let start = self.pos + 2;
+        let end = start + clen;
+        self.pos = end;
+        self.remaining -= 1;
+        decode_cmd(&self.buf[start..end])
     }
 }
 
@@ -279,78 +506,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_input_roundtrip_and_strict_length() {
+    fn http_wire_and_input_roundtrip_and_strict_length() {
         let mut buf = [0u8; 64];
-        let n = encode_http_input(&mut buf, b"GET", b"/hello").unwrap();
+        let w = encode_http_wire(&mut buf, b"GET", b"/slot/2").unwrap();
+        assert_eq!(decode_http_wire(&buf[..w]), Some((&b"GET"[..], &b"/slot/2"[..])));
+        assert_eq!(decode_http_wire(&buf[..w + 1]), None);
+
+        let n = encode_http_input(&mut buf, 42, b"GET", b"/hello").unwrap();
         assert_eq!(
             decode_input(&buf[..n]),
             Some(ActorInput::HttpReq {
+                req_id: 42,
                 method: b"GET",
                 path: b"/hello"
             })
         );
-        // Trailing byte must be rejected.
         assert_eq!(decode_input(&buf[..n + 1]), None);
-        // Truncated frame must be rejected.
         assert_eq!(decode_input(&buf[..n - 1]), None);
     }
 
     #[test]
     fn blk_input_roundtrip_and_invalid_bool_rejected() {
-        let mut buf = [0u8; 2 + BLOCK_SIZE + 4];
+        let mut buf = [0u8; 16 + BLOCK_SIZE];
         let block = [0xA5u8; BLOCK_SIZE];
-        let n = encode_blk_read_done(&mut buf, true, &block).unwrap();
+        let n = encode_blk_read_done(&mut buf, 7, true, &block).unwrap();
         assert_eq!(
             decode_input(&buf[..n]),
             Some(ActorInput::BlockReadDone {
+                io_id: 7,
                 ok: true,
                 data: &block
             })
         );
-        // Trailing byte rejected.
         assert_eq!(decode_input(&buf[..n + 1]), None);
-        // Non-boolean byte rejected.
-        buf[1] = 2;
+        buf[9] = 2;
         assert_eq!(decode_input(&buf[..n]), None);
 
-        let w = encode_blk_status_done(&mut buf, TAG_IN_BLK_WRITE_DONE, false).unwrap();
-        assert_eq!(decode_input(&buf[..w]), Some(ActorInput::BlockWriteDone { ok: false }));
+        let w = encode_blk_status_done(&mut buf, TAG_IN_BLK_WRITE_DONE, 8, false).unwrap();
+        assert_eq!(
+            decode_input(&buf[..w]),
+            Some(ActorInput::BlockWriteDone { io_id: 8, ok: false })
+        );
         assert_eq!(decode_input(&buf[..w + 1]), None);
 
-        let f = encode_blk_status_done(&mut buf, TAG_IN_BLK_FLUSH_DONE, true).unwrap();
-        assert_eq!(decode_input(&buf[..f]), Some(ActorInput::BlockFlushDone { ok: true }));
+        let f = encode_blk_status_done(&mut buf, TAG_IN_BLK_FLUSH_DONE, 9, true).unwrap();
+        assert_eq!(
+            decode_input(&buf[..f]),
+            Some(ActorInput::BlockFlushDone { io_id: 9, ok: true })
+        );
     }
 
     #[test]
-    fn cmd_roundtrip_and_trailing_bytes_rejected() {
-        let mut buf = [0u8; 16 + BLOCK_SIZE];
-
-        let n = encode_cmd_blk_read(&mut buf, 3).unwrap();
-        assert_eq!(decode_cmd(&buf[..n]), Some(ActorCmd::BlockRead { lba: 3 }));
-        assert_eq!(decode_cmd(&buf[..n + 1]), None);
-
+    fn cmd_batch_roundtrip_and_trailing_bytes_rejected() {
+        let mut buf = [0u8; 256 + BLOCK_SIZE];
         let data = [0x5Au8; BLOCK_SIZE];
-        let n = encode_cmd_blk_write(&mut buf, 2, &data).unwrap();
+        let mut w = CmdBatchWriter::new(&mut buf);
+        assert!(w.push_blk_read(1, 3));
+        assert!(w.push_blk_write(2, 2, &data));
+        assert!(w.push_blk_flush(3));
+        assert!(w.push_reply_http(99, 200, b"ok\n"));
+        let n = w.finish().unwrap();
+
+        assert!(CmdBatchIter::new(&buf[..n + 1]).is_none());
+        assert!(CmdBatchIter::new(&buf[..n - 1]).is_none());
+
+        let mut iter = CmdBatchIter::new(&buf[..n]).unwrap();
+        assert_eq!(iter.next(), Some(ActorCmd::BlockRead { io_id: 1, lba: 3 }));
         assert_eq!(
-            decode_cmd(&buf[..n]),
-            Some(ActorCmd::BlockWrite { lba: 2, data: &data })
+            iter.next(),
+            Some(ActorCmd::BlockWrite {
+                io_id: 2,
+                lba: 2,
+                data: &data
+            })
         );
-        assert_eq!(decode_cmd(&buf[..n + 1]), None);
-
-        let n = encode_cmd_blk_flush(&mut buf).unwrap();
-        assert_eq!(decode_cmd(&buf[..n]), Some(ActorCmd::BlockFlush));
-        assert_eq!(decode_cmd(&buf[..n + 1]), None);
-
-        let n = encode_cmd_reply_http(&mut buf, 200, b"ok\n").unwrap();
+        assert_eq!(iter.next(), Some(ActorCmd::BlockFlush { io_id: 3 }));
         assert_eq!(
-            decode_cmd(&buf[..n]),
+            iter.next(),
             Some(ActorCmd::ReplyHttp {
+                req_id: 99,
                 status: 200,
                 body: b"ok\n"
             })
         );
-        assert_eq!(decode_cmd(&buf[..n + 1]), None);
-        assert_eq!(decode_cmd(&buf[..n - 1]), None);
+        assert_eq!(iter.next(), None);
     }
 
     #[test]

@@ -72,6 +72,7 @@ trap 'rm -f "$DISK_IMG"' EXIT
 dd if=/dev/zero of="$DISK_IMG" bs=4096 count=256 status=none
 
 python3 - "$KERNEL_ELF" "$DISK_IMG" <<'PY'
+import concurrent.futures
 import http.client
 import re
 import socket
@@ -217,6 +218,35 @@ def run_boot(
                 st, t_body = http_req(port, "GET", "/loop")
                 assert st == 500 and t_body == "wasm trap\n"
 
+        if run_dos_checks:
+            # 7. Slice 05b: 8-way parallel GET / burst -> proves group-commit concurrency with
+            #    ZERO lost updates (exact set counter=3..10) across non-blocking netd/wasm/blkd!
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(http_req, port, "GET", "/") for _ in range(8)]
+                results = [f.result() for f in futs]
+            assert all(st == 200 for st, _ in results), f"parallel GET / failed: {results}"
+            bodies = sorted(b.strip() for _, b in results)
+            expected_bodies = sorted(f"alakir-os wasm counter={n}" for n in range(3, 11))
+            print(f"    HTTP 8x parallel GET / -> {bodies}", flush=True)
+            assert bodies == expected_bodies, f"lost/dup updates: got {bodies}, expected {expected_bodies}"
+
+            # 8. Slice 05b: 8-way parallel multi-LBA (/slot/1..3) + /health burst -> exercises
+            #    concurrent VirtIO-Blk DMA queue depth >= 2 and non-blocking /health replies!
+            paths = ["/slot/1", "/slot/2", "/slot/3", "/health", "/slot/1", "/slot/2", "/slot/3", "/health"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(http_req, port, "GET", p) for p in paths]
+                mres = [f.result() for f in futs]
+            assert all(st == 200 for st, _ in mres), f"parallel multi-LBA failed: {mres}"
+            mbodies = sorted(b.strip() for _, b in mres)
+            expected_mbodies = sorted([
+                "ok", "ok",
+                "alakir-os wasm slot1=1", "alakir-os wasm slot1=2",
+                "alakir-os wasm slot2=1", "alakir-os wasm slot2=2",
+                "alakir-os wasm slot3=1", "alakir-os wasm slot3=2",
+            ])
+            print(f"    HTTP 8x parallel multi-LBA + /health -> {mbodies}", flush=True)
+            assert mbodies == expected_mbodies, f"unexpected multi-LBA replies: {mbodies}"
+
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
         assert status == 200 and body == "bye\n", f"unexpected shutdown response: {status} {body!r}"
@@ -241,14 +271,15 @@ def run_boot(
     assert blk_m.group(1) != net_m.group(1), f"BARs must be distinct: {blk_m.group(1)}"
 
     assert re.search(r"^U\| EL0: hello from ring 3 \(uptime_ms=\d+, bad_ptr_rejected=true\)", out, re.M)
-    assert re.search(r"^U\| EL0\[blkd\]: virtio-blk-pci ready in ring 3", out, re.M)
+    assert re.search(r"^U\| EL0\[blkd\]: virtio-blk-pci ready in ring 3 \(async queue_depth=8\)", out, re.M)
     assert re.search(
         rf"^U\| EL0\[client\]: persisted counter={client_next} \(prev={client_prev}, cap_checks=ok\)",
         out,
         re.M,
     )
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(zero MMIO, cap_checks=ok, async-rings\)", out, re.M)
     if run_dos_checks:
+        assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(OutOfFuel\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(UnreachableCodeReached\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadCmd\) — resetting Store", out, re.M)
@@ -256,12 +287,12 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) — resetting Store", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
-    assert re.search(r"^EL1: ALL SLICE 04 CHECKS PASSED$", out, re.M)
+    assert re.search(r"^EL1: ALL SLICE 05 CHECKS PASSED$", out, re.M)
     assert not re.search(r"^EL1 (FATAL|PANIC)", out, re.M)
     assert "FAIL" not in out
 
 run_boot(1, client_prev=0, client_next=1, expected_http_counts=[1, 2], run_dos_checks=True)
-run_boot(2, client_prev=1, client_next=2, expected_http_counts=[3], run_dos_checks=False)
+run_boot(2, client_prev=1, client_next=2, expected_http_counts=[11], run_dos_checks=False)
 
-print("==> PASS: AlakirOS Slice 01 + 02 + 03 + 04 + Hardening verified in QEMU!")
+print("==> PASS: AlakirOS Slice 01..05 (Async Ring IPC + Concurrent VirtIO-Blk + Group-Commit Wasm) verified in QEMU!")
 PY
