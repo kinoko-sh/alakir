@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Enables unauthenticated HTTP `/admin/upgrade/*` triggers for QEMU integration testing
+# until Slice 09 (`tlsd` mTLS / signed admin control plane) replaces them.
+test-hooks = []
+
 [dependencies]
 alakir-heap = { path = "../alakir-heap" }
 alakir-os-abi = { path = "../alakir-os-abi" }

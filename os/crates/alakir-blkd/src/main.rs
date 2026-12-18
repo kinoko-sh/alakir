@@ -11,7 +11,7 @@ use alakir_ring::{
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP, Badge,
     BlkReq, CLIENT_BLK_BADGE, MappedMmio, NOTIFY_BADGE, PhysAddr, SysError, VirtAddr,
-    WASM_BLK_BADGE, uprintln,
+    WASM_BLK_BADGE, WASM_TOTAL_BLOCKS, uprintln,
     user::{self, SharedPage},
 };
 use alakir_virtio::{
@@ -33,7 +33,7 @@ const SYNC_SPIN_LIMIT: usize = 1_000_000;
 const CLIENT_START_LBA: u64 = 0;
 const CLIENT_BLOCKS: u64 = 4;
 const WASM_START_LBA: u64 = 4;
-const WASM_BLOCKS: u64 = 8; // Relative 0..4 app data, 4..6 A/B superblock, 6..8 reserved
+const WASM_BLOCKS: u64 = WASM_TOTAL_BLOCKS;
 
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -270,42 +270,53 @@ impl VirtioBlk {
         self.pci.notify(0, self.notify_off)
     }
 
-    /// Pop one completed VirtIO-Blk descriptor chain from `used.ring`, validating id/length/status.
+    /// Pop one completed VirtIO-Blk descriptor chain from `used.ring`, skipping any late
+    /// `TimedOut` or malformed entries so valid completions behind them are never hidden.
     fn poll_one_completion(&mut self) -> Option<Completion> {
-        let hw_idx = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.used.idx) };
-        if hw_idx == self.used_idx {
-            return None;
-        }
-        dmb_sy();
-        let used_slot = (self.used_idx as usize) % QUEUE_SIZE;
-        let elem =
-            unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.used.ring[used_slot]) };
-        self.used_idx = self.used_idx.wrapping_add(1);
+        for _ in 0..QUEUE_SIZE {
+            let hw_idx = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.used.idx) };
+            if hw_idx == self.used_idx {
+                return None;
+            }
+            dmb_sy();
+            let used_slot = (self.used_idx as usize) % QUEUE_SIZE;
+            let elem = unsafe {
+                core::ptr::read_volatile(&raw const (*self.dma).meta.used.ring[used_slot])
+            };
+            self.used_idx = self.used_idx.wrapping_add(1);
 
-        if elem.id % 3 != 0 {
-            return None;
-        }
-        let dma_idx = (elem.id / 3) as usize;
-        if dma_idx >= MAX_IN_FLIGHT {
-            return None;
-        }
-        let slot = self.slots[dma_idx];
-        let req_type = match slot {
-            DmaSlot::Async { req_type, .. } | DmaSlot::Sync { req_type } => req_type,
-            DmaSlot::Free | DmaSlot::TimedOut => return None,
-        };
+            if elem.id % 3 != 0 {
+                continue;
+            }
+            let dma_idx = (elem.id / 3) as usize;
+            if dma_idx >= MAX_IN_FLIGHT {
+                continue;
+            }
+            let slot = self.slots[dma_idx];
+            let req_type = match slot {
+                DmaSlot::Async { req_type, .. } | DmaSlot::Sync { req_type } => req_type,
+                DmaSlot::TimedOut => {
+                    // Device finished DMA for a timed-out request — safe to reclaim slot now.
+                    self.slots[dma_idx] = DmaSlot::Free;
+                    continue;
+                }
+                DmaSlot::Free => continue,
+            };
 
-        let st = unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.statuses[dma_idx]) };
-        let short_read = req_type == VIRTIO_BLK_T_IN && (elem.len as usize) < BLOCK_SIZE + 1;
-        let ok = st == 0 && !short_read;
+            let st =
+                unsafe { core::ptr::read_volatile(&raw const (*self.dma).meta.statuses[dma_idx]) };
+            let short_read = req_type == VIRTIO_BLK_T_IN && (elem.len as usize) < BLOCK_SIZE + 1;
+            let ok = st == 0 && !short_read;
 
-        self.slots[dma_idx] = DmaSlot::Free;
-        self.in_flight -= 1;
-        if req_type == VIRTIO_BLK_T_OUT {
-            self.in_flight_writes -= 1;
+            self.slots[dma_idx] = DmaSlot::Free;
+            self.in_flight -= 1;
+            if req_type == VIRTIO_BLK_T_OUT {
+                self.in_flight_writes -= 1;
+            }
+
+            return Some(Completion { dma_idx, slot, ok });
         }
-
-        Some(Completion { dma_idx, slot, ok })
+        None
     }
 
     /// Blocking single-request submit used exclusively for Slice 02's sync `client` regression
@@ -424,16 +435,16 @@ fn run() -> Result<(), SysError> {
     uprintln!("EL0[blkd]: virtio-blk-pci ready in ring 3 (async queue_depth={MAX_IN_FLIGHT})");
 
     // Flush drain barrier state: VirtIO FLUSH only flushes writes already completed before it
-    // is submitted, so we hold queued flushes until `blk.in_flight_writes == 0`, then issue ONE
-    // device flush that satisfies every coalesced flush waiter.
-    let mut flush_waiters: [u64; BLK_RING_CAP] = [0; BLK_RING_CAP];
-    let mut flush_waiter_len: usize = 0;
+    // is submitted, so we hold a queued flush until `blk.in_flight_writes == 0`, then issue ONE
+    // device flush before admitting any SQEs behind it.
+    let mut pending_flush_id: Option<u64> = None;
     let mut flush_in_flight = false;
     let mut wasm_quarantined = false;
 
     loop {
         let mut submitted = false;
         let mut completed_async = false;
+        let mut rescan_sq = false;
 
         // 1. Drain completed VirtIO-Blk DMA slots (out-of-order safe).
         for _ in 0..MAX_IN_FLIGHT {
@@ -444,21 +455,20 @@ fn run() -> Result<(), SysError> {
                 let status = if comp.ok { 0 } else { SysError::Io.to_raw() };
                 if req_type == VIRTIO_BLK_T_FLUSH {
                     flush_in_flight = false;
-                    if !wasm_quarantined {
-                        for &wait_id in &flush_waiters[..flush_waiter_len] {
-                            let cqe = BlkCqe {
-                                io_id: wait_id,
-                                status,
-                                _pad0: 0,
-                                _pad1: 0,
-                                data: [0; BLK_PAYLOAD_BYTES],
-                            };
-                            if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
-                                completed_async = true;
-                            }
+                    if let Some(wait_id) = pending_flush_id.take()
+                        && !wasm_quarantined
+                    {
+                        let cqe = BlkCqe {
+                            io_id: wait_id,
+                            status,
+                            _pad0: 0,
+                            _pad1: 0,
+                            data: [0; BLK_PAYLOAD_BYTES],
+                        };
+                        if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
+                            completed_async = true;
                         }
                     }
-                    flush_waiter_len = 0;
                 } else if !wasm_quarantined {
                     let mut cqe = BlkCqe {
                         io_id,
@@ -484,11 +494,14 @@ fn run() -> Result<(), SysError> {
         }
 
         // 2. Pop new SQEs from `wasm-sys` ring (respecting flush barrier & free DMA slots).
-        if !wasm_quarantined && flush_waiter_len == 0 && !flush_in_flight {
+        if !wasm_quarantined && pending_flush_id.is_none() && !flush_in_flight {
             for _ in 0..BLK_RING_CAP {
-                let Some(dma_idx) = blk.alloc_slot() else {
+                let free_slot = blk.alloc_slot();
+                // If all slots are busy with live DMA, wait for completions; if all slots are
+                // permanently TimedOut (`in_flight == 0`), pop and fail SQEs loudly with `Io`.
+                if free_slot.is_none() && blk.in_flight > 0 {
                     break;
-                };
+                }
                 let sqe = match wasm_sq.try_pop() {
                     Ok(Some(s)) => s,
                     Ok(None) => break,
@@ -497,6 +510,19 @@ fn run() -> Result<(), SysError> {
                         wasm_quarantined = true;
                         break;
                     }
+                };
+                let Some(dma_idx) = free_slot else {
+                    let cqe = BlkCqe {
+                        io_id: sqe.io_id,
+                        status: SysError::Io.to_raw(),
+                        _pad0: 0,
+                        _pad1: 0,
+                        data: [0; BLK_PAYLOAD_BYTES],
+                    };
+                    if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
+                        completed_async = true;
+                    }
+                    continue;
                 };
 
                 match sqe.op {
@@ -564,10 +590,7 @@ fn run() -> Result<(), SysError> {
                         }
                     }
                     BLK_OP_FLUSH => {
-                        if flush_waiter_len < BLK_RING_CAP {
-                            flush_waiters[flush_waiter_len] = sqe.io_id;
-                            flush_waiter_len += 1;
-                        }
+                        pending_flush_id = Some(sqe.io_id);
                         // Drain barrier: do not submit writes behind this flush until it finishes.
                         break;
                     }
@@ -588,14 +611,17 @@ fn run() -> Result<(), SysError> {
         }
 
         // 3. Once all prior writes complete, issue ONE device flush for the barrier.
-        if flush_waiter_len > 0 && !flush_in_flight && blk.in_flight_writes == 0 {
+        if let Some(wait_id) = pending_flush_id
+            && !flush_in_flight
+            && blk.in_flight_writes == 0
+        {
             if blk.has_flush {
                 if let Some(dma_idx) = blk.alloc_slot()
                     && blk
                         .enqueue_slot(
                             dma_idx,
                             DmaSlot::Async {
-                                io_id: flush_waiters[0],
+                                io_id: wait_id,
                                 req_type: VIRTIO_BLK_T_FLUSH,
                             },
                             VIRTIO_BLK_T_FLUSH,
@@ -607,7 +633,8 @@ fn run() -> Result<(), SysError> {
                     submitted = true;
                 }
             } else {
-                for &wait_id in &flush_waiters[..flush_waiter_len] {
+                pending_flush_id = None;
+                if !wasm_quarantined {
                     let cqe = BlkCqe {
                         io_id: wait_id,
                         status: 0,
@@ -619,20 +646,25 @@ fn run() -> Result<(), SysError> {
                         completed_async = true;
                     }
                 }
-                flush_waiter_len = 0;
+                // Re-scan SQ immediately so ops queued behind this flush are never stranded.
+                rescan_sq = !wasm_quarantined;
             }
         }
 
         // 4. Single batched VirtIO doorbell + async notify to wasm-sys.
         if submitted {
-            let _ = blk.ring_doorbell();
+            blk.ring_doorbell()?;
         }
-        if completed_async {
-            let _ = user::notify(BLKD_CAP_WASM_EP);
+        if completed_async && user::notify(BLKD_CAP_WASM_EP).is_err() {
+            uprintln!("EL0[blkd]: quarantining wasm-sys ring (peer notify failed)");
+            wasm_quarantined = true;
         }
 
         // 5. Block in `ipc_recv` ONLY when zero VirtIO DMA is in flight (NO_INTERRUPT mode).
-        if blk.in_flight == 0 && !flush_in_flight && flush_waiter_len == 0 {
+        if rescan_sq {
+            continue;
+        }
+        if blk.in_flight == 0 && !flush_in_flight && pending_flush_id.is_none() {
             let (badge, words) = user::ipc_recv(BLKD_CAP_EP)?;
             if badge == NOTIFY_BADGE {
                 if words[0] & WASM_BLK_BADGE.0 != 0 {

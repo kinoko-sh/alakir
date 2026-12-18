@@ -41,6 +41,7 @@ const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
 const MAX_CONNS: usize = 8;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
+const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const HTTP_RESP_BUF_LEN: usize = 1024;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
 
@@ -401,50 +402,54 @@ fn trim_ows(mut s: &[u8]) -> &[u8] {
 }
 
 /// Strictly validate RFC 9112 §5.1 header lines (reject bare CR/LF, missing `:`, empty/non-token
-/// header names including whitespace before `:` or obs-fold) and reject `Transfer-Encoding` or
-/// non-zero/duplicate `Content-Length` (allows standard bodyless `Content-Length: 0`).
-fn has_body_framing_header(headers_raw: &[u8]) -> bool {
+/// header names including whitespace before `:` or obs-fold), require `Host` on HTTP/1.1, and
+/// reject `Transfer-Encoding` or non-zero/duplicate `Content-Length` (allows `Content-Length: 0`).
+fn validate_headers(headers_raw: &[u8], is_http11: bool) -> bool {
     let mut seen_cl = false;
+    let mut seen_host = false;
     let mut rest = headers_raw;
     while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
         let line = &rest[..pos];
         rest = &rest[pos + 2..];
         if line.is_empty() {
-            return false;
+            return !is_http11 || seen_host;
         }
         if line.iter().any(|&b| b == b'\r' || b == b'\n') {
-            return true;
+            return false;
         }
         let Some(colon) = line.iter().position(|&b| b == b':') else {
-            return true;
+            return false;
         };
         let name = &line[..colon];
         if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
-            return true;
+            return false;
         }
         let val = trim_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"host") {
+            if seen_host || val.is_empty() {
+                return false;
+            }
+            seen_host = true;
+        }
         if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            return true;
+            return false;
         }
         if name.eq_ignore_ascii_case(b"content-length") {
             if seen_cl || val != b"0" {
-                return true;
+                return false;
             }
             seen_cl = true;
         }
     }
-    true
+    false
 }
 
 /// Strictly parse an HTTP/1.x request head (`\r\n` delimiters, exact HTTP/1.0 or HTTP/1.1,
-/// valid method token and visible-ASCII path starting with `/`, no body-framing headers).
+/// valid method token and visible-ASCII path starting with `/`, valid headers).
 fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
     let crlf = req.windows(2).position(|w| w == b"\r\n")?;
     let first_line = &req[..crlf];
     let headers_raw = &req[crlf + 2..];
-    if has_body_framing_header(headers_raw) {
-        return None;
-    }
 
     let mut parts = first_line.split(|&b| b == b' ');
     let method = parts.next()?;
@@ -458,6 +463,9 @@ fn parse_request_line(req: &[u8]) -> Option<(&[u8], &[u8])> {
         || !path.iter().all(|&b| is_valid_path_byte(b))
         || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
     {
+        return None;
+    }
+    if !validate_headers(headers_raw, version == b"HTTP/1.1") {
         return None;
     }
     Some((method, path))
@@ -502,14 +510,24 @@ fn format_cqe_response(cqe: &NetCqe) -> FmtBuf<HTTP_RESP_BUF_LEN> {
     }
 
     let mut resp = FmtBuf::<HTTP_RESP_BUF_LEN>::new();
-    let hdr_ok = write!(
-        resp,
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
-        reason_phrase(status),
-        body_len
-    )
-    .is_ok();
+    let hdr_ok = if status == 204 || status == 304 {
+        write!(
+            resp,
+            "HTTP/1.1 {} {}\r\nConnection: close\r\n\r\n",
+            status,
+            reason_phrase(status)
+        )
+        .is_ok()
+    } else {
+        write!(
+            resp,
+            "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status,
+            reason_phrase(status),
+            body_len
+        )
+        .is_ok()
+    };
     if !hdr_ok || !resp.push_bytes(&cqe.data[..body_len]) {
         return write_static_response(502, "bad gateway\n");
     }
@@ -734,6 +752,7 @@ fn run() -> Result<(), SysError> {
                     sock.abort();
                 }
                 conn.replied = true;
+                conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
             }
         }
 
@@ -764,6 +783,7 @@ fn run() -> Result<(), SysError> {
                             sock.abort();
                         }
                         conn.replied = true;
+                        conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                     }
                 } else if find_header_end(&conn.req_buf[..conn.req_len]).is_some() {
                     conn.generation = conn.generation.wrapping_add(1).max(1);
@@ -797,6 +817,7 @@ fn run() -> Result<(), SysError> {
                                 sock.abort();
                             }
                             conn.replied = true;
+                            conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                         }
                     }
                 } else if conn.req_len == conn.req_buf.len() {
@@ -807,6 +828,7 @@ fn run() -> Result<(), SysError> {
                         sock.abort();
                     }
                     conn.replied = true;
+                    conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                 } else if sock.state() == TcpState::CloseWait || now_ms >= conn.deadline_ms {
                     sock.abort();
                 }

@@ -102,6 +102,7 @@ struct ProcSlot {
     caps: CapTable,
     reply_to: Option<usize>,
     notify_word: u64,
+    prefer_sync_ipc: bool,
     dynamic_mapped_pages: u64,
     ipc_scan_cursor: usize,
 }
@@ -116,6 +117,7 @@ impl ProcSlot {
             caps: CapTable::empty(),
             reply_to: None,
             notify_word: 0,
+            prefer_sync_ipc: false,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
         }
@@ -235,6 +237,7 @@ impl Scheduler {
             caps: CapTable::empty(),
             reply_to: None,
             notify_word: 0,
+            prefer_sync_ipc: false,
             dynamic_mapped_pages: 0,
             ipc_scan_cursor: 1,
         };
@@ -808,18 +811,41 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
         return Some(cur);
     }
 
-    // Pending async notification bits wake immediately without setting `reply_to`.
-    if s.procs[cur].notify_word != 0 {
-        let word = s.procs[cur].notify_word;
-        s.procs[cur].notify_word = 0;
-        s.procs[cur].frame.x[0] = NOTIFY_BADGE.0;
-        s.procs[cur].frame.x[1] = word;
-        s.procs[cur].frame.x[2] = 0;
-        s.procs[cur].frame.x[3] = 0;
-        s.procs[cur].frame.x[4] = 0;
+    // Alternate priority between async notifications and queued synchronous callers
+    // so neither an async notify flood nor a sync IPC flood can starve the other.
+    if s.procs[cur].prefer_sync_ipc && deliver_blocked_call(s, cur) {
+        return Some(cur);
+    }
+    if deliver_pending_notify(s, cur) || deliver_blocked_call(s, cur) {
         return Some(cur);
     }
 
+    // Never allow an unprivileged process to deadlock the last runnable slot and panic EL1.
+    if !s.has_other_ready(cur) {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
+        return Some(cur);
+    }
+
+    s.procs[cur].state = ProcState::BlockedRecv;
+    None
+}
+
+fn deliver_pending_notify(s: &mut Scheduler, cur: usize) -> bool {
+    if s.procs[cur].notify_word == 0 {
+        return false;
+    }
+    let word = s.procs[cur].notify_word;
+    s.procs[cur].notify_word = 0;
+    s.procs[cur].prefer_sync_ipc = true;
+    s.procs[cur].frame.x[0] = NOTIFY_BADGE.0;
+    s.procs[cur].frame.x[1] = word;
+    s.procs[cur].frame.x[2] = 0;
+    s.procs[cur].frame.x[3] = 0;
+    s.procs[cur].frame.x[4] = 0;
+    true
+}
+
+fn deliver_blocked_call(s: &mut Scheduler, cur: usize) -> bool {
     let start = s.procs[cur].ipc_scan_cursor;
     for offset in 0..MAX_PROCS {
         let caller = (start + offset) % MAX_PROCS;
@@ -834,22 +860,15 @@ fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
             && target_pid == cur
         {
             s.procs[cur].ipc_scan_cursor = (caller + 1) % MAX_PROCS;
+            s.procs[cur].prefer_sync_ipc = false;
             s.procs[cur].frame.x[0] = badge.0;
             s.procs[cur].frame.x[1..5].copy_from_slice(&msg);
             s.procs[cur].reply_to = Some(caller);
             s.procs[caller].state = ProcState::BlockedReply { target_pid: cur };
-            return Some(cur);
+            return true;
         }
     }
-
-    // Never allow an unprivileged process to deadlock the last runnable slot and panic EL1.
-    if !s.has_other_ready(cur) {
-        s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
-        return Some(cur);
-    }
-
-    s.procs[cur].state = ProcState::BlockedRecv;
-    None
+    false
 }
 
 fn handle_sys_ipc_reply(s: &mut Scheduler, cur: usize) -> Result<u64, SysError> {

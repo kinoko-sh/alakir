@@ -7,7 +7,7 @@ use alakir_ring::{NET_WASM_PAGES, WASM_BLK_PAGES};
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP,
     BLKD_WASM_BADGE, CLIENT_BLK_BADGE, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId,
-    GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP, NETD_WASM_BADGE,
+    GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_WASM, NETD_CAP_WASM_EP, NETD_WASM_BADGE, NOTIFY_BADGE,
     SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP,
     WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, uprintln, user,
 };
@@ -105,6 +105,16 @@ fn run() -> Result<(), SysError> {
     }
     if user::notify(SUP_CAP_WASM_EP) != Err(SysError::InvalidArg) {
         uprintln!("EL0[supervisor]: FAIL kernel allowed notify with badge=0");
+        return Err(SysError::Fault);
+    }
+    if user::grant(
+        wasm_sys,
+        SUP_CAP_WASM_EP,
+        CapSlot(10),
+        GrantMode::Badge(NOTIFY_BADGE),
+    ) != Err(SysError::InvalidArg)
+    {
+        uprintln!("EL0[supervisor]: FAIL kernel allowed granting reserved NOTIFY_BADGE");
         return Err(SysError::Fault);
     }
 

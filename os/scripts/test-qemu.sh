@@ -77,7 +77,12 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
     ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-sys $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client $CARGO_FLAG
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+    ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
+    ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
+    ALAKIR_COUNTER_V3_CWASM="$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm" \
+        cargo build --offline -p alakir-wasm-sys --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
         cargo build --offline -p alakir-netd --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
@@ -170,7 +175,7 @@ def run_boot(
         "-kernel", kernel_elf,
     ]
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
 
     lines: list[str] = []
@@ -178,12 +183,27 @@ def run_boot(
 
     def reader():
         assert proc.stdout is not None
-        for line in proc.stdout:
+        # Read binary stream and split strictly on LF (`\n`) so bare CR (`\r`) can never
+        # forge `^EL1:` lines via Python universal-newline translation.
+        pending = b""
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(256)
+            if not chunk:
+                break
+            pending += chunk
+            while b"\n" in pending:
+                raw_line, pending = pending.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace") + "\n"
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lines.append(line)
+                if "U| EL0[netd]: dhcpv4 up" in line and "listening on :8080" in line:
+                    ready_evt.set()
+        if pending:
+            line = pending.decode("utf-8", errors="replace")
             sys.stdout.write(line)
             sys.stdout.flush()
             lines.append(line)
-            if "U| EL0[netd]: dhcpv4 up" in line and "listening on :8080" in line:
-                ready_evt.set()
 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
@@ -211,10 +231,11 @@ def run_boot(
                 ("Transfer-Encoding", b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"),
                 ("bare LF", b"GET / HTTP/1.1\r\nHost: x\nContent-Length: 5\r\n\r\n"),
                 ("missing colon", b"GET / HTTP/1.1\r\nHost: x\r\nBadHeaderLine\r\n\r\n"),
+                ("HTTP/1.1 missing Host", b"GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n"),
             ]:
                 r = raw_http(port, payload)
                 assert r.startswith("HTTP/1.1 400 "), f"expected 400 on {label}, got {r!r}"
-            print("    HTTP malformed requests (6 RFC 9112 variants) -> 400", flush=True)
+            print("    HTTP malformed requests (7 RFC 9112 variants) -> 400", flush=True)
 
             # 4. Unknown path -> 404, unsupported method -> 405 without mutating counter.
             st, _ = http_req(port, "GET", "/favicon.ico")
@@ -231,13 +252,16 @@ def run_boot(
                 assert st == 500 and body == "wasm trap\n", f"loop #{i} got {st} {body!r}"
             print("    HTTP 5x GET /loop -> 500 'wasm trap' (OutOfFuel)", flush=True)
 
-            # 6. Hostile Wasm sandbox boundary probes: unreachable, OOM grow, bad cmd, turn cap, OOB ptr.
+            # 6. Hostile Wasm sandbox boundary probes: unreachable, OOM grow, bad cmd, turn cap, OOB ptr,
+            #    reply flood (forged req_ids), and superblock LBA-4 write denial.
             for route, expected_body in [
                 ("/trap", "wasm trap\n"),
                 ("/oom", "oom denied\n"),
                 ("/bad-cmd", "bad actor cmd\n"),
                 ("/many-turns", "too many turns\n"),
                 ("/bad-ptr", "wasm bounds\n"),
+                ("/reply-flood", "bad req id\n"),
+                ("/bad-lba", "bad lba\n"),
             ]:
                 st, body = http_req(port, "GET", route)
                 print(f"    HTTP GET {route} -> {st} {body.strip()!r}", flush=True)
@@ -290,6 +314,23 @@ def run_boot(
             ])
             print(f"    HTTP 8x parallel multi-LBA + /health -> {mbodies}", flush=True)
             assert mbodies == expected_mbodies, f"unexpected multi-LBA replies: {mbodies}"
+
+            # 8b. Parallel GET /slot/3 + GET /trap -> exercises reset quiesce under live in-flight
+            #     block I/O and proves post-reset disk consistency!
+            b_rst = threading.Barrier(2)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f_slot = ex.submit(barrier_http_req, port, "/slot/3", b_rst)
+                f_trap = ex.submit(barrier_http_req, port, "/trap", b_rst)
+                st_slot, body_slot = f_slot.result()
+                st_trap, body_trap = f_trap.result()
+            assert st_trap == 500 and body_trap == "wasm trap\n", f"parallel trap got {st_trap} {body_trap!r}"
+            assert st_slot in (200, 500), f"parallel /slot/3 got unexpected {st_slot} {body_slot!r}"
+            st_after, body_after = http_req(port, "GET", "/slot/3")
+            expected_slot3 = "alakir-os wasm slot3=4\n" if st_slot == 200 else "alakir-os wasm slot3=3\n"
+            print(f"    HTTP parallel /slot/3 + /trap -> ({st_slot}, {st_trap}), follow-up {body_after.strip()!r}", flush=True)
+            assert st_after == 200 and body_after in ("alakir-os wasm slot3=3\n", "alakir-os wasm slot3=4\n"), (
+                f"post-quiesce /slot/3 got {st_after} {body_after!r} (expected {expected_slot3!r})"
+            )
 
             # 9. Slice 07: Live Erlang hot code upgrade v1 -> v2 (migrates state + commits A/B superblock)
             st, body = http_req(port, "POST", "/admin/upgrade/v2")
@@ -348,6 +389,8 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadCmd\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(TooManyTurns\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(Bounds\) — resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadReqId\) — resetting Store", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-sys\]: Wasm actor aborted \(BadLba\) — resetting Store", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade committed \(v1 -> v2, seq=1, swaps=1\)$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade to v3 rejected — rolled back to v2 \(state preserved\)$", out, re.M)
     else:

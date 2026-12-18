@@ -2,7 +2,7 @@
 
 ## Goal
 
-Eliminate all head-of-line blocking across `netd`, `wasm-sys`, and `blkd` while keeping EL1 tiny (~30 LoC added):
+Eliminate synchronous request-at-a-time head-of-line blocking across the async `netd` -> `wasm-sys` -> `blkd` pipeline (while preserving crash-safe flush barrier ordering and Slice 02 sync `client` compatibility) with minimal EL1 surface (~30 LoC):
 - **`netd`** never blocks waiting for `wasm-sys` or disk I/O (8 concurrent TCP sockets).
 - **`wasm-sys`** multiplexes concurrent HTTP requests and in-flight disk I/Os across non-blocking SPSC rings with safe reset quiesce.
 - **`blkd`** drives up to 8 concurrent VirtIO-Blk DMA slots with a VirtIO-compliant **Flush Drain Barrier**.

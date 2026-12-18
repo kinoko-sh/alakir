@@ -431,6 +431,10 @@ impl<'a> CmdBatchWriter<'a> {
             self.overflowed = true;
             return false;
         };
+        if written > self.buf.len() - start {
+            self.overflowed = true;
+            return false;
+        }
         let Ok(len_u16) = u16::try_from(written) else {
             self.overflowed = true;
             return false;

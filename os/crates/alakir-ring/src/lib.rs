@@ -11,7 +11,6 @@
 //!   structs with explicit padding (no enums/bools in shared RAM) copied once via raw pointers.
 
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,9 +33,17 @@ pub enum RingErr {
     CorruptPeer,
 }
 
+/// Marker trait for shared-memory ring records that are `#[repr(C)]`, integer-only,
+/// have zero uninitialized padding, and for which every bit pattern is valid.
+///
+/// # Safety
+/// Implementing types must contain no references, enums, `bool`s, `NonZero*`, or uninitialized
+/// padding bytes, so copying arbitrary bytes from untrusted shared memory cannot trigger UB.
+pub unsafe trait RingRecord: Copy {}
+
 /// Cache-line-separated lock-free SPSC ring buffer over power-of-two capacity `N`.
 #[repr(C, align(64))]
-pub struct RingBuf<T: Copy, const N: usize> {
+pub struct RingBuf<T: RingRecord, const N: usize> {
     head: AtomicU32, // Written ONLY by consumer
     _pad0: [u8; 60],
     tail: AtomicU32, // Written ONLY by producer
@@ -45,18 +52,18 @@ pub struct RingBuf<T: Copy, const N: usize> {
 }
 
 /// Producer endpoint holding a private cursor (never trusts shared `tail`).
-pub struct Producer<T: Copy, const N: usize> {
+pub struct Producer<T: RingRecord, const N: usize> {
     ring: *const RingBuf<T, N>,
     local_tail: u32,
 }
 
 /// Consumer endpoint holding a private cursor (never trusts shared `head`).
-pub struct Consumer<T: Copy, const N: usize> {
+pub struct Consumer<T: RingRecord, const N: usize> {
     ring: *const RingBuf<T, N>,
     local_head: u32,
 }
 
-impl<T: Copy, const N: usize> Producer<T, N> {
+impl<T: RingRecord, const N: usize> Producer<T, N> {
     /// Construct a `Producer` over a zero-initialized `RingBuf` in mapped shared memory.
     ///
     /// # Safety
@@ -64,29 +71,36 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     ///   mapped for the lifetime of this handle.
     /// - At most one `Producer` may exist for `ring`.
     pub const unsafe fn new(ring: *const RingBuf<T, N>) -> Self {
-        assert!(N > 0 && N.is_power_of_two());
+        assert!(N > 0 && N.is_power_of_two() && N <= (1 << 30));
         Self {
             ring,
             local_tail: 0,
         }
     }
 
-    /// Push one record by value. Fails cleanly with `Full` or `CorruptPeer` (never blocks).
-    pub fn try_push(&mut self, val: T) -> Result<(), RingErr> {
-        // Safety: `ring` is valid; `head` is an `AtomicU32` read with Acquire.
+    /// Number of unconsumed records currently sitting in the ring (validates peer `head`).
+    pub fn used_slots(&self) -> Result<usize, RingErr> {
         let head = unsafe { (*self.ring).head.load(Ordering::Acquire) };
         let used = self.local_tail.wrapping_sub(head);
         if used > N as u32 {
             return Err(RingErr::CorruptPeer);
         }
-        if used == N as u32 {
+        Ok(used as usize)
+    }
+
+    /// Push one record by value. Fails cleanly with `Full` or `CorruptPeer` (never blocks).
+    pub fn try_push(&mut self, val: T) -> Result<(), RingErr> {
+        // Safety: `ring` is valid; `head` is an `AtomicU32` read with Acquire.
+        let used = self.used_slots()?;
+        if used == N {
             return Err(RingErr::Full);
         }
 
         let idx = (self.local_tail as usize) & (N - 1);
         unsafe {
             let dst = (*self.ring).slots[idx].get();
-            ptr::copy_nonoverlapping(&val as *const T, dst, 1);
+            // Volatile write guarantees a single store to shared memory (no store tearing/re-reads).
+            ptr::write_volatile(dst, val);
             self.local_tail = self.local_tail.wrapping_add(1);
             (*self.ring).tail.store(self.local_tail, Ordering::Release);
         }
@@ -94,7 +108,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     }
 }
 
-impl<T: Copy, const N: usize> Consumer<T, N> {
+impl<T: RingRecord, const N: usize> Consumer<T, N> {
     /// Construct a `Consumer` over a zero-initialized `RingBuf` in mapped shared memory.
     ///
     /// # Safety
@@ -102,7 +116,7 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
     ///   mapped for the lifetime of this handle.
     /// - At most one `Consumer` may exist for `ring`.
     pub const unsafe fn new(ring: *const RingBuf<T, N>) -> Self {
-        assert!(N > 0 && N.is_power_of_two());
+        assert!(N > 0 && N.is_power_of_two() && N <= (1 << 30));
         Self {
             ring,
             local_head: 0,
@@ -124,11 +138,11 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         let idx = (self.local_head as usize) & (N - 1);
         let val = unsafe {
             let src = (*self.ring).slots[idx].get() as *const T;
-            let mut out = MaybeUninit::<T>::uninit();
-            ptr::copy_nonoverlapping(src, out.as_mut_ptr(), 1);
+            // Volatile read guarantees strict copy-once into private memory even under preemption/SMP.
+            let out = ptr::read_volatile(src);
             self.local_head = self.local_head.wrapping_add(1);
             (*self.ring).head.store(self.local_head, Ordering::Release);
-            out.assume_init()
+            out
         };
         Ok(Some(val))
     }
@@ -191,6 +205,11 @@ pub struct WasmBlkChannel {
     pub cq: RingBuf<BlkCqe, BLK_RING_CAP>,
 }
 
+unsafe impl RingRecord for NetSqe {}
+unsafe impl RingRecord for NetCqe {}
+unsafe impl RingRecord for BlkSqe {}
+unsafe impl RingRecord for BlkCqe {}
+
 pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil(PAGE_SIZE)) as u64;
 pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
 
@@ -207,7 +226,9 @@ mod tests {
 
     use super::*;
 
-    fn zeroed_ring<T: Copy, const N: usize>() -> Box<RingBuf<T, N>> {
+    unsafe impl RingRecord for u64 {}
+
+    fn zeroed_ring<T: RingRecord, const N: usize>() -> Box<RingBuf<T, N>> {
         // Safety: `RingBuf` contains `AtomicU32`, padding, and `T` (plain integers).
         let layout = core::alloc::Layout::new::<RingBuf<T, N>>();
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut RingBuf<T, N> };

@@ -222,6 +222,18 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8; MA
                         b"/bad-ptr" => {
                             return StepOut::RawPacked((0xFFFF_0000u64 << 32) | 64);
                         }
+                        b"/reply-flood" => {
+                            for fake_id in 1..=17u64 {
+                                let _ = batch.push_reply_http(fake_id, 200, b"x");
+                            }
+                            return StepOut::BatchLen(batch.finish().unwrap_or(0));
+                        }
+                        b"/bad-lba" => {
+                            let block = [0xEEu8; BLOCK_SIZE];
+                            let io_id = state.alloc_io_id();
+                            let _ = batch.push_blk_write(io_id, 4, &block);
+                            return StepOut::BatchLen(batch.finish().unwrap_or(0));
+                        }
                         _ => {}
                     }
                 }
