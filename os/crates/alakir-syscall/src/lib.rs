@@ -520,13 +520,19 @@ pub mod user {
     /// Fails closed with `SysError::Io` if no hardware RNG is available.
     #[inline(always)]
     pub fn getrandom(dst: &mut [u8]) -> Result<usize, SysError> {
+        getrandom_raw(VirtAddr(dst.as_mut_ptr() as u64), dst.len())
+    }
+
+    /// Raw pointer variant for negative permission checks (e.g. verifying `PagePerm::UserRo` SHM).
+    #[inline(always)]
+    pub fn getrandom_raw(ptr: VirtAddr, len: usize) -> Result<usize, SysError> {
         let ret: i64;
         unsafe {
             asm!(
                 "svc #0",
                 in("x8") SYS_GETRANDOM,
-                inlateout("x0") dst.as_mut_ptr() as u64 => ret,
-                in("x1") dst.len() as u64,
+                inlateout("x0") ptr.0 => ret,
+                in("x1") len as u64,
                 options(nostack),
             );
         }

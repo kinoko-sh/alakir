@@ -177,7 +177,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         tlsd,
         SUP_CAP_SHM_WACK0,
         TLSD_CAP_SHM_WACK0,
-        GrantMode::ReadWrite,
+        GrantMode::ReadOnly,
     )?;
     user::grant(
         tlsd,
@@ -189,7 +189,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         tlsd,
         SUP_CAP_SHM_WACK1,
         TLSD_CAP_SHM_WACK1,
-        GrantMode::ReadWrite,
+        GrantMode::ReadOnly,
     )?;
 
     // Grant wasm-worker-{0,1}: ZERO MMIO, ZERO DMA, ZERO #blk, ZERO private keys;

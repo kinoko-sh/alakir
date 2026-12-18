@@ -306,13 +306,12 @@ try:
     #     Wasm OutOfFuel/trap aborts + mTLS admin + parallel multi-core `/w/demo/cpu/20000` workers!
     admin_ctx = mtls_ctx("admin.pem", "admin.key.pem")
     v1_bundle_path = os.path.join(bundle_dir, "user_worker_v1.bundle")
-    has_user_bundle = os.path.isfile(v1_bundle_path)
-    if has_user_bundle:
-        with open(v1_bundle_path, "rb") as f:
-            v1_bundle = f.read()
-        st, b = mtls_req(mtls_p, "POST", "/admin/deploy/demo", admin_ctx, body=v1_bundle, timeout=10.0)
-        assert st == 200 and "deployed demo v1" in b, f"HVF user-worker deploy failed: {st} {b!r}"
-        print(f"    mTLS :8443 live deploy demo v1 ({len(v1_bundle)}B) -> {b.strip()}")
+    assert os.path.isfile(v1_bundle_path), f"missing {v1_bundle_path} (run test-qemu.sh first)"
+    with open(v1_bundle_path, "rb") as f:
+        v1_bundle = f.read()
+    st, b = mtls_req(mtls_p, "POST", "/admin/deploy/demo", admin_ctx, body=v1_bundle, timeout=10.0)
+    assert st == 200 and "deployed demo v1" in b, f"HVF user-worker deploy failed: {st} {b!r}"
+    print(f"    mTLS :8443 live deploy demo v1 ({len(v1_bundle)}B) -> {b.strip()}")
 
     committed_kv: dict[str, str] = {}
     kv_lock = threading.Lock()
@@ -383,20 +382,18 @@ try:
         futs = [ex.submit(kv_writer, w) for w in range(4)]
         futs += [ex.submit(counter_and_abort_worker, w) for w in range(3)]
         futs.append(ex.submit(mtls_poller))
-        if has_user_bundle:
-            futs += [ex.submit(user_wasm_storm, w) for w in range(3)]
+        futs += [ex.submit(user_wasm_storm, w) for w in range(3)]
         for f in futs:
             f.result()
 
     assert not errors, f"SMP storm errors: {errors[:10]}"
     assert len(committed_kv) == 4, f"expected 4 committed keys, got {committed_kv}"
 
-    if has_user_bundle:
-        st, wstat = mtls_req(mtls_p, "GET", "/admin/workers", admin_ctx, timeout=6.0)
-        assert st == 200, f"/admin/workers failed: {st} {wstat!r}"
-        wm = parse_status(wstat)
-        assert int(wm["w0_reqs"]) > 0 and int(wm["w1_reqs"]) > 0, f"expected BOTH workers active on HVF: {wm}"
-        print(f"    Multi-core user-worker SMP stats: {wstat.strip()}")
+    st, wstat = mtls_req(mtls_p, "GET", "/admin/workers", admin_ctx, timeout=6.0)
+    assert st == 200, f"/admin/workers failed: {st} {wstat!r}"
+    wm = parse_status(wstat)
+    assert int(wm["w0_reqs"]) > 0 and int(wm["w1_reqs"]) > 0, f"expected BOTH workers active on HVF: {wm}"
+    print(f"    Multi-core user-worker SMP stats: {wstat.strip()}")
 
     st, status_body = http_req(http_p, "GET", "/raft/status")
     assert st == 200, status_body

@@ -73,6 +73,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 1024;
 const HTTP_REQ_BUF_LEN: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_REQ_BODY_LEN;
 const HTTP_RESP_BUF_LEN: usize = 1024;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
+const _: () = assert!(WORKER_COUNT == 2);
 
 #[repr(C, align(4096))]
 struct NetDmaMeta {
@@ -518,7 +519,7 @@ enum SubmitOutcome {
 
 /// Non-blocking enqueue of a parsed HTTP request onto either `SHM_NET_WASM` (`wasm-sys`)
 /// or least-loaded round-robin `SHM_NET_WORKER{0,1}` (`wasm-worker-{0,1}` for `/w/*`).
-/// Returns `Err(SysError)` if a peer exited or corrupted its ring so the node fails loudly.
+/// Dead/corrupt user workers are quarantined cleanly (never crashing `netd` or node ingress!).
 #[allow(clippy::too_many_arguments)]
 fn enqueue_http_request(
     method: &[u8],
@@ -528,6 +529,7 @@ fn enqueue_http_request(
     net_sq: &mut Producer<NetSqe, NET_RING_CAP>,
     worker_sq: &mut [Producer<NetSqe, NET_RING_CAP>; WORKER_COUNT],
     worker_inflight: &mut [usize; WORKER_COUNT],
+    worker_dead: &mut [bool; WORKER_COUNT],
     worker_rr: &mut usize,
     _now_ms: u64,
     _shutdown_deadline_ms: &mut Option<u64>,
@@ -550,28 +552,49 @@ fn enqueue_http_request(
     sqe.len = frame_len as u32;
 
     if path.starts_with(b"/w/") {
-        // Least-loaded worker selection with round-robin tie-breaker so parallel requests
-        // spread across physical SMP cores (`wasm-worker-0` & `wasm-worker-1`).
-        let first = if worker_inflight[0] < worker_inflight[1] {
-            0
-        } else if worker_inflight[1] < worker_inflight[0] {
-            1
-        } else {
-            let pick = *worker_rr % WORKER_COUNT;
-            *worker_rr = worker_rr.wrapping_add(1);
-            pick
+        // Least-loaded healthy worker selection with round-robin tie-breaker.
+        let first = match (worker_dead[0], worker_dead[1]) {
+            (true, true) => return Ok(SubmitOutcome::Immediate(503, "workers unavailable\n")),
+            (true, false) => 1,
+            (false, true) => 0,
+            (false, false) => {
+                if worker_inflight[0] < worker_inflight[1] {
+                    0
+                } else if worker_inflight[1] < worker_inflight[0] {
+                    1
+                } else {
+                    let pick = *worker_rr % WORKER_COUNT;
+                    *worker_rr = worker_rr.wrapping_add(1);
+                    pick
+                }
+            }
         };
         let order = [first, 1 - first];
         let eps = [NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP];
         for w in order {
+            if worker_dead[w] {
+                continue;
+            }
             match worker_sq[w].try_push(sqe) {
-                Ok(()) => {
-                    worker_inflight[w] = worker_inflight[w].saturating_add(1);
-                    user::notify(eps[w])?;
-                    return Ok(SubmitOutcome::Enqueued(req_id, ReqTarget::Worker(w)));
-                }
+                Ok(()) => match user::notify(eps[w]) {
+                    Ok(()) => {
+                        worker_inflight[w] = worker_inflight[w].saturating_add(1);
+                        return Ok(SubmitOutcome::Enqueued(req_id, ReqTarget::Worker(w)));
+                    }
+                    Err(e) => {
+                        uprintln!("{TAG}: quarantining dead wasm-worker-{w} on notify ({e})");
+                        worker_dead[w] = true;
+                        worker_inflight[w] = 0;
+                        continue;
+                    }
+                },
                 Err(RingErr::Full) => continue,
-                Err(RingErr::CorruptPeer) => return Err(SysError::Fault),
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} SQ ring");
+                    worker_dead[w] = true;
+                    worker_inflight[w] = 0;
+                    continue;
+                }
             }
         }
         return Ok(SubmitOutcome::Immediate(503, "busy\n"));
@@ -632,6 +655,7 @@ fn run() -> Result<(), SysError> {
         unsafe { Consumer::new(&raw const (*w1_chan).cq) },
     ];
     let mut worker_inflight = [0usize; WORKER_COUNT];
+    let mut worker_dead = [false; WORKER_COUNT];
     let mut worker_rr = 0usize;
 
     // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty).
@@ -1410,17 +1434,22 @@ fn run() -> Result<(), SysError> {
             }
         }
         for (w, wcq) in worker_cq.iter_mut().enumerate() {
+            if worker_dead[w] {
+                continue;
+            }
             for _ in 0..NET_RING_CAP {
                 let cqe = match wcq.try_pop() {
                     Ok(Some(c)) => c,
                     Ok(None) => break,
                     Err(_) => {
-                        uprintln!("{TAG}: wasm-worker-{w} CQ ring corrupt -- exiting loudly");
-                        drop(stack);
-                        pci_handle.reset();
-                        return Err(SysError::Fault);
+                        uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} CQ ring");
+                        worker_dead[w] = true;
+                        worker_inflight[w] = 0;
+                        break;
                     }
                 };
+                // Track `worker_inflight[w]` strictly by ring push/pop (even for late/timed-out CQEs).
+                worker_inflight[w] = worker_inflight[w].saturating_sub(1);
                 let idx = (cqe.req_id >> 32) as usize;
                 if let Some(conn) = conns.get_mut(idx)
                     && conn.active
@@ -1429,7 +1458,6 @@ fn run() -> Result<(), SysError> {
                 {
                     conn.in_flight_req_id = None;
                     conn.in_flight_target = None;
-                    worker_inflight[w] = worker_inflight[w].saturating_sub(1);
                     let resp = format_cqe_response(&cqe);
                     let bytes = resp.as_bytes();
                     let mut sock = stack.tcp_socket(conn.handle);
@@ -1441,6 +1469,27 @@ fn run() -> Result<(), SysError> {
                     conn.replied = true;
                     conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
                 }
+            }
+        }
+        // Fail any active HTTP connections awaiting a newly quarantined dead worker with 502.
+        for conn in &mut conns {
+            if conn.active
+                && !conn.replied
+                && let Some(ReqTarget::Worker(w)) = conn.in_flight_target
+                && worker_dead[w]
+            {
+                conn.in_flight_req_id = None;
+                conn.in_flight_target = None;
+                let resp = write_static_response(502, "worker unavailable\n");
+                let bytes = resp.as_bytes();
+                let mut sock = stack.tcp_socket(conn.handle);
+                if sock.send_slice(bytes) == Ok(bytes.len()) {
+                    sock.close();
+                } else {
+                    sock.abort();
+                }
+                conn.replied = true;
+                conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
             }
         }
 
@@ -1463,9 +1512,7 @@ fn run() -> Result<(), SysError> {
                 if let Some(_req_id) = conn.in_flight_req_id {
                     if now_ms >= conn.deadline_ms {
                         conn.in_flight_req_id = None;
-                        if let Some(ReqTarget::Worker(w)) = conn.in_flight_target.take() {
-                            worker_inflight[w] = worker_inflight[w].saturating_sub(1);
-                        }
+                        conn.in_flight_target = None;
                         let resp = write_static_response(504, "gateway timeout\n");
                         let bytes = resp.as_bytes();
                         if sock.send_slice(bytes) == Ok(bytes.len()) {
@@ -1519,6 +1566,7 @@ fn run() -> Result<(), SysError> {
                                         &mut net_sq,
                                         &mut worker_sq,
                                         &mut worker_inflight,
+                                        &mut worker_dead,
                                         &mut worker_rr,
                                         now_ms,
                                         &mut shutdown_deadline_ms,
@@ -1583,9 +1631,7 @@ fn run() -> Result<(), SysError> {
             if !sock.is_open() {
                 conn.active = false;
                 conn.in_flight_req_id = None;
-                if let Some(ReqTarget::Worker(w)) = conn.in_flight_target.take() {
-                    worker_inflight[w] = worker_inflight[w].saturating_sub(1);
-                }
+                conn.in_flight_target = None;
             }
         }
 

@@ -69,7 +69,7 @@ pub extern "C" fn alakir_step(ptr: u32, len: u32) -> u64 {
         let greeting: &[u8] = b"user-worker v1\n";
         let _ = batch.push_reply_http(req_id, 200, greeting);
     } else if method == b"POST" && path == b"/echo" {
-        let mut resp = FmtBuf::<512>::new();
+        let mut resp = FmtBuf::<520>::new();
         let _ = resp.push_bytes(b"echo:");
         let _ = resp.push_bytes(body);
         let _ = resp.push_bytes(b"\n");

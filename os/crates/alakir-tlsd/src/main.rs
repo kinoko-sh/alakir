@@ -22,28 +22,29 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{Ordering, fence};
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
-    EGRESS_TARGET_S3, FmtBuf, HttpRespParse, MAX_DEPLOY_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
-    MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN, decode_egress_wire,
-    encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
+    EGRESS_TARGET_S3, FmtBuf, HttpRespParse, MAX_DEPLOY_APP_NAME_LEN, MAX_DEPLOY_BUNDLE_BYTES,
+    MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN,
+    decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
     find_http_header_end, is_valid_app_name, parse_deploy_bundle,
     parse_http_request_head_with_max_body, parse_http_response,
 };
 use alakir_ring::{
-    Consumer, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm, NET_PAYLOAD_BYTES,
-    NET_RING_CAP, NetSqe, NetTlsChannel, NetWasmChannel, Producer, RingErr, TLS_CHUNK_BYTES,
-    TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
-    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA,
-    TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    Consumer, DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, NET_PAYLOAD_BYTES, NET_RING_CAP, NetSqe, NetTlsChannel,
+    NetWasmChannel, Producer, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED,
+    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
+    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS,
+    TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     CapSlot, ElfId, MAX_CAPS, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP,
     TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1,
     TLSD_CAP_SHM_WASM, TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr,
-    WASM_TLSD_BADGE, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
+    WASM_TLSD_BADGE, WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
 use alakir_tls_crypto::{
@@ -70,15 +71,25 @@ const SHM_WACK0_VA: VirtAddr = VirtAddr(0x0330_0000);
 const SHM_WACK1_VA: VirtAddr = VirtAddr(0x0331_0000);
 
 const MAX_TLS_SESSIONS: usize = 16;
+const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
 const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
 const MAX_PLAIN_BUF: usize = 16 * 1024;
 const MAX_ADMIN_HEADER_BYTES: usize = 2048;
-const MAX_ADMIN_PLAIN_BUF: usize = MAX_ADMIN_HEADER_BYTES + MAX_DEPLOY_BUNDLE_BYTES;
+/// Initial pre-header `rx_plain` cap for `ServerAdmin`: fits 1 full 16 KiB TLS 1.3 record + headers
+/// before headers are parsed, preventing pre-header memory amplification on the 4 MiB `tlsd` heap.
+const INITIAL_ADMIN_PLAIN_CAP: usize = 18 * 1024;
 const MAX_TX_PLAIN_QUEUE: usize = 8;
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
+const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
 const EGRESS_TIMEOUT_MS: u64 = 6_000;
 const DEPLOY_TIMEOUT_MS: u64 = 4_000;
 const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
+
+const _: () = assert!(WORKER_COUNT == 2);
+const _: () = assert!(
+    MAX_DEPLOY_BUNDLE_BYTES <= DEPLOY_SHM_MAX_BUNDLE
+        && MAX_DEPLOY_APP_NAME_LEN <= DEPLOY_SHM_APP_NAME_CAP
+);
 
 // S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
 const S3_HOST_SNI: &str = "s3.alakir.internal";
@@ -95,9 +106,18 @@ static NODE3_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_DER"));
 static NODE3_KEY_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE3_KEY_DER"));
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeployPhase {
+    Preparing,
+    Committing,
+    Aborting { ok0: bool, ok1: bool },
+}
+
 struct ActiveDeploy {
     conn_id: u64,
-    seq: u64,
+    deploy_num: u64,
+    phase_seq: u64,
+    phase: DeployPhase,
     app: String,
     version: u32,
     started_ms: u64,
@@ -151,7 +171,9 @@ struct TlsSession {
     rx_cipher: Vec<u8>,
     tx_cipher: VecDeque<u8>,
     rx_plain: Vec<u8>,
+    rx_plain_cap: usize,
     tx_plain: VecDeque<Vec<u8>>,
+    admin_headers_checked: bool,
     admin_req_sent: bool,
     egress_replied: bool,
     peer_closed: bool,
@@ -178,7 +200,13 @@ impl TlsSession {
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
             rx_plain: Vec::new(),
+            rx_plain_cap: if role == TlsRole::ServerAdmin {
+                INITIAL_ADMIN_PLAIN_CAP
+            } else {
+                MAX_PLAIN_BUF
+            },
             tx_plain: VecDeque::new(),
+            admin_headers_checked: false,
             admin_req_sent: false,
             egress_replied: false,
             peer_closed: false,
@@ -207,7 +235,9 @@ impl TlsSession {
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
             rx_plain: Vec::new(),
+            rx_plain_cap: MAX_PLAIN_BUF,
             tx_plain: VecDeque::new(),
+            admin_headers_checked: false,
             admin_req_sent: false,
             egress_replied: false,
             peer_closed: false,
@@ -239,7 +269,9 @@ impl TlsSession {
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
             rx_plain: Vec::new(),
+            rx_plain_cap: MAX_PLAIN_BUF,
             tx_plain,
+            admin_headers_checked: false,
             admin_req_sent: false,
             egress_replied: false,
             peer_closed: false,
@@ -322,11 +354,7 @@ impl TlsSession {
                 return;
             }
             let authed = self.authed.is_some();
-            let max_plain_buf = if self.role == TlsRole::ServerAdmin {
-                MAX_ADMIN_PLAIN_BUF
-            } else {
-                MAX_PLAIN_BUF
-            };
+            let max_plain_buf = self.rx_plain_cap;
             let want_close_notify = self.close_after_tx
                 && self.tx_plain.is_empty()
                 && !self.close_notify_sent
@@ -380,6 +408,14 @@ impl TlsSession {
                 return;
             }
             if !step.progressed || step.stop {
+                break;
+            }
+            // Pause `ServerAdmin` decryption as soon as HTTP headers are complete so step 3 can
+            // validate headers & raise `rx_plain_cap` (or reject early) before decrypting record 2+.
+            if self.role == TlsRole::ServerAdmin
+                && !self.admin_headers_checked
+                && find_http_header_end(&self.rx_plain).is_some()
+            {
                 break;
             }
         }
@@ -697,22 +733,83 @@ fn push_net_cq_or_queue(
     }
 }
 
-fn publish_deploy_bundle(shm: *mut DeployShm, seq: u64, app: &[u8], bundle: &[u8]) {
-    debug_assert!(app.len() <= DEPLOY_SHM_APP_NAME_CAP && bundle.len() <= DEPLOY_SHM_MAX_BUNDLE);
-    // Safety: `tlsd` is the sole ReadWrite writer to `DeployShm`; workers only read after observing
-    // the monotonically increasing `seq` via `Acquire`, and `tlsd` waits for both worker acks
-    // before reusing `DeployShm`.
-    unsafe {
-        ptr::write_volatile(&raw mut (*shm).app_len, app.len() as u32);
-        ptr::copy_nonoverlapping(app.as_ptr(), (&raw mut (*shm).app_name).cast::<u8>(), app.len());
-        ptr::write_volatile(&raw mut (*shm).bundle_len, bundle.len() as u32);
-        ptr::copy_nonoverlapping(
-            bundle.as_ptr(),
-            (&raw mut (*shm).bundle).cast::<u8>(),
-            bundle.len(),
-        );
-        (*shm).seq.store(seq, Ordering::Release);
+/// Volatile byte copy into `DeployShm` (never relies on non-volatile `memcpy` on shared memory).
+unsafe fn volatile_copy_to_shm(src: &[u8], dst: *mut u8) {
+    for (i, &b) in src.iter().enumerate() {
+        unsafe { ptr::write_volatile(dst.add(i), b) };
     }
+}
+
+/// Publish a 2-phase deploy command (`PREPARE` / `COMMIT` / `ABORT`) under an even/odd seqlock.
+/// Returns the committed even sequence number (`last_seq` advances by +2).
+fn publish_deploy_seqlock(
+    shm: *mut DeployShm,
+    last_seq: &mut u64,
+    op: u32,
+    app: &[u8],
+    bundle: &[u8],
+) -> Option<u64> {
+    if app.len() > DEPLOY_SHM_APP_NAME_CAP || bundle.len() > DEPLOY_SHM_MAX_BUNDLE {
+        return None;
+    }
+    let odd = last_seq.checked_add(1)?;
+    let even = odd.checked_add(1)?;
+    // Safety: `tlsd` is the sole ReadWrite writer to `DeployShm` and never publishes until every
+    // non-quarantined worker has acked `>= fenced_seq`; odd/even seqlock provides secondary tear
+    // detection on the reader side.
+    unsafe {
+        (*shm).seq.store(odd, Ordering::Release);
+        fence(Ordering::SeqCst);
+        ptr::write_volatile(&raw mut (*shm).op, op);
+        ptr::write_volatile(&raw mut (*shm).app_len, app.len() as u32);
+        ptr::write_volatile(&raw mut (*shm).bundle_len, bundle.len() as u32);
+        if !app.is_empty() {
+            volatile_copy_to_shm(app, (&raw mut (*shm).app_name).cast::<u8>());
+        }
+        if !bundle.is_empty() {
+            volatile_copy_to_shm(bundle, (&raw mut (*shm).bundle).cast::<u8>());
+        }
+        (*shm).seq.store(even, Ordering::Release);
+    }
+    *last_seq = even;
+    Some(even)
+}
+
+fn workers_caught_up(
+    wacks: [*const WorkerAckShm; WORKER_COUNT],
+    worker_dead: [bool; WORKER_COUNT],
+    target_seq: u64,
+) -> bool {
+    if target_seq == 0 {
+        return true;
+    }
+    for w in 0..WORKER_COUNT {
+        if worker_dead[w] {
+            continue;
+        }
+        let s = unsafe { (*wacks[w]).ack_seq.load(Ordering::Acquire) };
+        if s < target_seq {
+            return false;
+        }
+    }
+    true
+}
+
+fn notify_workers(worker_dead: &mut [bool; WORKER_COUNT]) -> bool {
+    let eps = [TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP];
+    let mut all_ok = true;
+    for w in 0..WORKER_COUNT {
+        if worker_dead[w] {
+            all_ok = false;
+            continue;
+        }
+        if let Err(e) = user::notify(eps[w]) {
+            uprintln!("{TAG}: quarantining dead wasm-worker-{w} on notify ({e})");
+            worker_dead[w] = true;
+            all_ok = false;
+        }
+    }
+    all_ok
 }
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
@@ -747,7 +844,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     )?;
     user::expect_err(user::spawn(ElfId::Init, 0), SysError::Perm, TAG, "spawn")?;
     user::expect_err(
-        user::new_shared(1, CapSlot(5)),
+        user::new_shared(1, CapSlot(9)),
         SysError::Perm,
         TAG,
         "new_shared",
@@ -805,18 +902,35 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     if shm_wack0.len() < core::mem::size_of::<WorkerAckShm>() {
         return Err(SysError::InvalidArg);
     }
-    let wack0 = unsafe { &*(shm_wack0.as_ptr().cast::<WorkerAckShm>()) };
+    // Verify EL1 mapped `WorkerAckShm` strictly `PagePerm::UserRo` in `tlsd`!
+    user::expect_err(
+        user::getrandom_raw(SHM_WACK0_VA, 16),
+        SysError::Fault,
+        TAG,
+        "wack0 UserRo check",
+    )?;
+    let wack0 = shm_wack0.as_ptr().cast::<WorkerAckShm>() as *const WorkerAckShm;
 
     let shm_wack1 = user::map_shared(TLSD_CAP_SHM_WACK1, SHM_WACK1_VA)?;
     if shm_wack1.len() < core::mem::size_of::<WorkerAckShm>() {
         return Err(SysError::InvalidArg);
     }
-    let wack1 = unsafe { &*(shm_wack1.as_ptr().cast::<WorkerAckShm>()) };
+    user::expect_err(
+        user::getrandom_raw(SHM_WACK1_VA, 16),
+        SysError::Fault,
+        TAG,
+        "wack1 UserRo check",
+    )?;
+    let wack1 = shm_wack1.as_ptr().cast::<WorkerAckShm>() as *const WorkerAckShm;
+    let wacks = [wack0, wack1];
 
     let deploy_pubkey: [u8; 32] = DEPLOY_PUBKEY_RAW
         .try_into()
         .map_err(|_| SysError::InvalidArg)?;
-    let mut next_deploy_seq = 1u64;
+    let mut deploy_seqlock = 0u64;
+    let mut fenced_seq = 0u64;
+    let mut next_deploy_num = 1u64;
+    let mut worker_dead = [false; WORKER_COUNT];
     let mut active_deploy: Option<ActiveDeploy> = None;
 
     let mut s3_endpoint: Option<([u8; 4], u16)> = None;
@@ -838,54 +952,116 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         let now_ms = user::clock_ms();
         set_uptime_secs(now_ms / 1000);
 
-        // 0. Check whether an in-flight Ed25519-signed user Wasm deploy has been acked by both workers.
-        if let Some(dep) = active_deploy.as_ref() {
-            let s0 = wack0.ack_seq.load(Ordering::Acquire);
-            let s1 = wack1.ack_seq.load(Ordering::Acquire);
-            if s0 == dep.seq && s1 == dep.seq {
-                let ok0 = wack0.ack_ok.load(Ordering::Relaxed) == 1;
-                let ok1 = wack1.ack_ok.load(Ordering::Relaxed) == 1;
-                let dep = active_deploy.take().unwrap();
-                let (status, msg) = if ok0 && ok1 {
-                    (
-                        200u16,
-                        format!(
-                            "deployed {} v{} seq={} workers=2\n",
-                            dep.app, dep.version, dep.seq
-                        ),
-                    )
-                } else {
-                    (
-                        500u16,
-                        format!(
+        // 0. Drive 2-phase seqlock deploy (`PREPARE` -> `COMMIT` | `ABORT`) so both workers
+        //    converge atomically on the exact same `(app, version)` with zero split-brain.
+        if let Some(dep) = active_deploy.as_mut() {
+            if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
+                match dep.phase {
+                    DeployPhase::Preparing => {
+                        let ok0 = !worker_dead[0]
+                            && unsafe { (*wack0).ack_ok.load(Ordering::Relaxed) } == 1;
+                        let ok1 = !worker_dead[1]
+                            && unsafe { (*wack1).ack_ok.load(Ordering::Relaxed) } == 1;
+                        let (next_op, next_phase) = if ok0 && ok1 {
+                            (DEPLOY_OP_COMMIT, DeployPhase::Committing)
+                        } else {
+                            (DEPLOY_OP_ABORT, DeployPhase::Aborting { ok0, ok1 })
+                        };
+                        if let Some(seq2) =
+                            publish_deploy_seqlock(deploy_shm, &mut deploy_seqlock, next_op, &[], &[])
+                        {
+                            dep.phase = next_phase;
+                            dep.phase_seq = seq2;
+                            let _ = notify_workers(&mut worker_dead);
+                        } else {
+                            let dep = active_deploy.take().unwrap();
+                            if let Some(sess) = sessions
+                                .iter_mut()
+                                .flatten()
+                                .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
+                            {
+                                sess.tx_plain.push_back(format_http_response(
+                                    500,
+                                    b"deploy sequence exhausted\n",
+                                ));
+                                sess.close_after_tx = true;
+                                sess.drive(self_node_id, &mut scratch);
+                            }
+                        }
+                    }
+                    DeployPhase::Committing => {
+                        let ok0 = !worker_dead[0]
+                            && unsafe { (*wack0).ack_ok.load(Ordering::Relaxed) } == 1;
+                        let ok1 = !worker_dead[1]
+                            && unsafe { (*wack1).ack_ok.load(Ordering::Relaxed) } == 1;
+                        let dep = active_deploy.take().unwrap();
+                        let (status, msg) = if ok0 && ok1 {
+                            (
+                                200u16,
+                                format!(
+                                    "deployed {} v{} seq={} workers=2\n",
+                                    dep.app, dep.version, dep.deploy_num
+                                ),
+                            )
+                        } else {
+                            (
+                                500u16,
+                                format!(
+                                    "deploy commit failed {} v{} (w0={} w1={})\n",
+                                    dep.app,
+                                    dep.version,
+                                    if ok0 { "ok" } else { "err" },
+                                    if ok1 { "ok" } else { "err" },
+                                ),
+                            )
+                        };
+                        if let Some(sess) = sessions
+                            .iter_mut()
+                            .flatten()
+                            .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
+                        {
+                            sess.tx_plain
+                                .push_back(format_http_response(status, msg.as_bytes()));
+                            sess.close_after_tx = true;
+                            sess.drive(self_node_id, &mut scratch);
+                        }
+                    }
+                    DeployPhase::Aborting { ok0, ok1 } => {
+                        let dep = active_deploy.take().unwrap();
+                        let msg = format!(
                             "deploy failed {} v{} (w0={} w1={})\n",
                             dep.app,
                             dep.version,
                             if ok0 { "ok" } else { "err" },
                             if ok1 { "ok" } else { "err" },
-                        ),
-                    )
-                };
-                if let Some(sess) = sessions
-                    .iter_mut()
-                    .flatten()
-                    .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
-                {
-                    sess.tx_plain
-                        .push_back(format_http_response(status, msg.as_bytes()));
-                    sess.close_after_tx = true;
-                    sess.drive(self_node_id, &mut scratch);
+                        );
+                        if let Some(sess) = sessions
+                            .iter_mut()
+                            .flatten()
+                            .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
+                        {
+                            sess.tx_plain
+                                .push_back(format_http_response(500, msg.as_bytes()));
+                            sess.close_after_tx = true;
+                            sess.drive(self_node_id, &mut scratch);
+                        }
+                    }
                 }
                 did_work = true;
             } else if now_ms.saturating_sub(dep.started_ms) >= DEPLOY_TIMEOUT_MS {
+                // Fence `DeployShm` until every live worker acknowledges `>= fenced_seq` so a
+                // subsequent deploy can NEVER overwrite `DeployShm` while a slow worker reads it!
+                fenced_seq = deploy_seqlock;
                 let dep = active_deploy.take().unwrap();
                 if let Some(sess) = sessions
                     .iter_mut()
                     .flatten()
                     .find(|s| s.conn_id == dep.conn_id && s.role == TlsRole::ServerAdmin)
                 {
-                    sess.tx_plain
-                        .push_back(format_http_response(504, b"deploy timeout\n"));
+                    sess.tx_plain.push_back(format_http_response(
+                        504,
+                        b"deploy timeout (outcome unknown)\n",
+                    ));
                     sess.close_after_tx = true;
                     sess.drive(self_node_id, &mut scratch);
                 }
@@ -977,7 +1153,15 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             *s = None;
                         }
                     }
-                    let placed = if let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                    let admin_cap_ok = role != TlsRole::ServerAdmin
+                        || sessions
+                            .iter()
+                            .flatten()
+                            .filter(|s| s.role == TlsRole::ServerAdmin)
+                            .count()
+                            < MAX_ADMIN_SESSIONS;
+                    let placed = if admin_cap_ok
+                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
                         && let Some(sess) =
                             TlsSession::new_server(rec.conn_id, role, srv_cfg.clone(), now_ms)
                     {
@@ -1055,6 +1239,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 }
                 TLS_NET_RX_DATA => {
                     let len = (rec.len as usize).min(TLS_CHUNK_BYTES);
+                    let mut pause_for_admin_hdrs = false;
                     if let Some(sess) = sessions
                         .iter_mut()
                         .flatten()
@@ -1065,7 +1250,16 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         } else {
                             sess.rx_cipher.extend_from_slice(&rec.data[..len]);
                             sess.drive(self_node_id, &mut scratch);
+                            if sess.role == TlsRole::ServerAdmin
+                                && !sess.admin_headers_checked
+                                && find_http_header_end(&sess.rx_plain).is_some()
+                            {
+                                pause_for_admin_hdrs = true;
+                            }
                         }
+                    }
+                    if pause_for_admin_hdrs {
+                        break;
                     }
                 }
                 TLS_NET_CLOSED => {
@@ -1198,10 +1392,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             let Some(sess) = slot.as_mut() else {
                 continue;
             };
-            // Close stalled unauthenticated handshakes (:9000 slowloris defense) & timed-out egress.
+            // Close stalled unauthenticated handshakes (:9000 slowloris defense), timed-out egress,
+            // and stalled/idle post-handshake `:8443` admin sessions.
             if !sess.closing {
                 let elapsed = now_ms.saturating_sub(sess.created_ms);
                 if (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
+                    || (sess.role == TlsRole::ServerAdmin && elapsed >= ADMIN_REQ_TIMEOUT_MS)
                     || (matches!(sess.role, TlsRole::ClientEgress { .. })
                         && elapsed >= EGRESS_TIMEOUT_MS)
                 {
@@ -1210,6 +1406,17 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
 
             sess.drive(self_node_id, &mut scratch);
+
+            // Clean up admin sessions whose peer sent TLS `close_notify` with 0 or incomplete bytes.
+            if !sess.closing
+                && sess.role == TlsRole::ServerAdmin
+                && !sess.admin_req_sent
+                && sess.peer_closed
+            {
+                sess.rx_plain = Vec::new();
+                sess.rx_plain_cap = 0;
+                sess.closing = true;
+            }
 
             // Process decrypted application plaintext.
             if !sess.closing && !sess.rx_plain.is_empty() {
@@ -1260,19 +1467,21 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             if let Some(hdr_end) = find_http_header_end(&sess.rx_plain) {
                                 if hdr_end > MAX_ADMIN_HEADER_BYTES {
                                     sess.admin_req_sent = true;
+                                    sess.rx_plain_cap = 0;
                                     sess.tx_plain
                                         .push_back(format_http_response(431, b"headers too large\n"));
                                     sess.close_after_tx = true;
-                                    sess.rx_plain.clear();
+                                    sess.rx_plain = Vec::new();
                                     sess.drive(self_node_id, &mut scratch);
                                     did_work = true;
                                 } else if has_cross_site_browser_headers(&sess.rx_plain[..hdr_end])
                                 {
                                     sess.admin_req_sent = true;
+                                    sess.rx_plain_cap = 0;
                                     sess.tx_plain
                                         .push_back(format_http_response(403, b"csrf rejected\n"));
                                     sess.close_after_tx = true;
-                                    sess.rx_plain.clear();
+                                    sess.rx_plain = Vec::new();
                                     sess.drive(self_node_id, &mut scratch);
                                     did_work = true;
                                 } else {
@@ -1282,6 +1491,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     ) {
                                         Err(status) => {
                                             sess.admin_req_sent = true;
+                                            sess.rx_plain_cap = 0;
                                             let msg: &[u8] = if status == 413 {
                                                 b"payload too large\n"
                                             } else {
@@ -1298,29 +1508,78 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             let is_deploy = method == b"POST"
                                                 && path.starts_with(b"/admin/deploy/");
                                             let total_needed = hdr_end + cl;
+
+                                            // Pre-body admission: reject oversize non-deploy bodies,
+                                            // invalid app names, busy/fenced deploys, dead workers,
+                                            // or OOM BEFORE allocating or buffering up to 240 KiB!
+                                            let mut early_err: Option<(u16, &'static [u8])> = None;
+                                            let mut need_reserve = false;
                                             if !is_deploy && cl > MAX_HTTP_REQ_BODY_LEN {
-                                                sess.admin_req_sent = true;
-                                                sess.tx_plain.push_back(format_http_response(
-                                                    413,
-                                                    b"payload too large\n",
-                                                ));
-                                                sess.close_after_tx = true;
-                                                sess.rx_plain = Vec::new();
-                                                sess.drive(self_node_id, &mut scratch);
-                                                did_work = true;
+                                                early_err = Some((413, b"payload too large\n"));
                                             } else if sess.rx_plain.len() > total_needed {
-                                                // Reject unexpected trailing pipelined bytes.
+                                                early_err = Some((400, b"bad request\n"));
+                                            } else if !sess.admin_headers_checked {
+                                                if is_deploy {
+                                                    let app_bytes = &path[b"/admin/deploy/".len()..];
+                                                    if !is_valid_app_name(app_bytes) {
+                                                        early_err = Some((400, b"bad app name\n"));
+                                                    } else if worker_dead[0] || worker_dead[1] {
+                                                        early_err =
+                                                            Some((503, b"worker unavailable\n"));
+                                                    } else if active_deploy.is_some()
+                                                        || !workers_caught_up(
+                                                            wacks,
+                                                            worker_dead,
+                                                            fenced_seq,
+                                                        )
+                                                    {
+                                                        early_err =
+                                                            Some((409, b"deploy in progress\n"));
+                                                    }
+                                                }
+                                                if early_err.is_none() {
+                                                    if sess.rx_plain.len() < total_needed {
+                                                        need_reserve = true;
+                                                    } else {
+                                                        sess.admin_headers_checked = true;
+                                                    }
+                                                }
+                                            }
+
+                                            if early_err.is_none() && need_reserve {
+                                                let extra =
+                                                    total_needed.saturating_sub(sess.rx_plain.len());
+                                                if sess.rx_plain.try_reserve_exact(extra).is_err() {
+                                                    early_err = Some((503, b"out of memory\n"));
+                                                } else {
+                                                    sess.rx_plain_cap = total_needed;
+                                                    sess.admin_headers_checked = true;
+                                                    sess.drive(self_node_id, &mut scratch);
+                                                    did_work = true;
+                                                }
+                                                if let Some((status, msg)) = early_err {
+                                                    sess.admin_req_sent = true;
+                                                    sess.rx_plain_cap = 0;
+                                                    sess.tx_plain.push_back(format_http_response(
+                                                        status, msg,
+                                                    ));
+                                                    sess.close_after_tx = true;
+                                                    sess.rx_plain = Vec::new();
+                                                    sess.drive(self_node_id, &mut scratch);
+                                                    did_work = true;
+                                                }
+                                            } else if let Some((status, msg)) = early_err {
                                                 sess.admin_req_sent = true;
-                                                sess.tx_plain.push_back(format_http_response(
-                                                    400,
-                                                    b"bad request\n",
-                                                ));
+                                                sess.rx_plain_cap = 0;
+                                                sess.tx_plain
+                                                    .push_back(format_http_response(status, msg));
                                                 sess.close_after_tx = true;
                                                 sess.rx_plain = Vec::new();
                                                 sess.drive(self_node_id, &mut scratch);
                                                 did_work = true;
                                             } else if sess.rx_plain.len() == total_needed {
                                                 sess.admin_req_sent = true;
+                                                sess.rx_plain_cap = 0;
                                                 let body = &sess.rx_plain[hdr_end..total_needed];
                                                 if method == b"POST" && path == b"/admin/egress/s3" {
                                                     if let Some((ip, port)) = parse_ipv4_port(body) {
@@ -1345,14 +1604,15 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                     }
                                                     sess.close_after_tx = true;
                                                 } else if method == b"GET" && path == b"/admin/workers" {
+                                                    // Note: worker counters are untrusted self-reported telemetry.
                                                     let msg = format!(
                                                         "w0_reqs={} w0_apps={} w0_traps={} w1_reqs={} w1_apps={} w1_traps={}\n",
-                                                        wack0.reqs_served.load(Ordering::Relaxed),
-                                                        wack0.deployed_apps.load(Ordering::Relaxed),
-                                                        wack0.traps_total.load(Ordering::Relaxed),
-                                                        wack1.reqs_served.load(Ordering::Relaxed),
-                                                        wack1.deployed_apps.load(Ordering::Relaxed),
-                                                        wack1.traps_total.load(Ordering::Relaxed),
+                                                        unsafe { (*wack0).reqs_served.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack0).deployed_apps.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack0).traps_total.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack1).reqs_served.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack1).deployed_apps.load(Ordering::Relaxed) },
+                                                        unsafe { (*wack1).traps_total.load(Ordering::Relaxed) },
                                                     );
                                                     sess.tx_plain.push_back(format_http_response(
                                                         200,
@@ -1367,7 +1627,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"bad app name\n",
                                                         ));
                                                         sess.close_after_tx = true;
-                                                    } else if active_deploy.is_some() {
+                                                    } else if worker_dead[0] || worker_dead[1] {
+                                                        sess.tx_plain.push_back(format_http_response(
+                                                            503,
+                                                            b"worker unavailable\n",
+                                                        ));
+                                                        sess.close_after_tx = true;
+                                                    } else if active_deploy.is_some()
+                                                        || !workers_caught_up(
+                                                            wacks,
+                                                            worker_dead,
+                                                            fenced_seq,
+                                                        )
+                                                    {
                                                         sess.tx_plain.push_back(format_http_response(
                                                             409,
                                                             b"deploy in progress\n",
@@ -1393,40 +1665,55 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                 ),
                                                             );
                                                             sess.close_after_tx = true;
-                                                        } else {
-                                                            let seq = next_deploy_seq;
-                                                            next_deploy_seq =
-                                                                next_deploy_seq.wrapping_add(1).max(1);
-                                                            publish_deploy_bundle(
+                                                        } else if let Some(prep_seq) =
+                                                            publish_deploy_seqlock(
                                                                 deploy_shm,
-                                                                seq,
+                                                                &mut deploy_seqlock,
+                                                                DEPLOY_OP_PREPARE,
                                                                 app_bytes,
                                                                 body,
-                                                            );
+                                                            )
+                                                        {
+                                                            let deploy_num = next_deploy_num;
+                                                            next_deploy_num =
+                                                                next_deploy_num.wrapping_add(1).max(1);
                                                             let app_str = String::from(
                                                                 core::str::from_utf8(app_bytes)
                                                                     .unwrap_or("app"),
                                                             );
                                                             uprintln!(
-                                                                "{TAG}: verified Ed25519 deploy '{app_str}' v{} ({}B cwasm) seq={seq}",
+                                                                "{TAG}: verified Ed25519 deploy '{app_str}' v{} ({}B cwasm) seq={deploy_num}",
                                                                 parsed.version,
                                                                 parsed.cwasm.len()
                                                             );
-                                                            active_deploy = Some(ActiveDeploy {
-                                                                conn_id: sess.conn_id,
-                                                                seq,
-                                                                app: app_str,
-                                                                version: parsed.version,
-                                                                started_ms: now_ms,
-                                                            });
-                                                            if let Err(e) = user::notify(TLSD_CAP_WORKER0_EP) {
-                                                                uprintln!("{TAG}: FAIL worker0 notify {e}");
-                                                                return Err(e);
+                                                            if !notify_workers(&mut worker_dead) {
+                                                                fenced_seq = prep_seq;
+                                                                sess.tx_plain.push_back(
+                                                                    format_http_response(
+                                                                        503,
+                                                                        b"worker unavailable\n",
+                                                                    ),
+                                                                );
+                                                                sess.close_after_tx = true;
+                                                            } else {
+                                                                active_deploy = Some(ActiveDeploy {
+                                                                    conn_id: sess.conn_id,
+                                                                    deploy_num,
+                                                                    phase_seq: prep_seq,
+                                                                    phase: DeployPhase::Preparing,
+                                                                    app: app_str,
+                                                                    version: parsed.version,
+                                                                    started_ms: now_ms,
+                                                                });
                                                             }
-                                                            if let Err(e) = user::notify(TLSD_CAP_WORKER1_EP) {
-                                                                uprintln!("{TAG}: FAIL worker1 notify {e}");
-                                                                return Err(e);
-                                                            }
+                                                        } else {
+                                                            sess.tx_plain.push_back(
+                                                                format_http_response(
+                                                                    500,
+                                                                    b"deploy staging error\n",
+                                                                ),
+                                                            );
+                                                            sess.close_after_tx = true;
                                                         }
                                                     } else {
                                                         sess.tx_plain.push_back(format_http_response(
@@ -1482,16 +1769,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 }
                             } else if sess.rx_plain.len() > MAX_ADMIN_HEADER_BYTES {
                                 sess.admin_req_sent = true;
+                                sess.rx_plain_cap = 0;
                                 sess.tx_plain
                                     .push_back(format_http_response(431, b"headers too large\n"));
                                 sess.close_after_tx = true;
                                 sess.rx_plain = Vec::new();
                                 sess.drive(self_node_id, &mut scratch);
                                 did_work = true;
-                            }
-                            if !sess.admin_req_sent && sess.peer_closed {
-                                sess.rx_plain = Vec::new();
-                                sess.closing = true;
                             }
                         }
                     }

@@ -668,19 +668,23 @@ pub fn cert_matches_dns_name(cert_der: &[u8], ca_der: &[u8], expected_dns: &str)
 
 const DEPLOY_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-DEPLOY-V1\0";
 
-fn deploy_sign_message(app: &[u8], version: u32, cwasm: &[u8]) -> [u8; 52] {
+fn deploy_sign_message(app: &[u8], version: u32, cwasm: &[u8]) -> Option<[u8; 52]> {
+    if app.is_empty() || app.contains(&0) {
+        return None;
+    }
+    let cwasm_len = u32::try_from(cwasm.len()).ok()?;
     let mut h = Sha256::new();
     h.update(app);
     h.update([0u8]);
     h.update(version.to_le_bytes());
-    h.update((cwasm.len() as u32).to_le_bytes());
+    h.update(cwasm_len.to_le_bytes());
     h.update(cwasm);
     let digest = h.finalize();
 
     let mut msg = [0u8; 52];
     msg[..20].copy_from_slice(DEPLOY_SIGN_DOMAIN);
     msg[20..52].copy_from_slice(&digest);
-    msg
+    Some(msg)
 }
 
 /// Sign a Pulley64 `.cwasm` user-workload deploy payload with a 32-byte Ed25519 signing seed.
@@ -691,7 +695,7 @@ pub fn sign_deploy_payload(
     cwasm: &[u8],
 ) -> [u8; 64] {
     let sk = EdSigningKey::from_bytes(seed);
-    let msg = deploy_sign_message(app, version, cwasm);
+    let msg = deploy_sign_message(app, version, cwasm).expect("valid deploy app/cwasm");
     sk.sign(&msg).to_bytes()
 }
 
@@ -704,11 +708,13 @@ pub fn verify_deploy_signature(
     sig_bytes: &[u8; 64],
     cwasm: &[u8],
 ) -> bool {
+    let Some(msg) = deploy_sign_message(app, version, cwasm) else {
+        return false;
+    };
     let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
         return false;
     };
     let sig = Signature::from_bytes(sig_bytes);
-    let msg = deploy_sign_message(app, version, cwasm);
     vk.verify_strict(&msg, &sig).is_ok()
 }
 

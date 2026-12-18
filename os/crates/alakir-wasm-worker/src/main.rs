@@ -7,21 +7,24 @@
 //! - Spawned as `WORKER_COUNT` completely separate EL0 processes (`wasm-worker-0`, `wasm-worker-1`)
 //!   with separate `TTBR0_EL1` page tables, scheduled across all physical SMP cores by EL1 GICv3.
 //! - Holds ZERO MMIO, ZERO DMA, ZERO `#blk` WAL, and ZERO private key capabilities.
-//! - Maps `DeployShm` strictly `ReadOnly` (`PagePerm::UserRo`), copies deploy bundles into its
-//!   private heap (zero TOCTOU), and independently verifies the Ed25519 signature against the
-//!   trusted `deploy.pub` key BEFORE calling `unsafe { Module::deserialize(...) }`.
-//! - Enforces fuel (`2_000_000`), linear memory (`256 KiB`), stack (`64 KiB`), zero host imports,
+//! - Maps `DeployShm` strictly `ReadOnly` (`PagePerm::UserRo`, self-verified on boot via
+//!   `SYS_GETRANDOM` -> `SysError::Fault`), copies deploy bundles via volatile seqlock reads into
+//!   a pre-allocated private staging buffer (zero TOCTOU, zero per-deploy heap churn), enforces
+//!   monotonic `version > existing.version` anti-downgrade, and independently verifies the Ed25519
+//!   signature against `deploy.pub` BEFORE calling `unsafe { Module::deserialize(...) }`.
+//! - Uses a 2-phase commit protocol (`PREPARE` -> `COMMIT` | `ABORT`) so both workers converge on
+//!   the exact same `(app, version)` set with zero split-brain on partial failure.
+//! - Enforces fuel (`2_000_000`), linear memory (`512 KiB`), stack (`64 KiB`), zero host imports,
 //!   and strict HTTP-reply-only `ActorCmd` filtering (forbidding block/peer/egress commands).
 
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::vec;
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering, fence};
 
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
@@ -29,13 +32,13 @@ use alakir_os_abi::{
     encode_http_input, is_valid_app_name, parse_deploy_bundle,
 };
 use alakir_ring::{
-    Consumer, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm, NET_PAYLOAD_BYTES,
-    NET_RING_CAP, NetCqe, NetWasmChannel, Producer, RingErr, WorkerAckShm,
+    Consumer, DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetWasmChannel,
+    Producer, RingErr, WorkerAckShm,
 };
 use alakir_syscall::{
-    CapSlot, ElfId, MAX_CAPS, NETD_WORKER_BADGE, NOTIFY_BADGE, SysError, TLSD_WORKER_BADGE,
-    VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET,
-    WORKER_CAP_TLS_EP, uprintln, user,
+    CapSlot, ElfId, MAX_CAPS, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK,
+    WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::verify_deploy_signature;
 use wasmtime::{
@@ -44,7 +47,7 @@ use wasmtime::{
 };
 
 #[global_allocator]
-static HEAP: El0Heap<{ 4 * 1024 * 1024 }> = El0Heap::new();
+static HEAP: El0Heap<{ 6 * 1024 * 1024 }> = El0Heap::new();
 
 static WASMTIME_TLS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 
@@ -179,7 +182,14 @@ impl WorkerInstance {
 struct AppSlot {
     version: u32,
     module: Module,
-    inst: WorkerInstance,
+    /// `None` if re-instantiation after a trap failed (fails closed with 503; never reuses poisoned Store).
+    inst: Option<WorkerInstance>,
+}
+
+struct StagedDeploy {
+    prepare_seq: u64,
+    app_name: String,
+    slot: AppSlot,
 }
 
 fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
@@ -197,7 +207,7 @@ fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> NetCqe {
 
 fn split_worker_route(path: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = path.strip_prefix(b"/w/")?;
-    match rest.iter().position(|&b| b == b'/') {
+    match rest.iter().position(|&b| b == b'/' || b == b'?') {
         Some(pos) => {
             let app = &rest[..pos];
             let sub = &rest[pos..];
@@ -205,6 +215,63 @@ fn split_worker_route(path: &[u8]) -> Option<(&[u8], &[u8])> {
         }
         None => (!rest.is_empty()).then_some((rest, b"/")),
     }
+}
+
+/// Volatile copy-once byte copy out of shared memory (never constructs `&[u8]` over SHM).
+unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = unsafe { ptr::read_volatile(src.add(i)) };
+    }
+}
+
+/// Read a consistent even seqlock snapshot from `ReadOnly` `DeployShm` into caller-owned staging buffers.
+/// Returns `Ok(Some((seq, op, app_len, bundle_len)))` if a new stable even `seq > last_seq` was captured,
+/// `Ok(None)` if no new stable sequence is ready yet (or writer is mid-update).
+fn try_read_deploy_seqlock(
+    shm: *const DeployShm,
+    last_seq: u64,
+    name_buf: &mut [u8; DEPLOY_SHM_APP_NAME_CAP],
+    bundle_buf: &mut [u8; DEPLOY_SHM_MAX_BUNDLE],
+) -> Option<(u64, u32, usize, usize)> {
+    for _ in 0..4 {
+        let s1 = unsafe { (*shm).seq.load(Ordering::Acquire) };
+        if s1 == last_seq || (s1 & 1) == 1 {
+            return None;
+        }
+        let op = unsafe { ptr::read_volatile(&raw const (*shm).op) };
+        let app_len = unsafe { ptr::read_volatile(&raw const (*shm).app_len) } as usize;
+        let bundle_len = unsafe { ptr::read_volatile(&raw const (*shm).bundle_len) } as usize;
+        if op == DEPLOY_OP_PREPARE {
+            if app_len == 0
+                || app_len > DEPLOY_SHM_APP_NAME_CAP
+                || bundle_len == 0
+                || bundle_len > DEPLOY_SHM_MAX_BUNDLE
+            {
+                fence(Ordering::Acquire);
+                let s2 = unsafe { (*shm).seq.load(Ordering::Relaxed) };
+                if s1 != s2 {
+                    continue;
+                }
+                return Some((s1, op, 0, 0));
+            }
+            unsafe {
+                volatile_copy_from_shm(
+                    (&raw const (*shm).app_name).cast::<u8>(),
+                    &mut name_buf[..app_len],
+                );
+                volatile_copy_from_shm(
+                    (&raw const (*shm).bundle).cast::<u8>(),
+                    &mut bundle_buf[..bundle_len],
+                );
+            }
+        }
+        fence(Ordering::Acquire);
+        let s2 = unsafe { (*shm).seq.load(Ordering::Relaxed) };
+        if s1 == s2 {
+            return Some((s1, op, app_len, bundle_len));
+        }
+    }
+    None
 }
 
 fn run(worker_id: u64) -> Result<(), SysError> {
@@ -262,6 +329,13 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     if shm_dep.len() < core::mem::size_of::<DeployShm>() {
         return Err(SysError::NoMem);
     }
+    // Verify EL1 genuinely mapped `DeployShm` as `PagePerm::UserRo` (SYS_GETRANDOM requires writable RAM).
+    user::expect_err(
+        user::getrandom_raw(SHM_DEPLOY_VA, 16),
+        SysError::Fault,
+        "EL0[wasm-worker]",
+        "deploy shm UserRo check",
+    )?;
     let shm_ack = user::map_shared(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
     if shm_ack.len() < core::mem::size_of::<WorkerAckShm>() {
         return Err(SysError::NoMem);
@@ -271,40 +345,101 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let mut net_sq = unsafe { Consumer::new(&raw const (*net_ch).sq) };
     let mut net_cq = unsafe { Producer::new(&raw const (*net_ch).cq) };
     let deploy_shm = shm_dep.as_ptr().cast::<DeployShm>();
-    let ack_shm = unsafe { &*(shm_ack.as_ptr().cast::<WorkerAckShm>()) };
-    ack_shm.worker_id.store(worker_id as u32, Ordering::Relaxed);
+    let ack_ptr = shm_ack.as_ptr().cast::<WorkerAckShm>();
+    unsafe {
+        (*ack_ptr).worker_id.store(worker_id as u32, Ordering::Relaxed);
+    }
 
     let engine = build_engine()?;
     let mut apps: BTreeMap<String, AppSlot> = BTreeMap::new();
+    let mut staged: Option<StagedDeploy> = None;
     let mut last_deploy_seq = 0u64;
     let mut in_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
     let mut out_buf = Box::new([0u8; MAX_ACTOR_IO_LEN]);
-    let mut pending_cqes: alloc::collections::VecDeque<NetCqe> = alloc::collections::VecDeque::new();
+    // Pre-allocated private deploy staging buffer (zero per-deploy 248 KiB heap allocation/fragmentation).
+    let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
+    let mut deploy_bundle_buf = Box::new([0u8; DEPLOY_SHM_MAX_BUNDLE]);
+    let mut pending_cqes: VecDeque<NetCqe> = VecDeque::new();
 
     uprintln!(
         "EL0[wasm-worker-{worker_id}]: ready in ring 3 (pulley64, Ed25519 verified deploy, zero MMIO, zero #blk)"
     );
 
     loop {
-        // 1. Check for a newly published Ed25519-signed deploy bundle in ReadOnly `DeployShm`.
-        let cur_seq = unsafe { (*deploy_shm).seq.load(Ordering::Acquire) };
-        if cur_seq > last_deploy_seq {
+        let mut did_work = false;
+
+        // 1. Check for a new 2-phase seqlock deploy command (`PREPARE` / `COMMIT` / `ABORT`).
+        if let Some((cur_seq, op, app_len, bundle_len)) = try_read_deploy_seqlock(
+            deploy_shm,
+            last_deploy_seq,
+            &mut deploy_name_buf,
+            &mut deploy_bundle_buf,
+        ) {
             last_deploy_seq = cur_seq;
-            let ok = handle_deploy(worker_id, &engine, &deploy_pubkey, deploy_shm, &mut apps);
-            ack_shm
-                .deployed_apps
-                .store(apps.len() as u32, Ordering::Relaxed);
-            ack_shm
-                .ack_ok
-                .store(if ok { 1 } else { 0 }, Ordering::Relaxed);
-            ack_shm.ack_seq.store(cur_seq, Ordering::Release);
-            let _ = user::notify(WORKER_CAP_TLS_EP);
+            did_work = true;
+            let ok = match op {
+                DEPLOY_OP_PREPARE => {
+                    staged = None;
+                    if app_len == 0 || bundle_len == 0 {
+                        false
+                    } else {
+                        match prepare_deploy(
+                            worker_id,
+                            &engine,
+                            &deploy_pubkey,
+                            &deploy_name_buf[..app_len],
+                            &deploy_bundle_buf[..bundle_len],
+                            &apps,
+                        ) {
+                            Some((app_name, slot)) => {
+                                staged = Some(StagedDeploy {
+                                    prepare_seq: cur_seq,
+                                    app_name,
+                                    slot,
+                                });
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                }
+                DEPLOY_OP_COMMIT => {
+                    if let Some(st) = staged.take() {
+                        let ver = st.slot.version;
+                        let name = st.app_name;
+                        apps.insert(name.clone(), st.slot);
+                        uprintln!("EL0[wasm-worker-{worker_id}]: loaded user app '{name}' v{ver}");
+                        let _ = st.prepare_seq;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                DEPLOY_OP_ABORT => {
+                    staged = None;
+                    true
+                }
+                _ => false,
+            };
+            unsafe {
+                (*ack_ptr)
+                    .deployed_apps
+                    .store(apps.len() as u32, Ordering::Relaxed);
+                (*ack_ptr)
+                    .ack_ok
+                    .store(if ok { 1 } else { 0 }, Ordering::Relaxed);
+                (*ack_ptr).ack_seq.store(cur_seq, Ordering::Release);
+            }
+            if let Err(e) = user::notify(WORKER_CAP_TLS_EP) {
+                uprintln!("EL0[wasm-worker-{worker_id}]: FAIL tlsd notify {e}");
+                return Err(e);
+            }
         }
 
         // 2. Drain any queued CQEs back to `netd`.
         while let Some(cqe) = pending_cqes.pop_front() {
             match net_cq.try_push(cqe) {
-                Ok(()) => {}
+                Ok(()) => did_work = true,
                 Err(RingErr::Full) => {
                     pending_cqes.push_front(cqe);
                     break;
@@ -317,7 +452,6 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         }
 
         // 3. Process inbound HTTP requests routed to `/w/<app>[/<subpath>]`.
-        let mut did_work = false;
         for _ in 0..NET_RING_CAP {
             if pending_cqes.len() >= NET_RING_CAP {
                 break;
@@ -335,7 +469,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 worker_id,
                 &engine,
                 &mut apps,
-                ack_shm,
+                ack_ptr,
                 sqe.req_id,
                 &sqe.data[..(sqe.len as usize).min(NET_PAYLOAD_BYTES)],
                 &mut in_buf,
@@ -354,15 +488,23 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         if did_work {
             continue;
         }
+        // Never sleep in `ipc_recv` while completed replies remain queued for `netd` (`netd`
+        // drains `worker_cq` without notifying workers).
+        if !pending_cqes.is_empty() {
+            user::yield_now();
+            continue;
+        }
+        // If `tlsd` is currently mid-seqlock write (`seq` odd), yield rather than sleep.
+        if (unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } & 1) == 1 {
+            user::yield_now();
+            continue;
+        }
 
-        // 4. Block cleanly in EL1 until `netd` (`NETD_WORKER_BADGE`) or `tlsd` (`TLSD_WORKER_BADGE`) wakes us.
+        // 4. Block cleanly in EL1 until `netd` or `tlsd` notifies us.
+        //    Unconditionally reject ANY synchronous `ipc_call` (`badge != NOTIFY_BADGE`) with Perm!
         match user::ipc_recv(WORKER_CAP_EP) {
             Ok((badge, _words)) => {
-                if badge == NOTIFY_BADGE {
-                    continue;
-                }
-                if badge != NETD_WORKER_BADGE && badge != TLSD_WORKER_BADGE {
-                    // Reject unbadged synchronous ipc_call cleanly (supervisor attenuation check).
+                if badge != NOTIFY_BADGE {
                     let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
                 }
             }
@@ -375,58 +517,39 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     }
 }
 
-fn handle_deploy(
+fn prepare_deploy(
     worker_id: u64,
     engine: &Engine,
     pubkey: &[u8; 32],
-    shm: *const DeployShm,
-    apps: &mut BTreeMap<String, AppSlot>,
-) -> bool {
-    // Copy app name and bundle out of ReadOnly SHM into private heap memory FIRST (zero TOCTOU).
-    let (app_len, bundle_len) = unsafe {
-        (
-            ptr::read_volatile(&raw const (*shm).app_len) as usize,
-            ptr::read_volatile(&raw const (*shm).bundle_len) as usize,
-        )
-    };
-    if app_len == 0 || app_len > DEPLOY_SHM_APP_NAME_CAP || bundle_len == 0 || bundle_len > DEPLOY_SHM_MAX_BUNDLE {
-        return false;
-    }
-    let mut name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
-    unsafe {
-        ptr::copy_nonoverlapping(
-            (&raw const (*shm).app_name).cast::<u8>(),
-            name_buf.as_mut_ptr(),
-            app_len,
-        );
-    }
-    let app_bytes = &name_buf[..app_len];
+    app_bytes: &[u8],
+    local_bundle: &[u8],
+    apps: &BTreeMap<String, AppSlot>,
+) -> Option<(String, AppSlot)> {
     if !is_valid_app_name(app_bytes) {
-        return false;
+        return None;
     }
-    let Ok(app_name) = core::str::from_utf8(app_bytes) else {
-        return false;
-    };
+    let app_name = core::str::from_utf8(app_bytes).ok()?;
     if !apps.contains_key(app_name) && apps.len() >= MAX_USER_APPS {
-        return false;
+        return None;
     }
 
-    let mut local_bundle = vec![0u8; bundle_len];
-    unsafe {
-        ptr::copy_nonoverlapping(
-            (&raw const (*shm).bundle).cast::<u8>(),
-            local_bundle.as_mut_ptr(),
-            bundle_len,
+    let parsed = parse_deploy_bundle(local_bundle)?;
+    // Anti-downgrade / replay protection: enforce strictly monotonic version per app!
+    if let Some(existing) = apps.get(app_name)
+        && parsed.version <= existing.version
+    {
+        uprintln!(
+            "EL0[wasm-worker-{worker_id}]: rejected downgrade/replay for '{app_name}' (v{} <= v{})",
+            parsed.version,
+            existing.version
         );
+        return None;
     }
 
-    let Some(parsed) = parse_deploy_bundle(&local_bundle) else {
-        return false;
-    };
     // Independent Ed25519 signature verification BEFORE calling `unsafe { Module::deserialize }`!
     if !verify_deploy_signature(pubkey, app_bytes, parsed.version, parsed.sig, parsed.cwasm) {
         uprintln!("EL0[wasm-worker-{worker_id}]: rejected unsigned/tampered deploy for '{app_name}'");
-        return false;
+        return None;
     }
 
     // Safety: `parsed.cwasm` was cryptographically signed by the cluster's trusted Ed25519 deploy key
@@ -435,14 +558,14 @@ fn handle_deploy(
         Ok(m) => m,
         Err(_) => {
             uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' deserialize failed");
-            return false;
+            return None;
         }
     };
     let mut inst = match WorkerInstance::instantiate(engine, &module) {
         Ok(i) => i,
         Err(e) => {
             uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' instantiate failed ({e})");
-            return false;
+            return None;
         }
     };
     if inst.healthcheck().is_err() {
@@ -450,23 +573,17 @@ fn handle_deploy(
             "EL0[wasm-worker-{worker_id}]: deploy '{app_name}' v{} failed healthcheck -- rolled back",
             parsed.version
         );
-        return false;
+        return None;
     }
 
-    apps.insert(
+    Some((
         String::from(app_name),
         AppSlot {
             version: parsed.version,
             module,
-            inst,
+            inst: Some(inst),
         },
-    );
-    uprintln!(
-        "EL0[wasm-worker-{worker_id}]: loaded user app '{app_name}' v{} ({}B cwasm)",
-        parsed.version,
-        parsed.cwasm.len()
-    );
-    true
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,7 +591,7 @@ fn dispatch_request(
     worker_id: u64,
     engine: &Engine,
     apps: &mut BTreeMap<String, AppSlot>,
-    ack_shm: &WorkerAckShm,
+    ack_ptr: *const WorkerAckShm,
     req_id: u64,
     wire: &[u8],
     in_buf: &mut [u8; MAX_ACTOR_IO_LEN],
@@ -492,16 +609,30 @@ fn dispatch_request(
     let Some(slot) = apps.get_mut(app_name) else {
         return make_cqe(req_id, 404, b"app not deployed\n");
     };
+    // Lazy recovery if a previous post-trap re-instantiation failed; never serve from a poisoned Store.
+    if slot.inst.is_none() {
+        match WorkerInstance::instantiate(engine, &slot.module) {
+            Ok(fresh) => slot.inst = Some(fresh),
+            Err(_) => return make_cqe(req_id, 503, b"worker unavailable\n"),
+        }
+    }
 
     let Some(in_len) = encode_http_input(in_buf, req_id, method, subpath, body) else {
         return make_cqe(req_id, 400, b"req too large\n");
     };
 
-    ack_shm.reqs_served.fetch_add(1, Ordering::Relaxed);
-    match slot.inst.step(&in_buf[..in_len], out_buf) {
+    unsafe {
+        (*ack_ptr).reqs_served.fetch_add(1, Ordering::Relaxed);
+    }
+    let step_res = slot
+        .inst
+        .as_mut()
+        .expect("inst checked Some")
+        .step(&in_buf[..in_len], out_buf);
+    match step_res {
         Ok(out_len) => {
             let Some(mut iter) = CmdBatchIter::new(&out_buf[..out_len]) else {
-                reset_app(worker_id, engine, app_name, slot, ack_shm, "BadCmd");
+                reset_app(worker_id, engine, app_name, slot, ack_ptr, "BadCmd");
                 return make_cqe(req_id, 500, b"worker bad cmd\n");
             };
             match (iter.next(), iter.next()) {
@@ -513,14 +644,15 @@ fn dispatch_request(
                     }),
                     None,
                 ) if r_id == req_id
-                    && (100..=599).contains(&status)
+                    && (200..=599).contains(&status)
+                    && !((status == 204 || status == 304) && !r_body.is_empty())
                     && r_body.len() <= MAX_HTTP_BODY_LEN =>
                 {
                     make_cqe(req_id, status, r_body)
                 }
                 _ => {
                     // User workers have ZERO block/peer/egress privileges; reject any non-ReplyHttp cmd!
-                    reset_app(worker_id, engine, app_name, slot, ack_shm, "ForbiddenCmd");
+                    reset_app(worker_id, engine, app_name, slot, ack_ptr, "ForbiddenCmd");
                     make_cqe(req_id, 500, b"worker bad cmd\n")
                 }
             }
@@ -531,15 +663,15 @@ fn dispatch_request(
                 Some(Trap::UnreachableCodeReached) => "Unreachable",
                 _ => "Trap",
             };
-            reset_app(worker_id, engine, app_name, slot, ack_shm, reason);
+            reset_app(worker_id, engine, app_name, slot, ack_ptr, reason);
             make_cqe(req_id, 500, b"worker trap\n")
         }
         Err(StepErr::Bounds) => {
-            reset_app(worker_id, engine, app_name, slot, ack_shm, "Bounds");
+            reset_app(worker_id, engine, app_name, slot, ack_ptr, "Bounds");
             make_cqe(req_id, 500, b"worker bounds\n")
         }
         Err(StepErr::Host) => {
-            reset_app(worker_id, engine, app_name, slot, ack_shm, "Host");
+            reset_app(worker_id, engine, app_name, slot, ack_ptr, "Host");
             make_cqe(req_id, 500, b"worker error\n")
         }
     }
@@ -550,20 +682,25 @@ fn reset_app(
     engine: &Engine,
     app_name: &str,
     slot: &mut AppSlot,
-    ack_shm: &WorkerAckShm,
+    ack_ptr: *const WorkerAckShm,
     reason: &str,
 ) {
-    ack_shm.traps_total.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        (*ack_ptr).traps_total.fetch_add(1, Ordering::Relaxed);
+    }
     uprintln!(
         "EL0[wasm-worker-{worker_id}]: app '{app_name}' v{} aborted ({reason}) -- resetting Store",
         slot.version
     );
+    // Drop the old poisoned Store FIRST to reclaim linear memory before re-instantiating!
+    slot.inst = None;
     if let Ok(fresh) = WorkerInstance::instantiate(engine, &slot.module) {
-        slot.inst = fresh;
+        slot.inst = Some(fresh);
     }
 }
 
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(worker_id: u64) -> ! {
     match run(worker_id) {
         Ok(()) => user::exit(0),
@@ -575,7 +712,7 @@ pub extern "C" fn _start(worker_id: u64) -> ! {
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    uprintln!("EL0[wasm-worker]: panic: {info}");
+fn panic(_info: &PanicInfo) -> ! {
+    uprintln!("EL0[wasm-worker]: panic");
     user::exit(99);
 }

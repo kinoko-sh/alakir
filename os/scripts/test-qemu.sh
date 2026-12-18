@@ -688,6 +688,10 @@ def run_boot(
             with open(f"{bundle_dir}/user_worker_v3_broken.bundle", "rb") as f:
                 v3_bundle = f.read()
 
+            # Negative check: plain HTTP :8080 deploy MUST be rejected (not 200)!
+            st, _ = http_req(port, "POST", "/admin/deploy/demo", body=b"plain")
+            assert st in (404, 405), f"plain HTTP deploy must fail with 404/405, got {st}"
+
             # Negative check: 1-byte tampered bundle MUST be rejected with 403 BEFORE deserialization!
             tampered = bytearray(v1_bundle)
             tampered[-1] ^= 0x01
@@ -696,6 +700,13 @@ def run_boot(
             )
             print(f"    mTLS :8443 POST /admin/deploy/demo (tampered sig) -> {st} {body.strip()!r}", flush=True)
             assert st == 403 and "invalid deploy signature" in body, f"tampered deploy must 403: {st} {body!r}"
+
+            # Negative check: cross-app signature replay (`demo` bundle deployed to `/admin/deploy/other`) -> 403!
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/other", admin_cert, admin_key, body=v1_bundle
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/other (cross-app sig replay) -> {st} {body.strip()!r}", flush=True)
+            assert st == 403 and "invalid deploy signature" in body, f"cross-app replay must 403: {st} {body!r}"
 
             # Live signed deploy of external user-worker v1 across BOTH isolated EL0 workers!
             st, body = https_mtls_req(
@@ -726,10 +737,14 @@ def run_boot(
             assert int(wm["w0_apps"]) == 1 and int(wm["w1_apps"]) == 1, f"expected 1 app per worker: {wm}"
 
             # Isolation checks: trap, OutOfFuel loop, and forbidden BlockRead command -> 500 without affecting OS!
-            for bad_path in ("/w/demo/trap", "/w/demo/loop", "/w/demo/bad-cmd"):
+            for bad_path, exp_body in (
+                ("/w/demo/trap", "worker trap\n"),
+                ("/w/demo/loop", "worker trap\n"),
+                ("/w/demo/bad-cmd", "worker bad cmd\n"),
+            ):
                 st, body = http_req(port, "GET", bad_path)
                 print(f"    HTTP GET {bad_path} -> {st} {body.strip()!r}", flush=True)
-                assert st == 500, f"expected 500 on {bad_path}, got {st} {body!r}"
+                assert st == 500 and body == exp_body, f"expected 500 {exp_body!r} on {bad_path}, got {st} {body!r}"
 
             st, body = http_req(port, "GET", "/w/demo/hello")
             assert st == 200 and body == "user-worker v1\n", f"post-trap worker recovery failed: {st} {body!r}"
@@ -748,6 +763,13 @@ def run_boot(
             for _ in range(4):
                 st, body = http_req(port, "GET", "/w/demo/hello")
                 assert st == 200 and body == "user-worker v2\n", f"expected v2 on all workers, got {st} {body!r}"
+
+            # Anti-downgrade check: replaying valid signed v1 bundle after v2 is live MUST be rejected!
+            st, body = https_mtls_req(
+                admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v1_bundle
+            )
+            print(f"    mTLS :8443 POST /admin/deploy/demo (v1 downgrade replay) -> {st} {body.strip()!r}", flush=True)
+            assert st == 500 and "deploy failed demo v1" in body, f"v1 downgrade must fail: {st} {body!r}"
 
             st, body = https_mtls_req(
                 admin_port, "POST", "/admin/deploy/demo", admin_cert, admin_key, body=v3_bundle
@@ -826,10 +848,15 @@ def run_boot(
     assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, Ed25519 verified deploy, zero MMIO, zero #blk\)$", out, re.M)
     if run_dos_checks:
         assert re.search(r"^U\| EL0\[tlsd\]: rejected unsigned/tampered deploy bundle$", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v1 ", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v1 ", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v2 ", out, re.M)
-        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v2 ", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v1$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v1$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: loaded user app 'demo' v2$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: loaded user app 'demo' v2$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(Unreachable\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(OutOfFuel\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-[01]\]: app 'demo' v1 aborted \(ForbiddenCmd\) -- resetting Store$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-0\]: rejected downgrade/replay for 'demo' \(v1 <= v2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[wasm-worker-1\]: rejected downgrade/replay for 'demo' \(v1 <= v2\)$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-worker-0\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
         assert re.search(r"^U\| EL0\[wasm-worker-1\]: deploy 'demo' v3 failed healthcheck -- rolled back$", out, re.M)
         assert re.search(r"^U\| EL0\[blkd\]: concurrent VirtIO-Blk queue depth >= 2 active$", out, re.M)

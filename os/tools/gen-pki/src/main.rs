@@ -74,18 +74,31 @@ fn main() {
     if !out_dir.join("deploy.key").is_file() || !out_dir.join("deploy.pub").is_file() {
         let deploy_kp = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 deploy key");
         let der = deploy_kp.serialize_der();
-        // RFC 8410 Ed25519 PKCS#8: OID 1.3.101.112 (`06 03 2b 65 70`) + OCTET STRING (`04 22 04 20 <32B seed>`).
-        const ED25519_SEED_MARKER: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        // RFC 8410 Ed25519 PKCS#8: AlgorithmIdentifier (`30 05 06 03 2b 65 70`) +
+        // PrivateKey OCTET STRING (`04 22 04 20 <32B seed>`).
+        const ED25519_SEED_MARKER: &[u8] = &[
+            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ];
         let pos = der
             .windows(ED25519_SEED_MARKER.len())
             .position(|w| w == ED25519_SEED_MARKER)
             .expect("RFC 8410 Ed25519 PKCS#8 seed marker");
         let seed_start = pos + ED25519_SEED_MARKER.len();
+        assert!(
+            seed_start + 32 <= der.len(),
+            "truncated Ed25519 PKCS#8 seed"
+        );
         let seed = &der[seed_start..seed_start + 32];
         let pubkey = deploy_kp.public_key_raw();
         assert_eq!(pubkey.len(), 32, "unexpected ed25519 pubkey len");
         assert_ne!(seed, pubkey, "deploy seed must not equal pubkey");
-        fs::write(out_dir.join("deploy.key"), seed).unwrap();
+        let key_path = out_dir.join("deploy.key");
+        fs::write(&key_path, seed).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(out_dir.join("deploy.pub"), pubkey).unwrap();
     }
     if out_dir.join("ca.der").is_file()

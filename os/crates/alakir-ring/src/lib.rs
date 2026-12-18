@@ -259,21 +259,35 @@ pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil
 pub const NET_TLS_PAGES: u64 = (core::mem::size_of::<NetTlsChannel>().div_ceil(PAGE_SIZE)) as u64;
 pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
 
-/// Shared deploy staging buffer (`ReadWrite` in `tlsd`, strictly `ReadOnly` in every `wasm-worker`).
+/// Shared 2-phase seqlock deploy staging buffer (`ReadWrite` in `tlsd`, strictly `ReadOnly` in
+/// every `wasm-worker`).
+///
+/// Seqlock + 2PC protocol:
+/// - `seq` is even when stable and odd while `tlsd` is writing payload fields.
+/// - `tlsd` never publishes a new phase until every non-quarantined worker has `ack_seq >= fenced_seq`.
+/// - `DEPLOY_OP_PREPARE`: workers verify Ed25519 signature, anti-downgrade version, deserialize,
+///   instantiate, and run `alakir_healthcheck()` into a `staged` slot without mutating live `apps`.
+/// - `DEPLOY_OP_COMMIT`: workers atomically swap `staged` into `apps`.
+/// - `DEPLOY_OP_ABORT`: workers drop `staged` cleanly (zero split-brain across workers).
 pub const DEPLOY_SHM_MAX_BUNDLE: usize = 248 * 1024;
 pub const DEPLOY_SHM_APP_NAME_CAP: usize = 32;
+pub const DEPLOY_OP_PREPARE: u32 = 1;
+pub const DEPLOY_OP_COMMIT: u32 = 2;
+pub const DEPLOY_OP_ABORT: u32 = 3;
 
 #[repr(C, align(4096))]
 pub struct DeployShm {
     pub seq: AtomicU64,
+    pub op: u32,
     pub app_len: u32,
     pub bundle_len: u32,
+    pub _pad0: u32,
     pub app_name: [u8; DEPLOY_SHM_APP_NAME_CAP],
     pub bundle: [u8; DEPLOY_SHM_MAX_BUNDLE],
 }
 
-/// Per-worker isolated deploy acknowledgment + telemetry page (`ReadWrite` ONLY between `tlsd`
-/// and that single `wasm-worker`, preventing any cross-worker writable memory).
+/// Per-worker isolated deploy acknowledgment + telemetry page (`ReadWrite` ONLY in that single
+/// `wasm-worker`, strictly `ReadOnly` in `tlsd`). Access fields via raw pointers (`&raw const`).
 #[repr(C, align(4096))]
 pub struct WorkerAckShm {
     pub ack_seq: AtomicU64,

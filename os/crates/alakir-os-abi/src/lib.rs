@@ -28,7 +28,6 @@ pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
 /// Signed Pulley64 `.cwasm` user-workload deploy bundle format (`ALKRWM01`).
 pub const DEPLOY_BUNDLE_MAGIC: &[u8; 8] = b"ALKRWM01";
-pub const DEPLOY_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-DEPLOY-V1\0";
 pub const DEPLOY_HEADER_LEN: usize = 8 + 4 + 4 + 64; // magic + version + cwasm_len + ed25519_sig
 pub const MAX_DEPLOY_APP_NAME_LEN: usize = 32;
 pub const MAX_DEPLOY_CWASM_BYTES: usize = 240 * 1024;
