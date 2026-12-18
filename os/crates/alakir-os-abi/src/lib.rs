@@ -17,9 +17,10 @@ use core::fmt;
 
 pub const BLOCK_SIZE: usize = 4096;
 
-/// Shared limits for `netd` <-> `wasm-sys` HTTP IPC and Wasm guest linear-memory I/O.
+/// Shared limits for `netd` <-> `wasm-sys` HTTP/peer IPC and Wasm guest linear-memory I/O.
 pub const MAX_NET_IPC_REQ_LEN: usize = 1024;
 pub const MAX_HTTP_BODY_LEN: usize = 768;
+pub const MAX_PEER_MSG_LEN: usize = 960;
 pub const MAX_ACTOR_IO_LEN: usize = 8192;
 
 /// A/B Release Superblock persisted in `wasm-sys`'s `blkd` relative LBAs 4 & 5.
@@ -34,7 +35,7 @@ pub struct ReleaseSuperblock {
     pub hot_swaps: u32,
 }
 
-/// Pure `no_std` IEEE CRC32C (Castagnoli, polynomial 0x82F63B78).
+/// Pure `no_std` Castagnoli CRC32C (polynomial `0x82F63B78`, check value `0xE3069283`).
 pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
@@ -102,18 +103,21 @@ impl ReleaseSuperblock {
     }
 }
 
-/// Tags for `ActorInput` encoded into Wasm linear memory.
+/// Tags for `ActorInput` encoded into Wasm linear memory (and `NetSqe::data[0]`).
 pub const TAG_IN_HTTP_REQ: u8 = 1;
 pub const TAG_IN_BLK_READ_DONE: u8 = 2;
 pub const TAG_IN_BLK_WRITE_DONE: u8 = 3;
 pub const TAG_IN_BLK_FLUSH_DONE: u8 = 4;
 pub const TAG_IN_TICK: u8 = 5;
+pub const TAG_IN_CLUSTER_CFG: u8 = 6;
+pub const TAG_IN_PEER_MSG: u8 = 7;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
 pub const TAG_CMD_BLK_WRITE: u8 = 2;
 pub const TAG_CMD_BLK_FLUSH: u8 = 3;
 pub const TAG_CMD_REPLY_HTTP: u8 = 4;
+pub const TAG_CMD_SEND_PEER: u8 = 5;
 
 /// Decoded input event delivered to a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +143,14 @@ pub enum ActorInput<'a> {
     Tick {
         now_ms: u64,
     },
+    ClusterCfg {
+        node_id: u64,
+        cluster_size: u8,
+    },
+    PeerMsg {
+        from: u64,
+        payload: &'a [u8],
+    },
 }
 
 /// Decoded command emitted by a Wasm actor's `alakir_step`.
@@ -160,6 +172,10 @@ pub enum ActorCmd<'a> {
         req_id: u64,
         status: u16,
         body: &'a [u8],
+    },
+    SendPeer {
+        to: u64,
+        payload: &'a [u8],
     },
 }
 
@@ -249,6 +265,32 @@ pub fn encode_tick_input(buf: &mut [u8], now_ms: u64) -> Option<usize> {
     Some(9)
 }
 
+pub fn encode_cluster_cfg(buf: &mut [u8], node_id: u64, cluster_size: u8) -> Option<usize> {
+    if buf.len() < 10 || node_id == 0 || cluster_size == 0 {
+        return None;
+    }
+    buf[0] = TAG_IN_CLUSTER_CFG;
+    buf[1..9].copy_from_slice(&node_id.to_le_bytes());
+    buf[9] = cluster_size;
+    Some(10)
+}
+
+pub fn encode_peer_msg(buf: &mut [u8], from: u64, payload: &[u8]) -> Option<usize> {
+    if payload.len() > MAX_PEER_MSG_LEN {
+        return None;
+    }
+    let plen = u16::try_from(payload.len()).ok()?;
+    let need = 11usize.checked_add(payload.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_IN_PEER_MSG;
+    buf[1..9].copy_from_slice(&from.to_le_bytes());
+    buf[9..11].copy_from_slice(&plen.to_le_bytes());
+    buf[11..need].copy_from_slice(payload);
+    Some(need)
+}
+
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -304,6 +346,35 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
             }
             let now_ms = u64::from_le_bytes(buf[1..9].try_into().ok()?);
             Some(ActorInput::Tick { now_ms })
+        }
+        TAG_IN_CLUSTER_CFG => {
+            if buf.len() != 10 {
+                return None;
+            }
+            let node_id = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let cluster_size = buf[9];
+            if node_id == 0 || cluster_size == 0 {
+                return None;
+            }
+            Some(ActorInput::ClusterCfg {
+                node_id,
+                cluster_size,
+            })
+        }
+        TAG_IN_PEER_MSG => {
+            if buf.len() < 11 {
+                return None;
+            }
+            let from = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let plen = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+            let expected = 11usize.checked_add(plen)?;
+            if plen > MAX_PEER_MSG_LEN || buf.len() != expected {
+                return None;
+            }
+            Some(ActorInput::PeerMsg {
+                from,
+                payload: &buf[11..expected],
+            })
         }
         _ => None,
     }
@@ -364,6 +435,22 @@ pub fn encode_cmd_reply_http(
     Some(need)
 }
 
+pub fn encode_cmd_send_peer(buf: &mut [u8], to: u64, payload: &[u8]) -> Option<usize> {
+    if payload.len() > MAX_PEER_MSG_LEN {
+        return None;
+    }
+    let plen = u16::try_from(payload.len()).ok()?;
+    let need = 11usize.checked_add(payload.len())?;
+    if buf.len() < need {
+        return None;
+    }
+    buf[0] = TAG_CMD_SEND_PEER;
+    buf[1..9].copy_from_slice(&to.to_le_bytes());
+    buf[9..11].copy_from_slice(&plen.to_le_bytes());
+    buf[11..need].copy_from_slice(payload);
+    Some(need)
+}
+
 pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
     let &tag = buf.first()?;
     match tag {
@@ -406,6 +493,21 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
                 req_id,
                 status,
                 body: &buf[13..expected],
+            })
+        }
+        TAG_CMD_SEND_PEER => {
+            if buf.len() < 11 {
+                return None;
+            }
+            let to = u64::from_le_bytes(buf[1..9].try_into().ok()?);
+            let plen = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+            let expected = 11usize.checked_add(plen)?;
+            if plen > MAX_PEER_MSG_LEN || buf.len() != expected {
+                return None;
+            }
+            Some(ActorCmd::SendPeer {
+                to,
+                payload: &buf[11..expected],
             })
         }
         _ => None,
@@ -483,6 +585,10 @@ impl<'a> CmdBatchWriter<'a> {
 
     pub fn push_reply_http(&mut self, req_id: u64, status: u16, body: &[u8]) -> bool {
         self.push_with(|b| encode_cmd_reply_http(b, req_id, status, body))
+    }
+
+    pub fn push_send_peer(&mut self, to: u64, payload: &[u8]) -> bool {
+        self.push_with(|b| encode_cmd_send_peer(b, to, payload))
     }
 
     pub fn finish(self) -> Option<usize> {
@@ -662,6 +768,26 @@ mod tests {
         let t = encode_tick_input(&mut buf, 12345).unwrap();
         assert_eq!(decode_input(&buf[..t]), Some(ActorInput::Tick { now_ms: 12345 }));
         assert_eq!(decode_input(&buf[..t + 1]), None);
+
+        let c = encode_cluster_cfg(&mut buf, 2, 3).unwrap();
+        assert_eq!(
+            decode_input(&buf[..c]),
+            Some(ActorInput::ClusterCfg {
+                node_id: 2,
+                cluster_size: 3
+            })
+        );
+        assert_eq!(decode_input(&buf[..c + 1]), None);
+
+        let p = encode_peer_msg(&mut buf, 3, b"raft-rpc").unwrap();
+        assert_eq!(
+            decode_input(&buf[..p]),
+            Some(ActorInput::PeerMsg {
+                from: 3,
+                payload: b"raft-rpc"
+            })
+        );
+        assert_eq!(decode_input(&buf[..p + 1]), None);
     }
 
     #[test]
@@ -711,6 +837,7 @@ mod tests {
 
     #[test]
     fn superblock_ab_crc32c_and_torn_write_recovery() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         let mut a = [0u8; BLOCK_SIZE];
         let mut b = [0u8; BLOCK_SIZE];
         assert_eq!(ReleaseSuperblock::decode(&a), None);

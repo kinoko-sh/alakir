@@ -1075,6 +1075,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
             let next_pt = s.procs[next].page_table.unwrap();
             mmu::switch_user_ttbr0(Some(next_pt.root_paddr()));
             s.current = next;
+            // Re-arm a fresh quantum on voluntary context switch so a yielding task
+            // cannot donate a nearly-expired quantum to the next PID.
+            timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
         }
         *frame = s.procs[next].frame;
         0

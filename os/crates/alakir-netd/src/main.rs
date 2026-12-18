@@ -4,10 +4,14 @@
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
 use core::mem::offset_of;
+use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alakir_os_abi::{FmtBuf, MAX_HTTP_BODY_LEN, encode_http_wire};
+use alakir_os_abi::{
+    FmtBuf, MAX_HTTP_BODY_LEN, MAX_PEER_MSG_LEN, encode_cluster_cfg, encode_http_wire,
+    encode_peer_msg,
+};
 use alakir_ring::{
     Consumer, NET_PAYLOAD_BYTES, NET_RING_CAP, NetCqe, NetSqe, NetWasmChannel, Producer, RingErr,
 };
@@ -39,7 +43,13 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
+const PEER_PORT: u16 = 9000;
 const MAX_CONNS: usize = 8;
+const MAX_PEER_IN_CONNS: usize = 4;
+const MAX_PEER_OUT_CONNS: usize = 3;
+const PEER_FRAME_HDR: usize = 5; // [b'A', b'R', from_node:u8, len_lo, len_hi]
+const PEER_TICK_NOTIFY_MS: u64 = 50;
+const PEER_RECONNECT_MS: u64 = 200;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const HTTP_RESP_BUF_LEN: usize = 1024;
@@ -371,6 +381,18 @@ struct ConnSlot {
     deadline_ms: u64,
 }
 
+struct PeerInSlot {
+    handle: TcpHandle,
+    active: bool,
+    buf: [u8; 2048],
+    len: usize,
+}
+
+struct PeerOutSlot {
+    handle: TcpHandle,
+    next_connect_ms: u64,
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
@@ -633,9 +655,34 @@ fn run() -> Result<(), SysError> {
     let mut driver = VirtioNet::init(mmio, DMA_VA, dma_pa)?;
     let pci_handle = driver.pci;
     let mac = driver.mac;
+
+    // Alakir 3-node cluster identity encoded in locally-administered MAC `52:54:a1:<base_hi>:<base_lo>:<node_id>`.
+    // Default QEMU MAC `52:54:00:12:34:56` runs single-node mode (100% Slice 01..08 compatible).
+    let (node_id, cluster_size, peer_base_port) =
+        if mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0xA1 && (1..=3).contains(&mac[5]) {
+            (mac[5] as u64, 3u8, u16::from_be_bytes([mac[3], mac[4]]))
+        } else {
+            (1u64, 1u8, 0u16)
+        };
+
+    // Immediately inform `core-raft` of `(node_id, cluster_size)` so WAL recovery starts cleanly.
+    {
+        let mut cfg_sqe = NetSqe {
+            req_id: 0,
+            len: 0,
+            _pad: 0,
+            data: [0; NET_PAYLOAD_BYTES],
+        };
+        let n = encode_cluster_cfg(&mut cfg_sqe.data, node_id, cluster_size)
+            .ok_or(SysError::InvalidArg)?;
+        cfg_sqe.len = n as u32;
+        net_sq.try_push(cfg_sqe).map_err(|_| SysError::Fault)?;
+        user::notify(NETD_CAP_WASM_EP)?;
+    }
+
     uprintln!(
-        "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+        "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, node={}, cluster={})",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], node_id, cluster_size,
     );
 
     // Mix clock + MAC bytes into TCP ISN seed (upgraded to virtio-rng in later slices).
@@ -645,6 +692,10 @@ fn run() -> Result<(), SysError> {
     // Stack-owned TCP buffers borrowed once into pre-allocated sockets (zero static aliasing UB).
     let mut rx_bufs = [[0u8; 1024]; MAX_CONNS];
     let mut tx_bufs = [[0u8; 1024]; MAX_CONNS];
+    let mut peer_in_rx = [[0u8; 2048]; MAX_PEER_IN_CONNS];
+    let mut peer_in_tx = [[0u8; 128]; MAX_PEER_IN_CONNS];
+    let mut peer_out_rx = [[0u8; 128]; MAX_PEER_OUT_CONNS];
+    let mut peer_out_tx = [[0u8; 2048]; MAX_PEER_OUT_CONNS];
 
     let pool = POOL.take().ok_or(SysError::Fault)?;
     let mut stack = Stack::new(pool, seed);
@@ -661,6 +712,17 @@ fn run() -> Result<(), SysError> {
         .tcp_listener(listener)
         .listen(HTTP_PORT)
         .map_err(|_| SysError::Io)?;
+
+    let peer_listener = if cluster_size > 1 {
+        let pl = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
+        stack
+            .tcp_listener(pl)
+            .listen(PEER_PORT)
+            .map_err(|_| SysError::Io)?;
+        Some(pl)
+    } else {
+        None
+    };
 
     let mut handles = [None; MAX_CONNS];
     for (slot, (rx, tx)) in handles
@@ -684,7 +746,42 @@ fn run() -> Result<(), SysError> {
         deadline_ms: 0,
     });
 
+    let mut peer_in_handles = [None; MAX_PEER_IN_CONNS];
+    for (slot, (rx, tx)) in peer_in_handles
+        .iter_mut()
+        .zip(peer_in_rx.iter_mut().zip(peer_in_tx.iter_mut()))
+    {
+        *slot = Some(
+            stack
+                .add_tcp_socket_with_bufs(rx, tx)
+                .map_err(|_| SysError::NoMem)?,
+        );
+    }
+    let mut peer_ins = peer_in_handles.map(|h| PeerInSlot {
+        handle: h.unwrap(),
+        active: false,
+        buf: [0; 2048],
+        len: 0,
+    });
+
+    let mut peer_out_handles = [None; MAX_PEER_OUT_CONNS];
+    for (slot, (rx, tx)) in peer_out_handles
+        .iter_mut()
+        .zip(peer_out_rx.iter_mut().zip(peer_out_tx.iter_mut()))
+    {
+        *slot = Some(
+            stack
+                .add_tcp_socket_with_bufs(rx, tx)
+                .map_err(|_| SysError::NoMem)?,
+        );
+    }
+    let mut peer_outs = peer_out_handles.map(|h| PeerOutSlot {
+        handle: h.unwrap(),
+        next_connect_ms: 0,
+    });
+
     let mut ip_logged = false;
+    let mut last_tick_notify_ms = 0u64;
     let mut shutdown_deadline_ms: Option<u64> = None;
 
     loop {
@@ -726,7 +823,122 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // Drain completed HTTP responses from wasm-sys CQ ring (non-blocking).
+        // Maintain Raft peer TCP mesh in 3-node cluster mode (after DHCPv4 is up).
+        if cluster_size > 1 && ip_logged && shutdown_deadline_ms.is_none() {
+            // 1. Accept inbound peer connections on :9000.
+            if let Some(pl) = peer_listener {
+                for slot in &mut peer_ins {
+                    if slot.active {
+                        continue;
+                    }
+                    let Some(token) = stack.tcp_listener(pl).accept() else {
+                        break;
+                    };
+                    let mut sock = stack.tcp_socket(slot.handle);
+                    if sock.accept(token).is_ok() {
+                        sock.set_timeout(Some(Duration::from_secs(10)));
+                        slot.active = true;
+                        slot.len = 0;
+                    }
+                }
+            }
+
+            // 2. Keep persistent outbound TCP sockets connected to remote peers via SLIRP 10.0.2.2.
+            for (idx, pout) in peer_outs.iter_mut().enumerate() {
+                let peer_id = (idx + 1) as u64;
+                if peer_id == node_id {
+                    continue;
+                }
+                let mut sock = stack.tcp_socket(pout.handle);
+                if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
+                    sock.abort();
+                }
+                if !sock.is_open() && now_ms >= pout.next_connect_ms {
+                    let remote_port = peer_base_port.wrapping_add(peer_id as u16);
+                    let _ = sock.connect((IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)), remote_port), 0u16);
+                    sock.set_timeout(Some(Duration::from_secs(10)));
+                    pout.next_connect_ms = now_ms.saturating_add(PEER_RECONNECT_MS);
+                }
+            }
+
+            // 3. Drain inbound framed Raft peer RPCs -> `wasm-sys` SQ ring.
+            let mut pushed_peer = false;
+            for slot in &mut peer_ins {
+                if !slot.active {
+                    continue;
+                }
+                let mut sock = stack.tcp_socket(slot.handle);
+                if sock.can_recv()
+                    && slot.len < slot.buf.len()
+                    && let Ok(n) = sock.recv_slice(&mut slot.buf[slot.len..])
+                {
+                    slot.len += n;
+                }
+                while slot.len >= PEER_FRAME_HDR {
+                    let magic_ok = slot.buf[0] == b'A' && slot.buf[1] == b'R';
+                    let from_node = slot.buf[2] as u64;
+                    let plen = u16::from_le_bytes([slot.buf[3], slot.buf[4]]) as usize;
+                    if !magic_ok || !(1..=3).contains(&from_node) || plen > MAX_PEER_MSG_LEN {
+                        sock.abort();
+                        slot.len = 0;
+                        break;
+                    }
+                    let total = PEER_FRAME_HDR + plen;
+                    if slot.len < total {
+                        break;
+                    }
+                    let mut sqe = NetSqe {
+                        req_id: 0,
+                        len: 0,
+                        _pad: 0,
+                        data: [0; NET_PAYLOAD_BYTES],
+                    };
+                    if let Some(n) =
+                        encode_peer_msg(&mut sqe.data, from_node, &slot.buf[PEER_FRAME_HDR..total])
+                    {
+                        sqe.len = n as u32;
+                        match net_sq.try_push(sqe) {
+                            Ok(()) => pushed_peer = true,
+                            Err(RingErr::Full) => {} // Raft retries dropped RPCs cleanly.
+                            Err(RingErr::CorruptPeer) => {
+                                uprintln!("{TAG}: wasm-sys SQ ring corrupt -- exiting loudly");
+                                drop(stack);
+                                pci_handle.reset();
+                                return Err(SysError::Fault);
+                            }
+                        }
+                    }
+                    slot.buf.copy_within(total..slot.len, 0);
+                    slot.len -= total;
+                }
+                if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
+                    sock.abort();
+                }
+                if !sock.is_open() {
+                    slot.active = false;
+                    slot.len = 0;
+                }
+            }
+            if pushed_peer && let Err(e) = user::notify(NETD_CAP_WASM_EP) {
+                uprintln!("{TAG}: wasm-sys peer notify fatal {e} -- exiting loudly");
+                drop(stack);
+                pci_handle.reset();
+                return Err(e);
+            }
+
+            // 4. Periodic 50 ms Raft tick wakeup so `core-raft` drives heartbeats/elections when idle.
+            if now_ms >= last_tick_notify_ms.saturating_add(PEER_TICK_NOTIFY_MS) {
+                last_tick_notify_ms = now_ms;
+                if let Err(e) = user::notify(NETD_CAP_WASM_EP) {
+                    uprintln!("{TAG}: wasm-sys tick notify fatal {e} -- exiting loudly");
+                    drop(stack);
+                    pci_handle.reset();
+                    return Err(e);
+                }
+            }
+        }
+
+        // Drain completed HTTP responses and outbound Raft peer RPCs from wasm-sys CQ ring.
         for _ in 0..NET_RING_CAP {
             let cqe = match net_cq.try_pop() {
                 Ok(Some(c)) => c,
@@ -738,6 +950,32 @@ fn run() -> Result<(), SysError> {
                     return Err(SysError::Fault);
                 }
             };
+            // `status == 0` encodes an outbound Raft peer RPC (`req_id = target node_id`).
+            if cqe.status == 0 {
+                let to_idx = (cqe.req_id as usize).wrapping_sub(1);
+                let plen = cqe.len as usize;
+                if cluster_size > 1
+                    && ip_logged
+                    && to_idx < MAX_PEER_OUT_CONNS
+                    && cqe.req_id != node_id
+                    && plen <= MAX_PEER_MSG_LEN
+                {
+                    let mut sock = stack.tcp_socket(peer_outs[to_idx].handle);
+                    let total = PEER_FRAME_HDR + plen;
+                    if sock.state() == TcpState::Established
+                        && sock.send_capacity().saturating_sub(sock.send_queue()) >= total
+                    {
+                        let mut frame = [0u8; PEER_FRAME_HDR + MAX_PEER_MSG_LEN];
+                        frame[0] = b'A';
+                        frame[1] = b'R';
+                        frame[2] = node_id as u8;
+                        frame[3..5].copy_from_slice(&(plen as u16).to_le_bytes());
+                        frame[PEER_FRAME_HDR..total].copy_from_slice(&cqe.data[..plen]);
+                        let _ = sock.send_slice(&frame[..total]);
+                    }
+                }
+                continue;
+            }
             let idx = (cqe.req_id >> 32) as usize;
             if let Some(conn) = conns.get_mut(idx)
                 && conn.active

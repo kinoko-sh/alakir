@@ -4,6 +4,7 @@
 //! (Chubby leases with strictly monotonic fencing tokens & CAS-KV) inside Ring-3 Wasm, persisting
 //! HardState (A/B CRC32C superblocks) and Raft log entries to raw 4 KiB VirtIO-Blk WAL blocks.
 
+mod rpc;
 mod wal;
 
 use std::cell::UnsafeCell;
@@ -20,8 +21,8 @@ use alakir_os_abi::{
     ActorInput, BLOCK_SIZE, CmdBatchWriter, FmtBuf, MAX_ACTOR_IO_LEN, decode_input,
 };
 
-const NODE_ID: NodeId = NodeId(1);
 const MAX_QUEUED_REQS: usize = 16;
+const MAX_PENDING_SENDS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IoOp {
@@ -62,7 +63,6 @@ struct PendingProposal {
 }
 
 enum ReadKind {
-    Status,
     KvGet { key: String },
     LeaseGet { name: String },
 }
@@ -73,6 +73,8 @@ struct PendingRead {
 }
 
 struct CoreRaftActor {
+    node_id: NodeId,
+    cluster_size: u8,
     phase: BootPhase,
     raft: Option<RaftNode<Command, ()>>,
     state: ClusterState,
@@ -84,6 +86,7 @@ struct CoreRaftActor {
     io_inflight: Option<(u64, IoOp)>,
     pending_writes: VecDeque<PendingWrite>,
     needs_flush: bool,
+    pending_sends: VecDeque<(u64, Vec<u8>)>,
     pending_apply: Vec<LogEntry<Command>>,
     pending_proposals: BTreeMap<u64, PendingProposal>,
     pending_reads: BTreeMap<u64, PendingRead>,
@@ -94,6 +97,8 @@ struct CoreRaftActor {
 impl CoreRaftActor {
     fn new() -> Self {
         Self {
+            node_id: NodeId(1),
+            cluster_size: 1,
             phase: BootPhase::Uninitialized,
             raft: None,
             state: ClusterState::new(),
@@ -105,6 +110,7 @@ impl CoreRaftActor {
             io_inflight: None,
             pending_writes: VecDeque::new(),
             needs_flush: false,
+            pending_sends: VecDeque::new(),
             pending_apply: Vec::new(),
             pending_proposals: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
@@ -143,27 +149,35 @@ impl CoreRaftActor {
     fn finish_boot_recovery(&mut self, hard_state: HardState, entries: Vec<LogEntry<Command>>) {
         let cfg = RaftConfig {
             heartbeat_interval: 2,
-            election_timeout_min: 4,
-            election_timeout_max: 6,
-            max_entries_per_append: 64,
+            election_timeout_min: if self.cluster_size > 1 { 6 } else { 4 },
+            election_timeout_max: if self.cluster_size > 1 { 12 } else { 6 },
+            // Cap AppendEntries batch to 2 entries so every RPC fits comfortably inside 960B frames.
+            max_entries_per_append: 2,
         };
+        let voters: Vec<NodeId> = if self.cluster_size == 3 {
+            vec![NodeId(1), NodeId(2), NodeId(3)]
+        } else {
+            vec![self.node_id]
+        };
+        let seed = 0xA1A8_0009u64 ^ self.node_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut node = RaftNode::from_persisted(
-            NODE_ID,
+            self.node_id,
             cfg,
-            MembershipConfig::new([NODE_ID]),
+            MembershipConfig::new(voters),
             hard_state,
             None,
             entries,
-            0xA1A8_0008,
+            seed,
         );
-        // Drive initial ticks so a 1-node voter immediately elects itself Leader and commits
-        // its term's Noop (replaying all persisted WAL entries into `ClusterState`).
         let mut all_effects = Vec::new();
-        for _ in 0..(cfg.election_timeout_max + 2) {
-            let effs = node.step(RaftEvent::Tick);
-            all_effects.extend(effs);
-            if node.role() == RaftRole::Leader {
-                break;
+        if self.cluster_size == 1 {
+            // Single-node cluster elects itself Leader immediately on boot.
+            for _ in 0..(cfg.election_timeout_max + 2) {
+                let effs = node.step(RaftEvent::Tick);
+                all_effects.extend(effs);
+                if node.role() == RaftRole::Leader {
+                    break;
+                }
             }
         }
         self.raft = Some(node);
@@ -214,9 +228,14 @@ impl CoreRaftActor {
                 } => {
                     self.ready_reads.push((read_id, read_index));
                 }
-                RaftEffect::Send { .. }
-                | RaftEffect::ApplySnapshot(_)
-                | RaftEffect::BecameLeader { .. } => {}
+                RaftEffect::Send { to, msg } => {
+                    if self.pending_sends.len() < MAX_PENDING_SENDS
+                        && let Some(bytes) = rpc::encode_raft_msg(&msg)
+                    {
+                        self.pending_sends.push_back((to.0, bytes));
+                    }
+                }
+                RaftEffect::ApplySnapshot(_) | RaftEffect::BecameLeader { .. } => {}
             }
         }
     }
@@ -224,6 +243,7 @@ impl CoreRaftActor {
     fn fail_all_pending(&mut self, msg: &[u8], batch: &mut CmdBatchWriter<'_>) {
         self.pending_writes.clear();
         self.needs_flush = false;
+        self.pending_sends.clear();
         self.pending_apply.clear();
         let proposals = core::mem::take(&mut self.pending_proposals);
         for (_, p) in proposals {
@@ -266,7 +286,18 @@ impl CoreRaftActor {
                 return;
             }
 
-            // WAL is 100% durably flushed: safe to apply committed entries and reply!
+            // WAL is 100% durably flushed: safe to transmit peer RPCs (Raft §5 ordering),
+            // apply committed entries, and reply!
+            for _ in 0..4 {
+                let Some((to, payload)) = self.pending_sends.pop_front() else {
+                    break;
+                };
+                if !batch.push_send_peer(to, &payload) {
+                    self.pending_sends.push_front((to, payload));
+                    return;
+                }
+            }
+
             if !self.pending_apply.is_empty() {
                 let entries = core::mem::take(&mut self.pending_apply);
                 for entry in entries {
@@ -281,6 +312,23 @@ impl CoreRaftActor {
                         reply_proposal(prop, entry.index, outcome, batch);
                     }
                 }
+            }
+
+            // If leadership was lost, fail any uncommitted proposals/reads immediately.
+            if self
+                .raft
+                .as_ref()
+                .is_some_and(|r| r.role() != RaftRole::Leader)
+            {
+                let props = core::mem::take(&mut self.pending_proposals);
+                for (_, p) in props {
+                    let _ = batch.push_reply_http(p.req_id, 503, b"not leader\n");
+                }
+                let reads = core::mem::take(&mut self.pending_reads);
+                for (_, r) in reads {
+                    let _ = batch.push_reply_http(r.req_id, 503, b"not leader\n");
+                }
+                self.ready_reads.clear();
             }
 
             // Serve linearizable ReadIndex queries whose `read_index` is now applied.
@@ -308,32 +356,35 @@ impl CoreRaftActor {
         }
     }
 
+    fn reply_status(&self, req_id: u64, batch: &mut CmdBatchWriter<'_>) {
+        let Some(raft) = self.raft.as_ref() else {
+            let _ = batch.push_reply_http(req_id, 503, b"not ready\n");
+            return;
+        };
+        let role = match raft.role() {
+            RaftRole::Leader => "Leader",
+            RaftRole::Follower => "Follower",
+            RaftRole::Candidate => "Candidate",
+            RaftRole::PreCandidate => "PreCandidate",
+        };
+        let leader = raft.leader_id().map_or(0, |id| id.0);
+        let mut buf = FmtBuf::<256>::new();
+        let _ = writeln!(
+            buf,
+            "role={role} term={} leader={leader} commit={} applied={} node={} kv={} leases={}",
+            raft.current_term(),
+            raft.commit_index(),
+            self.last_applied,
+            raft.id.0,
+            self.state.kv.len(),
+            self.state.leases.len(),
+        );
+        let _ = batch.push_reply_http(req_id, 200, buf.as_bytes());
+    }
+
     fn reply_read(&self, pr: PendingRead, batch: &mut CmdBatchWriter<'_>) {
         let mut buf = FmtBuf::<256>::new();
         match pr.kind {
-            ReadKind::Status => {
-                let Some(raft) = self.raft.as_ref() else {
-                    let _ = batch.push_reply_http(pr.req_id, 503, b"not ready\n");
-                    return;
-                };
-                let role = match raft.role() {
-                    RaftRole::Leader => "Leader",
-                    RaftRole::Follower => "Follower",
-                    RaftRole::Candidate => "Candidate",
-                    RaftRole::PreCandidate => "PreCandidate",
-                };
-                let _ = writeln!(
-                    buf,
-                    "role={role} term={} commit={} applied={} node={} kv={} leases={}",
-                    raft.current_term(),
-                    raft.commit_index(),
-                    self.last_applied,
-                    raft.id.0,
-                    self.state.kv.len(),
-                    self.state.leases.len(),
-                );
-                let _ = batch.push_reply_http(pr.req_id, 200, buf.as_bytes());
-            }
             ReadKind::KvGet { key } => {
                 if let Some(entry) = self.state.kv.get(&key) {
                     let val = core::str::from_utf8(&entry.value).unwrap_or("<bin>");
@@ -427,7 +478,7 @@ impl CoreRaftActor {
         };
 
         if method == "GET" && path == "/raft/status" {
-            self.start_read_index(req_id, ReadKind::Status, batch);
+            self.reply_status(req_id, batch);
             return;
         }
 
@@ -612,13 +663,35 @@ impl CoreRaftActor {
         let mut batch = CmdBatchWriter::new(out);
 
         match input {
+            ActorInput::ClusterCfg {
+                node_id,
+                cluster_size,
+            } => {
+                if matches!(self.phase, BootPhase::Uninitialized) {
+                    self.node_id = NodeId(node_id);
+                    self.cluster_size = cluster_size;
+                    self.start_boot_recovery(&mut batch);
+                }
+            }
+            ActorInput::PeerMsg { from, payload } => {
+                if matches!(self.phase, BootPhase::Running)
+                    && let Some(msg) = rpc::decode_raft_msg(payload)
+                    && let Some(raft) = self.raft.as_mut()
+                {
+                    let effs = raft.step(RaftEvent::Message {
+                        from: NodeId(from),
+                        msg,
+                    });
+                    self.ingest_raft_effects(effs);
+                    self.pump(&mut batch);
+                }
+            }
             ActorInput::Tick { now_ms } => {
                 if now_ms > self.now_ms {
                     self.now_ms = now_ms;
                 }
                 match self.phase {
-                    BootPhase::Uninitialized => self.start_boot_recovery(&mut batch),
-                    BootPhase::Recovering { .. } => {}
+                    BootPhase::Uninitialized | BootPhase::Recovering { .. } => {}
                     BootPhase::Running => {
                         if let Some(raft) = self.raft.as_mut() {
                             let effs = raft.step(RaftEvent::Tick);

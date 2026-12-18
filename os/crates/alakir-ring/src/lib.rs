@@ -210,6 +210,12 @@ unsafe impl RingRecord for NetCqe {}
 unsafe impl RingRecord for BlkSqe {}
 unsafe impl RingRecord for BlkCqe {}
 
+// Exact-size assertions prove zero implicit compiler padding on all shared-memory records.
+const _: () = assert!(core::mem::size_of::<NetSqe>() == 8 + 4 + 4 + NET_PAYLOAD_BYTES);
+const _: () = assert!(core::mem::size_of::<NetCqe>() == 8 + 2 + 2 + 4 + NET_PAYLOAD_BYTES);
+const _: () = assert!(core::mem::size_of::<BlkSqe>() == 8 + 8 + 4 + 4 + BLK_PAYLOAD_BYTES);
+const _: () = assert!(core::mem::size_of::<BlkCqe>() == 8 + 8 + 8 + 8 + BLK_PAYLOAD_BYTES);
+
 pub const NET_WASM_PAGES: u64 = (core::mem::size_of::<NetWasmChannel>().div_ceil(PAGE_SIZE)) as u64;
 pub const WASM_BLK_PAGES: u64 = (core::mem::size_of::<WasmBlkChannel>().div_ceil(PAGE_SIZE)) as u64;
 

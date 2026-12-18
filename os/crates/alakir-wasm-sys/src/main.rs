@@ -11,9 +11,10 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use alakir_heap::El0Heap;
 use alakir_os_abi::{
     ActorCmd, BLOCK_SIZE, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
-    ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B, TAG_IN_BLK_FLUSH_DONE,
-    TAG_IN_BLK_WRITE_DONE, decode_http_wire, encode_blk_read_done, encode_blk_status_done,
-    encode_http_input, encode_tick_input,
+    MAX_PEER_MSG_LEN, ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B,
+    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG, TAG_IN_PEER_MSG,
+    decode_http_wire, encode_blk_read_done, encode_blk_status_done, encode_http_input,
+    encode_tick_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_PAYLOAD_BYTES, BLK_RING_CAP, BlkCqe, BlkSqe,
@@ -69,7 +70,7 @@ const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for ala
 const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + election flush on boot
 
 const REQ_TIMEOUT_MS: u64 = 3_000;
-const RAFT_TICK_INTERVAL_MS: u64 = 100;
+const RAFT_TICK_INTERVAL_MS: u64 = 50;
 const STATE_SNAPSHOT_LEN: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,6 +589,25 @@ impl Dispatcher {
         }
     }
 
+    /// Best-effort peer RPC transmit over `net_cq` (`status == 0`), strictly preserving
+    /// reserved `net_cq` headroom for all tracked HTTP `active_reqs` (Raft retries lost RPCs).
+    fn try_push_peer_cqe(&mut self, cqe: NetCqe) {
+        let used = match self.net_cq.used_slots() {
+            Ok(u) => u,
+            Err(_) => {
+                uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+                user::exit(1);
+            }
+        };
+        if used + self.active_req_count() >= NET_RING_CAP {
+            return;
+        }
+        if let Err(RingErr::CorruptPeer) = self.net_cq.try_push(cqe) {
+            uprintln!("{TAG}: FAIL netd CQ ring corrupt -- exiting loudly");
+            user::exit(1);
+        }
+    }
+
     fn track_req(&mut self, actor: ActorId, req_id: u64, now_ms: u64) -> bool {
         if let Some(slot) = self.active_reqs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(TrackedReq {
@@ -997,6 +1017,16 @@ impl Dispatcher {
                     seen_replies[seen_reply_len] = req_id;
                     seen_reply_len += 1;
                 }
+                ActorCmd::SendPeer { to, payload } => {
+                    // Only `core-raft` holds peer-network send authority; `counter` cannot send RPCs.
+                    if actor != ActorId::CoreRaft
+                        || !(1..=3).contains(&to)
+                        || payload.len() > MAX_PEER_MSG_LEN
+                    {
+                        self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                        return;
+                    }
+                }
             }
         }
 
@@ -1049,6 +1079,10 @@ impl Dispatcher {
                     let _ = self.untrack_req(actor, req_id);
                     self.actor_slot_mut(actor).consecutive_blk_steps = 0;
                     self.push_net_cqe(cqe);
+                }
+                ActorCmd::SendPeer { to, payload } => {
+                    let cqe = make_cqe(to, 0, payload);
+                    self.try_push_peer_cqe(cqe);
                 }
             }
         }
@@ -1136,7 +1170,23 @@ impl Dispatcher {
         _blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
     ) {
         let req_len = sqe.len as usize;
-        if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+        if !(1..=MAX_NET_IPC_REQ_LEN).contains(&req_len) || req_len > NET_PAYLOAD_BYTES {
+            if sqe.req_id != 0 {
+                self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
+            }
+            return;
+        }
+
+        // Control/peer frames from `netd` routed directly to `core-raft` (no HTTP reply).
+        if sqe.data[0] == TAG_IN_CLUSTER_CFG || sqe.data[0] == TAG_IN_PEER_MSG {
+            if !self.core_raft.resetting {
+                self.scratch.in_buf[..req_len].copy_from_slice(&sqe.data[..req_len]);
+                self.step_and_dispatch(ActorId::CoreRaft, req_len);
+            }
+            return;
+        }
+
+        if req_len < 5 {
             self.push_net_cqe(make_cqe(sqe.req_id, 400, b"bad ipc\n"));
             return;
         }
@@ -1215,22 +1265,18 @@ fn init_storage_and_recover_release(
 
     let cqe_a = sync_blk_op(blk_sq, blk_cq, id, BLK_OP_READ, SUPERBLOCK_LBA_A, None)?;
     let cqe_b = sync_blk_op(blk_sq, blk_cq, id + 1, BLK_OP_READ, SUPERBLOCK_LBA_B, None)?;
-    if cqe_a.status != 0 && cqe_b.status != 0 {
-        uprintln!("{TAG}: FAIL both A/B superblock reads failed");
+    if cqe_a.status != 0 || cqe_b.status != 0 {
+        uprintln!("{TAG}: FAIL A/B superblock read failed");
         return Err(SysError::Io);
     }
-    let sb_a = (cqe_a.status == 0)
-        .then(|| ReleaseSuperblock::decode(&cqe_a.data))
-        .flatten()
-        .filter(|sb| Release::from_id(sb.release_id).is_some());
-    let sb_b = (cqe_b.status == 0)
-        .then(|| ReleaseSuperblock::decode(&cqe_b.data))
-        .flatten()
-        .filter(|sb| Release::from_id(sb.release_id).is_some());
+    let sb_a = ReleaseSuperblock::decode(&cqe_a.data);
+    let sb_b = ReleaseSuperblock::decode(&cqe_b.data);
 
-    if let Some(sb) = ReleaseSuperblock::pick_latest(sb_a, sb_b)
-        && let Some(rel) = Release::from_id(sb.release_id)
-    {
+    if let Some(sb) = ReleaseSuperblock::pick_latest(sb_a, sb_b) {
+        let Some(rel) = Release::from_id(sb.release_id) else {
+            uprintln!("{TAG}: FAIL unknown committed release_id={} in superblock", sb.release_id);
+            return Err(SysError::Io);
+        };
         return Ok((rel, sb.seq, sb.hot_swaps));
     }
     Ok((Release::V1, 0, 0))
@@ -1327,13 +1373,6 @@ fn run() -> Result<(), SysError> {
         last_raft_tick_ms: 0,
         superblock_seq: boot_seq,
     };
-
-    // Kick `core-raft` immediately so WAL recovery & 1-node Leader election start at boot.
-    disp.deliver_raft_tick(user::clock_ms());
-    if disp.blk_pushed {
-        disp.blk_pushed = false;
-        user::notify(WASM_CAP_BLK_EP)?;
-    }
 
     uprintln!(
         "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft, zero MMIO, cap_checks=ok, async-rings)",

@@ -167,7 +167,7 @@ def run_boot(
     print(f"==> QEMU Boot #{boot_num} (hostfwd 127.0.0.1:{port} -> :8080)...", flush=True)
     cmd = [
         "qemu-system-aarch64",
-        "-machine", "virt",
+        "-machine", "virt,gic-version=2",
         "-cpu", "cortex-a72",
         "-m", "128M",
         "-nographic",

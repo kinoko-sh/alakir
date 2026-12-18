@@ -220,134 +220,98 @@ impl<'a> Dec<'a> {
     }
 }
 
-/// Encode one Raft `LogEntry<Command>` into a zeroed 4 KiB block with CRC32C integrity.
-pub fn encode_entry(entry: &LogEntry<Command>, block: &mut [u8; BLOCK_SIZE]) -> Option<()> {
-    block.fill(0);
-    block[0..8].copy_from_slice(LOG_ENTRY_MAGIC);
-    block[8..16].copy_from_slice(&entry.index.to_le_bytes());
-    block[16..24].copy_from_slice(&entry.term.to_le_bytes());
-
-    let payload_len = {
-        let mut enc = Enc::new(&mut block[32..]);
-        match &entry.payload {
-            LogPayload::Noop => {
-                enc.put_u8(PAYLOAD_NOOP)?;
-            }
-            LogPayload::Config(cfg) => {
-                enc.put_u8(PAYLOAD_CONFIG)?;
-                match *cfg {
-                    ConfigChange::AddVoter(NodeId(id)) => {
-                        enc.put_u8(1)?;
-                        enc.put_u64(id)?;
-                    }
-                    ConfigChange::AddLearner(NodeId(id)) => {
-                        enc.put_u8(2)?;
-                        enc.put_u64(id)?;
-                    }
-                    ConfigChange::RemoveMember(NodeId(id)) => {
-                        enc.put_u8(3)?;
-                        enc.put_u64(id)?;
-                    }
-                }
-            }
-            LogPayload::Command(cmd) => match cmd {
-                Command::KvCas {
-                    key,
-                    expected_version,
-                    value,
-                    now_ms,
-                } => {
-                    enc.put_u8(PAYLOAD_KV_CAS)?;
-                    enc.put_bytes(key.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_opt_u64(*expected_version)?;
-                    enc.put_bytes(value, MAX_VAL_LEN)?;
-                    enc.put_u64(*now_ms)?;
-                }
-                Command::KvDelete {
-                    key,
-                    expected_version,
-                } => {
-                    enc.put_u8(PAYLOAD_KV_DELETE)?;
-                    enc.put_bytes(key.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_opt_u64(*expected_version)?;
-                }
-                Command::AcquireLease {
-                    name,
-                    holder,
-                    ttl_ms,
-                    now_ms,
-                    generation,
-                } => {
-                    enc.put_u8(PAYLOAD_ACQUIRE_LEASE)?;
-                    enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_u64(*ttl_ms)?;
-                    enc.put_u64(*now_ms)?;
-                    enc.put_opt_u64(*generation)?;
-                }
-                Command::RenewLease {
-                    name,
-                    holder,
-                    fence_token,
-                    ttl_ms,
-                    now_ms,
-                } => {
-                    enc.put_u8(PAYLOAD_RENEW_LEASE)?;
-                    enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_u64(*fence_token)?;
-                    enc.put_u64(*ttl_ms)?;
-                    enc.put_u64(*now_ms)?;
-                }
-                Command::ReleaseLease {
-                    name,
-                    holder,
-                    fence_token,
-                } => {
-                    enc.put_u8(PAYLOAD_RELEASE_LEASE)?;
-                    enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
-                    enc.put_u64(*fence_token)?;
-                }
-                _ => return None,
-            },
+/// Encode a `LogPayload<Command>` into `buf`, returning bytes written.
+pub fn encode_payload(payload: &LogPayload<Command>, buf: &mut [u8]) -> Option<usize> {
+    let mut enc = Enc::new(buf);
+    match payload {
+        LogPayload::Noop => {
+            enc.put_u8(PAYLOAD_NOOP)?;
         }
-        enc.pos
-    };
-
-    let len_u16 = u16::try_from(payload_len).ok()?;
-    block[24..26].copy_from_slice(&len_u16.to_le_bytes());
-    // CRC32C covers header bytes [0..28] and payload bytes [32..32+payload_len].
-    // Zero [28..32] first so CRC covers contiguous [0..32+payload_len] with zeroed CRC slot.
-    block[28..32].fill(0);
-    let crc = crc32c(&block[0..32 + payload_len]);
-    block[28..32].copy_from_slice(&crc.to_le_bytes());
-    Some(())
+        LogPayload::Config(cfg) => {
+            enc.put_u8(PAYLOAD_CONFIG)?;
+            match *cfg {
+                ConfigChange::AddVoter(NodeId(id)) => {
+                    enc.put_u8(1)?;
+                    enc.put_u64(id)?;
+                }
+                ConfigChange::AddLearner(NodeId(id)) => {
+                    enc.put_u8(2)?;
+                    enc.put_u64(id)?;
+                }
+                ConfigChange::RemoveMember(NodeId(id)) => {
+                    enc.put_u8(3)?;
+                    enc.put_u64(id)?;
+                }
+            }
+        }
+        LogPayload::Command(cmd) => match cmd {
+            Command::KvCas {
+                key,
+                expected_version,
+                value,
+                now_ms,
+            } => {
+                enc.put_u8(PAYLOAD_KV_CAS)?;
+                enc.put_bytes(key.as_bytes(), MAX_STR_LEN)?;
+                enc.put_opt_u64(*expected_version)?;
+                enc.put_bytes(value, MAX_VAL_LEN)?;
+                enc.put_u64(*now_ms)?;
+            }
+            Command::KvDelete {
+                key,
+                expected_version,
+            } => {
+                enc.put_u8(PAYLOAD_KV_DELETE)?;
+                enc.put_bytes(key.as_bytes(), MAX_STR_LEN)?;
+                enc.put_opt_u64(*expected_version)?;
+            }
+            Command::AcquireLease {
+                name,
+                holder,
+                ttl_ms,
+                now_ms,
+                generation,
+            } => {
+                enc.put_u8(PAYLOAD_ACQUIRE_LEASE)?;
+                enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
+                enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
+                enc.put_u64(*ttl_ms)?;
+                enc.put_u64(*now_ms)?;
+                enc.put_opt_u64(*generation)?;
+            }
+            Command::RenewLease {
+                name,
+                holder,
+                fence_token,
+                ttl_ms,
+                now_ms,
+            } => {
+                enc.put_u8(PAYLOAD_RENEW_LEASE)?;
+                enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
+                enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
+                enc.put_u64(*fence_token)?;
+                enc.put_u64(*ttl_ms)?;
+                enc.put_u64(*now_ms)?;
+            }
+            Command::ReleaseLease {
+                name,
+                holder,
+                fence_token,
+            } => {
+                enc.put_u8(PAYLOAD_RELEASE_LEASE)?;
+                enc.put_bytes(name.as_bytes(), MAX_STR_LEN)?;
+                enc.put_bytes(holder.as_bytes(), MAX_STR_LEN)?;
+                enc.put_u64(*fence_token)?;
+            }
+            _ => return None,
+        },
+    }
+    Some(enc.pos)
 }
 
-/// Decode and CRC32C-verify one Raft `LogEntry<Command>` block.
-pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
-    if &block[0..8] != LOG_ENTRY_MAGIC {
-        return None;
-    }
-    let index = u64::from_le_bytes(block[8..16].try_into().ok()?);
-    let term = u64::from_le_bytes(block[16..24].try_into().ok()?);
-    let payload_len = u16::from_le_bytes(block[24..26].try_into().ok()?) as usize;
-    let end = 32usize.checked_add(payload_len)?;
-    if index == 0 || end > BLOCK_SIZE {
-        return None;
-    }
-    let expected_crc = u32::from_le_bytes(block[28..32].try_into().ok()?);
-
-    // Compute CRC with zeroed CRC slot [28..32].
-    let mut tmp = [0u8; BLOCK_SIZE];
-    tmp[..end].copy_from_slice(&block[..end]);
-    tmp[28..32].fill(0);
-    if crc32c(&tmp[..end]) != expected_crc {
-        return None;
-    }
-
-    let mut dec = Dec::new(&block[32..end]);
+/// Decode a `LogPayload<Command>` from an exact byte slice.
+pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<Command>> {
+    let mut dec = Dec::new(buf);
     let tag = dec.get_u8()?;
     let payload = match tag {
         PAYLOAD_NOOP => LogPayload::Noop,
@@ -423,7 +387,49 @@ pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
         _ => return None,
     };
     dec.finish()?;
+    Some(payload)
+}
 
+/// Encode one Raft `LogEntry<Command>` into a zeroed 4 KiB block with CRC32C integrity.
+pub fn encode_entry(entry: &LogEntry<Command>, block: &mut [u8; BLOCK_SIZE]) -> Option<()> {
+    block.fill(0);
+    block[0..8].copy_from_slice(LOG_ENTRY_MAGIC);
+    block[8..16].copy_from_slice(&entry.index.to_le_bytes());
+    block[16..24].copy_from_slice(&entry.term.to_le_bytes());
+
+    let payload_len = encode_payload(&entry.payload, &mut block[32..])?;
+    let len_u16 = u16::try_from(payload_len).ok()?;
+    block[24..26].copy_from_slice(&len_u16.to_le_bytes());
+    // CRC32C covers contiguous [0..32+payload_len] with zeroed CRC slot [28..32].
+    block[28..32].fill(0);
+    let crc = crc32c(&block[0..32 + payload_len]);
+    block[28..32].copy_from_slice(&crc.to_le_bytes());
+    Some(())
+}
+
+/// Decode and CRC32C-verify one Raft `LogEntry<Command>` block.
+pub fn decode_entry(block: &[u8; BLOCK_SIZE]) -> Option<LogEntry<Command>> {
+    if &block[0..8] != LOG_ENTRY_MAGIC {
+        return None;
+    }
+    let index = u64::from_le_bytes(block[8..16].try_into().ok()?);
+    let term = u64::from_le_bytes(block[16..24].try_into().ok()?);
+    let payload_len = u16::from_le_bytes(block[24..26].try_into().ok()?) as usize;
+    let end = 32usize.checked_add(payload_len)?;
+    if index == 0 || end > BLOCK_SIZE {
+        return None;
+    }
+    let expected_crc = u32::from_le_bytes(block[28..32].try_into().ok()?);
+
+    // Compute CRC with zeroed CRC slot [28..32].
+    let mut tmp = [0u8; BLOCK_SIZE];
+    tmp[..end].copy_from_slice(&block[..end]);
+    tmp[28..32].fill(0);
+    if crc32c(&tmp[..end]) != expected_crc {
+        return None;
+    }
+
+    let payload = decode_payload(&block[32..end])?;
     Some(LogEntry {
         index,
         term,

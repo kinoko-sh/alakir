@@ -14,6 +14,8 @@ const GICC_VIRT: usize = (KERNEL_VMA_BASE + GICC_PHYS) as usize;
 
 const GICD_CTLR: usize = 0x000;
 const GICD_ISENABLER0: usize = 0x100;
+const GICD_ICENABLER0: usize = 0x180;
+const GICD_ICPENDR0: usize = 0x280;
 const GICD_IPRIORITYR: usize = 0x400;
 
 const GICC_CTLR: usize = 0x000;
@@ -35,6 +37,9 @@ unsafe fn read_u32(addr: usize) -> u32 {
 pub fn init() {
     unsafe {
         write_u32(GICD_VIRT + GICD_CTLR, 0);
+        // Disable and clear all SGI/PPI lines before unmasking only INTID 30.
+        write_u32(GICD_VIRT + GICD_ICENABLER0, 0xFFFF_FFFF);
+        write_u32(GICD_VIRT + GICD_ICPENDR0, 0xFFFF_FFFF);
         // Enable INTID 30 (PPI 14: Non-secure EL1 physical timer).
         write_u32(GICD_VIRT + GICD_ISENABLER0, 1u32 << IRQ_EL1_PHYS_TIMER);
         // Set priority 0x80 for INTID 30 (byte-accessible GICD_IPRIORITYR).
