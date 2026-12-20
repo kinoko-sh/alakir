@@ -415,11 +415,22 @@ class MockSigV4S3Server:
     ACCESS_KEY = "AKIAALAKIRTEST000001"
     SECRET_KEY = "alakir-dev-s3-secret-key-0000000000000000"
 
-    def __init__(self, cert_pem: str, key_pem: str):
+    def __init__(
+        self,
+        cert_pem: str,
+        key_pem: str,
+        region: str = "us-east-1",
+        access_key: str | None = None,
+        secret_key: str | None = None,
+    ):
         import hashlib, hmac
         self.hashlib = hashlib
         self.hmac = hmac
+        self.region = region
+        self.access_key = access_key if access_key is not None else self.ACCESS_KEY
+        self.secret_key = secret_key if secret_key is not None else self.SECRET_KEY
         self.store: dict[str, bytes] = {}
+        self.hosts: list[str] = []
         self.verified_requests = 0
         self.fail_next_put_status: int | None = None
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -449,8 +460,8 @@ class MockSigV4S3Server:
             return False
         def hm(k: bytes, m: str) -> bytes:
             return self.hmac.new(k, m.encode("utf-8"), self.hashlib.sha256).digest()
-        kd = hm(("AWS4" + self.SECRET_KEY).encode("utf-8"), date_stamp)
-        kr = hm(kd, "us-east-1")
+        kd = hm(("AWS4" + self.secret_key).encode("utf-8"), date_stamp)
+        kr = hm(kd, self.region)
         ks = hm(kr, "s3")
         krq = hm(ks, "aws4_request")
         uri, query = (path.split("?", 1) + [""])[:2]
@@ -459,10 +470,10 @@ class MockSigV4S3Server:
             f"host:{host}\nx-amz-content-sha256:{content_hash}\nx-amz-date:{amz_date}\n\n"
             f"host;x-amz-content-sha256;x-amz-date\n{content_hash}"
         )
-        scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+        scope = f"{date_stamp}/{self.region}/s3/aws4_request"
         sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{self.hashlib.sha256(canon.encode()).hexdigest()}"
         expected_sig = self.hmac.new(krq, sts.encode("utf-8"), self.hashlib.sha256).hexdigest()
-        expected_auth = f"AWS4-HMAC-SHA256 Credential={self.ACCESS_KEY}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+        expected_auth = f"AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
         return self.hmac.compare_digest(auth, expected_auth)
 
     def _handle(self, conn: socket.socket):
@@ -497,6 +508,7 @@ class MockSigV4S3Server:
                     tls.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
                     return
                 self.verified_requests += 1
+                self.hosts.append(headers.get("host", ""))
                 if method == "PUT":
                     if self.fail_next_put_status is not None:
                         st = self.fail_next_put_status
@@ -2694,6 +2706,110 @@ def run_boot(
                 st_p256, _, rb_p256 = public_https_req("app.alakir.test", "GET", "/hello")
                 print(f"    Slice 22 :443 GET /hello with ACME-issued ECDSA P-256 cert -> {st_p256} {rb_p256!r}", flush=True)
                 assert st_p256 == 200 and rb_p256 == b"edge v2\n", f"ACME P-256 :443 failed: {st_p256} {rb_p256!r}"
+
+                # 6. Slice 28: Cloud S3 / Hetzner Object Storage (HOS) mode via COLD live UDP DNS + SigV4 (`fsn1`)
+                #    + path-style `/<bucket>/...` + non-secret `GET /admin/egress/s3` + `405` on PUT +
+                #    SSRF rebinding fail-closed + `DELETE` fail-closed (without wedging BootReloadState)!
+                hos_s3 = MockSigV4S3Server(
+                    f"{pki_dir}/acme.pem",
+                    f"{pki_dir}/acme.key.pem",
+                    region="fsn1",
+                    access_key="HOSKEYTEST99",
+                    secret_key="hos-secret=base64+test/key==",
+                )
+                try:
+                    # Negative: invalid bucket / unknown key MUST 400; PUT MUST 405 (never leak across SHM); DELETE with body MUST 400
+                    st_bad, _ = https_mtls_req(
+                        admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key,
+                        body=b"endpoint=acme.alakir.test\nbucket=BAD_BUCKET\nregion=fsn1\naccess_key=HOSKEYTEST99\nsecret_key=hos-secret=base64+test/key==\n",
+                    )
+                    assert st_bad == 400, f"bad HOS bucket must 400, got {st_bad}"
+                    st_put405, _ = https_mtls_req(
+                        admin_port, "PUT", "/admin/egress/s3", admin_cert, admin_key,
+                        body=b"secret_key=must-never-reach-wasm-sys\n",
+                    )
+                    assert st_put405 == 405, f"PUT /admin/egress/s3 must 405, got {st_put405}"
+                    st_del400, _ = https_mtls_req(
+                        admin_port, "DELETE", "/admin/egress/s3", admin_cert, admin_key,
+                        body=b"unexpected",
+                    )
+                    assert st_del400 == 400, f"DELETE /admin/egress/s3 with body must 400, got {st_del400}"
+
+                    # Flush DnsCache by re-POSTing /admin/dns so the first HOS S3 PUT MUST execute cold async `PendingDnsKind::S3Egress`!
+                    st_df, _ = https_mtls_req(
+                        admin_port, "POST", "/admin/dns", admin_cert, admin_key,
+                        body=f"10.0.2.2:{dns_srv.port}\n".encode("ascii"),
+                    )
+                    assert st_df == 200, f"DNS cache flush failed: {st_df}"
+                    st_dg, b_dg = https_mtls_req(admin_port, "GET", "/admin/dns", admin_cert, admin_key)
+                    assert st_dg == 200 and "cache=0" in b_dg, f"expected cache=0 after DNS flush: {st_dg} {b_dg!r}"
+                    dns_q_before = len(dns_srv.queries)
+
+                    hos_cfg = (
+                        f"endpoint=acme.alakir.test\n"
+                        f"port={hos_s3.port}\n"
+                        f"bucket=alakir-hos-test\n"
+                        f"region=fsn1\n"
+                        f"access_key=HOSKEYTEST99\n"
+                        f"secret_key=hos-secret=base64+test/key==\n"
+                    ).encode("ascii")
+                    st_hc, b_hc = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=hos_cfg)
+                    assert st_hc == 200 and b_hc == "s3 configured\n", f"HOS S3 cfg failed: {st_hc} {b_hc!r}"
+
+                    st_hs, b_hs = https_mtls_req(admin_port, "GET", "/admin/egress/s3", admin_cert, admin_key)
+                    assert st_hs == 200 and f"endpoint=acme.alakir.test:{hos_s3.port} bucket=alakir-hos-test region=fsn1 tls=webpki mode=dns" in b_hs, (
+                        f"unexpected GET /admin/egress/s3: {st_hs} {b_hs!r}"
+                    )
+                    assert "HOSKEYTEST99" not in b_hs and "hos-secret" not in b_hs, f"S3 secrets leaked in GET /admin/egress/s3: {b_hs!r}"
+
+                    # PUT through COLD live UDP DNS (`PendingDnsKind::S3Egress`) + SigV4 (`region=fsn1`) + path-style `/alakir-hos-test/...`!
+                    st_hp, b_hp = http_req(port, "POST", "/raft/s3/hos-live-check", body=b"hetzner-object-storage-ok")
+                    assert st_hp == 200, f"HOS S3 PUT failed: {st_hp} {b_hp!r}"
+                    dns_q_after_put = len(dns_srv.queries)
+                    assert dns_q_after_put == dns_q_before + 1, (
+                        f"expected exactly +1 cold UDP DNS query for HOS S3 PUT (before={dns_q_before}, after={dns_q_after_put}, queries={dns_srv.queries})"
+                    )
+                    assert any(k.startswith("/alakir-hos-test/") and k.endswith("/hos-live-check") for k in hos_s3.store), (
+                        f"expected path-style bucket key in hos_s3.store, got {list(hos_s3.store.keys())}"
+                    )
+                    assert f"acme.alakir.test:{hos_s3.port}" in hos_s3.hosts, (
+                        f"expected Host acme.alakir.test:{hos_s3.port}, got {hos_s3.hosts}"
+                    )
+                    # Follow-up GET hits DnsCache (+0 new UDP DNS queries)!
+                    st_hg, b_hg = http_req(port, "GET", "/raft/s3/hos-live-check")
+                    assert st_hg == 200 and b_hg == "hetzner-object-storage-ok", f"HOS S3 GET failed: {st_hg} {b_hg!r}"
+                    assert len(dns_srv.queries) == dns_q_after_put, (
+                        f"expected DnsCache hit (+0 DNS queries) on second HOS S3 GET, got {len(dns_srv.queries)} vs {dns_q_after_put}"
+                    )
+                    print(f"    Slice 28 Cloud S3/HOS (COLD UDP DNS + DnsCache hit + SigV4 fsn1 + path-style /alakir-hos-test/...) -> verified={hos_s3.verified_requests} keys={list(hos_s3.store.keys())}", flush=True)
+
+                    # Negative: S3 DNS SSRF rebinding (`ssrf-rebind.alakir.test` -> `169.254.169.254`) MUST fail closed (502)!
+                    ssrf_cfg = (
+                        f"endpoint=ssrf-rebind.alakir.test\n"
+                        f"port={hos_s3.port}\n"
+                        f"bucket=alakir-hos-test\n"
+                        f"region=fsn1\n"
+                        f"access_key=HOSKEYTEST99\n"
+                        f"secret_key=hos-secret=base64+test/key==\n"
+                    ).encode("ascii")
+                    st_sc, _ = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=ssrf_cfg)
+                    assert st_sc == 200, f"SSRF S3 endpoint cfg failed: {st_sc}"
+                    verified_before_ssrf = hos_s3.verified_requests
+                    st_ssrf, _ = http_req(port, "GET", "/raft/s3/hos-live-check")
+                    assert st_ssrf in (502, 503), f"S3 DNS SSRF rebinding must fail closed, got {st_ssrf}"
+                    assert hos_s3.verified_requests == verified_before_ssrf, "SSRF S3 request must never dial mock S3"
+
+                    # DELETE /admin/egress/s3 clears config, fails closed, and MUST NOT wedge BootReloadState (no 409 on deploy)!
+                    st_hd, b_hd = https_mtls_req(admin_port, "DELETE", "/admin/egress/s3", admin_cert, admin_key)
+                    assert st_hd == 200 and b_hd == "s3 cleared\n", f"DELETE /admin/egress/s3 failed: {st_hd} {b_hd!r}"
+                    st_hs2, b_hs2 = https_mtls_req(admin_port, "GET", "/admin/egress/s3", admin_cert, admin_key)
+                    assert st_hs2 == 200 and b_hs2 == "unconfigured\n", f"expected unconfigured after DELETE: {st_hs2} {b_hs2!r}"
+                    st_hg2, _ = http_req(port, "GET", "/raft/s3/hos-live-check")
+                    assert st_hg2 in (502, 503), f"S3 GET after DELETE must fail closed, got {st_hg2}"
+                    st_dep_chk, _ = https_mtls_req(admin_port, "POST", "/admin/deploy/probe", admin_cert, admin_key, body=b"bad")
+                    assert st_dep_chk != 409, f"DELETE /admin/egress/s3 wedged BootReloadState (deploy returned 409)!"
+                finally:
+                    hos_s3.close()
             finally:
                 _nx_stop[0] = True
                 _nx_sock.close()

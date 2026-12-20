@@ -30,6 +30,8 @@ pub(crate) const DEFAULT_ACME_DIRECTORY_URL: &str =
     "https://acme-v02.api.letsencrypt.org/directory";
 pub(crate) const MAX_DNS_CACHE_ENTRIES: usize = 32;
 pub(crate) const MAX_PENDING_DNS_WAITS: usize = 4;
+/// Total coalesced waiters allowed across up to `MAX_PENDING_DNS_WAITS` distinct in-flight DNS queries.
+pub(crate) const MAX_PENDING_DNS_WAITERS: usize = 8;
 pub(crate) const DNS_WAIT_TIMEOUT_MS: u64 = 3_000;
 pub(crate) const ACME_JOB_TIMEOUT_MS: u64 = 45_000;
 const ACME_MAX_POLLS: u8 = 24;
@@ -72,6 +74,11 @@ impl DnsCache {
             }
         }
         self.entries.insert(key, (ip, exp));
+    }
+
+    pub(crate) fn remove(&mut self, host: &str) {
+        let key = host.to_ascii_lowercase();
+        self.entries.remove(&key);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -117,6 +124,22 @@ pub(crate) enum PendingDnsKind {
         is_head: bool,
         http_req: Vec<u8>,
     },
+    S3Egress {
+        s3_gen: u64,
+        host_io_id: u64,
+        port: u16,
+        use_webpki: bool,
+        http_req: Zeroizing<Vec<u8>>,
+    },
+    S3Bundle {
+        s3_gen: u64,
+        cid: u64,
+        op: crate::session::S3BundleOp,
+        port: u16,
+        use_webpki: bool,
+        http_head: Zeroizing<Vec<u8>>,
+        body_stream: Option<Vec<u8>>,
+    },
 }
 
 pub(crate) struct PendingDnsWait {
@@ -129,12 +152,20 @@ pub(crate) struct PendingDnsWait {
 
 impl PendingDnsWait {
     pub(crate) fn zeroize_secrets(&mut self) {
-        if let PendingDnsKind::UserEgress {
-            http_head, body, ..
-        } = &mut self.kind
-        {
-            http_head.zeroize();
-            body.zeroize();
+        match &mut self.kind {
+            PendingDnsKind::UserEgress {
+                http_head, body, ..
+            } => {
+                http_head.zeroize();
+                body.zeroize();
+            }
+            PendingDnsKind::S3Egress { http_req, .. } => {
+                http_req.zeroize();
+            }
+            PendingDnsKind::S3Bundle { http_head, .. } => {
+                http_head.zeroize();
+            }
+            PendingDnsKind::Acme { .. } => {}
         }
     }
 }

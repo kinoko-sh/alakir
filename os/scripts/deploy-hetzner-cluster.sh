@@ -35,6 +35,8 @@ VERIFY_ONLY=0
 NO_VERIFY=0
 FORCE=0
 WAIT_SECS=150
+S3_CONFIG_FILE=""
+S3_FROM_ENV=0
 
 usage() {
     cat <<'EOF'
@@ -56,6 +58,8 @@ Options:
   --verify-only         Skip build & flash; only verify live quorum + mTLS :8443 on --ips
   --no-verify           Skip post-reboot live quorum & mTLS verification
   --wait-secs N         Seconds to wait for nodes & Raft quorum after reboot (default: 150)
+  --s3-config FILE      Push Cloud S3 / HOS config file over mTLS :8443 POST /admin/egress/s3
+  --s3-env              Push Cloud S3 / HOS config from ALAKIR_S3_{ENDPOINT,BUCKET,REGION,ACCESS_KEY,SECRET_KEY}
   --force               Allow flashing even if remote host does not report Hetzner Rescue System
   -h, --help            Show this help message
 EOF
@@ -85,6 +89,8 @@ while [ $# -gt 0 ]; do
         --verify-only) VERIFY_ONLY=1; shift 1 ;;
         --no-verify) NO_VERIFY=1; shift 1 ;;
         --wait-secs) need_arg "$1" $#; WAIT_SECS="$2"; shift 2 ;;
+        --s3-config) need_arg "$1" $#; S3_CONFIG_FILE="$2"; shift 2 ;;
+        --s3-env) S3_FROM_ENV=1; shift 1 ;;
         --force) FORCE=1; shift 1 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown arg: $1" >&2; usage >&2; exit 2 ;;
@@ -101,12 +107,26 @@ if [ "$BUILD_ONLY" -eq 1 ] && [ "$VERIFY_ONLY" -eq 1 ]; then
     echo "error: --build-only and --verify-only are mutually exclusive" >&2
     exit 2
 fi
+if [ -n "$S3_CONFIG_FILE" ] && [ "$S3_FROM_ENV" -eq 1 ]; then
+    echo "error: --s3-config and --s3-env are mutually exclusive" >&2
+    exit 2
+fi
+if [ -n "$S3_CONFIG_FILE" ] || [ "$S3_FROM_ENV" -eq 1 ]; then
+    if [ "$BUILD_ONLY" -eq 1 ] || [ "$NO_VERIFY" -eq 1 ]; then
+        echo "error: --s3-config / --s3-env cannot be combined with --build-only or --no-verify" >&2
+        exit 2
+    fi
+fi
+if [ -n "$S3_CONFIG_FILE" ] && [ ! -f "$S3_CONFIG_FILE" ]; then
+    echo "error: --s3-config file not found: $S3_CONFIG_FILE" >&2
+    exit 2
+fi
 
-# Strict input validation (IPv4s, peer port, disk path, ssh user, wait secs).
-python3 - "$IPS" "$PEER_PORT" "$DISK" "$SSH_USER" "$WAIT_SECS" "$MACS" <<'PY'
-import ipaddress, re, sys
+# Strict input validation (IPv4s, peer port, disk path, ssh user, wait secs, and S3 config preflight BEFORE flashing).
+python3 - "$IPS" "$PEER_PORT" "$DISK" "$SSH_USER" "$WAIT_SECS" "$MACS" "$S3_CONFIG_FILE" "$S3_FROM_ENV" <<'PY'
+import ipaddress, os, re, sys
 
-ips_s, port_s, disk, ssh_user, wait_s, macs_s = sys.argv[1:7]
+ips_s, port_s, disk, ssh_user, wait_s, macs_s, s3_file, s3_env = sys.argv[1:9]
 ips = ips_s.split(",")
 assert len(ips) in (1, 3), f"--ips must provide 1 IP (single-node) or 3 comma-separated IPs (got {len(ips)})"
 for raw in ips:
@@ -127,6 +147,69 @@ assert re.fullmatch(r"[1-9][0-9]*", wait_s), f"invalid --wait-secs {wait_s!r}"
 
 if macs_s:
     assert len(ips) == 3, "--macs is only valid with 3 --ips"
+
+def validate_s3_kv(kv: dict[str, str]):
+    req = ("endpoint", "bucket", "region", "access_key", "secret_key")
+    for k in req:
+        if not kv.get(k):
+            raise SystemExit(f"error: S3 config missing required field {k!r}")
+    ep = kv["endpoint"].lower()
+    if "://" in ep or "/" in ep or ":" in ep or len(ep) > 128 or "." not in ep:
+        raise SystemExit(f"error: invalid S3 endpoint {ep!r} (pass bare hostname like fsn1.your-objectstorage.com, no https://)")
+    labels = ep.split(".")
+    if any(not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", lb) for lb in labels) or labels[-1].isdigit():
+        raise SystemExit(f"error: invalid S3 endpoint hostname {ep!r}")
+    if ep == "localhost" or ep.endswith((".localhost", ".local", ".internal", ".alakir")):
+        raise SystemExit(f"error: internal S3 endpoint rejected: {ep!r}")
+    if "port" in kv and kv["port"] != "443":
+        raise SystemExit(f"error: production S3 config requires port=443 (got {kv['port']!r})")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", kv["bucket"]):
+        raise SystemExit(f"error: invalid S3 bucket {kv['bucket']!r} (must be 3..63 chars of [a-z0-9-])")
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?", kv["region"]):
+        raise SystemExit(f"error: invalid S3 region {kv['region']!r}")
+    ak = kv["access_key"]
+    sk = kv["secret_key"]
+    if not (4 <= len(ak) <= 128) or any(ord(c) < 0x21 or ord(c) > 0x7E or c in "/," for c in ak):
+        raise SystemExit("error: invalid S3 access_key (4..128 printable ASCII chars, no '/' or ',')")
+    if not (8 <= len(sk) <= 256) or any(ord(c) < 0x21 or ord(c) > 0x7E for c in sk):
+        raise SystemExit("error: invalid S3 secret_key (8..256 printable ASCII chars)")
+
+if s3_file:
+    raw_bytes = open(s3_file, "rb").read()
+    if len(raw_bytes) > 2048:
+        raise SystemExit("error: --s3-config file exceeds 2048 bytes")
+    text = raw_bytes.decode("utf-8")
+    kv: dict[str, str] = {}
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if "=" not in s:
+            raise SystemExit("error: --s3-config contains malformed line (expected key=value)")
+        k, v = (p.strip() for p in s.split("=", 1))
+        if k not in ("endpoint", "port", "ip", "bucket", "region", "access_key", "secret_key"):
+            raise SystemExit(f"error: unknown key {k!r} in --s3-config")
+        if k in kv:
+            raise SystemExit(f"error: duplicate key {k!r} in --s3-config")
+        kv[k] = v
+    validate_s3_kv(kv)
+elif s3_env == "1":
+    kv = {}
+    for k, env_k in (
+        ("endpoint", "ALAKIR_S3_ENDPOINT"),
+        ("bucket", "ALAKIR_S3_BUCKET"),
+        ("region", "ALAKIR_S3_REGION"),
+        ("access_key", "ALAKIR_S3_ACCESS_KEY"),
+        ("secret_key", "ALAKIR_S3_SECRET_KEY"),
+    ):
+        raw_v = os.environ.get(env_k, "")
+        if any(ch in raw_v for ch in ("\r", "\n", "\0")):
+            raise SystemExit(f"error: {env_k} must not contain CR/LF/NUL characters")
+        val = raw_v.strip()
+        if not val:
+            raise SystemExit(f"error: --s3-env requires {env_k} to be set")
+        kv[k] = val
+    validate_s3_kv(kv)
 PY
 
 mkdir -p "$BASE_TARGET_DIR"
@@ -312,7 +395,8 @@ fi
 # ==============================================================================
 echo ""
 echo "==> Verifying live AlakirOS cluster across ${IPS} (timeout=${WAIT_SECS}s, PKI=${PKI_DIR})..."
-python3 - "$IPS" "$PKI_DIR" "$WAIT_SECS" <<'PY'
+python3 - "$IPS" "$PKI_DIR" "$WAIT_SECS" "$S3_CONFIG_FILE" "$S3_FROM_ENV" <<'PY'
+import os
 import socket
 import ssl
 import sys
@@ -322,11 +406,34 @@ import urllib.request
 ips = sys.argv[1].split(",")
 pki_dir = sys.argv[2]
 wait_secs = int(sys.argv[3])
+s3_config_file = sys.argv[4]
+s3_from_env = sys.argv[5] == "1"
 n_nodes = len(ips)
 
 ca_pem = f"{pki_dir}/ca.pem"
 admin_pem = f"{pki_dir}/admin.pem"
 admin_key = f"{pki_dir}/admin.key.pem"
+
+s3_payload: bytes | None = None
+if s3_config_file:
+    with open(s3_config_file, "rb") as f:
+        s3_payload = f.read()
+elif s3_from_env:
+    req_vars = [
+        ("endpoint", "ALAKIR_S3_ENDPOINT"),
+        ("bucket", "ALAKIR_S3_BUCKET"),
+        ("region", "ALAKIR_S3_REGION"),
+        ("access_key", "ALAKIR_S3_ACCESS_KEY"),
+        ("secret_key", "ALAKIR_S3_SECRET_KEY"),
+    ]
+    lines = []
+    for k, env_k in req_vars:
+        val = os.environ.get(env_k, "").strip()
+        if not val:
+            print(f"error: --s3-env requires {env_k} to be set", file=sys.stderr)
+            sys.exit(2)
+        lines.append(f"{k}={val}")
+    s3_payload = ("\n".join(lines) + "\n").encode("utf-8")
 
 def parse_kv(line: str) -> dict:
     out = {}
@@ -345,24 +452,30 @@ def poll_raft(ip: str):
         return None
     return None
 
-def check_mtls_storage(ip: str, node_num: int):
+def mtls_admin_req(ip: str, node_num: int, method: str, path: str, body: bytes = b""):
     ctx = ssl.create_default_context(cafile=ca_pem)
     ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
     ctx.load_cert_chain(certfile=admin_pem, keyfile=admin_key)
     sni = f"node-{node_num}.alakir.internal"
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: {sni}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
     with socket.create_connection((ip, 8443), timeout=5.0) as raw:
         with ctx.wrap_socket(raw, server_hostname=sni) as tls:
             cipher = tls.cipher()
-            tls.sendall(f"GET /admin/pg/storage HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n".encode())
+            tls.sendall(req)
             data = b""
             while True:
                 chunk = tls.recv(4096)
                 if not chunk:
                     break
                 data += chunk
-    head, _, body = data.partition(b"\r\n\r\n")
+    head, _, resp_body = data.partition(b"\r\n\r\n")
     status_line = head.splitlines()[0].decode("utf-8", errors="replace") if head else ""
-    return status_line, body.decode("utf-8", errors="replace").strip(), cipher
+    return status_line, resp_body.decode("utf-8", errors="replace").strip(), cipher
 
 deadline = time.time() + wait_secs
 last_report = 0.0
@@ -410,13 +523,36 @@ print("\n==> LIVE ALAKIROS CLUSTER QUORUM VERIFIED!", flush=True)
 for i in range(1, n_nodes + 1):
     ip = ips[i - 1]
     st = statuses[i]
-    mtls_status, mtls_body, cipher = check_mtls_storage(ip, i)
+    mtls_status, mtls_body, cipher = mtls_admin_req(ip, i, "GET", "/admin/pg/storage")
     assert "200 OK" in mtls_status and "wal_slots=" in mtls_body, (
         f"node {i} ({ip}) mTLS :8443 check failed: {mtls_status!r} {mtls_body!r}"
     )
+    s3_note = ""
+    if s3_payload is not None:
+        last_err = None
+        gbody = ""
+        for attempt in range(1, 4):
+            try:
+                pst, pbody, _ = mtls_admin_req(ip, i, "POST", "/admin/egress/s3", s3_payload)
+                assert "200 OK" in pst and "s3 configured" in pbody, (
+                    f"node {i} ({ip}) POST /admin/egress/s3 failed: {pst!r} {pbody!r}"
+                )
+                gst, gbody, _ = mtls_admin_req(ip, i, "GET", "/admin/egress/s3")
+                assert "200 OK" in gst and "endpoint=" in gbody, (
+                    f"node {i} ({ip}) GET /admin/egress/s3 failed: {gst!r} {gbody!r}"
+                )
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                if attempt < 3:
+                    time.sleep(1.0)
+        if last_err is not None:
+            raise last_err
+        s3_note = f" | S3: {gbody}"
     print(
         f"  node-{i} ({ip}): role={st['role']:8s} term={st['term']} leader={st['leader']} "
-        f"commit={st['commit']} applied={st['applied']} | mTLS :8443 {cipher[1]} ({cipher[0]}) -> {mtls_body}",
+        f"commit={st['commit']} applied={st['applied']} | mTLS :8443 {cipher[1]} ({cipher[0]}) -> {mtls_body}{s3_note}",
         flush=True,
     )
 PY

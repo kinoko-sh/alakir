@@ -2466,6 +2466,17 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 .min_by_key(|(_, s)| s.started_ms)
                                 .map_or(0, |(idx, _)| idx)
                         });
+                    if dns_slots[slot_idx].active && dns_slots[slot_idx].query_id != 0 {
+                        let evicted_qid = dns_slots[slot_idx].query_id;
+                        match tls_sq.try_push(TlsNetRec::ctrl(evicted_qid, TLS_NET_DNS_RESULT, 0)) {
+                            Ok(()) => notify_tlsd = true,
+                            Err(RingErr::Full | RingErr::TooLarge) => {}
+                            Err(RingErr::CorruptPeer) => {
+                                uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                return Err(SysError::Fault);
+                            }
+                        }
+                    }
                     let (srv_ip, srv_port) = dns_override
                         .or_else(|| {
                             stack

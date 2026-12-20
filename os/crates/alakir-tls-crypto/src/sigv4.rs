@@ -99,13 +99,15 @@ pub fn sign_request(p: &SigV4Params<'_>) -> SigV4Headers {
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let mut k_secret = format!("AWS4{}", p.secret_key);
+    let mut k_secret = zeroize::Zeroizing::new(String::with_capacity(4 + p.secret_key.len()));
+    k_secret.push_str("AWS4");
+    k_secret.push_str(p.secret_key);
     let mut k_date = hmac_sha256(k_secret.as_bytes(), p.date_stamp.as_bytes());
     let mut k_region = hmac_sha256(&k_date, p.region.as_bytes());
     let mut k_service = hmac_sha256(&k_region, p.service.as_bytes());
     let mut k_signing = hmac_sha256(&k_service, b"aws4_request");
     let sig = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-    k_secret.zeroize();
+    drop(k_secret);
     k_date.zeroize();
     k_region.zeroize();
     k_service.zeroize();

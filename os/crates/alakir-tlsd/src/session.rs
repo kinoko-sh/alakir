@@ -2,24 +2,20 @@
 //! framing, and `net_cq` / `wasm_sq` outbound queue helpers for `alakir-tlsd`.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use alakir_os_abi::{
-    FmtBuf, HttpRespHeadParse, HttpRespParse, MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
+    FmtBuf, HttpRespHeadParse, MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
     MAX_HTTP_HEADER_BYTES, MAX_USER_EGRESS_RESP_BYTES, OS_MAX_REPLY_TIMEOUT_MS, encode_egress_done,
-    find_http_header_end, parse_http_response, parse_http_response_head_info,
-    write_http_response_head,
+    find_http_header_end, parse_http_response_head_info, write_http_response_head,
 };
 use alakir_ring::{
     NetSqProducer, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{SysError, uprintln};
-use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
 use alakir_tls_crypto::{
     CapturedSni, SniCertResolver, build_public_https_server_config, cert_matches_dns_name,
-    current_unix_secs,
 };
 use rustls::client::UnbufferedClientConnection;
 use rustls::crypto::CryptoProvider;
@@ -42,7 +38,7 @@ pub(crate) const MAX_EGRESS_HDR_BYTES: usize = 8 * 1024; // Fits real-world API 
 /// via `TLS_NET_TX_ACK` as TCP ACKs drain `netd`'s send queue.
 pub(crate) const INITIAL_TLS_TX_CREDIT: usize = 20 * 1024;
 pub(crate) const MAX_PLAIN_BUF: usize = 16 * 1024;
-pub(crate) const MAX_EGRESS_PLAIN_BUF: usize = 28 * 1024; // Fits 24 KiB S3 response body + headers
+pub(crate) const MAX_EGRESS_PLAIN_BUF: usize = MAX_EGRESS_BODY_LEN + MAX_EGRESS_HDR_BYTES; // Fits 24 KiB S3 body + 8 KiB cloud headers
 pub(crate) const MAX_BUNDLE_S3_PLAIN_BUF: usize = MAX_APP_BUNDLE_BYTES + MAX_HTTP_HEADER_BYTES;
 pub(crate) const MAX_TLS_TX_PLAIN_CHUNK: usize = 3800; // Always fits inside 4 KiB rustls scratch + AEAD tag
 pub(crate) const MAX_ADMIN_HEADER_BYTES: usize = 2048;
@@ -62,12 +58,6 @@ pub(crate) const BUNDLE_S3_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const ACME_HTTP_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const MAX_ACME_RESP_BYTES: usize = 32 * 1024;
 pub(crate) const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
-
-// S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
-pub(crate) const S3_HOST_SNI: &str = "s3.alakir.internal";
-const S3_REGION: &str = "us-east-1";
-const S3_ACCESS_KEY: &str = "AKIAALAKIRTEST000001";
-const S3_SECRET_KEY: &str = "alakir-dev-s3-secret-key-0000000000000000";
 
 pub(crate) static CA_DER: &[u8] = include_bytes!(env!("ALAKIR_CA_DER"));
 static NODE1_DER: &[u8] = include_bytes!(env!("ALAKIR_NODE1_DER"));
@@ -289,15 +279,24 @@ impl TlsSession {
         host_io_id: u64,
         sni: &str,
         cfg: Arc<ClientConfig>,
-        http_req: Vec<u8>,
+        http_req: Zeroizing<Vec<u8>>,
         now_ms: u64,
     ) -> Option<Self> {
         let server_name = ServerName::try_from(sni).ok()?.to_owned();
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
         let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
         for chunk in http_req.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
-            tx_plain.push_back(chunk.to_vec());
+            let mut v = Vec::new();
+            if v.try_reserve_exact(chunk.len()).is_err() {
+                for prev in &mut tx_plain {
+                    prev.zeroize();
+                }
+                return None;
+            }
+            v.extend_from_slice(chunk);
+            tx_plain.push_back(v);
         }
+        drop(http_req);
         Some(Self::new_base(
             conn_id,
             TlsRole::ClientEgress { host_io_id },
@@ -314,7 +313,7 @@ impl TlsSession {
         op: S3BundleOp,
         sni: &str,
         cfg: Arc<ClientConfig>,
-        http_head: Vec<u8>,
+        http_head: Zeroizing<Vec<u8>>,
         body_stream: Option<Vec<u8>>,
         now_ms: u64,
     ) -> Option<Self> {
@@ -322,8 +321,17 @@ impl TlsSession {
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
         let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
         for chunk in http_head.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
-            tx_plain.push_back(chunk.to_vec());
+            let mut v = Vec::new();
+            if v.try_reserve_exact(chunk.len()).is_err() {
+                for prev in &mut tx_plain {
+                    prev.zeroize();
+                }
+                return None;
+            }
+            v.extend_from_slice(chunk);
+            tx_plain.push_back(v);
         }
+        drop(http_head);
         // Start S3 bundle GET with `INITIAL_ADMIN_PLAIN_CAP` (18 KiB) until response headers are
         // strictly parsed and `Content-Length` is validated, preventing pre-header OOM amplification.
         let rx_cap = if op == S3BundleOp::Get {
@@ -630,40 +638,43 @@ impl TlsSession {
                 }
             ) && !self.s3_rx_reserved
                 && (find_http_header_end(&self.rx_plain).is_some()
-                    || self.rx_plain.len() > MAX_HTTP_HEADER_BYTES)
+                    || self.rx_plain.len() > MAX_EGRESS_HDR_BYTES)
             {
-                match parse_http_response_head_info(&self.rx_plain, MAX_APP_BUNDLE_BYTES) {
-                    HttpRespHeadParse::Head {
-                        status: 200,
-                        hdr_end,
-                        content_len: Some(cl),
-                    } if (1..=MAX_APP_BUNDLE_BYTES).contains(&cl) => {
-                        let need = hdr_end.saturating_add(cl);
-                        let extra = need.saturating_sub(self.rx_plain.len());
-                        if need > MAX_BUNDLE_S3_PLAIN_BUF
-                            || self.rx_plain.try_reserve_exact(extra).is_err()
-                        {
+                let non_200 = peek_http_status_code(&self.rx_plain).is_some_and(|st| st != 200);
+                if non_200 {
+                    // Allow bounded error responses (`403`/`404`/`500`, including chunked XML from
+                    // Ceph RGW / HOS / R2) to complete inside `INITIAL_ADMIN_PLAIN_CAP` (18 KiB)
+                    // so `BootReloadState` observes the exact HTTP status code.
+                    self.s3_rx_reserved = true;
+                } else {
+                    match parse_http_response_head_info(&self.rx_plain, MAX_APP_BUNDLE_BYTES) {
+                        HttpRespHeadParse::Head {
+                            status: 200,
+                            hdr_end,
+                            content_len: Some(cl),
+                        } if (1..=MAX_APP_BUNDLE_BYTES).contains(&cl) => {
+                            let need = hdr_end.saturating_add(cl);
+                            let extra = need.saturating_sub(self.rx_plain.len());
+                            if need > MAX_BUNDLE_S3_PLAIN_BUF
+                                || self.rx_plain.try_reserve_exact(extra).is_err()
+                            {
+                                self.rx_plain.zeroize();
+                                self.rx_plain.clear();
+                                self.closing = true;
+                                return;
+                            }
+                            self.rx_plain_cap = need;
+                            self.s3_rx_reserved = true;
+                        }
+                        HttpRespHeadParse::Incomplete
+                            if self.rx_plain.len() <= MAX_HTTP_HEADER_BYTES => {}
+                        _ => {
+                            // Reject 200 without valid non-zero Content-Length, >4 KiB headers, or malformed head.
                             self.rx_plain.zeroize();
                             self.rx_plain.clear();
                             self.closing = true;
                             return;
                         }
-                        self.rx_plain_cap = need;
-                        self.s3_rx_reserved = true;
-                    }
-                    HttpRespHeadParse::Head { status, .. } if status != 200 => {
-                        // Allow small error responses (`403`/`404`/`500`) to complete inside 18 KiB
-                        // so `BootReloadState` sees the exact HTTP status code.
-                        self.s3_rx_reserved = true;
-                    }
-                    HttpRespHeadParse::Incomplete
-                        if self.rx_plain.len() <= MAX_HTTP_HEADER_BYTES => {}
-                    _ => {
-                        // Reject 200 without valid non-zero Content-Length, >4 KiB headers, or malformed head.
-                        self.rx_plain.zeroize();
-                        self.rx_plain.clear();
-                        self.closing = true;
-                        return;
                     }
                 }
             }
@@ -910,23 +921,50 @@ pub(crate) fn parse_ipv4_port(body: &[u8]) -> Option<([u8; 4], u16)> {
     Some((octets, port))
 }
 
-/// Strict outbound HTTP/1.x response parser delegating to `alakir_os_abi::parse_http_response`.
-/// Returns `Some((status, body))` when complete, or `Some((0, []))` on invalid/truncated/chunked/oversize.
+/// Parse the 3-digit HTTP/1.x status code from the response status line if present.
+pub(crate) fn peek_http_status_code(buf: &[u8]) -> Option<u16> {
+    let line_end = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = &buf[..line_end];
+    if line.len() < 12 || (!line.starts_with(b"HTTP/1.1 ") && !line.starts_with(b"HTTP/1.0 ")) {
+        return None;
+    }
+    let code = &line[9..12];
+    if !code.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let st = (code[0] - b'0') as u16 * 100
+        + (code[1] - b'0') as u16 * 10
+        + (code[2] - b'0') as u16;
+    (100..=599).contains(&st).then_some(st)
+}
+
+/// Strict outbound HTTP/1.x response parser supporting bounded RFC 9112 chunked transfer encoding
+/// and up to `MAX_EGRESS_HDR_BYTES` (8 KiB) headers (required by Ceph RGW / HOS / R2 error XML).
+/// Returns `Some((status, body))` when complete, or `Some((0, []))` on invalid/truncated/oversize.
 pub(crate) fn try_parse_http_response(buf: &[u8], eof: bool) -> Option<(u16, Vec<u8>)> {
-    match parse_http_response(buf, eof) {
-        HttpRespParse::Incomplete => None,
-        HttpRespParse::Complete { status, body } => Some((status, body.to_vec())),
-        HttpRespParse::Invalid => Some((0, Vec::new())),
+    match crate::acme::try_parse_http_response_strict(buf, eof, false, MAX_EGRESS_BODY_LEN) {
+        Ok(Some(resp)) => Some((resp.status, resp.body)),
+        Ok(None) => None,
+        Err(()) => Some((0, Vec::new())),
     }
 }
 
 /// Zero-copy in-place HTTP/1.x response parser for multi-MiB S3 bundle downloads (`max_body = MAX_APP_BUNDLE_BYTES`).
-/// Drains the response header in-place from `rx_plain` so a 4 MiB bundle is never duplicated!
+/// - For HTTP `200` bundle downloads: drains the response header in-place from `rx_plain` so a 4 MiB bundle is never duplicated.
+/// - For non-`200` responses (e.g. chunked XML `403`/`404`/`503` from Ceph RGW / HOS / R2) and `PUT` replies:
+///   delegates to `try_parse_http_response_strict` so real status codes are preserved instead of collapsing to `status = 0`.
 pub(crate) fn try_take_http_response_in_place(
     rx_plain: &mut Vec<u8>,
     eof: bool,
     max_body: usize,
 ) -> Option<(u16, Vec<u8>)> {
+    if max_body <= MAX_EGRESS_BODY_LEN
+        || peek_http_status_code(rx_plain).is_some_and(|st| st != 200)
+    {
+        let res = try_parse_http_response(rx_plain, eof)?;
+        rx_plain.clear();
+        return Some(res);
+    }
     let (status, hdr_end, cl_opt) = match parse_http_response_head_info(rx_plain, max_body) {
         HttpRespHeadParse::Head {
             status,
@@ -982,51 +1020,6 @@ pub(crate) fn try_take_http_response_in_place(
         return Some((status, body));
     }
     None
-}
-
-/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request HEAD ONLY (zero body copy!).
-pub(crate) fn build_signed_s3_http_head(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
-    let (date_stamp, amz_date) = format_amz_datetime(current_unix_secs());
-    let (uri, query) = match path.split_once('?') {
-        Some((u, q)) => (u, q),
-        None => (path, ""),
-    };
-    let sig = sign_request(&SigV4Params {
-        method,
-        canonical_uri: uri,
-        canonical_query: query,
-        host: S3_HOST_SNI,
-        region: S3_REGION,
-        service: "s3",
-        access_key: S3_ACCESS_KEY,
-        secret_key: S3_SECRET_KEY,
-        date_stamp: &date_stamp,
-        amz_date: &amz_date,
-        payload: body,
-    });
-    format!(
-        "{method} {path} HTTP/1.1\r\n\
-         Host: {S3_HOST_SNI}\r\n\
-         x-amz-date: {}\r\n\
-         x-amz-content-sha256: {}\r\n\
-         Authorization: {}\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        sig.amz_date,
-        sig.payload_sha256,
-        sig.authorization,
-        body.len()
-    )
-    .into_bytes()
-}
-
-/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request.
-pub(crate) fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
-    let head = build_signed_s3_http_head(method, path, body);
-    let mut out = Vec::with_capacity(head.len() + body.len());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(body);
-    out
 }
 
 pub(crate) fn format_http_response(status: u16, body: &[u8]) -> Vec<u8> {

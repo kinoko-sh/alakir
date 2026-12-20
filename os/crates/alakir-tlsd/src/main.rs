@@ -58,17 +58,18 @@ use alakir_syscall::{
     WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::{
-    AcmeP256Key, MAX_PUBLIC_CERT_PEM_BYTES, MAX_PUBLIC_TLS_CERTS, SniCertResolver,
-    build_mtls_client_config, build_mtls_server_config, build_public_egress_client_config,
-    build_tls_client_config, crypto_provider, random_u32, seed_rng, set_wall_clock_secs,
+    AcmeP256Key, MAX_PUBLIC_CERT_PEM_BYTES, MAX_PUBLIC_TLS_CERTS, S3EndpointConfig,
+    SniCertResolver, build_mtls_client_config, build_mtls_server_config,
+    build_public_egress_client_config, build_tls_client_config, crypto_provider,
+    current_unix_secs, parse_s3_config_body, random_u32, seed_rng, set_wall_clock_secs,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::acme::{
     ACME_JOB_TIMEOUT_MS, AcmeHttpResponse, AcmeJob, AcmePhase, AcmeStepOutcome,
-    DEFAULT_ACME_DIRECTORY_URL, DNS_WAIT_TIMEOUT_MS, DnsCache, MAX_PENDING_DNS_WAITS,
-    PendingDnsKind, PendingDnsWait, is_valid_dns_server_ipv4, parse_https_url,
-    try_parse_acme_http_response, try_parse_http_response_strict,
+    DEFAULT_ACME_DIRECTORY_URL, DNS_WAIT_TIMEOUT_MS, DnsCache, MAX_PENDING_DNS_WAITERS,
+    MAX_PENDING_DNS_WAITS, PendingDnsKind, PendingDnsWait, is_valid_dns_server_ipv4,
+    parse_https_url, try_parse_acme_http_response, try_parse_http_response_strict,
 };
 
 use crate::caps::{
@@ -90,10 +91,9 @@ use crate::session::{
     BUNDLE_S3_TIMEOUT_MS, CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT,
     MAX_ADMIN_HEADER_BYTES, MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_PUBLIC_HTTPS_SESSIONS,
     MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE, MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR,
-    PUBLIC_HTTPS_TIMEOUT_MS, S3_HOST_SNI, S3BundleOp, TLS_SCRATCH_BYTES, TlsRole, TlsSession,
-    build_signed_s3_http_head, build_signed_s3_http_request, has_cross_site_browser_headers,
-    node_identity, parse_ipv4_port, push_egress_done, push_net_cq_or_queue,
-    try_parse_http_response, try_take_http_response_in_place,
+    PUBLIC_HTTPS_TIMEOUT_MS, S3BundleOp, TLS_SCRATCH_BYTES, TlsRole, TlsSession,
+    has_cross_site_browser_headers, node_identity, parse_ipv4_port, push_egress_done,
+    push_net_cq_or_queue, try_parse_http_response, try_take_http_response_in_place,
 };
 
 pub(crate) const TAG: &str = "EL0[tlsd]";
@@ -218,6 +218,203 @@ fn purge_acme_dns_waits(pending_dns_waits: &mut Vec<PendingDnsWait>, target_gen:
         } else {
             i += 1;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn purge_s3_dns_waits(
+    pending_dns_waits: &mut Vec<PendingDnsWait>,
+    wasm_sq: &mut alakir_ring::NetSqProducer,
+    ipc_buf: &mut [u8],
+    pending_egress_replies: &mut VecDeque<(u64, u16, Vec<u8>)>,
+    notify_wasm: &mut bool,
+    pending_s3_bundle_done: &mut VecDeque<(u64, S3BundleOp, u16, Vec<u8>)>,
+) -> Result<(), SysError> {
+    let mut i = 0;
+    while i < pending_dns_waits.len() {
+        if matches!(
+            pending_dns_waits[i].kind,
+            PendingDnsKind::S3Egress { .. } | PendingDnsKind::S3Bundle { .. }
+        ) {
+            let mut old = pending_dns_waits.swap_remove(i);
+            old.zeroize_secrets();
+            match old.kind {
+                PendingDnsKind::S3Egress { host_io_id, .. } => {
+                    push_egress_done(
+                        wasm_sq,
+                        ipc_buf,
+                        pending_egress_replies,
+                        notify_wasm,
+                        host_io_id,
+                        0,
+                        Vec::new(),
+                    )?;
+                }
+                PendingDnsKind::S3Bundle { cid, op, .. } => {
+                    pending_s3_bundle_done.push_back((cid, op, 0, Vec::new()));
+                }
+                _ => {}
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn count_distinct_dns_queries(pending: &[PendingDnsWait]) -> usize {
+    let mut distinct = [0u64; MAX_PENDING_DNS_WAITERS];
+    let mut n = 0usize;
+    for w in pending {
+        if !distinct[..n].contains(&w.query_id) && n < distinct.len() {
+            distinct[n] = w.query_id;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Queue a live UDP DNS lookup with host coalescing and S3 query-slot reservation:
+/// - If an in-flight lookup for `(dns_epoch, host)` already exists, coalesce onto its `query_id`
+///   without sending a duplicate UDP query (up to `MAX_PENDING_DNS_WAITERS` total waiters).
+/// - Otherwise allocate a new `query_id`, reserving >=1 distinct query slot for S3 (`is_s3 = true`)
+///   so user-worker/ACME lookups can never starve S3/deploy resolution.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_dns_wait(
+    pending_dns_waits: &mut Vec<PendingDnsWait>,
+    net_cq: &mut alakir_ring::Producer<TlsNetRec, TLS_RING_CAP>,
+    pending_net_cq: &mut VecDeque<TlsNetRec>,
+    next_dns_query_id: &mut u64,
+    dns_epoch: u64,
+    host: String,
+    now_ms: u64,
+    is_s3: bool,
+    kind: PendingDnsKind,
+) -> Result<Result<(), PendingDnsKind>, SysError> {
+    if pending_dns_waits.len() >= MAX_PENDING_DNS_WAITERS {
+        return Ok(Err(kind));
+    }
+    if let Some(existing) = pending_dns_waits
+        .iter()
+        .find(|w| w.dns_epoch == dns_epoch && w.host.eq_ignore_ascii_case(&host))
+    {
+        let qid = existing.query_id;
+        pending_dns_waits.push(PendingDnsWait {
+            query_id: qid,
+            dns_epoch,
+            host,
+            started_ms: now_ms,
+            kind,
+        });
+        return Ok(Ok(()));
+    }
+    let distinct_limit = if is_s3 {
+        MAX_PENDING_DNS_WAITS
+    } else {
+        MAX_PENDING_DNS_WAITS.saturating_sub(1)
+    };
+    if count_distinct_dns_queries(pending_dns_waits) >= distinct_limit {
+        return Ok(Err(kind));
+    }
+    let qid = *next_dns_query_id;
+    *next_dns_query_id = next_dns_query_id.wrapping_add(1).max(1);
+    let dns_rand = random_u32().unwrap_or(qid as u32);
+    if push_net_cq_or_queue(
+        net_cq,
+        pending_net_cq,
+        TlsNetRec::with_data(qid, TLS_NET_DNS_QUERY, dns_rand, host.as_bytes()),
+    )? {
+        pending_dns_waits.push(PendingDnsWait {
+            query_id: qid,
+            dns_epoch,
+            host,
+            started_ms: now_ms,
+            kind,
+        });
+        Ok(Ok(()))
+    } else {
+        Ok(Err(kind))
+    }
+}
+
+fn resolve_s3_ip_immediate(
+    cfg: &S3EndpointConfig,
+    egress_hosts: &EgressHostTable,
+    dns_cache: &mut DnsCache,
+    now_ms: u64,
+) -> Option<[u8; 4]> {
+    if let Some(ip) = cfg.static_ip {
+        return Some(ip);
+    }
+    if let Some((ip, ep)) = egress_hosts.resolve(&cfg.host)
+        && cfg.port == ep
+    {
+        return Some(ip);
+    }
+    dns_cache.get(&cfg.host, now_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_s3_egress_session(
+    sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
+    net_cq: &mut alakir_ring::Producer<TlsNetRec, TLS_RING_CAP>,
+    pending_net_cq: &mut VecDeque<TlsNetRec>,
+    next_egress_seq: &mut u64,
+    host_io_id: u64,
+    host: &str,
+    ip: [u8; 4],
+    port: u16,
+    cli_cfg: Arc<rustls::ClientConfig>,
+    http_req: Zeroizing<Vec<u8>>,
+    started_ms: u64,
+) -> Result<bool, SysError> {
+    let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) else {
+        return Ok(false);
+    };
+    let cid = alloc_egress_conn_id(next_egress_seq);
+    let Some(sess) =
+        TlsSession::new_client_egress(cid, host_io_id, host, cli_cfg, http_req, started_ms)
+    else {
+        return Ok(false);
+    };
+    let open_rec = TlsNetRec::with_data(cid, TLS_NET_OPEN_CLIENT_EGRESS, port as u32, &ip);
+    if push_net_cq_or_queue(net_cq, pending_net_cq, open_rec)? {
+        *dst = Some(sess);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_s3_bundle_session(
+    sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
+    net_cq: &mut alakir_ring::Producer<TlsNetRec, TLS_RING_CAP>,
+    pending_net_cq: &mut VecDeque<TlsNetRec>,
+    cid: u64,
+    op: S3BundleOp,
+    host: &str,
+    ip: [u8; 4],
+    port: u16,
+    cli_cfg: Arc<rustls::ClientConfig>,
+    http_head: Zeroizing<Vec<u8>>,
+    body_stream: Option<Vec<u8>>,
+    started_ms: u64,
+) -> Result<bool, SysError> {
+    let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) else {
+        return Ok(false);
+    };
+    let Some(sess) =
+        TlsSession::new_client_s3_bundle(cid, op, host, cli_cfg, http_head, body_stream, started_ms)
+    else {
+        return Ok(false);
+    };
+    let open_rec = TlsNetRec::with_data(cid, TLS_NET_OPEN_CLIENT_EGRESS, port as u32, &ip);
+    if push_net_cq_or_queue(net_cq, pending_net_cq, open_rec)? {
+        *dst = Some(sess);
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -488,7 +685,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut pending_app_inspects: Vec<PendingAppInspect> = Vec::new();
     let mut pending_s3_bundle_done: VecDeque<(u64, S3BundleOp, u16, Vec<u8>)> = VecDeque::new();
 
-    let mut s3_endpoint: Option<([u8; 4], u16)> = None;
+    let mut s3_cfg: Option<S3EndpointConfig> = None;
+    let mut s3_gen: u64 = 1;
     let mut dns_cache = DnsCache::default();
     let mut dns_server_override: Option<([u8; 4], u16)> = None;
     let mut dns_epoch = 1u64;
@@ -656,6 +854,20 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             uprintln!("{TAG}: ACME failed for '{}': dns timeout", job.host);
                         }
                     }
+                    PendingDnsKind::S3Egress { host_io_id, .. } => {
+                        push_egress_done(
+                            &mut wasm_sq,
+                            &mut ipc_buf,
+                            &mut pending_egress_replies,
+                            &mut notify_wasm,
+                            host_io_id,
+                            0,
+                            Vec::new(),
+                        )?;
+                    }
+                    PendingDnsKind::S3Bundle { cid, op, .. } => {
+                        pending_s3_bundle_done.push_back((cid, op, 0, Vec::new()));
+                    }
                 }
                 did_work = true;
             } else {
@@ -787,7 +999,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 && !(job_ref.phase == AcmePhase::TriggerChallenge
                     && !pending_ingress_ctl.is_empty())
                 && sessions.iter().any(|s| s.is_none())
-                && pending_dns_waits.len() < MAX_PENDING_DNS_WAITS
+                && pending_dns_waits.len() < MAX_PENDING_DNS_WAITERS
             {
                 let spec_res = acme_job.as_mut().unwrap().build_next_request();
                 match spec_res {
@@ -870,44 +1082,38 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     }
                                 }
                             } else {
-                                let qid = next_dns_query_id;
-                                next_dns_query_id = next_dns_query_id.wrapping_add(1).max(1);
-                                let dns_rand = random_u32().unwrap_or(qid as u32);
-                                if push_net_cq_or_queue(
+                                let job_gen = acme_job.as_ref().unwrap().job_gen;
+                                match enqueue_dns_wait(
+                                    &mut pending_dns_waits,
                                     &mut net_cq,
                                     &mut pending_net_cq,
-                                    TlsNetRec::with_data(
-                                        qid,
-                                        TLS_NET_DNS_QUERY,
-                                        dns_rand,
-                                        req_host.as_bytes(),
-                                    ),
+                                    &mut next_dns_query_id,
+                                    dns_epoch,
+                                    req_host,
+                                    now_ms,
+                                    false,
+                                    PendingDnsKind::Acme {
+                                        job_gen,
+                                        port: req_port,
+                                        is_head: spec.is_head,
+                                        http_req: spec.raw_http,
+                                    },
                                 )? {
-                                    let job = acme_job.as_mut().unwrap();
-                                    job.awaiting_dns = true;
-                                    pending_dns_waits.push(PendingDnsWait {
-                                        query_id: qid,
-                                        dns_epoch,
-                                        host: req_host,
-                                        started_ms: now_ms,
-                                        kind: PendingDnsKind::Acme {
-                                            job_gen: job.job_gen,
-                                            port: req_port,
-                                            is_head: spec.is_head,
-                                            http_req: spec.raw_http,
-                                        },
-                                    });
-                                } else {
-                                    let mut failed = acme_job.take().unwrap();
-                                    purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
-                                    cleanup_acme_challenge(
-                                        &mut failed,
-                                        ingress_dead,
-                                        &mut pending_ingress_ctl,
-                                        &mut deferred_acme_cleanup,
-                                    );
-                                    acme_last_status =
-                                        format!("error host={} dns ring full\n", failed.host);
+                                    Ok(()) => {
+                                        acme_job.as_mut().unwrap().awaiting_dns = true;
+                                    }
+                                    Err(_) => {
+                                        let mut failed = acme_job.take().unwrap();
+                                        purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                                        cleanup_acme_challenge(
+                                            &mut failed,
+                                            ingress_dead,
+                                            &mut pending_ingress_ctl,
+                                            &mut deferred_acme_cleanup,
+                                        );
+                                        acme_last_status =
+                                            format!("error host={} dns ring full\n", failed.host);
+                                    }
                                 }
                                 did_work = true;
                             }
@@ -1046,6 +1252,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             ..
                         } = core::mem::replace(&mut boot_reload, BootReloadState::Done)
                     {
+                        if s3_cfg.is_none() {
+                            boot_reload = BootReloadState::Done;
+                            continue;
+                        }
                         let mut next_pending = pending;
                         if status != 200 {
                             let transient = status == 0
@@ -1170,10 +1380,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
 
         // 0-reload. Drive verified cold-reboot app auto-reload from S3 CAS (`BootReloadState`).
         match &boot_reload {
+            BootReloadState::RetryWait { .. } if s3_cfg.is_none() => {
+                boot_reload = BootReloadState::Done;
+                did_work = true;
+            }
             BootReloadState::RetryWait {
                 retry_at_ms,
                 retries,
-            } if now_ms >= *retry_at_ms && s3_endpoint.is_some() => {
+            } if now_ms >= *retry_at_ms && s3_cfg.is_some() => {
                 let retries = *retries;
                 let req_id = alloc_internal_req_id(&mut next_internal_req_seq);
                 if send_internal_wasm_http(
@@ -1247,14 +1461,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 if let BootReloadState::Queue { mut pending, .. } =
                     core::mem::replace(&mut boot_reload, BootReloadState::Done)
                 {
-                    if s3_endpoint.is_none() || worker_dead.iter().all(|&d| d) {
+                    if s3_cfg.is_none() || worker_dead.iter().all(|&d| d) {
                         boot_reload = BootReloadState::Done;
                     } else {
                         while let Some((app, floor, app_retries)) = pending.pop_front() {
                             if workers_have_app_version(wacks, worker_dead, &app, floor.version) {
                                 continue;
                             }
-                            let Some((ip, port)) = s3_endpoint else {
+                            let Some(cfg) = s3_cfg.as_ref() else {
                                 break;
                             };
                             let Some(s3_path) = format_s3_app_bundle_path(
@@ -1264,44 +1478,75 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             ) else {
                                 continue;
                             };
-                            if let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) {
-                                let cid = alloc_egress_conn_id(&mut next_egress_seq);
-                                let head = build_signed_s3_http_head("GET", s3_path.as_str(), b"");
-                                if let Some(sess) = TlsSession::new_client_s3_bundle(
+                            let Some(head) = cfg.build_signed_http_head(
+                                "GET",
+                                s3_path.as_str(),
+                                b"",
+                                current_unix_secs(),
+                            ) else {
+                                continue;
+                            };
+                            let cli_cfg = if cfg.use_webpki {
+                                public_egress_cli_cfg.clone()
+                            } else {
+                                egress_cli_cfg.clone()
+                            };
+                            let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                            let started = if let Some(ip) = resolve_s3_ip_immediate(
+                                cfg,
+                                &egress_hosts,
+                                &mut dns_cache,
+                                now_ms,
+                            ) {
+                                open_s3_bundle_session(
+                                    &mut sessions,
+                                    &mut net_cq,
+                                    &mut pending_net_cq,
                                     cid,
                                     S3BundleOp::Get,
-                                    S3_HOST_SNI,
-                                    egress_cli_cfg.clone(),
+                                    &cfg.host,
+                                    ip,
+                                    cfg.port,
+                                    cli_cfg,
                                     head,
                                     None,
                                     now_ms,
-                                ) {
-                                    let open_rec = TlsNetRec::with_data(
+                                )?
+                            } else {
+                                enqueue_dns_wait(
+                                    &mut pending_dns_waits,
+                                    &mut net_cq,
+                                    &mut pending_net_cq,
+                                    &mut next_dns_query_id,
+                                    dns_epoch,
+                                    cfg.host.clone(),
+                                    now_ms,
+                                    true,
+                                    PendingDnsKind::S3Bundle {
+                                        s3_gen,
                                         cid,
-                                        TLS_NET_OPEN_CLIENT_EGRESS,
-                                        port as u32,
-                                        &ip,
-                                    );
-                                    if push_net_cq_or_queue(
-                                        &mut net_cq,
-                                        &mut pending_net_cq,
-                                        open_rec,
-                                    )? {
-                                        *dst = Some(sess);
-                                        boot_reload = BootReloadState::FetchingBundle {
-                                            app,
-                                            floor,
-                                            app_retries,
-                                            egress_conn_id: cid,
-                                            started_ms: now_ms,
-                                            pending,
-                                        };
-                                        did_work = true;
-                                        break;
-                                    }
-                                }
+                                        op: S3BundleOp::Get,
+                                        port: cfg.port,
+                                        use_webpki: cfg.use_webpki,
+                                        http_head: head,
+                                        body_stream: None,
+                                    },
+                                )?
+                                .is_ok()
+                            };
+                            if started {
+                                boot_reload = BootReloadState::FetchingBundle {
+                                    app,
+                                    floor,
+                                    app_retries,
+                                    egress_conn_id: cid,
+                                    started_ms: now_ms,
+                                    pending,
+                                };
+                                did_work = true;
+                                break;
                             }
-                            // No free TLS session slot right now: re-queue and retry after brief backoff.
+                            // No free TLS session or DNS slot right now: re-queue and retry after brief backoff.
                             pending.push_front((app, floor, app_retries));
                             boot_reload = BootReloadState::Queue {
                                 pending,
@@ -1477,7 +1722,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 DeployAction::CommitBootReload {
                                     prepare_seq: *prepare_seq,
                                 }
-                            } else if s3_endpoint.is_some() && bundle.is_some() {
+                            } else if s3_cfg.is_some() && bundle.is_some() {
                                 DeployAction::StartS3Upload {
                                     prepare_seq: *prepare_seq,
                                 }
@@ -1663,43 +1908,74 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         DeployPhase::Preparing { bundle, .. } => bundle.take(),
                         _ => None,
                     };
-                    let started = if let (Some(bundle), Some((ip, port))) =
-                        (bundle_opt, s3_endpoint)
+                    let started = if let (Some(bundle), Some(cfg)) = (bundle_opt, s3_cfg.as_ref())
                         && let Some(s3_path) = format_s3_app_bundle_path(
                             dep.app.as_bytes(),
                             dep.version,
                             &dep.body_sha256,
                         )
-                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                        && let Some(head) = cfg.build_signed_http_head(
+                            "PUT",
+                            s3_path.as_str(),
+                            &bundle,
+                            current_unix_secs(),
+                        )
                     {
+                        let cli_cfg = if cfg.use_webpki {
+                            public_egress_cli_cfg.clone()
+                        } else {
+                            egress_cli_cfg.clone()
+                        };
                         let cid = alloc_egress_conn_id(&mut next_egress_seq);
-                        let head = build_signed_s3_http_head("PUT", s3_path.as_str(), &bundle);
-                        if let Some(sess) = TlsSession::new_client_s3_bundle(
-                            cid,
-                            S3BundleOp::Put,
-                            S3_HOST_SNI,
-                            egress_cli_cfg.clone(),
-                            head,
-                            Some(bundle),
+                        let ok = if let Some(ip) = resolve_s3_ip_immediate(
+                            cfg,
+                            &egress_hosts,
+                            &mut dns_cache,
                             now_ms,
                         ) {
-                            let open_rec = TlsNetRec::with_data(
+                            open_s3_bundle_session(
+                                &mut sessions,
+                                &mut net_cq,
+                                &mut pending_net_cq,
                                 cid,
-                                TLS_NET_OPEN_CLIENT_EGRESS,
-                                port as u32,
-                                &ip,
-                            );
-                            if push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)? {
-                                *dst = Some(sess);
-                                dep.phase = DeployPhase::UploadingS3 {
-                                    prepare_seq,
-                                    egress_conn_id: cid,
-                                };
-                                dep.phase_started_ms = now_ms;
-                                true
-                            } else {
-                                false
-                            }
+                                S3BundleOp::Put,
+                                &cfg.host,
+                                ip,
+                                cfg.port,
+                                cli_cfg,
+                                head,
+                                Some(bundle),
+                                now_ms,
+                            )?
+                        } else {
+                            enqueue_dns_wait(
+                                &mut pending_dns_waits,
+                                &mut net_cq,
+                                &mut pending_net_cq,
+                                &mut next_dns_query_id,
+                                dns_epoch,
+                                cfg.host.clone(),
+                                now_ms,
+                                true,
+                                PendingDnsKind::S3Bundle {
+                                    s3_gen,
+                                    cid,
+                                    op: S3BundleOp::Put,
+                                    port: cfg.port,
+                                    use_webpki: cfg.use_webpki,
+                                    http_head: head,
+                                    body_stream: Some(bundle),
+                                },
+                            )?
+                            .is_ok()
+                        };
+                        if ok {
+                            dep.phase = DeployPhase::UploadingS3 {
+                                prepare_seq,
+                                egress_conn_id: cid,
+                            };
+                            dep.phase_started_ms = now_ms;
+                            true
                         } else {
                             false
                         }
@@ -2435,39 +2711,35 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     },
                                 );
                             }
-                        } else if pending_dns_waits.len() < MAX_PENDING_DNS_WAITS {
-                            let qid = next_dns_query_id;
-                            next_dns_query_id = next_dns_query_id.wrapping_add(1).max(1);
-                            let dns_rand = random_u32().unwrap_or(qid as u32);
-                            if push_net_cq_or_queue(
+                        } else {
+                            if let Err(mut rejected) = enqueue_dns_wait(
+                                &mut pending_dns_waits,
                                 &mut net_cq,
                                 &mut pending_net_cq,
-                                TlsNetRec::with_data(
-                                    qid,
-                                    TLS_NET_DNS_QUERY,
-                                    dns_rand,
-                                    host_s.as_bytes(),
-                                ),
+                                &mut next_dns_query_id,
+                                dns_epoch,
+                                String::from(host_s),
+                                now_ms,
+                                false,
+                                PendingDnsKind::UserEgress {
+                                    worker_idx: w,
+                                    cap_req_id,
+                                    max_resp_bytes: eff_max,
+                                    timeout_ms,
+                                    is_head: method_bit == EGRESS_METHOD_HEAD,
+                                    http_head,
+                                    body: body_owned,
+                                },
                             )? {
-                                pending_dns_waits.push(PendingDnsWait {
-                                    query_id: qid,
-                                    dns_epoch,
-                                    host: String::from(host_s),
-                                    started_ms: now_ms,
-                                    kind: PendingDnsKind::UserEgress {
-                                        worker_idx: w,
-                                        cap_req_id,
-                                        max_resp_bytes: eff_max,
-                                        timeout_ms,
-                                        is_head: method_bit == EGRESS_METHOD_HEAD,
-                                        http_head,
-                                        body: body_owned,
-                                    },
-                                });
-                            } else {
-                                let mut head_drop = http_head;
-                                head_drop.zeroize();
-                                body_owned.zeroize();
+                                if let PendingDnsKind::UserEgress {
+                                    ref mut http_head,
+                                    ref mut body,
+                                    ..
+                                } = rejected
+                                {
+                                    http_head.zeroize();
+                                    body.zeroize();
+                                }
                                 push_worker_cap_reply(
                                     &mut pending_worker_cap_cq[w],
                                     WorkerCapReply::Err {
@@ -2476,17 +2748,6 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     },
                                 );
                             }
-                        } else {
-                            let mut head_drop = http_head;
-                            head_drop.zeroize();
-                            body_owned.zeroize();
-                            push_worker_cap_reply(
-                                &mut pending_worker_cap_cq[w],
-                                WorkerCapReply::Err {
-                                    cap_req_id,
-                                    code: CMD_ERR_IO,
-                                },
-                            );
                         }
                     }
                 }
@@ -2652,7 +2913,20 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                 }
                 TLS_NET_DNS_RESULT => {
-                    if let Some(pos) = pending_dns_waits
+                    let payload = rec.payload();
+                    let mut chosen_ip: Option<[u8; 4]> = None;
+                    let mut had_any_ip = false;
+                    if rec.arg > 0 && payload.len() >= 4 && payload.len().is_multiple_of(4) {
+                        for &ip in payload.as_chunks::<4>().0 {
+                            had_any_ip = true;
+                            if is_allowed_egress_ipv4(ip, ALLOW_QEMU_SLIRP_GATEWAY) {
+                                chosen_ip = Some(ip);
+                                break;
+                            }
+                        }
+                    }
+                    let mut logged_ssrf = false;
+                    while let Some(pos) = pending_dns_waits
                         .iter()
                         .position(|w| w.query_id == rec.conn_id)
                     {
@@ -2682,20 +2956,22 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     pending_acme_done
                                         .push_back((job_gen, Err("dns server changed")));
                                 }
-                            }
-                            continue;
-                        }
-                        let payload = rec.payload();
-                        let mut chosen_ip: Option<[u8; 4]> = None;
-                        let mut had_any_ip = false;
-                        if rec.arg > 0 && payload.len() >= 4 && payload.len().is_multiple_of(4) {
-                            for &ip in payload.as_chunks::<4>().0 {
-                                had_any_ip = true;
-                                if is_allowed_egress_ipv4(ip, ALLOW_QEMU_SLIRP_GATEWAY) {
-                                    chosen_ip = Some(ip);
-                                    break;
+                                PendingDnsKind::S3Egress { host_io_id, .. } => {
+                                    push_egress_done(
+                                        &mut wasm_sq,
+                                        &mut ipc_buf,
+                                        &mut pending_egress_replies,
+                                        &mut notify_wasm,
+                                        host_io_id,
+                                        0,
+                                        Vec::new(),
+                                    )?;
+                                }
+                                PendingDnsKind::S3Bundle { cid, op, .. } => {
+                                    pending_s3_bundle_done.push_back((cid, op, 0, Vec::new()));
                                 }
                             }
+                            continue;
                         }
                         if let Some(ip) = chosen_ip {
                             dns_cache.insert(&wait.host, ip, rec.arg, now_ms);
@@ -2788,10 +3064,88 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                         }
                                     }
                                 }
+                                PendingDnsKind::S3Egress {
+                                    s3_gen: w_gen,
+                                    host_io_id,
+                                    port,
+                                    use_webpki,
+                                    http_req,
+                                } => {
+                                    let opened = if w_gen == s3_gen {
+                                        let cli_cfg = if use_webpki {
+                                            public_egress_cli_cfg.clone()
+                                        } else {
+                                            egress_cli_cfg.clone()
+                                        };
+                                        open_s3_egress_session(
+                                            &mut sessions,
+                                            &mut net_cq,
+                                            &mut pending_net_cq,
+                                            &mut next_egress_seq,
+                                            host_io_id,
+                                            &wait.host,
+                                            ip,
+                                            port,
+                                            cli_cfg,
+                                            http_req,
+                                            wait.started_ms,
+                                        )?
+                                    } else {
+                                        false
+                                    };
+                                    if !opened {
+                                        push_egress_done(
+                                            &mut wasm_sq,
+                                            &mut ipc_buf,
+                                            &mut pending_egress_replies,
+                                            &mut notify_wasm,
+                                            host_io_id,
+                                            0,
+                                            Vec::new(),
+                                        )?;
+                                    }
+                                }
+                                PendingDnsKind::S3Bundle {
+                                    s3_gen: w_gen,
+                                    cid,
+                                    op,
+                                    port,
+                                    use_webpki,
+                                    http_head,
+                                    body_stream,
+                                } => {
+                                    let opened = if w_gen == s3_gen {
+                                        let cli_cfg = if use_webpki {
+                                            public_egress_cli_cfg.clone()
+                                        } else {
+                                            egress_cli_cfg.clone()
+                                        };
+                                        open_s3_bundle_session(
+                                            &mut sessions,
+                                            &mut net_cq,
+                                            &mut pending_net_cq,
+                                            cid,
+                                            op,
+                                            &wait.host,
+                                            ip,
+                                            port,
+                                            cli_cfg,
+                                            http_head,
+                                            body_stream,
+                                            wait.started_ms,
+                                        )?
+                                    } else {
+                                        false
+                                    };
+                                    if !opened {
+                                        pending_s3_bundle_done.push_back((cid, op, 0, Vec::new()));
+                                    }
+                                }
                             }
                         } else {
                             let ssrf_blocked = had_any_ip;
-                            if ssrf_blocked {
+                            if ssrf_blocked && !logged_ssrf {
+                                logged_ssrf = true;
                                 uprintln!(
                                     "{TAG}: blocked DNS SSRF/rebinding result for '{}' (fail-closed)",
                                     wait.host
@@ -2830,6 +3184,20 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             "dns lookup failed"
                                         }),
                                     ));
+                                }
+                                PendingDnsKind::S3Egress { host_io_id, .. } => {
+                                    push_egress_done(
+                                        &mut wasm_sq,
+                                        &mut ipc_buf,
+                                        &mut pending_egress_replies,
+                                        &mut notify_wasm,
+                                        host_io_id,
+                                        0,
+                                        Vec::new(),
+                                    )?;
+                                }
+                                PendingDnsKind::S3Bundle { cid, op, .. } => {
+                                    pending_s3_bundle_done.push_back((cid, op, 0, Vec::new()));
                                 }
                             }
                         }
@@ -3065,38 +3433,53 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 let host_io_id = cqe_req_id;
                 let opened = if let Some(req) = decode_egress_wire(&ipc_buf[..plen])
                     && req.target_id == EGRESS_TARGET_S3
-                    && let Some((ip, port)) = s3_endpoint
+                    && let Some(cfg) = s3_cfg.as_ref()
                     && let Ok(method) = core::str::from_utf8(req.method)
                     && matches!(method, "GET" | "PUT" | "DELETE")
                     && let Ok(path) = core::str::from_utf8(req.path)
-                    && path.starts_with('/')
-                    && path.bytes().all(|b| (0x21..=0x7E).contains(&b))
-                    && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                    && let Some(http_req) =
+                        cfg.build_signed_http_request(method, path, req.body, current_unix_secs())
                 {
-                    let cid = alloc_egress_conn_id(&mut next_egress_seq);
-                    let http_req = build_signed_s3_http_request(method, path, req.body);
-                    if let Some(sess) = TlsSession::new_client_egress(
-                        cid,
-                        host_io_id,
-                        S3_HOST_SNI,
-                        egress_cli_cfg.clone(),
-                        http_req,
-                        now_ms,
-                    ) {
-                        let open_rec = TlsNetRec::with_data(
-                            cid,
-                            TLS_NET_OPEN_CLIENT_EGRESS,
-                            port as u32,
-                            &ip,
-                        );
-                        if push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)? {
-                            *dst = Some(sess);
-                            true
-                        } else {
-                            false
-                        }
+                    let cli_cfg = if cfg.use_webpki {
+                        public_egress_cli_cfg.clone()
                     } else {
-                        false
+                        egress_cli_cfg.clone()
+                    };
+                    if let Some(ip) =
+                        resolve_s3_ip_immediate(cfg, &egress_hosts, &mut dns_cache, now_ms)
+                    {
+                        open_s3_egress_session(
+                            &mut sessions,
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            &mut next_egress_seq,
+                            host_io_id,
+                            &cfg.host,
+                            ip,
+                            cfg.port,
+                            cli_cfg,
+                            http_req,
+                            now_ms,
+                        )?
+                    } else {
+                        enqueue_dns_wait(
+                            &mut pending_dns_waits,
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            &mut next_dns_query_id,
+                            dns_epoch,
+                            cfg.host.clone(),
+                            now_ms,
+                            true,
+                            PendingDnsKind::S3Egress {
+                                s3_gen,
+                                host_io_id,
+                                port: cfg.port,
+                                use_webpki: cfg.use_webpki,
+                                http_req,
+                            },
+                        )?
+                        .is_ok()
                     }
                 } else {
                     false
@@ -3407,7 +3790,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         }
 
         // 3. Drive sessions, enforce handshake/egress timeouts, dispatch plaintext, flush ciphertext.
-        let mut abort_s3_cids: Vec<u64> = Vec::new();
+        let mut abort_all_s3_sessions = false;
         for slot in &mut sessions {
             let Some(sess) = slot.as_mut() else {
                 continue;
@@ -3711,52 +4094,129 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                     deploy_upload_conn = None;
                                                 }
                                                 let body = &sess.rx_plain[hdr_end..total_needed];
-                                                if method == b"POST" && path == b"/admin/egress/s3" {
-                                                    if let Some((ip, port)) = parse_ipv4_port(body)
-                                                        && is_allowed_egress_ipv4(
-                                                            ip,
-                                                            ALLOW_QEMU_SLIRP_GATEWAY,
-                                                        )
-                                                    {
-                                                        s3_endpoint = Some((ip, port));
-                                                        match &boot_reload {
-                                                            BootReloadState::FetchingBundle {
-                                                                egress_conn_id,
-                                                                ..
-                                                            } => {
-                                                                abort_s3_cids.push(*egress_conn_id);
-                                                                boot_reload_dirty = false;
-                                                                boot_reload =
-                                                                    BootReloadState::RetryWait {
-                                                                        retry_at_ms: now_ms,
-                                                                        retries: 0,
-                                                                    };
-                                                            }
-                                                            BootReloadState::Deploying { .. } => {
-                                                                boot_reload_dirty = true;
-                                                            }
-                                                            _ => {
-                                                                boot_reload_dirty = false;
-                                                                boot_reload =
-                                                                    BootReloadState::RetryWait {
-                                                                        retry_at_ms: now_ms,
-                                                                        retries: 0,
-                                                                    };
+                                                if path == b"/admin/egress/s3" {
+                                                    match method {
+                                                        b"GET" => {
+                                                            if let Some(cfg) = s3_cfg.as_ref() {
+                                                                let summary = cfg.safe_summary();
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    summary.as_bytes(),
+                                                                );
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"unconfigured\n",
+                                                                );
                                                             }
                                                         }
-                                                        uprintln!(
-                                                            "{TAG}: configured S3 egress {}.{}.{}.{}:{port} (SNI={S3_HOST_SNI})",
-                                                            ip[0], ip[1], ip[2], ip[3]
-                                                        );
-                                                        sess.queue_admin_reply(
-                                                            200,
-                                                            b"s3 configured\n",
-                                                        );
-                                                    } else {
-                                                        sess.queue_admin_reply(
-                                                            400,
-                                                            b"bad s3 endpoint\n",
-                                                        );
+                                                        b"DELETE" => {
+                                                            if !body.is_empty() {
+                                                                sess.queue_admin_reply(
+                                                                    400,
+                                                                    b"unexpected body\n",
+                                                                );
+                                                            } else {
+                                                                if let Some(old) = s3_cfg.take() {
+                                                                    dns_cache.remove(&old.host);
+                                                                }
+                                                                s3_gen =
+                                                                    s3_gen.wrapping_add(1).max(1);
+                                                                purge_s3_dns_waits(
+                                                                    &mut pending_dns_waits,
+                                                                    &mut wasm_sq,
+                                                                    &mut ipc_buf,
+                                                                    &mut pending_egress_replies,
+                                                                    &mut notify_wasm,
+                                                                    &mut pending_s3_bundle_done,
+                                                                )?;
+                                                                abort_all_s3_sessions = true;
+                                                                boot_reload_dirty = false;
+                                                                match &mut boot_reload {
+                                                                    BootReloadState::Deploying {
+                                                                        pending,
+                                                                    } => {
+                                                                        pending.clear();
+                                                                    }
+                                                                    BootReloadState::Idle => {}
+                                                                    _ => {
+                                                                        boot_reload =
+                                                                            BootReloadState::Done;
+                                                                    }
+                                                                }
+                                                                uprintln!(
+                                                                    "{TAG}: cleared S3 egress config"
+                                                                );
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"s3 cleared\n",
+                                                                );
+                                                            }
+                                                        }
+                                                        b"POST" => {
+                                                            if let Ok(cfg) = parse_s3_config_body(
+                                                                body,
+                                                                ALLOW_QEMU_SLIRP_GATEWAY,
+                                                                |ip| {
+                                                                    is_allowed_egress_ipv4(
+                                                                        ip,
+                                                                        ALLOW_QEMU_SLIRP_GATEWAY,
+                                                                    )
+                                                                },
+                                                            ) {
+                                                                if let Some(old) = s3_cfg.as_ref() {
+                                                                    dns_cache.remove(&old.host);
+                                                                }
+                                                                dns_cache.remove(&cfg.host);
+                                                                s3_gen =
+                                                                    s3_gen.wrapping_add(1).max(1);
+                                                                purge_s3_dns_waits(
+                                                                    &mut pending_dns_waits,
+                                                                    &mut wasm_sq,
+                                                                    &mut ipc_buf,
+                                                                    &mut pending_egress_replies,
+                                                                    &mut notify_wasm,
+                                                                    &mut pending_s3_bundle_done,
+                                                                )?;
+                                                                abort_all_s3_sessions = true;
+                                                                let summary = cfg.safe_summary();
+                                                                s3_cfg = Some(cfg);
+                                                                match &boot_reload {
+                                                                    BootReloadState::Deploying {
+                                                                        ..
+                                                                    } => {
+                                                                        boot_reload_dirty = true;
+                                                                    }
+                                                                    _ => {
+                                                                        boot_reload_dirty = false;
+                                                                        boot_reload =
+                                                                            BootReloadState::RetryWait {
+                                                                                retry_at_ms: now_ms,
+                                                                                retries: 0,
+                                                                            };
+                                                                    }
+                                                                }
+                                                                uprintln!(
+                                                                    "{TAG}: configured S3 egress {}",
+                                                                    summary.trim_end()
+                                                                );
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"s3 configured\n",
+                                                                );
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    400,
+                                                                    b"bad s3 endpoint\n",
+                                                                );
+                                                            }
+                                                        }
+                                                        _ => {
+                                                            sess.queue_admin_reply(
+                                                                405,
+                                                                b"method not allowed\n",
+                                                            );
+                                                        }
                                                     }
                                                 } else if method == b"GET"
                                                     && path == b"/admin/egress/hosts"
@@ -4024,26 +4484,27 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"bad cert host\n",
                                                         );
                                                     }
-                                                } else if method == b"GET" && path == b"/admin/dns"
-                                                {
-                                                    let msg = match dns_server_override {
-                                                        Some((ip, port)) => format!(
-                                                            "server={}.{}.{}.{}:{port} cache={}\n",
-                                                            ip[0],
-                                                            ip[1],
-                                                            ip[2],
-                                                            ip[3],
-                                                            dns_cache.len()
-                                                        ),
-                                                        None => format!(
-                                                            "server=dhcp cache={}\n",
-                                                            dns_cache.len()
-                                                        ),
-                                                    };
-                                                    sess.queue_admin_reply(200, msg.as_bytes());
-                                                } else if method == b"POST"
-                                                    && path == b"/admin/dns"
-                                                {
+                                                } else if path == b"/admin/dns" {
+                                                    if method == b"GET" {
+                                                        let msg = match dns_server_override {
+                                                            Some((ip, port)) => format!(
+                                                                "server={}.{}.{}.{}:{port} cache={}\n",
+                                                                ip[0],
+                                                                ip[1],
+                                                                ip[2],
+                                                                ip[3],
+                                                                dns_cache.len()
+                                                            ),
+                                                            None => format!(
+                                                                "server=dhcp cache={}\n",
+                                                                dns_cache.len()
+                                                            ),
+                                                        };
+                                                        sess.queue_admin_reply(
+                                                            200,
+                                                            msg.as_bytes(),
+                                                        );
+                                                    } else if method == b"POST" {
                                                     if body.is_empty() {
                                                         if push_net_cq_or_queue(
                                                             &mut net_cq,
@@ -4098,6 +4559,33 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                                 ),
                                                                             ),
                                                                         );
+                                                                    }
+                                                                    PendingDnsKind::S3Egress {
+                                                                        host_io_id,
+                                                                        ..
+                                                                    } => {
+                                                                        push_egress_done(
+                                                                            &mut wasm_sq,
+                                                                            &mut ipc_buf,
+                                                                            &mut pending_egress_replies,
+                                                                            &mut notify_wasm,
+                                                                            host_io_id,
+                                                                            0,
+                                                                            Vec::new(),
+                                                                        )?;
+                                                                    }
+                                                                    PendingDnsKind::S3Bundle {
+                                                                        cid,
+                                                                        op,
+                                                                        ..
+                                                                    } => {
+                                                                        pending_s3_bundle_done
+                                                                            .push_back((
+                                                                                cid,
+                                                                                op,
+                                                                                0,
+                                                                                Vec::new(),
+                                                                            ));
                                                                     }
                                                                 }
                                                             }
@@ -4167,6 +4655,33 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                             ),
                                                                         );
                                                                     }
+                                                                    PendingDnsKind::S3Egress {
+                                                                        host_io_id,
+                                                                        ..
+                                                                    } => {
+                                                                        push_egress_done(
+                                                                            &mut wasm_sq,
+                                                                            &mut ipc_buf,
+                                                                            &mut pending_egress_replies,
+                                                                            &mut notify_wasm,
+                                                                            host_io_id,
+                                                                            0,
+                                                                            Vec::new(),
+                                                                        )?;
+                                                                    }
+                                                                    PendingDnsKind::S3Bundle {
+                                                                        cid,
+                                                                        op,
+                                                                        ..
+                                                                    } => {
+                                                                        pending_s3_bundle_done
+                                                                            .push_back((
+                                                                                cid,
+                                                                                op,
+                                                                                0,
+                                                                                Vec::new(),
+                                                                            ));
+                                                                    }
                                                                 }
                                                             }
                                                             uprintln!(
@@ -4187,6 +4702,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         sess.queue_admin_reply(
                                                             400,
                                                             b"bad dns server\n",
+                                                        );
+                                                    }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            405,
+                                                            b"method not allowed\n",
                                                         );
                                                     }
                                                 } else if method == b"GET"
@@ -4717,8 +5238,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 max_b,
                             ) {
                                 sess.egress_replied = true;
-                                sess.tx_stream = None;
-                                sess.tx_plain.clear();
+                                sess.abort_tx();
                                 sess.close_after_tx = true;
                                 pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
                                 sess.drive(self_node_id, &mut scratch);
@@ -4977,9 +5497,42 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 }
             }
         }
-        for cid in abort_s3_cids {
-            abort_session_by_id(&mut sessions, cid);
-            did_work = true;
+        if abort_all_s3_sessions {
+            for s in sessions.iter_mut().flatten() {
+                match s.role {
+                    TlsRole::ClientEgress { host_io_id } => {
+                        s.closing = true;
+                        s.abort_tx();
+                        s.rx_plain.zeroize();
+                        s.rx_plain.clear();
+                        if !s.egress_replied {
+                            s.egress_replied = true;
+                            push_egress_done(
+                                &mut wasm_sq,
+                                &mut ipc_buf,
+                                &mut pending_egress_replies,
+                                &mut notify_wasm,
+                                host_io_id,
+                                0,
+                                Vec::new(),
+                            )?;
+                        }
+                        did_work = true;
+                    }
+                    TlsRole::ClientS3Bundle { op } => {
+                        s.closing = true;
+                        s.abort_tx();
+                        s.rx_plain.zeroize();
+                        s.rx_plain.clear();
+                        if !s.egress_replied {
+                            s.egress_replied = true;
+                            pending_s3_bundle_done.push_back((s.conn_id, op, 0, Vec::new()));
+                        }
+                        did_work = true;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Flush any ingress records queued during this tick before notifying `ingressd`.

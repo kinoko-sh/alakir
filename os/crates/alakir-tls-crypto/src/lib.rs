@@ -12,10 +12,12 @@ extern crate alloc;
 
 pub mod acme_crypto;
 pub mod chacha20poly1305;
+pub mod s3_cfg;
 pub mod sigv4;
 mod verify;
 
 pub use acme_crypto::{AcmeP256Key, base64_encode, base64url_encode};
+pub use s3_cfg::{LEGACY_S3_HOST_SNI, S3CfgError, S3EndpointConfig, parse_s3_config_body};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
