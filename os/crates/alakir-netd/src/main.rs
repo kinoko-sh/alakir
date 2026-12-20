@@ -92,7 +92,7 @@ const CONN_CLOSE_GRACE_MS: u64 = 1_000;
 const HTTP_REQ_BUF_LEN: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_REQ_BODY_LEN;
 const HTTP_RESP_BUF_LEN: usize = MAX_HTTP_BODY_LEN + 256;
 const HTTP_RESP_HEAD_CAP: usize = MAX_HTTP_HEADER_BYTES + 512;
-const LARGE_HTTP_SLOTS: usize = 2;
+const LARGE_HTTP_SLOTS: usize = 4;
 const LARGE_HTTP_BUF_LEN: usize = MAX_NET_IPC_CHUNKED_LEN;
 const MAX_IPC_CHUNKS: u16 = 16;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
@@ -456,7 +456,7 @@ static NET_SCRATCH: TakeOnce<NetScratch> = TakeOnce::new(NetScratch {
 
 // Keep static `.bss` well below the ELF window (`MMIO_VA = 0x0100_0000`, 12 MiB available).
 const _: () = assert!(
-    core::mem::size_of::<NetBufs>() + core::mem::size_of::<NetScratch>() < 2 * 1024 * 1024
+    core::mem::size_of::<NetBufs>() + core::mem::size_of::<NetScratch>() < 3 * 1024 * 1024
 );
 
 struct PgConnSlot {

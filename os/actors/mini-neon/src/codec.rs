@@ -27,7 +27,9 @@ pub const TOTAL_LBAS: u64 = WAL_LBA_START + WAL_SLOTS;
 /// Maximum number of 4 KiB WAL ring blocks spanned by one atomic multi-block transaction.
 pub const MAX_WAL_BLOCKS_PER_ENTRY: usize = 5;
 
-const META_MAGIC: &[u8; 8] = b"NEONMT02";
+const META_MAGIC_V2: &[u8; 8] = b"NEONMT02";
+const META_MAGIC: &[u8; 8] = b"NEONMT03";
+const MAX_DECODED_DELTA_BYTES: usize = 512 * 1024;
 const WAL_MAGIC_V2: &[u8; 8] = b"NEONWL02";
 const DELTA_MAGIC: &[u8; 8] = b"NEONDL01";
 
@@ -42,6 +44,7 @@ const REC_EPOCH_MARKER: u8 = 4;
 const OP_FULL_IMAGE: u8 = 1;
 const OP_PATCH: u8 = 2;
 const OP_TRUNCATE: u8 = 3;
+const OP_RLE_IMAGE: u8 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaSnapshot {
@@ -208,6 +211,7 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
         payload.extend_from_slice(&tl.disk_consistent_lsn.to_le_bytes());
         payload.extend_from_slice(&tl.next_layer_seq.to_le_bytes());
         payload.extend_from_slice(&tl.index_generation.to_le_bytes());
+        payload.extend_from_slice(&tl.gc_cutoff_lsn.to_le_bytes());
         let Ok(d_count) = u16::try_from(tl.delta_layers.len()) else {
             return false;
         };
@@ -260,7 +264,12 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
 }
 
 pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
-    let mut cur = Cursor::new(open_crc_block(META_MAGIC, block)?);
+    let (has_gc_cutoff, raw) = if let Some(b) = open_crc_block(META_MAGIC, block) {
+        (true, b)
+    } else {
+        (false, open_crc_block(META_MAGIC_V2, block)?)
+    };
+    let mut cur = Cursor::new(raw);
     let seq = cur.u64()?;
     if seq == 0 {
         return None;
@@ -280,6 +289,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
         let disk_consistent_lsn = cur.u64()?;
         let next_layer_seq = cur.u64()?;
         let index_generation = cur.u64()?;
+        let gc_cutoff_lsn = if has_gc_cutoff { cur.u64()? } else { 0 };
         let d_count = cur.u16()? as usize;
         let mut delta_layers = Vec::with_capacity(d_count.min(cur.remaining() / 24).min(64));
         for _ in 0..d_count {
@@ -332,6 +342,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
         tl.last_record_lsn = disk_consistent_lsn.max(fork_lsn);
         tl.next_layer_seq = next_layer_seq;
         tl.index_generation = index_generation;
+        tl.gc_cutoff_lsn = gc_cutoff_lsn;
         tl.delta_layers = delta_layers;
         timelines.push(tl);
     }
@@ -653,6 +664,80 @@ pub fn check_s3_flushable(timeline_id: &str, records: &[WalRecord]) -> bool {
     encode_s3_delta_layer(&probe).is_some()
 }
 
+/// Encode a `PAGE_SIZE` page as non-zero runs (`[count:u16 | (off:u16, len:u16, bytes)*]`),
+/// coalescing gaps of <= 4 zero bytes. Returns `None` unless strictly smaller than raw `PAGE_SIZE`.
+fn encode_rle_image(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != alakir_core::safekeeper::PAGE_SIZE {
+        return None;
+    }
+    let mut runs: Vec<(u16, u16)> = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        while i < data.len() && data[i] == 0 {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let start = i;
+        while i < data.len() {
+            if data[i] != 0 {
+                i += 1;
+            } else {
+                let mut z = i;
+                while z < data.len() && data[z] == 0 && (z - i) <= 4 {
+                    z += 1;
+                }
+                if z < data.len() && data[z] != 0 && (z - i) <= 4 {
+                    i = z;
+                } else {
+                    break;
+                }
+            }
+        }
+        runs.push((start as u16, (i - start) as u16));
+    }
+    let est = 2usize + runs.iter().map(|&(_, l)| 4 + l as usize).sum::<usize>();
+    if est + 2 >= data.len() {
+        return None;
+    }
+    let count = u16::try_from(runs.len()).ok()?;
+    let mut out = Vec::with_capacity(est);
+    out.extend_from_slice(&count.to_le_bytes());
+    for (off, len) in runs {
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        let s = off as usize;
+        out.extend_from_slice(&data[s..s + len as usize]);
+    }
+    Some(out)
+}
+
+fn decode_rle_image(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = Cursor::new(raw);
+    let count = cur.u16()? as usize;
+    let mut page = vec![0u8; alakir_core::safekeeper::PAGE_SIZE];
+    let mut prev_end = 0usize;
+    for _ in 0..count {
+        let off = cur.u16()? as usize;
+        let len = cur.u16()? as usize;
+        if off < prev_end || len == 0 {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        if end > page.len() {
+            return None;
+        }
+        let chunk = cur.take(len)?;
+        page[off..end].copy_from_slice(chunk);
+        prev_end = end;
+    }
+    if !cur.is_eof() {
+        return None;
+    }
+    Some(page)
+}
+
 /// Encode an immutable `DeltaLayer` for S3 upload (`<= MAX_DELTA_LAYER_BYTES`).
 pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
@@ -673,9 +758,16 @@ pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
             out.extend_from_slice(&lsn.to_le_bytes());
             match op {
                 PageOp::Image(data) => {
-                    out.push(OP_FULL_IMAGE);
-                    if !push_bytes_u16(&mut out, data) {
-                        return None;
+                    if let Some(rle) = encode_rle_image(data) {
+                        out.push(OP_RLE_IMAGE);
+                        if !push_bytes_u16(&mut out, &rle) {
+                            return None;
+                        }
+                    } else {
+                        out.push(OP_FULL_IMAGE);
+                        if !push_bytes_u16(&mut out, data) {
+                            return None;
+                        }
                     }
                 }
                 PageOp::Delta { offset, patch } => {
@@ -728,6 +820,7 @@ pub fn decode_s3_delta_layer(layer_id: &str, bytes: &[u8]) -> Option<DeltaLayer>
         return None;
     }
     let pcount = cur.u16()? as usize;
+    let mut decoded_bytes: usize = 0;
     let mut ops: BTreeMap<PageId, Vec<(Lsn, PageOp)>> = BTreeMap::new();
     for _ in 0..pcount {
         let pid = PageId::new(cur.u32()?, cur.u32()?);
@@ -736,10 +829,29 @@ pub fn decode_s3_delta_layer(layer_id: &str, bytes: &[u8]) -> Option<DeltaLayer>
         for _ in 0..ocount {
             let lsn = cur.u64()?;
             let op = match cur.u8()? {
-                OP_FULL_IMAGE => PageOp::Image(cur.bytes_u16()?),
+                OP_FULL_IMAGE => {
+                    let img = cur.bytes_u16()?;
+                    decoded_bytes = decoded_bytes.checked_add(img.len())?;
+                    if decoded_bytes > MAX_DECODED_DELTA_BYTES {
+                        return None;
+                    }
+                    PageOp::Image(img)
+                }
+                OP_RLE_IMAGE => {
+                    decoded_bytes = decoded_bytes.checked_add(alakir_core::safekeeper::PAGE_SIZE)?;
+                    if decoded_bytes > MAX_DECODED_DELTA_BYTES {
+                        return None;
+                    }
+                    let rle = cur.bytes_u16()?;
+                    PageOp::Image(decode_rle_image(&rle)?)
+                }
                 OP_PATCH => {
                     let offset = cur.u16()?;
                     let patch = cur.bytes_u16()?;
+                    decoded_bytes = decoded_bytes.checked_add(patch.len())?;
+                    if decoded_bytes > MAX_DECODED_DELTA_BYTES {
+                        return None;
+                    }
                     PageOp::Delta { offset, patch }
                 }
                 OP_TRUNCATE => PageOp::Truncate,

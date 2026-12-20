@@ -63,19 +63,24 @@ const MAX_ACTIVE_REQS: usize = 32;
 /// Reserved active request slots exclusively for mTLS `tlsd` (`/_internal/app-floor/*`, `/admin/*`)
 /// so public `:8080` / `:5432` or worker DB traffic can never starve the control plane.
 const TLS_RESERVED_REQS: usize = 4;
-const MAX_DO_LOCKS: usize = 8;
+const MAX_DO_LOCKS: usize = 16;
 const DO_LOCK_TTL_MS: u64 = 4_000;
 
 const COUNTER_STEP_FUEL: u64 = 500_000;
 const COUNTER_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
 const COUNTER_MAX_BLK_STEPS: u32 = 24;
 
-const CORE_RAFT_STEP_FUEL: u64 = 4_000_000;
-const CORE_RAFT_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for alakir-core Raft + ClusterState
+// Trusted Ring-3 system actors (`core-raft`, `mini-neon`) get a very high finite fuel ceiling
+// (250M instructions = 62.5x old 4M cap) so heavy multi-page SQL scans & S3 compaction never
+// spuriously trap `OutOfFuel`, while a runaway bug in one actor still cannot starve the other.
+// Memory caps (3 MiB + 8 MiB) keep worst-case `OsHeap::realloc` growth spikes safely inside
+// `ElfId::WasmSys`'s hard 24 MiB EL1 anonymous memory quota.
+const CORE_RAFT_STEP_FUEL: u64 = 250_000_000;
+const CORE_RAFT_MAX_MEM_BYTES: usize = 3 * 1024 * 1024; // 48 Wasm pages for alakir-core Raft + ClusterState
 const CORE_RAFT_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + election flush on boot
 
-const MINI_NEON_STEP_FUEL: u64 = 4_000_000;
-const MINI_NEON_MAX_MEM_BYTES: usize = 2 * 1024 * 1024; // 32 Wasm pages for SafekeeperGroup + PageServerCore
+const MINI_NEON_STEP_FUEL: u64 = 250_000_000;
+const MINI_NEON_MAX_MEM_BYTES: usize = 8 * 1024 * 1024; // 128 Wasm pages (3 MiB S3 layer cache + PageServerCore)
 const MINI_NEON_MAX_BLK_STEPS: u32 = 128; // Allows full 64-block WAL scan + flush on boot
 
 const REQ_TIMEOUT_MS: u64 = 5_000;

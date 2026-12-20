@@ -1,0 +1,40 @@
+schema = 2
+app = "katari"
+secrets = ["JWT_SECRET", "ADMIN_API_KEY", "DEV_AUTH_SECRET", "GEMINI_API_KEY"]
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[worker.api]
+crate = "katari-api"
+export = "api"
+limits = { max_fuel = 16_000_000, max_memory_kib = 2048, max_turns = 16, reply_timeout_ms = 3_500 }
+# GEMINI_API_KEY is intentionally omitted: worker.api can NEVER read it into Wasm memory.
+# Ring-3 tlsd injects it opaquely as `x-goog-api-key` on approved Gemini egress paths only.
+caps.secrets = ["JWT_SECRET", "ADMIN_API_KEY", "DEV_AUTH_SECRET"]
+caps.db = [
+  { db = "main", table = "users", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 5000 },
+  { db = "main", table = "subscriptions", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 5000 },
+  { db = "main", table = "usage_daily", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 10000 },
+  { db = "main", table = "cost_events", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 10000 },
+  # Append-only audit ledger: worker.api can never UPDATE or DELETE revenue records.
+  { db = "main", table = "revenue_events", ops = ["ddl", "select", "insert"], max_rows = 10000 },
+  { db = "main", table = "sessions", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 10000 },
+  { db = "main", table = "vocab", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 10000 },
+]
+caps.dos = [
+  { target = "user_state", methods = ["get_entitlement", "peek_state"], mode = "ro", key = "user/*", max_calls_per_req = 4 },
+  { target = "user_state", methods = ["consume_quota", "refund_quota", "next_sync_rev", "set_subscription", "delete_user"], mode = "rw", key = "user/*", create = true, max_calls_per_req = 4 },
+]
+caps.egress = [
+  { host = "appleid.apple.com", methods = ["GET"], paths = ["/auth/keys"], max_resp_bytes = 24_576 },
+  { host = "generativelanguage.googleapis.com", methods = ["POST"], paths = ["/v1beta/*"], inject_secret = { header = "x-goog-api-key", secret = "GEMINI_API_KEY" }, max_resp_bytes = 24_576 },
+]
+
+[do.user_state]
+crate = "katari-api"
+export = "user_state"
+limits = { max_fuel = 2_000_000, max_memory_kib = 512, max_turns = 8, reply_timeout_ms = 2_000 }
+caps.db = [
+  { db = "main", table = "usage_daily", ops = ["select", "insert", "update"], row_scope = { col = "user_key", bind = "$self" } },
+]

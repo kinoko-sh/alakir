@@ -47,14 +47,19 @@ use page_store::{
 use pgwire::PgWireBuf;
 use sql::{Stmt, parse_sql};
 
-const MAX_QUEUED_REQS: usize = 8;
+const MAX_QUEUED_REQS: usize = 64;
 const MAX_USER_TIMELINES: usize = 16;
 const MAX_TIMELINES_PER_APP: usize = 4;
-const MAX_SCAN_ROWS: usize = 2048;
+const MAX_SCAN_ROWS: usize = 65_536;
+const MAX_SCAN_ROWS_PG: usize = 16_384;
 const DO_STATE_TIMELINE: &str = "_do";
 const DO_STATE_TABLE: &str = "_do_state";
 const DO_STATE_REL: u32 = 1;
-/// Byte-bounded S3 layer cache cap (evicts oldest layers when total weight exceeds 256 KiB).
+/// Byte-bounded S3 layer cache cap (3 MiB in production inside 8 MiB mini-neon linear memory;
+/// 256 KiB under unit tests so eviction & non-thrashing tests exercise cache pressure deterministically).
+#[cfg(not(test))]
+const MAX_LAYER_CACHE_BYTES: usize = 3 * 1024 * 1024;
+#[cfg(test)]
 const MAX_LAYER_CACHE_BYTES: usize = 256 * 1024;
 const MIN_PUMP_BATCH_BYTES: usize = codec::MAX_DELTA_LAYER_BYTES + 320;
 const ERROR_REPLY_HEADROOM: usize = 1024;
@@ -245,6 +250,14 @@ enum IoOp {
     FlushMeta,
 }
 
+struct CompactedDelta {
+    start: usize,
+    end: usize,
+    delta: alakir_core::pageserver::DeltaLayer,
+    encoded: Vec<u8>,
+    superseded: Vec<String>,
+}
+
 enum MetaRollback {
     Branch {
         new_branch: String,
@@ -256,6 +269,8 @@ enum MetaRollback {
         layer_id: String,
         chunks_flushed: usize,
         continue_flush: bool,
+        superseded_layers: Vec<String>,
+        compacted_layer: Option<Box<LayerObject>>,
     },
 }
 
@@ -277,7 +292,7 @@ enum ActiveTask {
         reply_tag: String,
         rollback: MetaRollback,
     },
-    /// Uploading a flushed `DeltaLayer` chunk to S3 via TLS 1.3 + AWS SigV4 `PUT`.
+    /// Uploading a flushed or compacted `DeltaLayer` chunk to S3 via TLS 1.3 + AWS SigV4 `PUT`.
     UploadS3 {
         req: IncomingReq,
         io_id: u64,
@@ -286,6 +301,14 @@ enum ActiveTask {
         layer: Box<LayerObject>,
         chunks_flushed: usize,
         continue_flush: bool,
+        superseded_layers: Vec<String>,
+    },
+    /// Hydrating a cold S3 `DeltaLayer` via `GET` for background compaction after reboot/eviction.
+    FetchS3ForCompact {
+        req: IncomingReq,
+        io_id: u64,
+        layer_id: String,
+        fetches_done: usize,
     },
     /// Hydrating a cold S3 `DeltaLayer` via `GET`, carrying already-materialized pages and pinned
     /// layers so multi-layer cold reads never evict their own working set or thrash!
@@ -1061,25 +1084,357 @@ impl MiniNeonActor {
         });
     }
 
-    /// Pre-check that the 4 KiB A/B `MetaSnapshot` superblock can fit at least one additional
-    /// flushed `DeltaLayerMeta` on `timeline`, so admitting this write can never brick `FLUSH S3`.
+    /// Pre-check that the 4 KiB A/B `MetaSnapshot` superblock can fit at least 8 additional
+    /// flushed `DeltaLayerMeta` entries on `timeline`, so multi-chunk `FLUSH S3` chains on
+    /// large 2+ KiB rows trigger proactive compaction well before the superblock fills.
     fn meta_has_headroom_for_flush(&self, timeline: &str) -> bool {
         let mut snap = self.build_meta_snapshot(self.meta_seq.saturating_add(1));
         if let Some(tl) = snap.timelines.iter_mut().find(|t| t.id == timeline) {
-            let seq = tl.next_layer_seq.saturating_add(1);
-            let end = tl.last_record_lsn.saturating_add(1);
-            tl.delta_layers.push(alakir_core::pageserver::DeltaLayerMeta {
-                id: format!("delta/{timeline}/{end:016x}-{end:016x}-{seq:06}.json"),
-                start_lsn: end,
-                end_lsn: end,
-                min_page: Some(PageId::new(1, 0)),
-                max_page: Some(PageId::new(1, 7)),
-                has_truncations: false,
-                entry_count: 1,
-            });
+            for k in 1..=8u64 {
+                let seq = tl.next_layer_seq.saturating_add(k);
+                let end = tl.last_record_lsn.saturating_add(k);
+                tl.delta_layers.push(alakir_core::pageserver::DeltaLayerMeta {
+                    id: format!("delta/{timeline}/{end:016x}-{end:016x}-{seq:06}.json"),
+                    start_lsn: end,
+                    end_lsn: end,
+                    min_page: Some(PageId::new(1, 0)),
+                    max_page: Some(PageId::new(1, 7)),
+                    has_truncations: false,
+                    entry_count: 1,
+                });
+            }
         }
         let mut block = [0u8; BLOCK_SIZE];
         encode_meta_block(&snap, &mut block)
+    }
+
+    fn timeline_has_children(&self, tl_id: &str) -> bool {
+        self.pageserver
+            .timelines
+            .values()
+            .any(|t| t.parent.as_deref() == Some(tl_id))
+    }
+
+    /// Build a compacted S3 `DeltaLayer` merging a contiguous cached run `delta_layers[start..end]`
+    /// (`end - start >= 2`) on a childless timeline so `MetaSnapshot` never fills permanently under
+    /// sustained writes. On a root timeline starting at index 0, all ops fold down to ONE latest
+    /// RLE-compressed `PageOp::Image` per touched `PageId`.
+    fn build_compacted_delta_layer(&self, tl_id: &str) -> Option<CompactedDelta> {
+        if self.timeline_has_children(tl_id) {
+            return None;
+        }
+        let tl = self.pageserver.timelines.get(tl_id)?;
+        let n = tl.delta_layers.len();
+        if n < 2 {
+            return None;
+        }
+        let next_seq = tl.next_layer_seq;
+
+        let apply_delta_to_page = |page: &mut Vec<u8>, op: &PageOp| match op {
+            PageOp::Image(img) => {
+                page.resize(PAGE_SIZE, 0);
+                let copy = img.len().min(PAGE_SIZE);
+                page[..copy].copy_from_slice(&img[..copy]);
+                page[copy..].fill(0);
+            }
+            PageOp::Delta { offset, patch } => {
+                let s = *offset as usize;
+                if s < PAGE_SIZE {
+                    let e = s.saturating_add(patch.len()).min(PAGE_SIZE);
+                    page[s..e].copy_from_slice(&patch[..e - s]);
+                }
+            }
+            PageOp::Truncate => {
+                page.fill(0);
+            }
+        };
+
+        for start in 0..(n - 1) {
+            let cached_delta = |idx: usize| -> Option<&alakir_core::pageserver::DeltaLayer> {
+                match self.layer_cache.get(&tl.delta_layers[idx].id) {
+                    Some((LayerObject::Delta(d), _)) => Some(d),
+                    _ => None,
+                }
+            };
+            if cached_delta(start).is_none() || cached_delta(start + 1).is_none() {
+                continue;
+            }
+            let start_lsn = tl.delta_layers[start].start_lsn;
+
+            if start == 0 && tl.parent.is_none() {
+                // Root-base compaction: every page starts all-zero before `delta_layers[0]`,
+                // so we materialize each touched PageId into ONE final PageOp::Image at `end_lsn`,
+                // strictly interleaving `rel_truncations` with `d.ops` in LSN order (matching
+                // `scan_ops_descending`: a truncation at `tlsn` zeroes any ops with `lsn < tlsn`
+                // and does not wipe ops written at `lsn >= tlsn`).
+                let mut pages: BTreeMap<PageId, Vec<u8>> = BTreeMap::new();
+                let mut best: Option<(usize, alakir_core::pageserver::DeltaLayer, Vec<u8>)> = None;
+
+                for idx in 0..n {
+                    let Some(d) = cached_delta(idx) else {
+                        break;
+                    };
+                    let mut next_pages = pages.clone();
+                    // Collect all PageIds touched by `d.ops` OR affected by `d.rel_truncations`.
+                    let mut touched: BTreeSet<PageId> = d.ops.keys().copied().collect();
+                    for (&rel, truncs) in &d.rel_truncations {
+                        for &pid in next_pages.keys() {
+                            if pid.rel == rel
+                                && truncs.iter().any(|&(_, new_nblocks)| pid.blkno >= new_nblocks)
+                            {
+                                touched.insert(pid);
+                            }
+                        }
+                    }
+                    for pid in touched {
+                        let page = next_pages
+                            .entry(pid)
+                            .or_insert_with(|| vec![0u8; PAGE_SIZE]);
+                        let mut events: Vec<(Lsn, bool, Option<&PageOp>)> = Vec::new();
+                        if let Some(ops) = d.ops.get(&pid) {
+                            for (lsn, op) in ops {
+                                events.push((*lsn, false, Some(op)));
+                            }
+                        }
+                        if let Some(truncs) = d.rel_truncations.get(&pid.rel) {
+                            for &(tlsn, new_nblocks) in truncs {
+                                if pid.blkno >= new_nblocks {
+                                    events.push((tlsn, true, None));
+                                }
+                            }
+                        }
+                        // Sort ascending by LSN; at equal LSN, truncation happens BEFORE writes (`false` > `true` -> `true` first).
+                        events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+                        for (_, is_trunc, op_opt) in events {
+                            if is_trunc {
+                                page.fill(0);
+                            } else if let Some(op) = op_opt {
+                                apply_delta_to_page(page, op);
+                            }
+                        }
+                    }
+                    let end_lsn = d.end_lsn;
+                    let mut ops_out: BTreeMap<PageId, Vec<(Lsn, PageOp)>> = BTreeMap::new();
+                    for (&pid, page) in &next_pages {
+                        ops_out.insert(pid, vec![(end_lsn, PageOp::Image(page.clone()))]);
+                    }
+                    let cand = alakir_core::pageserver::DeltaLayer {
+                        id: format!(
+                            "delta/{tl_id}/{start_lsn:016x}-{end_lsn:016x}-{next_seq:06}.json"
+                        ),
+                        timeline_id: tl_id.to_string(),
+                        start_lsn,
+                        end_lsn,
+                        ops: ops_out,
+                        rel_truncations: BTreeMap::new(),
+                    };
+                    if let Some(encoded) = encode_s3_delta_layer(&cand) {
+                        pages = next_pages;
+                        if idx >= 1 {
+                            best = Some((idx + 1, cand, encoded));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((end, delta, encoded)) = best {
+                    let superseded = tl.delta_layers[0..end]
+                        .iter()
+                        .map(|m| m.id.clone())
+                        .collect();
+                    return Some(CompactedDelta {
+                        start,
+                        end,
+                        delta,
+                        encoded,
+                        superseded,
+                    });
+                }
+            } else {
+                // Sliding-window compaction for non-zero start or branched timeline:
+                // fold ops per PageId whenever an Image appears in the window.
+                let mut ops_acc: BTreeMap<PageId, Vec<(Lsn, PageOp)>> = BTreeMap::new();
+                let mut truncs_acc: BTreeMap<u32, Vec<(Lsn, u32)>> = BTreeMap::new();
+                let mut best: Option<(usize, alakir_core::pageserver::DeltaLayer, Vec<u8>)> = None;
+
+                for idx in start..n {
+                    let Some(d) = cached_delta(idx) else {
+                        break;
+                    };
+                    let mut next_ops = ops_acc.clone();
+                    let mut next_truncs = truncs_acc.clone();
+                    for (&rel, trs) in &d.rel_truncations {
+                        next_truncs.entry(rel).or_default().extend_from_slice(trs);
+                    }
+                    for (&pid, ops) in &d.ops {
+                        let entry = next_ops.entry(pid).or_default();
+                        let has_rel_trunc = next_truncs.contains_key(&pid.rel);
+                        for (lsn, op) in ops {
+                            if !has_rel_trunc {
+                                match op {
+                                    PageOp::Image(img) => {
+                                        let mut p = vec![0u8; PAGE_SIZE];
+                                        let c = img.len().min(PAGE_SIZE);
+                                        p[..c].copy_from_slice(&img[..c]);
+                                        entry.clear();
+                                        entry.push((*lsn, PageOp::Image(p)));
+                                    }
+                                    PageOp::Delta { offset, patch } => {
+                                        if let Some((img_lsn, PageOp::Image(page))) = entry.last_mut()
+                                        {
+                                            let s = *offset as usize;
+                                            if s < PAGE_SIZE {
+                                                let e = s.saturating_add(patch.len()).min(PAGE_SIZE);
+                                                page[s..e].copy_from_slice(&patch[..e - s]);
+                                            }
+                                            *img_lsn = *lsn;
+                                        } else {
+                                            entry.push((*lsn, op.clone()));
+                                        }
+                                    }
+                                    PageOp::Truncate => {
+                                        entry.clear();
+                                        entry.push((*lsn, PageOp::Truncate));
+                                    }
+                                }
+                            } else {
+                                entry.push((*lsn, op.clone()));
+                            }
+                        }
+                    }
+                    let end_lsn = d.end_lsn;
+                    let cand = alakir_core::pageserver::DeltaLayer {
+                        id: format!(
+                            "delta/{tl_id}/{start_lsn:016x}-{end_lsn:016x}-{next_seq:06}.json"
+                        ),
+                        timeline_id: tl_id.to_string(),
+                        start_lsn,
+                        end_lsn,
+                        ops: next_ops.clone(),
+                        rel_truncations: next_truncs.clone(),
+                    };
+                    if let Some(encoded) = encode_s3_delta_layer(&cand) {
+                        ops_acc = next_ops;
+                        truncs_acc = next_truncs;
+                        if idx > start {
+                            best = Some((idx + 1, cand, encoded));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((end, delta, encoded)) = best {
+                    let superseded = tl.delta_layers[start..end]
+                        .iter()
+                        .map(|m| m.id.clone())
+                        .collect();
+                    return Some(CompactedDelta {
+                        start,
+                        end,
+                        delta,
+                        encoded,
+                        superseded,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Pick the childless timeline with the most `DeltaLayer`s that can compact at least 2 layers
+    /// into 1 and start an atomic S3 upload + `CommitMeta` replacement. If all adjacent layers are
+    /// cold (e.g. right after cold reboot or LRU eviction), hydrate the first missing layer from S3
+    /// so compaction never permanently bricks writes.
+    fn try_start_delta_compaction(
+        &mut self,
+        req: IncomingReq,
+        fetches_done: usize,
+        batch: &mut CmdBatchWriter<'_>,
+    ) -> bool {
+        let mut candidates: Vec<(usize, String)> = self
+            .pageserver
+            .timelines
+            .iter()
+            .filter(|(id, tl)| tl.delta_layers.len() >= 2 && !self.timeline_has_children(id))
+            .map(|(id, tl)| (tl.delta_layers.len(), id.clone()))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, tl_id) in &candidates {
+            let Some(CompactedDelta {
+                start,
+                end,
+                delta,
+                encoded,
+                superseded,
+            }) = self.build_compacted_delta_layer(tl_id)
+            else {
+                continue;
+            };
+            let Some(prev_timeline) = self.pageserver.timelines.get(tl_id).cloned() else {
+                continue;
+            };
+            let meta = delta.meta();
+            let mut path = FmtBuf::<256>::new();
+            if write!(path, "/alakir-os/neon/{}", delta.id).is_err() {
+                continue;
+            }
+            let io_id = self.alloc_io_id();
+            if !batch.push_egress_http(io_id, EGRESS_TARGET_S3, b"PUT", path.as_bytes(), &encoded) {
+                return false;
+            }
+            if let Some(tl) = self.pageserver.timelines.get_mut(tl_id) {
+                tl.gc_cutoff_lsn = tl.gc_cutoff_lsn.max(delta.end_lsn);
+                tl.delta_layers.splice(start..end, core::iter::once(meta));
+                tl.next_layer_seq = tl.next_layer_seq.saturating_add(1);
+                tl.index_generation = tl.index_generation.saturating_add(1);
+            }
+            self.task_started_ms = self.now_ms;
+            self.active_task = Some(ActiveTask::UploadS3 {
+                req,
+                io_id,
+                timeline: tl_id.clone(),
+                prev_timeline: Box::new(prev_timeline),
+                layer: Box::new(LayerObject::Delta(delta)),
+                chunks_flushed: 0,
+                continue_flush: false,
+                superseded_layers: superseded,
+            });
+            return true;
+        }
+
+        // Cold-cache fallback: hydrate the oldest uncached layer on the fullest childless timeline
+        // (up to 4 fetches) so post-reboot compaction can merge adjacent layers cleanly!
+        if fetches_done < 4 {
+            for (_, tl_id) in &candidates {
+                if let Some(tl) = self.pageserver.timelines.get(tl_id)
+                    && let Some(cold) = tl
+                        .delta_layers
+                        .iter()
+                        .find(|d| !self.layer_cache.contains_key(&d.id))
+                {
+                    let lid = cold.id.clone();
+                    let mut path = FmtBuf::<256>::new();
+                    if write!(path, "/alakir-os/neon/{lid}").is_err() {
+                        continue;
+                    }
+                    let io_id = self.alloc_io_id();
+                    if !batch.push_egress_http(io_id, EGRESS_TARGET_S3, b"GET", path.as_bytes(), b"")
+                    {
+                        return false;
+                    }
+                    self.task_started_ms = self.now_ms;
+                    self.active_task = Some(ActiveTask::FetchS3ForCompact {
+                        req,
+                        io_id,
+                        layer_id: lid,
+                        fetches_done: fetches_done + 1,
+                    });
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Flush the largest LSN prefix of `timeline`'s ephemeral layer that encodes inside
@@ -1233,6 +1588,7 @@ impl MiniNeonActor {
             layer: Box::new(flushed),
             chunks_flushed,
             continue_flush,
+            superseded_layers: Vec::new(),
         });
     }
 
@@ -1285,6 +1641,28 @@ impl MiniNeonActor {
         }
         if !self.meta_has_headroom_for_flush(&timeline) {
             rollback_tl(self);
+            // Automatically compact oldest cached S3 DeltaLayers on the fullest childless timeline
+            // before rejecting writes with `meta superblock layer cap reached`!
+            if req.auto_flush_retries < 4 && self.auto_flush_waiter.is_none() {
+                let synth = IncomingReq {
+                    req_id: 0,
+                    kind: ReplyKind::HttpText,
+                    privileged: true,
+                    is_internal_cap: true,
+                    branch: timeline.clone(),
+                    sql: "COMPACT S3".to_string(),
+                    max_rows: None,
+                    row_scope: None,
+                    do_req: None,
+                    auto_flush_retries: 0,
+                };
+                if self.try_start_delta_compaction(synth, 0, batch) {
+                    req.do_req = orig_do_req;
+                    req.auto_flush_retries = req.auto_flush_retries.saturating_add(1);
+                    self.auto_flush_waiter = Some(req);
+                    return;
+                }
+            }
             self.reply_error(
                 &req,
                 "54000",
@@ -1323,7 +1701,7 @@ impl MiniNeonActor {
                     || occ_tl_id.starts_with("u/")
                     || req.is_internal_cap;
                 if is_auto_flushable
-                    && req.auto_flush_retries < 2
+                    && req.auto_flush_retries < 4
                     && self.auto_flush_waiter.is_none()
                     && self
                         .pageserver
@@ -1735,14 +2113,31 @@ impl MiniNeonActor {
                             }
                         }
                     } else {
-                        // Insert new DO key
+                        // Insert new DO key: probe tail pages first for O(1) appends; if full and
+                        // at `MAX_PAGES_PER_TABLE`, fall back to scanning head pages `0..start_b`
+                        // so deleted head slots are reclaimed instead of failing prematurely.
                         let mut placed = false;
-                        for b2 in 0..tmeta.page_count {
+                        let start_b = if tmeta.page_count <= 4 {
+                            0
+                        } else {
+                            tmeta.page_count.saturating_sub(2)
+                        };
+                        for b2 in (start_b..tmeta.page_count).rev() {
                             let p2 = PageId::new(tmeta.rel, b2);
                             if let Some((_, recs)) = pages[b2 as usize].insert_tuple(p2, &tup) {
                                 records.extend(recs);
                                 placed = true;
                                 break;
+                            }
+                        }
+                        if !placed && tmeta.page_count >= MAX_PAGES_PER_TABLE && start_b > 0 {
+                            for b2 in 0..start_b {
+                                let p2 = PageId::new(tmeta.rel, b2);
+                                if let Some((_, recs)) = pages[b2 as usize].insert_tuple(p2, &tup) {
+                                    records.extend(recs);
+                                    placed = true;
+                                    break;
+                                }
                             }
                         }
                         if !placed {
@@ -1881,6 +2276,14 @@ impl MiniNeonActor {
     ) {
         if let Some(do_req) = req.do_req.take() {
             self.execute_do_state_req(req, do_req, fetches_done, req_pages, pinned_layers, batch);
+            return;
+        }
+        if req.req_id == 0 && req.privileged && req.is_internal_cap && req.sql == "COMPACT S3" {
+            if !self.try_start_delta_compaction(req, fetches_done, batch)
+                && let Some(waiter) = self.auto_flush_waiter.take()
+            {
+                self.reply_error(&waiter, "54000", "meta superblock layer cap reached", batch);
+            }
             return;
         }
         let parsed = match parse_sql(&req.sql) {
@@ -2312,9 +2715,17 @@ impl MiniNeonActor {
                     self.reply_error(&req, "22001", "row exceeds 3584-byte tuple limit", batch);
                     return;
                 };
-                // Find the first existing data page with space (compacting if needed).
+                // Probe tail pages first (O(1) append without hydrating cold head pages on large
+                // tables; small tables <= 4 pages still scan all pages). When hitting
+                // `MAX_PAGES_PER_TABLE`, fall back to scanning `0..start_blk` so deleted head pages
+                // are reclaimed rather than permanently leaked.
                 let mut records: Option<Vec<WalRecord>> = None;
-                for blkno in 0..tmeta.page_count {
+                let start_blk = if tmeta.page_count <= 4 {
+                    0
+                } else {
+                    tmeta.page_count.saturating_sub(2)
+                };
+                for blkno in (start_blk..tmeta.page_count).rev() {
                     let pid = PageId::new(tmeta.rel, blkno);
                     let raw = match self.read_page_cached(&req.branch, pid, lsn, &mut req_pages) {
                         Ok(p) => p,
@@ -2338,6 +2749,34 @@ impl MiniNeonActor {
                     if let Some((_, recs)) = sp.insert_tuple(pid, &tup) {
                         records = Some(recs);
                         break;
+                    }
+                }
+                if records.is_none() && tmeta.page_count >= MAX_PAGES_PER_TABLE && start_blk > 0 {
+                    for blkno in 0..start_blk {
+                        let pid = PageId::new(tmeta.rel, blkno);
+                        let raw = match self.read_page_cached(&req.branch, pid, lsn, &mut req_pages) {
+                            Ok(p) => p,
+                            Err(PageServerError::MissingLayerObject(lid)) => {
+                                self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                                return;
+                            }
+                            Err(e) => {
+                                self.trim_cache();
+                                let mut msg = FmtBuf::<96>::new();
+                                let _ = write!(msg, "{e}");
+                                self.reply_error(&req, "58000", msg.as_str(), batch);
+                                return;
+                            }
+                        };
+                        let Some(mut sp) = SlottedPage::open(&raw, FLAG_DATA_PAGE) else {
+                            self.trim_cache();
+                            self.reply_error(&req, "58000", "corrupt data page", batch);
+                            return;
+                        };
+                        if let Some((_, recs)) = sp.insert_tuple(pid, &tup) {
+                            records = Some(recs);
+                            break;
+                        }
                     }
                 }
                 self.trim_cache();
@@ -2487,7 +2926,12 @@ impl MiniNeonActor {
                     };
                     for r in decode_rows_on_page(blkno, &data_page) {
                         scanned_rows = scanned_rows.saturating_add(1);
-                        if scanned_rows > MAX_SCAN_ROWS {
+                        let scan_cap = if req.kind == ReplyKind::PgWire && !req.privileged {
+                            MAX_SCAN_ROWS_PG
+                        } else {
+                            MAX_SCAN_ROWS
+                        };
+                        if scanned_rows > scan_cap {
                             self.trim_cache();
                             self.reply_error(&req, "54000", "query scan limit exceeded", batch);
                             return;
@@ -3274,7 +3718,8 @@ impl MiniNeonActor {
                                 self.pageserver.timelines.insert(timeline, *prev_timeline);
                                 self.reply_error(&req, "58030", "block write error", &mut batch);
                             }
-                            ActiveTask::FetchS3ForReq { req, .. } => {
+                            ActiveTask::FetchS3ForReq { req, .. }
+                            | ActiveTask::FetchS3ForCompact { req, .. } => {
                                 self.reply_error(&req, "58030", "block write error", &mut batch);
                             }
                         }
@@ -3409,12 +3854,23 @@ impl MiniNeonActor {
                             self.meta_seq = next_seq;
                             if let MetaRollback::FlushS3 {
                                 timeline,
+                                layer_id,
                                 chunks_flushed,
                                 continue_flush,
+                                superseded_layers,
+                                compacted_layer,
                                 ..
                             } = rollback
                             {
-                                if let Some(sk) = self.safekeepers.get_mut(&timeline) {
+                                for old_lid in &superseded_layers {
+                                    self.cache_remove(old_lid);
+                                }
+                                if let Some(clayer) = compacted_layer {
+                                    self.cache_insert(layer_id, *clayer);
+                                }
+                                if superseded_layers.is_empty()
+                                    && let Some(sk) = self.safekeepers.get_mut(&timeline)
+                                {
                                     let _ = sk.compact_flushed();
                                 }
                                 if continue_flush {
@@ -3451,6 +3907,7 @@ impl MiniNeonActor {
                         layer,
                         chunks_flushed,
                         continue_flush,
+                        superseded_layers,
                     } if exp_id == io_id => {
                         if !(200..300).contains(&status) {
                             // Atomic rollback: keep ephemeral layer intact when S3 PUT fails!
@@ -3467,13 +3924,20 @@ impl MiniNeonActor {
                             LayerObject::Delta(d) => d.end_lsn,
                             LayerObject::Image(i) => i.lsn,
                         };
-                        self.cache_insert(lid.clone(), *layer);
+                        let compacted_layer = if superseded_layers.is_empty() {
+                            self.cache_insert(lid.clone(), *layer);
+                            None
+                        } else {
+                            Some(layer)
+                        };
                         let prev_sk_flushed_lsn = self
                             .safekeepers
                             .get(&timeline)
                             .map(|sk| sk.horizon.flushed_to_s3_lsn)
                             .unwrap_or(0);
-                        if let Some(sk) = self.safekeepers.get_mut(&timeline) {
+                        if superseded_layers.is_empty()
+                            && let Some(sk) = self.safekeepers.get_mut(&timeline)
+                        {
                             let _ = sk.propose_s3_horizon(end_lsn);
                         }
                         let mut tag = FmtBuf::<96>::new();
@@ -3488,9 +3952,40 @@ impl MiniNeonActor {
                                 layer_id: lid,
                                 chunks_flushed,
                                 continue_flush,
+                                superseded_layers,
+                                compacted_layer,
                             },
                             &mut batch,
                         );
+                    }
+                    ActiveTask::FetchS3ForCompact {
+                        req,
+                        io_id: exp_id,
+                        layer_id,
+                        fetches_done,
+                    } if exp_id == io_id => {
+                        if !(200..300).contains(&status) {
+                            self.reply_error(&req, "58030", "s3 compact GET failed", &mut batch);
+                            self.pump(&mut batch);
+                            return batch.finish().unwrap_or(0);
+                        }
+                        self.s3_gets = self.s3_gets.saturating_add(1);
+                        let Some(delta) = decode_s3_delta_layer(&layer_id, body) else {
+                            self.reply_error(&req, "58030", "corrupt s3 delta layer", &mut batch);
+                            self.pump(&mut batch);
+                            return batch.finish().unwrap_or(0);
+                        };
+                        self.cache_insert(layer_id, LayerObject::Delta(delta));
+                        if !self.try_start_delta_compaction(req, fetches_done, &mut batch)
+                            && let Some(waiter) = self.auto_flush_waiter.take()
+                        {
+                            self.reply_error(
+                                &waiter,
+                                "54000",
+                                "meta superblock layer cap reached",
+                                &mut batch,
+                            );
+                        }
                     }
                     ActiveTask::FetchS3ForReq {
                         req,
@@ -3567,7 +4062,8 @@ impl MiniNeonActor {
                             self.pageserver.timelines.insert(timeline, *prev_timeline);
                             self.reply_error(&req, "58030", "s3 upload watchdog timeout", &mut batch);
                         }
-                        ActiveTask::FetchS3ForReq { req, .. } => {
+                        ActiveTask::FetchS3ForReq { req, .. }
+                        | ActiveTask::FetchS3ForCompact { req, .. } => {
                             self.trim_cache();
                             self.reply_error(&req, "58030", "s3 fetch watchdog timeout", &mut batch);
                         }
@@ -4308,17 +4804,17 @@ mod tests {
         let mut h = Harness::new();
         assert_eq!(h.sql("main", "CREATE TABLE big (id INT, body TEXT)").0, 200);
         let blob = "X".repeat(1800);
-        // 12 x 1800B rows span 6 distinct 4 KiB slotted pages!
-        for i in 1..=12 {
+        // 16 x 1800B rows span 8 distinct 4 KiB slotted pages (> 24 KiB even with RLE)!
+        for i in 1..=16 {
             assert_eq!(
                 h.sql("main", &format!("INSERT INTO big VALUES ({i}, '{blob}')")).0,
                 200
             );
         }
-        // Bulk DELETE across ALL 6 pages MUST succeed via compact line-pointer deltas (not 6 PageImages)!
+        // Bulk DELETE across ALL 8 pages MUST succeed via compact line-pointer deltas (not 8 PageImages)!
         let (st, body) = h.sql("main", "DELETE FROM big");
-        assert_eq!(st, 200, "6-page bulk DELETE failed: {body}");
-        assert!(body.contains("DELETE 12"), "got: {body}");
+        assert_eq!(st, 200, "8-page bulk DELETE failed: {body}");
+        assert!(body.contains("DELETE 16"), "got: {body}");
         let (st, rows) = h.sql("main", "SELECT * FROM big");
         assert_eq!(st, 200);
         assert_eq!(rows.lines().count(), 1, "expected 0 rows after DELETE 12: {rows}");
@@ -5051,5 +5547,79 @@ FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{notes_oid}' AND a.attnum > 0
         assert_eq!(raw[0], 1);
         assert_eq!(u64::from_le_bytes(raw[1..9].try_into().unwrap()), 72);
         assert_eq!(&raw[9..], b"bal=119");
+    }
+
+    #[test]
+    fn auto_compaction_sustains_past_meta_layer_cap_and_cold_reboot() {
+        let mut h = Harness::new();
+        assert_eq!(h.sql("main", "CREATE TABLE items (id INT, body TEXT)").0, 200);
+        // Force 95 explicit S3 flushes on a root timeline (> ~81-layer 4 KiB MetaSnapshot cap!)
+        // to prove automatic DeltaLayer compaction collapses layers cleanly with zero data loss!
+        for round in 1..=95u32 {
+            let (st, b) = h.sql(
+                "main",
+                &format!("INSERT INTO items VALUES ({round}, 'row-{round}')"),
+            );
+            assert_eq!(st, 200, "insert #{round} failed: {b}");
+            let (st, fb) = h.sql("main", "FLUSH S3");
+            assert_eq!(st, 200, "flush #{round} failed: {fb}");
+        }
+        let layers_after = h.actor.pageserver.timelines["main"].delta_layers.len();
+        assert!(
+            layers_after < 50,
+            "expected compaction to keep delta_layers well below 50, got {layers_after}"
+        );
+        // Cold reboot + empty cache must hydrate every single row 1..=95 accurately!
+        h.reboot();
+        let (st, rows) = h.sql("main", "SELECT id, body FROM items ORDER BY id ASC");
+        assert_eq!(st, 200, "post-reboot select failed: {rows}");
+        let parsed: Vec<Vec<&str>> = rows
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect())
+            .collect();
+        assert_eq!(parsed.len(), 95, "expected all 95 rows after compaction + reboot");
+        assert_eq!(parsed[0], vec!["1", "row-1"]);
+        assert_eq!(parsed[94], vec!["95", "row-95"]);
+        // C3: Historical AT LSN strictly below `gc_cutoff_lsn` MUST fail closed (never return 0 rows)!
+        let gc_cut = h.actor.pageserver.timelines["main"].gc_cutoff_lsn;
+        assert!(gc_cut > 1, "expected gc_cutoff_lsn persisted across reboot, got {gc_cut}");
+        let (st_old, body_old) = h.sql("main", "SELECT id FROM items AT LSN 2");
+        assert_ne!(st_old, 200, "AT LSN below gc_cutoff_lsn must fail closed, got: {body_old}");
+        // C4: Post-reboot cold-cache writes + flushes MUST still hydrate & compact cleanly!
+        assert_eq!(h.sql("main", "EVICT CACHE").0, 200);
+        for round in 96..=170u32 {
+            let (st, b) = h.sql(
+                "main",
+                &format!("INSERT INTO items VALUES ({round}, 'cold-{round}')"),
+            );
+            assert_eq!(st, 200, "post-reboot cold insert #{round} failed: {b}");
+            let (st, fb) = h.sql("main", "FLUSH S3");
+            assert_eq!(st, 200, "post-reboot cold flush #{round} failed: {fb}");
+        }
+        // Neon #6: OP_RLE_IMAGE amplification bomb (>512 KiB decoded in <24 KiB wire) MUST be rejected!
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"NEONDL01");
+        bomb.extend_from_slice(&(4u16).to_le_bytes());
+        bomb.extend_from_slice(b"main");
+        bomb.extend_from_slice(&1u64.to_le_bytes());
+        bomb.extend_from_slice(&200u64.to_le_bytes());
+        bomb.extend_from_slice(&1u16.to_le_bytes()); // 1 page
+        bomb.extend_from_slice(&1u32.to_le_bytes());
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&200u16.to_le_bytes()); // 200 * 4 KiB = 800 KiB > 512 KiB cap!
+        for lsn in 1..=200u64 {
+            bomb.extend_from_slice(&lsn.to_le_bytes());
+            bomb.push(4); // OP_RLE_IMAGE
+            bomb.extend_from_slice(&2u16.to_le_bytes()); // 2 bytes: count = 0
+            bomb.extend_from_slice(&0u16.to_le_bytes());
+        }
+        bomb.extend_from_slice(&0u16.to_le_bytes()); // 0 rel_truncations
+        let crc = alakir_os_abi::crc32c(&bomb);
+        bomb.extend_from_slice(&crc.to_le_bytes());
+        assert!(
+            decode_s3_delta_layer("delta/main/bomb.json", &bomb).is_none(),
+            "RLE amplification bomb must fail closed"
+        );
     }
 }

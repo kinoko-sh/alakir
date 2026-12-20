@@ -28,7 +28,7 @@ pub const FLAG_DATA_PAGE: u16 = 0;
 pub const FLAG_CATALOG_PAGE: u16 = 1;
 
 pub const MAX_TABLES: usize = 64;
-pub const MAX_PAGES_PER_TABLE: u32 = 32;
+pub const MAX_PAGES_PER_TABLE: u32 = 512; // 2 MiB per table (fits safely inside mini-neon 8 MiB Wasm RAM even on full-table UPDATE)
 pub const MAX_COLS: usize = 16;
 pub const MAX_TABLE_NAME: usize = 63;
 pub const MAX_COL_NAME: usize = 63;

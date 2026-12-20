@@ -43,7 +43,7 @@ pub const MAX_CAP_ENTRIES: usize = 16;
 
 /// OS-enforced resource defaults & hard ceilings for `ALKRAP01` compute objects.
 pub const OS_DEFAULT_FUEL: u64 = 2_000_000;
-pub const OS_MAX_FUEL: u64 = 4_000_000;
+pub const OS_MAX_FUEL: u64 = 16_000_000;
 pub const OS_DEFAULT_OBJECT_MEM_KIB: u32 = 128;
 pub const OS_MAX_OBJECT_MEM_KIB: u32 = 4096;
 pub const OS_MAX_APP_TOTAL_MEM_KIB: u32 = 8192;

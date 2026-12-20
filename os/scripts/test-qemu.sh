@@ -23,6 +23,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto -p alakir-wasm-host
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
+    cargo test --offline --manifest-path actors/katari-api/Cargo.toml --target "$HOST_TRIPLE"
     ALAKIR_CARGO_OFFLINE=1 cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."
@@ -1871,9 +1872,9 @@ def run_boot(
             assert rh.get("x-echo-len") == "262144", f"bad x-echo-len: {rh}"
             assert rb == big_payload, f"256 KiB echo mismatch: got {len(rb)}B"
 
-            # 3-way concurrent large 256 KiB requests: exercises bounded `LARGE_HTTP_SLOTS = 2`
+            # 5-way concurrent large 256 KiB requests: exercises bounded `LARGE_HTTP_SLOTS = 4`
             # (all complete cleanly with 200 or 503, zero stuck sockets or slot leaks!).
-            b_big = threading.Barrier(3)
+            b_big = threading.Barrier(5)
             def _run_big():
                 b_big.wait(timeout=10.0)
                 return http_req_full(
@@ -1884,12 +1885,12 @@ def run_boot(
                     body=big_payload,
                     timeout=20.0,
                 )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-                big_res = [f.result() for f in [ex.submit(_run_big) for _ in range(3)]]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                big_res = [f.result() for f in [ex.submit(_run_big) for _ in range(5)]]
             big_statuses = sorted(st for st, _, _ in big_res)
-            print(f"    HTTP v2 3x parallel 256 KiB echo -> statuses={big_statuses}", flush=True)
-            assert all(st in (200, 503) for st in big_statuses) and big_statuses.count(200) >= 2, (
-                f"3x parallel 256 KiB bad statuses: {big_statuses}"
+            print(f"    HTTP v2 5x parallel 256 KiB echo -> statuses={big_statuses}", flush=True)
+            assert all(st in (200, 503) for st in big_statuses) and big_statuses.count(200) >= 3, (
+                f"5x parallel 256 KiB bad statuses: {big_statuses}"
             )
             for st_i, _, rb_i in big_res:
                 if st_i == 200:
