@@ -3,22 +3,31 @@
 .global _secondary_start
 
 _start:
-    // Preserve DTB pointer passed by QEMU in x0.
+    // Preserve DTB/BootInfo pointer passed in x0, and track whether we entered at EL2 in x20.
     mov x19, x0
+    mov x20, #0
 
-    // If QEMU started us in EL2 (e.g. virtualization=on), drop to EL1 with GICv3 SRE enabled.
+    // If QEMU/UEFI started us in EL2 (e.g. virtualization=on), drop to EL1 cleanly with GICv3 SRE enabled.
     mrs x0, CurrentEL
     lsr x0, x0, #2
     cmp x0, #2
     b.ne 1f
 
-    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, IMO=0, FMO=0)
+    mov x20, #1                 // Record EL2 entry so kernel defaults PSCI conduit to SMC when no DTB exists
+
+    msr cnthp_ctl_el2, xzr      // Disable EL2 physical timer before dropping to EL1
+    msr vttbr_el2, xzr          // Clear Stage-2 translation root
+    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, E2H=0, IMO=0, FMO=0)
     msr hcr_el2, x0
+    isb                         // Ensure E2H=0 takes effect before writing CNTHCTL_EL2
     mov x0, #3                  // CNTHCTL_EL2: allow EL1 physical timer/counter
     msr cnthctl_el2, x0
     msr cntvoff_el2, xzr
+    msr cptr_el2, xzr           // Do not trap EL1/EL0 SIMD/FP to EL2
     mov x0, #0x9                // ICC_SRE_EL2: SRE=1 | Enable=1 (allow EL1 ICC_* access)
     msr S3_4_C12_C9_5, x0
+    ldr x0, =0x30D00800         // Clean ARMv8 RES1 SCTLR_EL1 with M=C=I=A=EE=E0E=0
+    msr sctlr_el1, x0
     isb
     mov x0, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
     msr spsr_el2, x0
@@ -75,8 +84,25 @@ _start:
     ldr  x3, =0x0060000100000705
     str  x3, [x1, #32]
 
-    // Ensure page table stores are visible to table walker before enabling MMU.
-    dsb ishst
+    // Ensure page table stores are visible in DRAM and invalidate any stale speculative D-cache
+    // lines covering `.bss.boot` before enabling SCTLR_EL1 M/C bits.
+    dsb sy
+    mrs x4, ctr_el0
+    ubfx x4, x4, #16, #4
+    mov x5, #4
+    lsl x5, x5, x4              // D-cache minimum line size
+    adrp x6, __boot_bss_start
+    add  x6, x6, :lo12:__boot_bss_start
+    adrp x7, __boot_bss_end
+    add  x7, x7, :lo12:__boot_bss_end
+31:
+    cmp x6, x7
+    b.hs 32f
+    dc ivac, x6
+    add x6, x6, x5
+    b 31b
+32:
+    dsb sy
 
     // MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WBWA)
     ldr x4, =0x000000000000FF00
@@ -112,13 +138,19 @@ _secondary_start:
     cmp x0, #2
     b.ne 10f
 
-    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, IMO=0, FMO=0)
+    msr cnthp_ctl_el2, xzr
+    msr vttbr_el2, xzr
+    mov x0, #(1 << 31)          // HCR_EL2.RW = 1 (AArch64 EL1, E2H=0, IMO=0, FMO=0)
     msr hcr_el2, x0
+    isb
     mov x0, #3                  // CNTHCTL_EL2: allow EL1 physical timer/counter
     msr cnthctl_el2, x0
     msr cntvoff_el2, xzr
+    msr cptr_el2, xzr
     mov x0, #0x9                // ICC_SRE_EL2: SRE=1 | Enable=1
     msr S3_4_C12_C9_5, x0
+    ldr x0, =0x30D00800         // Clean ARMv8 RES1 SCTLR_EL1 with M=C=I=A=EE=E0E=0
+    msr sctlr_el1, x0
     isb
     mov x0, #0x3c5              // SPSR_EL2: EL1h, DAIF masked
     msr spsr_el2, x0
@@ -203,8 +235,9 @@ __high_entry:
     dsb ish
     isb
 
-    // Enter Rust kernel_main(dtb_paddr: u64).
+    // Enter Rust kernel_main(dtb_paddr: u64, booted_from_el2: u64).
     mov x0, x19
+    mov x1, x20
     bl  kernel_main
 
 6:

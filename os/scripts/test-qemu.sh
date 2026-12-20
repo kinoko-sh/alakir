@@ -25,6 +25,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/katari-api/Cargo.toml --target "$HOST_TRIPLE"
+    cargo test --offline --manifest-path crates/alakir-uefi-boot/Cargo.toml --target "$HOST_TRIPLE"
+    cargo check --offline --manifest-path crates/alakir-uefi-boot/Cargo.toml --target aarch64-unknown-uefi
     ALAKIR_CARGO_OFFLINE=1 cargo test --offline --manifest-path tools/alakir-deploy/Cargo.toml --target "$HOST_TRIPLE"
 
     echo "==> Building gen-pki & generating Ed25519 cluster mTLS PKI ($PKI_DIR)..."

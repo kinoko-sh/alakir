@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "alakir-uefi-boot"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-alloc AArch64 UEFI boot stub (BOOTAA64.EFI) for AlakirOS"
+
+[dependencies]
+alakir-os-abi = { path = "../alakir-os-abi" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1

@@ -63,14 +63,14 @@ extern "C" fn secondary_main(cpu_idx: u64) -> ! {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
+extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
     let boot_mpidr = percpu::read_mpidr_affinity();
     percpu::init_bsp(boot_mpidr, (&raw const __stack_top) as u64);
 
     // Parse BootInfo/DTB while the boot 4 GiB RAM mapping covers `0x4000_0000..0x1_3FFF_FFFF`.
     // When booted as a bare ELF (`x0 == 0`, no DTB in RAM), discover hardware CPU MPIDRs
     // directly from the GICv3 Redistributor `GICR_TYPER` table (`0x080A_0000`).
-    let mut topo = fdt::parse(dtb_paddr, boot_mpidr);
+    let mut topo = fdt::parse(dtb_paddr, boot_mpidr, booted_from_el2 != 0);
     if !topo.from_dtb {
         gic::discover_cpus_from_gicr(&mut topo);
     }

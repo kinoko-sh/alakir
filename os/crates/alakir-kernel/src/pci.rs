@@ -15,17 +15,24 @@ const PCI_DEV_VIRTIO_NET_MODERN: u16 = 0x1041;
 const PCI_DEV_VIRTIO_BLK_MODERN: u16 = 0x1042;
 const PCI_DEV_VIRTIO_RNG_MODERN: u16 = 0x1044;
 
+const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_CAP_ID_VENDOR: u8 = 0x09;
+const PCI_CAP_ID_MSIX: u8 = 0x11;
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
-/// QEMU `virt` 32-bit PCI MMIO window (`0x1000_0000 .. 0x3EFF_FFFF`).
+/// QEMU `virt` 32-bit PCI MMIO window mapped by EL1 (`mmu::PCI_MMIO_EL1_BASE .. +2 MiB`).
 const PCI_MMIO_WINDOW_BASE: u64 = 0x1000_0000;
-const PCI_MMIO_WINDOW_LIMIT: u64 = 0x3EF0_0000;
+const PCI_MMIO_WINDOW_LIMIT: u64 = 0x1020_0000;
+/// Non-overlapping parking range inside QEMU `virt`'s 32-bit PCI MMIO window (`0x1020_0000..0x3EF0_0000`)
+/// for sibling VirtIO BARs (e.g. MSI-X BAR1) so enabled `MSE=1` devices never collide at `0x0000_0000`.
+const PCI_PARK_WINDOW_BASE: u64 = 0x1020_0000;
+const PCI_PARK_WINDOW_LIMIT: u64 = 0x3EF0_0000;
 const BAR_ISOLATION_STRIDE: u64 = 0x1_0000; // 64 KiB isolation between device BARs
 const MAX_MMIO_BAR_BYTES: u64 = 32 * PAGE_SIZE; // Matches proc::MAX_ALLOC_PAGES (128 KiB)
+const VIRTIO_COMMON_DEVICE_STATUS_OFF: u64 = 0x14;
 
 pub struct DiscoveredDevices {
     pub blk: Option<KernelCap>,
@@ -38,10 +45,93 @@ struct PciFunc {
 }
 
 impl PciFunc {
-    fn bus0_dev(dev: u8) -> Self {
-        let pa = PCIE_ECAM_BASE.add((dev as u64) << 15);
+    fn bus0_dev_func(dev: u8, func: u8) -> Self {
+        let pa = PCIE_ECAM_BASE.add(((dev as u64) << 15) | ((func as u64) << 12));
         Self {
             base: phys_to_virt(pa) as usize,
+        }
+    }
+
+    fn bus0_dev(dev: u8) -> Self {
+        Self::bus0_dev_func(dev, 0)
+    }
+
+    /// Clear PCI MSI (Cap `0x05`) and MSI-X (Cap `0x11`) enable bits so firmware-configured
+    /// interrupt vectors cannot fire stray memory writes after `ExitBootServices`.
+    fn disable_msi_msix(&self) {
+        let status = self.r16(0x06);
+        if status & (1 << 4) == 0 {
+            return;
+        }
+        let mut cap = (self.r8(0x34) & !0x3) as usize;
+        let mut steps = 0;
+        while cap != 0 && steps < 48 {
+            steps += 1;
+            if !(0x40..=0xFC).contains(&cap) {
+                break;
+            }
+            let cap_id = self.r8(cap);
+            let next = (self.r8(cap + 1) & !0x3) as usize;
+            if cap_id == PCI_CAP_ID_MSI {
+                let ctrl = self.r16(cap + 2);
+                self.w16(cap + 2, ctrl & !0x0001);
+            } else if cap_id == PCI_CAP_ID_MSIX {
+                let ctrl = self.r16(cap + 2);
+                self.w16(cap + 2, ctrl & !(1 << 15));
+            }
+            cap = next;
+        }
+    }
+
+    /// Park any non-selected MMIO BARs (such as VirtIO's BAR1 MSI-X table) at unique addresses in
+    /// `[PCI_PARK_WINDOW_BASE .. PCI_PARK_WINDOW_LIMIT)` so enabling `MSE=1` never causes BAR
+    /// collisions at PA `0x0000_0000`.
+    fn park_sibling_bars(&self, skip_bar: u8, skip_64bit: bool, park_pa: &mut u64) {
+        let mut b: u8 = 0;
+        while b < 6 {
+            if b == skip_bar {
+                b += if skip_64bit { 2 } else { 1 };
+                continue;
+            }
+            let reg = 0x10 + (b as usize) * 4;
+            let orig_lo = self.r32(reg);
+            if (orig_lo & 0x1) != 0 {
+                // I/O BAR (unused, I/O space stays disabled).
+                b += 1;
+                continue;
+            }
+            let is_64 = (orig_lo & 0x6) == 0x4 && b <= 4;
+            self.w32(reg, 0xFFFF_FFFF);
+            if is_64 {
+                self.w32(reg + 4, 0xFFFF_FFFF);
+            }
+            let mask_lo = self.r32(reg) & !0xF;
+            let mask_hi = if is_64 { self.r32(reg + 4) } else { 0xFFFF_FFFF };
+            let full_mask = ((mask_hi as u64) << 32) | (mask_lo as u64);
+            if full_mask != 0 && full_mask != u64::MAX {
+                let sz = (!full_mask).wrapping_add(1);
+                if sz.is_power_of_two() && sz <= 16 * 1024 * 1024 {
+                    let align = sz.max(BAR_ISOLATION_STRIDE);
+                    if let Some(pa) = checked_align_up(*park_pa, align)
+                        && let Some(end) = pa.checked_add(sz)
+                        && end <= PCI_PARK_WINDOW_LIMIT
+                    {
+                        self.w32(reg, pa as u32);
+                        if is_64 {
+                            self.w32(reg + 4, (pa >> 32) as u32);
+                        }
+                        *park_pa = checked_align_up(end, BAR_ISOLATION_STRIDE)
+                            .unwrap_or(PCI_PARK_WINDOW_LIMIT);
+                        b += if is_64 { 2 } else { 1 };
+                        continue;
+                    }
+                }
+            }
+            self.w32(reg, 0);
+            if is_64 {
+                self.w32(reg + 4, 0);
+            }
+            b += if is_64 { 2 } else { 1 };
         }
     }
 
@@ -70,6 +160,7 @@ impl PciFunc {
         &self,
         dev: u8,
         next_mmio_pa: &mut u64,
+        park_mmio_pa: &mut u64,
         require_device_cfg: bool,
     ) -> Option<KernelCap> {
         // Only handle standard Type-0 PCI endpoints.
@@ -226,13 +317,40 @@ impl PciFunc {
         };
         *next_mmio_pa = next_cursor;
 
+        self.disable_msi_msix();
+        self.park_sibling_bars(bar_idx, is_64bit, park_mmio_pa);
+
         self.w32(bar_reg, bar_pa as u32);
         if is_64bit {
             self.w32(bar_reg + 4, (bar_pa >> 32) as u32);
         }
 
-        // Enable Memory Space (bit 1) + Bus Master (bit 2) + INTx Disable (bit 10).
-        self.w16(0x04, (orig_cmd & !0x1) | (1 << 1) | (1 << 2) | (1 << 10));
+        // Enable Memory Space (bit 1) + INTx Disable (bit 10) WITHOUT Bus Master first,
+        // then perform a full VirtIO 1.0 hardware reset (`device_status = 0`) so no firmware
+        // (e.g. EDK2 VirtioBlkDxe/VirtioNetDxe) VirtQueues can DMA into reclaimed EL1/EL0 RAM!
+        let cmd_mem_only = (orig_cmd & !0x0007) | (1 << 1) | (1 << 10);
+        self.w16(0x04, cmd_mem_only);
+
+        let status_ptr = phys_to_virt(
+            PhysAddr(bar_pa + u64::from(common_off) + VIRTIO_COMMON_DEVICE_STATUS_OFF),
+        );
+        unsafe { core::ptr::write_volatile(status_ptr, 0u8) };
+        let mut reset_ok = false;
+        for _ in 0..100_000u32 {
+            if unsafe { core::ptr::read_volatile(status_ptr) } == 0 {
+                reset_ok = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !reset_ok {
+            restore_and_fail();
+            return None;
+        }
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+
+        // Device is now cleanly reset (`device_status == 0`); safe to enable Bus Master (bit 2).
+        self.w16(0x04, cmd_mem_only | (1 << 2));
 
         Some(KernelCap::Mmio {
             paddr: PhysAddr(bar_pa),
@@ -275,8 +393,44 @@ pub fn read_trusted_cluster_cfg(net_cap: &KernelCap) -> (u64, u8) {
 }
 
 /// Scan PCIe Bus 0 for modern VirtIO-PCI Block, Net, and RNG devices, assigning isolated BARs.
+/// Quiesces EVERY Bus-0 function (including multi-function `func 1..7`, Type-1 bridges, MSI/MSI-X,
+/// and Expansion ROM BARs) before reassigning BARs inside `0x1000_0000..0x1020_0000`.
 pub fn probe_virtio_pci() -> DiscoveredDevices {
+    // Pass 1: unconditionally quiesce all Bus-0 devices/functions & bridges so no firmware-enabled
+    // DMA, MSI/MSI-X, Option ROM, or bridge memory window can fire or alias our 2 MiB MMIO window.
+    for dev in 0..32u8 {
+        let f0 = PciFunc::bus0_dev_func(dev, 0);
+        if f0.r16(0x00) == 0xFFFF {
+            continue;
+        }
+        let multi_fn = (f0.r8(0x0E) & 0x80) != 0;
+        let max_func = if multi_fn { 8u8 } else { 1u8 };
+        for func in 0..max_func {
+            let f = PciFunc::bus0_dev_func(dev, func);
+            if f.r16(0x00) == 0xFFFF {
+                continue;
+            }
+            let cmd = f.r16(0x04);
+            f.w16(0x04, (cmd & !0x0007) | (1 << 10));
+            f.disable_msi_msix();
+            let hdr_type = f.r8(0x0E) & 0x7F;
+            if hdr_type == 0 {
+                // Clear Expansion ROM BAR (e.g. QEMU virtio-net PXE Option ROM).
+                f.w32(0x30, 0);
+            } else if hdr_type == 1 {
+                // Disable Type-1 PCI-to-PCI bridge Memory & Prefetchable windows (limit < base)
+                // and Expansion ROM BAR.
+                f.w32(0x20, 0x0000_FFF0);
+                f.w32(0x24, 0x0000_FFF0);
+                f.w32(0x28, 0);
+                f.w32(0x2C, 0);
+                f.w32(0x38, 0);
+            }
+        }
+    }
+
     let mut next_mmio_pa = PCI_MMIO_WINDOW_BASE;
+    let mut park_mmio_pa = PCI_PARK_WINDOW_BASE;
     let mut found = DiscoveredDevices {
         blk: None,
         net: None,
@@ -292,13 +446,14 @@ pub fn probe_virtio_pci() -> DiscoveredDevices {
         let device = f.r16(0x02);
         match device {
             PCI_DEV_VIRTIO_BLK_MODERN if found.blk.is_none() => {
-                found.blk = f.configure_virtio_bar(dev, &mut next_mmio_pa, true);
+                found.blk = f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, true);
             }
             PCI_DEV_VIRTIO_NET_MODERN if found.net.is_none() => {
-                found.net = f.configure_virtio_bar(dev, &mut next_mmio_pa, true);
+                found.net = f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, true);
             }
             PCI_DEV_VIRTIO_RNG_MODERN if found.rng.is_none() => {
-                found.rng = f.configure_virtio_bar(dev, &mut next_mmio_pa, false);
+                found.rng =
+                    f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, false);
             }
             _ => {}
         }

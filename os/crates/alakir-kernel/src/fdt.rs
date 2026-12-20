@@ -137,9 +137,14 @@ fn read_cells(val: &[u8], off: usize, cells: u32) -> Option<u64> {
 /// QEMU `virt` loads the DTB at `RAM_BASE` (`0x4000_0000`) even when passing `x0 = 0` to ELF kernels,
 /// so `boot_arg == 0` falls back to probing `RAM_BASE` for `AlakirBootInfo` or `FDT_MAGIC`.
 /// Fails closed (panics) if `AlakirBootInfo` or FDT `/memory` explicitly reports `< MIN_RAM_SIZE`.
-pub fn parse(boot_arg: u64, boot_mpidr: u64) -> BootTopology {
+pub fn parse(boot_arg: u64, boot_mpidr: u64, booted_from_el2: bool) -> BootTopology {
     let boot_aff = mpidr_affinity(boot_mpidr);
     let mut topo = BootTopology::single_cpu(boot_aff);
+    // When firmware entered `_start` at EL2, EL2 belongs to the OS (not an underlying hypervisor),
+    // so `hvc #0` from EL1 would trap into dead VBAR_EL2; default PSCI conduit to `smc #0`!
+    if booted_from_el2 {
+        topo.psci_conduit = PsciConduit::Smc;
+    }
 
     let probe_boot_info_pa = if boot_arg == 0 { RAM_BASE } else { boot_arg };
     let mut boot_dtb_size_cap: Option<usize> = None;
