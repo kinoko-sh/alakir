@@ -57,6 +57,13 @@ const _: () = assert!(
     MAX_HTTP_RESP_BODY_LEN_V2 + MAX_HTTP_HEADER_BYTES + 1024 <= MAX_USER_ACTOR_IO_LEN
 );
 const _: () = assert!(MAX_USER_ACTOR_IO_LEN <= MAX_NET_IPC_CHUNKED_LEN);
+const _: () = assert!(MAX_DO_STATE_BYTES + MAX_USER_EGRESS_RESP_BYTES + 64 <= MAX_ACTOR_IO_LEN);
+const _: () = assert!(
+    MAX_USER_DB_SQL_LEN + MAX_USER_DB_TIMELINE_LEN + MAX_DO_KEY_LEN + 128 <= MAX_ACTOR_IO_LEN
+);
+const _: () = assert!(
+    MAX_DO_STATE_BYTES + MAX_USER_CMD_PAYLOAD_LEN + MAX_DO_KEY_LEN + 128 <= MAX_ACTOR_IO_LEN
+);
 
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
 pub const EGRESS_TARGET_S3: u16 = 1;
@@ -423,6 +430,7 @@ mod tests {
             );
             let _ = AppFloorListIter::new(slice);
             let _ = decode_worker_cap_req(slice);
+            let _ = decode_worker_sys_req(slice);
             if slice.len() >= 32 && slice.len() <= 256 {
                 let sha: [u8; 32] = slice[..32].try_into().unwrap();
                 let _ = format_s3_app_bundle_path(&slice[32..], i, &sha);
@@ -1084,6 +1092,103 @@ mod tests {
             encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, 1000, b"/../etc/passwd", b""),
             None
         );
+
+        // Slice 19: WorkerSysReq, DoCall, UserDbQuery, DoStateOp, and ReplyDo roundtrip + negative checks!
+        let mut sbuf = [0u8; 512];
+        let db_n = encode_worker_sys_query_db(
+            &mut sbuf,
+            b"u/multi/main/main",
+            b"SELECT id FROM sessions",
+            100,
+            b"acct_id",
+            b"acct/1",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_worker_sys_req(&sbuf[..db_n]),
+            Some(WorkerSysReq::QueryDb {
+                timeline: b"u/multi/main/main",
+                sql: b"SELECT id FROM sessions",
+                max_rows: 100,
+                scope_col: b"acct_id",
+                scope_val: b"acct/1",
+            })
+        );
+        assert_eq!(decode_worker_sys_req(&sbuf[..db_n + 1]), None);
+        assert_eq!(encode_worker_sys_query_db(&mut sbuf, b"main", b"SELECT 1", 10, b"", b""), None);
+        assert_eq!(encode_worker_sys_query_db(&mut sbuf, b"u/multi/main/main", b"SELECT 1", 10, b"id", b""), None);
+
+        // Verify hierarchical branch (`pr/42`) and 100-byte max timeline (`u/<32>/<32>/<32>`)!
+        assert!(is_valid_user_db_timeline(b"u/multi/main/pr/42"));
+        let max_tl = alloc::format!("u/{}/{}/{}", "a".repeat(32), "b".repeat(32), "c".repeat(32));
+        assert_eq!(max_tl.len(), 100);
+        assert!(is_valid_user_db_timeline(max_tl.as_bytes()));
+        assert!(!is_valid_user_db_timeline(b"u/multi/main/"));
+        assert!(!is_valid_user_db_timeline(b"u/multi/main/a//b"));
+
+        let dg_n = encode_worker_sys_do_get(&mut sbuf, b"multi:billing:acct/1", true).unwrap();
+        assert_eq!(
+            decode_worker_sys_req(&sbuf[..dg_n]),
+            Some(WorkerSysReq::DoGet {
+                full_key: b"multi:billing:acct/1",
+                lock_rw: true,
+            })
+        );
+        let du_n = encode_worker_sys_do_unlock(&mut sbuf, b"multi:billing:acct/1").unwrap();
+        assert_eq!(
+            decode_worker_sys_req(&sbuf[..du_n]),
+            Some(WorkerSysReq::DoUnlock {
+                full_key: b"multi:billing:acct/1",
+            })
+        );
+        let dp_n = encode_worker_sys_do_put(&mut sbuf, b"multi:billing:acct/1", 4, b"bal=40").unwrap();
+        assert_eq!(
+            decode_worker_sys_req(&sbuf[..dp_n]),
+            Some(WorkerSysReq::DoPut {
+                full_key: b"multi:billing:acct/1",
+                expected_ver: 4,
+                state: b"bal=40",
+            })
+        );
+        assert_eq!(encode_worker_sys_do_get(&mut sbuf, b"bad_key_no_colons", false), None);
+
+        let dc_n = encode_do_call_input(
+            &mut sbuf,
+            99,
+            DO_MODE_RW,
+            1_770_000_000_000,
+            &test_seed,
+            b"acct/1",
+            b"credit",
+            b"bal=10",
+            b"15",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_input(&sbuf[..dc_n]),
+            Some(ActorInput::DoCall {
+                call_id: 99,
+                mode: DO_MODE_RW,
+                now_unix_ms: 1_770_000_000_000,
+                rand_seed: test_seed,
+                key: b"acct/1",
+                method: b"credit",
+                state: b"bal=10",
+                payload: b"15",
+            })
+        );
+        let rdo_n = encode_cmd_reply_do(&mut sbuf, 99, 200, true, b"bal=25", b"ok:25").unwrap();
+        assert_eq!(
+            decode_cmd(&sbuf[..rdo_n]),
+            Some(ActorCmd::ReplyDo {
+                call_id: 99,
+                status: 200,
+                save_state: true,
+                state: b"bal=25",
+                body: b"ok:25",
+            })
+        );
+        assert_eq!(encode_cmd_reply_do(&mut sbuf, 99, 200, false, b"nonempty", b"ok"), None);
 
         let mut out_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
         let mut bw = CmdBatchWriter::new(&mut out_buf);

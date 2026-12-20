@@ -135,8 +135,20 @@ pub const MAX_USER_CMD_TARGET_LEN: usize = 128;
 pub const MAX_USER_CMD_PAYLOAD_LEN: usize = 16 * 1024;
 /// Maximum secret byte length stored in `tlsd` and returned via `ReadSecret` / `inject_secret`.
 pub const MAX_USER_SECRET_BYTES: usize = 4 * 1024;
-/// Maximum user outbound HTTPS egress response body delivered back to a worker over `SHM_TLS_WORKER`.
+/// Maximum user outbound HTTPS egress / DB / DO response body delivered back to a worker.
 pub const MAX_USER_EGRESS_RESP_BYTES: usize = 24 * 1024;
+/// Maximum persisted Durable Object state blob size (`<= 2048 B` -> `<= 2732 B` base64 in Mini-Neon).
+pub const MAX_DO_STATE_BYTES: usize = 2048;
+/// Maximum Durable Object instance key length (aligned with `is_valid_lease_key` 64-byte cap).
+pub const MAX_DO_KEY_LEN: usize = 64;
+/// Maximum per-app isolated Mini-Neon user DB timeline identifier length (`u/<32>/<32>/<32>` = 100B).
+pub const MAX_USER_DB_TIMELINE_LEN: usize = 104;
+/// Maximum per-app SQL statement length sent to Mini-Neon over `SHM_SYS_WORKER`.
+pub const MAX_USER_DB_SQL_LEN: usize = 8 * 1024;
+
+/// Opcodes for `ActorInput::DoStateOp` (`wasm-sys` -> `mini-neon`).
+pub const DO_STATE_OP_GET: u8 = 1;
+pub const DO_STATE_OP_PUT: u8 = 2;
 
 /// Error codes returned via `ActorInput::CmdErr` (`TAG_IN_CMD_ERR = 16`).
 pub const CMD_ERR_CAP_DENIED: u8 = 1;

@@ -2129,6 +2129,9 @@ impl CoreRaftActor {
             ActorInput::PgQuery { .. }
             | ActorInput::CmdErr { .. }
             | ActorInput::UserCapDone { .. }
+            | ActorInput::DoCall { .. }
+            | ActorInput::UserDbQuery { .. }
+            | ActorInput::DoStateOp { .. }
             | ActorInput::HttpReqV2 { .. } => {}
         }
 
@@ -2300,7 +2303,8 @@ mod tests {
                     }
                     ActorCmd::EgressHttp { .. }
                     | ActorCmd::UserCap { .. }
-                    | ActorCmd::ReplyHttpV2 { .. } => {}
+                    | ActorCmd::ReplyHttpV2 { .. }
+                    | ActorCmd::ReplyDo { .. } => {}
                 }
             }
         }

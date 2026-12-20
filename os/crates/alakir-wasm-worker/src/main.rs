@@ -22,11 +22,13 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
@@ -38,13 +40,16 @@ use alakir_app_manifest::{
 };
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd,
-    CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT, CmdBatchIter,
-    MAX_ACTOR_IO_LEN, MAX_APP_BUNDLE_BYTES, MAX_APP_MODULES, MAX_NET_IPC_CHUNKED_LEN,
-    MAX_USER_ACTOR_IO_LEN, OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, OS_MAX_REPLY_TIMEOUT_MS,
-    PULLEY_ABI_HASH, decode_http_wire, decode_http_wire_v2, encode_cmd_err_input,
-    encode_cqe_http_v2, encode_http_input, encode_http_input_v2, encode_user_cap_done,
-    encode_worker_cap_read_secret, encode_worker_cap_user_egress, is_valid_app_name,
+    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd, CAP_CAS_READ,
+    CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_NOT_FOUND, CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT,
+    CmdBatchIter, DB_OP_BRANCH, DB_OP_SELECT, DB_OP_TIME_TRAVEL, DO_MODE_CAST, DO_MODE_RO,
+    EGRESS_METHOD_GET, EGRESS_METHOD_HEAD, FmtBuf, MAX_ACTOR_IO_LEN, MAX_APP_BUNDLE_BYTES,
+    MAX_APP_MODULES, MAX_NET_IPC_CHUNKED_LEN, MAX_USER_ACTOR_IO_LEN, OS_DEFAULT_TURNS,
+    OS_MAX_APP_TOTAL_MEM_KIB, OS_MAX_REPLY_TIMEOUT_MS, PULLEY_ABI_HASH, decode_http_wire,
+    decode_http_wire_v2, encode_cmd_err_input, encode_cqe_http_v2, encode_do_call_input,
+    encode_http_input, encode_http_input_v2, encode_user_cap_done, encode_worker_cap_read_secret,
+    encode_worker_cap_user_egress, encode_worker_sys_do_get, encode_worker_sys_do_put,
+    encode_worker_sys_do_unlock, encode_worker_sys_query_db, is_valid_app_name,
     is_valid_cmd_err_code, is_valid_http_reply, is_valid_http_reply_v2, parse_deploy_bundle,
 };
 use alakir_ring::{
@@ -57,8 +62,9 @@ use alakir_ring::{
     volatile_copy_from_shm,
 };
 use alakir_syscall::{
-    NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
-    WORKER_CAP_SHM_NET, WORKER_CAP_SHM_TLS, WORKER_CAP_TLS_EP, uprintln, user,
+    CapSlot, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK,
+    WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS,
+    WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
@@ -76,6 +82,16 @@ const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
 const SHM_TLS_VA: VirtAddr = VirtAddr(0x0330_0000);
+const SHM_SYS_VA: VirtAddr = VirtAddr(0x0340_0000);
+const MAX_DO_NEST_DEPTH: u8 = 2;
+type DoIoBufPair = (Box<[u8]>, Box<[u8]>);
+
+struct DoReplyData {
+    status: u16,
+    save_state: bool,
+    state: Zeroizing<Vec<u8>>,
+    body: Zeroizing<Vec<u8>>,
+}
 
 const MAX_USER_APPS: usize = MAX_WORKER_ACK_APPS;
 /// Worker-wide aggregate memory ceiling (`live Wasm linear mem + 1.5x live .cwasm + staged deploy
@@ -112,6 +128,9 @@ struct LiveObject {
     limits: ObjectLimits,
     caps: ObjectCaps,
     max_io: usize,
+    /// Last Durable Object instance key executed in `inst` (for `ObjectKind::Do`); switching keys
+    /// re-instantiates a fresh `Store` so linear memory never leaks across `$self` tenants!
+    last_do_key: Option<String>,
     /// `None` if re-instantiation after a trap failed (fails closed with 503; never reuses poisoned Store).
     inst: Option<GuestInstance>,
 }
@@ -491,13 +510,13 @@ fn update_app_counters(
 }
 
 fn run(worker_id: u64) -> Result<(), SysError> {
-    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 6..32 empty.
+    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 8..32 empty.
     user::verify_cap_hygiene(
         "EL0[wasm-worker]",
-        6,
+        8,
         true,
         VirtAddr(0x0400_0000),
-        VirtAddr(0x0340_0000),
+        VirtAddr(0x0350_0000),
         VirtAddr(0x0410_0000),
     )?;
 
@@ -511,10 +530,12 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     user::verify_ro_shm("EL0[wasm-worker]", SHM_DEPLOY_VA, "deploy shm UserRo check")?;
     let ack_ptr = user::map_shared_typed::<WorkerAckShm>(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
     let tls_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_TLS, SHM_TLS_VA)?;
+    let sys_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_SYS, SHM_SYS_VA)?;
 
     let (mut net_sq, mut net_cq) = unsafe { NetWasmChannel::split_server(net_ch) };
     let (mut tls_sq, mut tls_cq) = unsafe { NetWasmChannel::split_client(tls_ch) };
-    let mut tls_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
+    let (mut sys_sq, mut sys_cq) = unsafe { NetWasmChannel::split_client(sys_ch) };
+    let mut cap_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     let mut next_cap_req_id = 1u64;
     unsafe {
         (*ack_ptr).worker_id.store(worker_id as u32, Ordering::Relaxed);
@@ -529,6 +550,13 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
     let mut in_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN].into_boxed_slice();
     let mut out_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN].into_boxed_slice();
+    // Pre-allocated reusable 32 KiB DO scratch buffer pairs (zero per-call OOM/heap churn).
+    let mut do_bufs: [DoIoBufPair; MAX_DO_NEST_DEPTH as usize] = core::array::from_fn(|_| {
+        (
+            alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice(),
+            alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice(),
+        )
+    });
     let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
@@ -560,13 +588,21 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             return Ok(());
         }
 
-        // 0b. Unconditionally drain & zeroize any orphaned late completions on `SHM_TLS_WORKER` CQ
-        //     (e.g. from timed-out egress calls) so stale CQ slabs can NEVER wedge `SHM_TLS_WORKER`
-        //     or trap `tlsd` in a pending-flush spin!
+        // 0b. Unconditionally drain & zeroize any orphaned late completions on `SHM_TLS_WORKER`
+        //     and `SHM_SYS_WORKER` CQs so stale CQ slabs can NEVER wedge `tlsd` or `wasm-sys`!
         for _ in 0..NET_RING_CAP {
-            match tls_cq.try_recv(&mut tls_buf) {
+            match tls_cq.try_recv(&mut cap_buf) {
                 Ok(Some((_, _, plen))) => {
-                    tls_buf[..plen].zeroize();
+                    cap_buf[..plen].zeroize();
+                    did_work = true;
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        for _ in 0..NET_RING_CAP {
+            match sys_cq.try_recv(&mut cap_buf) {
+                Ok(Some((_, _, plen))) => {
+                    cap_buf[..plen].zeroize();
                     did_work = true;
                 }
                 Ok(None) | Err(_) => break,
@@ -932,17 +968,23 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             let mut cqe = if desynced {
                 make_cqe(req_id, 503, b"worker desynced\n")
             } else {
+                let mut cap_ch = CapChannels {
+                    deploy_shm,
+                    worker_bit,
+                    tls_sq: &mut tls_sq,
+                    tls_cq: &mut tls_cq,
+                    sys_sq: &mut sys_sq,
+                    sys_cq: &mut sys_cq,
+                    cap_buf: &mut cap_buf,
+                    next_cap_req_id: &mut next_cap_req_id,
+                };
                 dispatch_request(
                     worker_id,
                     &engine,
                     &mut apps,
                     ack_ptr,
-                    deploy_shm,
-                    worker_bit,
-                    &mut tls_sq,
-                    &mut tls_cq,
-                    &mut tls_buf,
-                    &mut next_cap_req_id,
+                    &mut cap_ch,
+                    &mut do_bufs,
                     req_id,
                     wire_slice,
                     &mut in_buf,
@@ -1203,6 +1245,7 @@ fn prepare_alkrap01(
             limits: spec.limits,
             caps: spec.caps.clone(),
             max_io: obj_max_io,
+            last_do_key: None,
             inst: Some(inst),
         });
     }
@@ -1336,6 +1379,7 @@ fn prepare_alkrwm01(
         limits,
         caps: ObjectCaps::default(),
         max_io: MAX_ACTOR_IO_LEN,
+        last_do_key: None,
         inst: Some(inst),
     }];
 
@@ -1356,18 +1400,25 @@ fn prepare_alkrwm01(
     })
 }
 
+struct CapChannels<'a> {
+    deploy_shm: *const DeployShm,
+    worker_bit: u32,
+    tls_sq: &'a mut NetSqProducer,
+    tls_cq: &'a mut NetCqConsumer,
+    sys_sq: &'a mut NetSqProducer,
+    sys_cq: &'a mut NetCqConsumer,
+    cap_buf: &'a mut [u8],
+    next_cap_req_id: &'a mut u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     worker_id: u64,
     engine: &Engine,
     apps: &mut BTreeMap<String, AppSlot>,
     ack_ptr: *const WorkerAckShm,
-    deploy_shm: *const DeployShm,
-    worker_bit: u32,
-    tls_sq: &mut NetSqProducer,
-    tls_cq: &mut NetCqConsumer,
-    tls_buf: &mut [u8],
-    next_cap_req_id: &mut u64,
+    caps: &mut CapChannels<'_>,
+    do_bufs: &mut [DoIoBufPair],
     req_id: u64,
     wire: &[u8],
     in_buf: &mut [u8],
@@ -1477,12 +1528,8 @@ fn dispatch_request(
                 slot,
                 obj_idx,
                 ack_ptr,
-                deploy_shm,
-                worker_bit,
-                tls_sq,
-                tls_cq,
-                tls_buf,
-                next_cap_req_id,
+                caps,
+                do_bufs,
                 req_id,
                 max_turns,
                 first_in_len,
@@ -1508,15 +1555,36 @@ enum TurnInput {
     },
 }
 
-/// Synchronously execute one capability RPC against Ring-3 `tlsd` over `SHM_TLS_WORKER`
+fn try_copy_zeroizing(src: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(src.len()).ok()?;
+    out.extend_from_slice(src);
+    Some(out)
+}
+
+/// Reserve a turn-delivery margin (`(rem / 4).clamp(1, 250)` ms when `rem >= 2`) before
+/// `parent_deadline_ms` so timed-out sub-caps deliver `ActorInput::CmdErr(Timeout)` cleanly
+/// on the next turn instead of tripping the hard `504 worker timeout` Store abort.
+#[inline]
+fn sub_cap_deadline(now_ms: u64, parent_deadline_ms: u64) -> u64 {
+    let rem = parent_deadline_ms.saturating_sub(now_ms);
+    if rem <= 1 {
+        return now_ms.saturating_add(1);
+    }
+    let margin = (rem / 4).clamp(1, 250);
+    now_ms.saturating_add(rem.saturating_sub(margin).max(1))
+}
+
+/// Synchronously execute one capability RPC over `SHM_TLS_WORKER` or `SHM_SYS_WORKER`
 /// bounded by `deadline_ms` and worker quarantine.
 #[allow(clippy::too_many_arguments)]
-fn call_tlsd_cap(
+fn call_ring_cap(
     deploy_shm: *const DeployShm,
     worker_bit: u32,
-    tls_sq: &mut NetSqProducer,
-    tls_cq: &mut NetCqConsumer,
-    tls_buf: &mut [u8],
+    notify_ep: CapSlot,
+    sq: &mut NetSqProducer,
+    cq: &mut NetCqConsumer,
+    buf: &mut [u8],
     next_cap_req_id: &mut u64,
     io_id: u64,
     wire_len: usize,
@@ -1524,12 +1592,12 @@ fn call_tlsd_cap(
 ) -> TurnInput {
     let cap_req_id = *next_cap_req_id;
     *next_cap_req_id = next_cap_req_id.wrapping_add(1).max(1);
-    if tls_sq.try_send(cap_req_id, &tls_buf[..wire_len]).is_err() {
-        tls_buf[..wire_len].zeroize();
-        // Opportunistically drain stale CQ replies so a full CQ never permanently wedges `tlsd`.
+    if sq.try_send(cap_req_id, &buf[..wire_len]).is_err() {
+        buf[..wire_len].zeroize();
+        let _ = user::notify(notify_ep);
         for _ in 0..NET_RING_CAP {
-            match tls_cq.try_recv(tls_buf) {
-                Ok(Some((_, _, n))) => tls_buf[..n].zeroize(),
+            match cq.try_recv(buf) {
+                Ok(Some((_, _, n))) => buf[..n].zeroize(),
                 _ => break,
             }
         }
@@ -1538,8 +1606,8 @@ fn call_tlsd_cap(
             code: CMD_ERR_IO,
         };
     }
-    tls_buf[..wire_len].zeroize();
-    if user::notify(WORKER_CAP_TLS_EP).is_err() {
+    buf[..wire_len].zeroize();
+    if user::notify(notify_ep).is_err() {
         return TurnInput::Err {
             io_id,
             code: CMD_ERR_IO,
@@ -1552,31 +1620,29 @@ fn call_tlsd_cap(
                 code: CMD_ERR_IO,
             };
         }
-        match tls_cq.try_recv(tls_buf) {
+        match cq.try_recv(buf) {
             Ok(Some((rid, status, plen))) => {
                 if rid != cap_req_id {
-                    tls_buf[..plen].zeroize();
+                    buf[..plen].zeroize();
                     continue;
                 }
                 if status == 0 {
-                    let code = if plen >= 1 && is_valid_cmd_err_code(tls_buf[0]) {
-                        tls_buf[0]
+                    let code = if plen >= 1 && is_valid_cmd_err_code(buf[0]) {
+                        buf[0]
                     } else {
                         CMD_ERR_IO
                     };
-                    tls_buf[..plen].zeroize();
+                    buf[..plen].zeroize();
                     return TurnInput::Err { io_id, code };
                 }
-                let mut payload = Zeroizing::new(Vec::new());
-                if payload.try_reserve_exact(plen).is_err() {
-                    tls_buf[..plen].zeroize();
+                let Some(payload) = try_copy_zeroizing(&buf[..plen]) else {
+                    buf[..plen].zeroize();
                     return TurnInput::Err {
                         io_id,
                         code: CMD_ERR_IO,
                     };
-                }
-                payload.extend_from_slice(&tls_buf[..plen]);
-                tls_buf[..plen].zeroize();
+                };
+                buf[..plen].zeroize();
                 return TurnInput::Done {
                     io_id,
                     status,
@@ -1602,61 +1668,136 @@ fn call_tlsd_cap(
     }
 }
 
-/// Single compile-time-sealed backend capability dispatcher for all user compute objects.
+fn drain_stale_cap_cqs(caps: &mut CapChannels<'_>) {
+    for _ in 0..NET_RING_CAP {
+        match caps.tls_cq.try_recv(caps.cap_buf) {
+            Ok(Some((_, _, n))) => caps.cap_buf[..n].zeroize(),
+            _ => break,
+        }
+    }
+    for _ in 0..NET_RING_CAP {
+        match caps.sys_cq.try_recv(caps.cap_buf) {
+            Ok(Some((_, _, n))) => caps.cap_buf[..n].zeroize(),
+            _ => break,
+        }
+    }
+}
+
+fn release_do_lock_best_effort(caps: &mut CapChannels<'_>, full_key: &[u8]) {
+    let Some(n) = encode_worker_sys_do_unlock(caps.cap_buf, full_key) else {
+        return;
+    };
+    let dl = user::clock_ms().saturating_add(200);
+    let _ = call_ring_cap(
+        caps.deploy_shm,
+        caps.worker_bit,
+        WORKER_CAP_SYS_EP,
+        caps.sys_sq,
+        caps.sys_cq,
+        caps.cap_buf,
+        caps.next_cap_req_id,
+        0,
+        n,
+        dl,
+    );
+}
+
+/// Owned Durable Object invocation extracted exclusively from a `CapGate`-authorized `CallDo`.
+struct AuthorizedDoCall {
+    io_id: u64,
+    target_object: String,
+    method: String,
+    key: String,
+    mode: u8,
+    allow_create: bool,
+    payload: Zeroizing<Vec<u8>>,
+}
+
+/// Sequentially ordered capability execution plan constructed strictly from `AuthorizedCap` proof
+/// tokens (preserving exact `0..len` batch causal & FIFO order across mixed DO + immediate caps).
+enum PendingAction {
+    ImmediateErr {
+        io_id: u64,
+        code: u8,
+        count_deny: bool,
+    },
+    TlsCap {
+        io_id: u64,
+        wire: Zeroizing<Vec<u8>>,
+    },
+    SysCap {
+        io_id: u64,
+        wire: Zeroizing<Vec<u8>>,
+    },
+    InvokeDo(AuthorizedDoCall),
+}
+
+/// Single compile-time-sealed capability planner for all user compute objects.
 /// Only reachable with an `AuthorizedCap` proof token produced by `CapGate::authorize`.
+/// When `ro_only` is true (inside a `DO_MODE_RO` invocation), all mutating sub-capabilities are
+/// denied fail-closed.
 #[allow(clippy::too_many_arguments)]
-fn dispatch_authorized_cap(
+fn plan_authorized_cap(
     auth: AuthorizedCap<'_>,
     app_version: u64,
     obj_name: &str,
     io_id: u64,
-    deadline_ms: u64,
-    deploy_shm: *const DeployShm,
-    worker_bit: u32,
-    tls_sq: &mut NetSqProducer,
-    tls_cq: &mut NetCqConsumer,
-    tls_buf: &mut [u8],
-    next_cap_req_id: &mut u64,
-) -> TurnInput {
-    // Drain stale CQ entries before writing the next request into `tls_buf` / `tls_sq`.
-    for _ in 0..NET_RING_CAP {
-        match tls_cq.try_recv(tls_buf) {
-            Ok(Some((_, _, n))) => tls_buf[..n].zeroize(),
-            _ => break,
-        }
-    }
+    parent_deadline_ms: u64,
+    ro_only: bool,
+    scratch: &mut [u8],
+) -> PendingAction {
     let now_ms = user::clock_ms();
-    if now_ms >= deadline_ms {
-        return TurnInput::Err {
+    if now_ms >= parent_deadline_ms {
+        return PendingAction::ImmediateErr {
             io_id,
             code: CMD_ERR_TIMEOUT,
+            count_deny: false,
         };
+    }
+    if ro_only {
+        let mutating = match auth.kind() {
+            AuthorizedCapKind::QueryDb { op, .. } => (*op & !(DB_OP_SELECT | DB_OP_TIME_TRAVEL)) != 0,
+            AuthorizedCapKind::CallDo { mode, .. } => *mode != DO_MODE_RO,
+            AuthorizedCapKind::UserEgress { method, .. } => {
+                (*method & !(EGRESS_METHOD_GET | EGRESS_METHOD_HEAD)) != 0
+            }
+            AuthorizedCapKind::CasOp { op, .. } => *op != CAP_CAS_READ,
+            AuthorizedCapKind::StreamAppend { .. } | AuthorizedCapKind::LeaseOp { .. } => true,
+            AuthorizedCapKind::ReadSecret { .. } => false,
+        };
+        if mutating {
+            return PendingAction::ImmediateErr {
+                io_id,
+                code: CMD_ERR_CAP_DENIED,
+                count_deny: true,
+            };
+        }
     }
     match auth.kind() {
         AuthorizedCapKind::ReadSecret { app, secret } => {
             let Some(n) = encode_worker_cap_read_secret(
-                tls_buf,
+                scratch,
                 app.as_bytes(),
                 app_version,
                 obj_name.as_bytes(),
                 secret.as_bytes(),
             ) else {
-                return TurnInput::Err {
+                return PendingAction::ImmediateErr {
                     io_id,
                     code: CMD_ERR_CAP_DENIED,
+                    count_deny: true,
                 };
             };
-            call_tlsd_cap(
-                deploy_shm,
-                worker_bit,
-                tls_sq,
-                tls_cq,
-                tls_buf,
-                next_cap_req_id,
-                io_id,
-                n,
-                deadline_ms,
-            )
+            let wire = try_copy_zeroizing(&scratch[..n]);
+            scratch[..n].zeroize();
+            match wire {
+                Some(wire) => PendingAction::TlsCap { io_id, wire },
+                None => PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_IO,
+                    count_deny: false,
+                },
+            }
         }
         AuthorizedCapKind::UserEgress {
             app,
@@ -1667,19 +1808,12 @@ fn dispatch_authorized_cap(
             max_resp_bytes,
             ..
         } => {
-            // Reserve 250 ms before the request's hard `reply_timeout_ms` deadline so a timed-out
-            // outbound HTTPS call delivers `CMD_ERR_TIMEOUT` back to Wasm for graceful error
-            // handling instead of tripping the hard `504 worker timeout` Store abort.
-            let full_rem = deadline_ms.saturating_sub(now_ms);
-            let egress_rem = if full_rem > 500 {
-                full_rem - 250
-            } else {
-                full_rem
-            };
-            let rem_ms = egress_rem.clamp(1, u64::from(OS_MAX_REPLY_TIMEOUT_MS)) as u32;
-            let cap_deadline_ms = now_ms.saturating_add(u64::from(rem_ms));
+            let cap_dl = sub_cap_deadline(now_ms, parent_deadline_ms);
+            let rem_ms = cap_dl
+                .saturating_sub(now_ms)
+                .clamp(1, u64::from(OS_MAX_REPLY_TIMEOUT_MS)) as u32;
             let Some(n) = encode_worker_cap_user_egress(
-                tls_buf,
+                scratch,
                 app.as_bytes(),
                 app_version,
                 obj_name.as_bytes(),
@@ -1690,31 +1824,837 @@ fn dispatch_authorized_cap(
                 path.as_bytes(),
                 body,
             ) else {
-                return TurnInput::Err {
+                return PendingAction::ImmediateErr {
                     io_id,
                     code: CMD_ERR_CAP_DENIED,
+                    count_deny: true,
                 };
             };
-            call_tlsd_cap(
-                deploy_shm,
-                worker_bit,
-                tls_sq,
-                tls_cq,
-                tls_buf,
-                next_cap_req_id,
-                io_id,
-                n,
-                cap_deadline_ms,
-            )
+            let wire = try_copy_zeroizing(&scratch[..n]);
+            scratch[..n].zeroize();
+            match wire {
+                Some(wire) => PendingAction::TlsCap { io_id, wire },
+                None => PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_IO,
+                    count_deny: false,
+                },
+            }
         }
-        AuthorizedCapKind::QueryDb { .. }
-        | AuthorizedCapKind::CallDo { .. }
-        | AuthorizedCapKind::CasOp { .. }
+        AuthorizedCapKind::QueryDb {
+            app,
+            db,
+            branch,
+            op,
+            sql,
+            max_rows,
+            row_scope,
+            ..
+        } => {
+            if (*op & DB_OP_BRANCH) != 0 {
+                return PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_NOT_IMPLEMENTED,
+                    count_deny: false,
+                };
+            }
+            let mut timeline = FmtBuf::<128>::new();
+            if write!(timeline, "u/{app}/{db}/{branch}").is_err() {
+                return PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_CAP_DENIED,
+                    count_deny: true,
+                };
+            }
+            let (scol, sval) = match row_scope {
+                Some(rs) => (rs.column.as_bytes(), rs.principal.as_bytes()),
+                None => (b"".as_slice(), b"".as_slice()),
+            };
+            let Some(n) = encode_worker_sys_query_db(
+                scratch,
+                timeline.as_bytes(),
+                sql,
+                *max_rows,
+                scol,
+                sval,
+            ) else {
+                return PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_CAP_DENIED,
+                    count_deny: true,
+                };
+            };
+            let wire = try_copy_zeroizing(&scratch[..n]);
+            scratch[..n].zeroize();
+            match wire {
+                Some(wire) => PendingAction::SysCap { io_id, wire },
+                None => PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_IO,
+                    count_deny: false,
+                },
+            }
+        }
+        AuthorizedCapKind::CallDo {
+            target_object,
+            method,
+            key,
+            mode,
+            allow_create,
+            payload,
+            ..
+        } => {
+            let Some(owned_payload) = try_copy_zeroizing(payload) else {
+                return PendingAction::ImmediateErr {
+                    io_id,
+                    code: CMD_ERR_IO,
+                    count_deny: false,
+                };
+            };
+            PendingAction::InvokeDo(AuthorizedDoCall {
+                io_id,
+                target_object: String::from(*target_object),
+                method: String::from(*method),
+                key: String::from(*key),
+                mode: *mode,
+                allow_create: *allow_create,
+                payload: owned_payload,
+            })
+        }
+        AuthorizedCapKind::CasOp { .. }
         | AuthorizedCapKind::StreamAppend { .. }
-        | AuthorizedCapKind::LeaseOp { .. } => TurnInput::Err {
+        | AuthorizedCapKind::LeaseOp { .. } => PendingAction::ImmediateErr {
             io_id,
             code: CMD_ERR_NOT_IMPLEMENTED,
+            count_deny: false,
         },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pending_actions(
+    worker_id: u64,
+    engine: &Engine,
+    app_name: &str,
+    slot: &mut AppSlot,
+    ack_ptr: *const WorkerAckShm,
+    caps: &mut CapChannels<'_>,
+    do_bufs: &mut [DoIoBufPair],
+    do_calls_by_target: &mut BTreeMap<String, u16>,
+    active_do_mask: u8,
+    parent_deadline_ms: u64,
+    actions: Vec<PendingAction>,
+    turn_inputs: &mut VecDeque<TurnInput>,
+) {
+    for action in actions {
+        let res = match action {
+            PendingAction::ImmediateErr {
+                io_id,
+                code,
+                count_deny,
+            } => {
+                if count_deny {
+                    unsafe {
+                        (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                TurnInput::Err { io_id, code }
+            }
+            PendingAction::TlsCap { io_id, wire } => {
+                drain_stale_cap_cqs(caps);
+                let now_ms = user::clock_ms();
+                if now_ms >= parent_deadline_ms {
+                    TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_TIMEOUT,
+                    }
+                } else if wire.len() > caps.cap_buf.len() {
+                    TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_IO,
+                    }
+                } else {
+                    caps.cap_buf[..wire.len()].copy_from_slice(&wire);
+                    let dl = sub_cap_deadline(now_ms, parent_deadline_ms);
+                    let out = call_ring_cap(
+                        caps.deploy_shm,
+                        caps.worker_bit,
+                        WORKER_CAP_TLS_EP,
+                        caps.tls_sq,
+                        caps.tls_cq,
+                        caps.cap_buf,
+                        caps.next_cap_req_id,
+                        io_id,
+                        wire.len(),
+                        dl,
+                    );
+                    if let TurnInput::Err {
+                        code: CMD_ERR_CAP_DENIED,
+                        ..
+                    } = out
+                    {
+                        unsafe {
+                            (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    out
+                }
+            }
+            PendingAction::SysCap { io_id, wire } => {
+                drain_stale_cap_cqs(caps);
+                let now_ms = user::clock_ms();
+                if now_ms >= parent_deadline_ms {
+                    TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_TIMEOUT,
+                    }
+                } else if wire.len() > caps.cap_buf.len() {
+                    TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_IO,
+                    }
+                } else {
+                    caps.cap_buf[..wire.len()].copy_from_slice(&wire);
+                    let dl = sub_cap_deadline(now_ms, parent_deadline_ms);
+                    let out = call_ring_cap(
+                        caps.deploy_shm,
+                        caps.worker_bit,
+                        WORKER_CAP_SYS_EP,
+                        caps.sys_sq,
+                        caps.sys_cq,
+                        caps.cap_buf,
+                        caps.next_cap_req_id,
+                        io_id,
+                        wire.len(),
+                        dl,
+                    );
+                    if let TurnInput::Err {
+                        code: CMD_ERR_CAP_DENIED,
+                        ..
+                    } = out
+                    {
+                        unsafe {
+                            (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    out
+                }
+            }
+            PendingAction::InvokeDo(inv) => execute_do_invocation(
+                worker_id,
+                engine,
+                app_name,
+                slot,
+                ack_ptr,
+                caps,
+                do_bufs,
+                do_calls_by_target,
+                active_do_mask,
+                inv,
+                parent_deadline_ms,
+            ),
+        };
+        turn_inputs.push_back(res);
+    }
+}
+
+/// Execute an intra-app Durable Object invocation (`AuthorizedDoCall`) in the target DO's isolated
+/// `Store`, serialized per key across SMP workers by `wasm-sys` exclusive write locks and backed
+/// by strongly consistent atomic-CAS state in `mini-neon` (`_do_state`).
+#[allow(clippy::too_many_arguments)]
+fn execute_do_invocation(
+    worker_id: u64,
+    engine: &Engine,
+    app_name: &str,
+    slot: &mut AppSlot,
+    ack_ptr: *const WorkerAckShm,
+    caps: &mut CapChannels<'_>,
+    do_bufs: &mut [DoIoBufPair],
+    do_calls_by_target: &mut BTreeMap<String, u16>,
+    active_do_mask: u8,
+    inv: AuthorizedDoCall,
+    req_deadline_ms: u64,
+) -> TurnInput {
+    let io_id = inv.io_id;
+    let Some(((do_in_buf, do_out_buf), rest_do_bufs)) = do_bufs.split_first_mut() else {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_CAP_DENIED,
+        };
+    };
+    let Some(target_idx) = slot
+        .objects
+        .iter()
+        .position(|o| o.name == inv.target_object && o.kind == ObjectKind::Do)
+    else {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_NOT_FOUND,
+        };
+    };
+    // Block re-entrant calls into an already-active DO Store (`A -> A` or `A -> B -> A`).
+    let target_bit = 1u8.checked_shl(target_idx as u32).unwrap_or(0);
+    if target_bit == 0 || (active_do_mask & target_bit) != 0 {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_CAP_DENIED,
+        };
+    }
+    let next_do_mask = active_do_mask | target_bit;
+
+    // Bound DO execution by both its own `limits.reply_timeout_ms` AND outer turn-delivery margin!
+    let start_ms = user::clock_ms();
+    if start_ms >= req_deadline_ms {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_TIMEOUT,
+        };
+    }
+    let do_own_dl =
+        start_ms.saturating_add(u64::from(slot.objects[target_idx].limits.reply_timeout_ms));
+    let do_deadline_ms = do_own_dl.min(sub_cap_deadline(start_ms, req_deadline_ms));
+
+    // 1. Acquire per-key exclusive write lock (for RW/CAST) & load authoritative persisted state.
+    let mut full_key = FmtBuf::<256>::new();
+    if write!(full_key, "{app_name}:{}:{}", inv.target_object, inv.key).is_err() {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_CAP_DENIED,
+        };
+    }
+    let lock_rw = inv.mode != DO_MODE_RO;
+    let (exists, ver, cur_state) = loop {
+        drain_stale_cap_cqs(caps);
+        let now_ms = user::clock_ms();
+        if now_ms >= do_deadline_ms {
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_TIMEOUT,
+            };
+        }
+        let Some(get_n) = encode_worker_sys_do_get(caps.cap_buf, full_key.as_bytes(), lock_rw)
+        else {
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_CAP_DENIED,
+            };
+        };
+        let get_dl = sub_cap_deadline(now_ms, do_deadline_ms);
+        match call_ring_cap(
+            caps.deploy_shm,
+            caps.worker_bit,
+            WORKER_CAP_SYS_EP,
+            caps.sys_sq,
+            caps.sys_cq,
+            caps.cap_buf,
+            caps.next_cap_req_id,
+            io_id,
+            get_n,
+            get_dl,
+        ) {
+            TurnInput::Done { status: 423, .. } => {
+                // Contended per-key DO lock held by peer worker -> yield cleanly and retry!
+                if user::clock_ms() >= do_deadline_ms {
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_TIMEOUT,
+                    };
+                }
+                user::yield_now();
+            }
+            TurnInput::Done {
+                status: 200,
+                payload,
+                ..
+            } if payload.len() >= 9 => {
+                let ex = payload[0] == 1;
+                let v = u64::from_le_bytes(payload[1..9].try_into().unwrap_or([0; 8]));
+                let Some(st_copy) = try_copy_zeroizing(&payload[9..]) else {
+                    if lock_rw {
+                        release_do_lock_best_effort(caps, full_key.as_bytes());
+                    }
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_IO,
+                    };
+                };
+                break (ex, v, st_copy);
+            }
+            TurnInput::Err { code, .. } => return TurnInput::Err { io_id, code },
+            _ => {
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            }
+        }
+    };
+
+    if !exists && !inv.allow_create {
+        if lock_rw {
+            release_do_lock_best_effort(caps, full_key.as_bytes());
+        }
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_NOT_FOUND,
+        };
+    }
+
+    // 2. Ensure target DO's `Store` is strictly isolated per instance key (`$self`):
+    //    switching keys re-instantiates a fresh `Store` so linear memory never leaks across tenants!
+    let key_changed = slot.objects[target_idx].last_do_key.as_deref() != Some(inv.key.as_str());
+    if slot.objects[target_idx].inst.is_none() || key_changed {
+        slot.objects[target_idx].inst = None;
+        if slot.objects[target_idx]
+            .instantiate_fresh(engine, &slot.modules)
+            .is_err()
+        {
+            slot.objects[target_idx].last_do_key = None;
+            if lock_rw {
+                release_do_lock_best_effort(caps, full_key.as_bytes());
+            }
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_IO,
+            };
+        }
+        slot.objects[target_idx].last_do_key = Some(inv.key.clone());
+    }
+    let max_fuel = slot.objects[target_idx].limits.max_fuel;
+    let max_turns = usize::from(slot.objects[target_idx].limits.max_turns.max(1));
+    if slot.objects[target_idx]
+        .inst
+        .as_mut()
+        .expect("do inst checked Some")
+        .set_fuel(max_fuel)
+        .is_err()
+    {
+        reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "Fuel");
+        if lock_rw {
+            release_do_lock_best_effort(caps, full_key.as_bytes());
+        }
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_IO,
+        };
+    }
+
+    let call_id = *caps.next_cap_req_id;
+    *caps.next_cap_req_id = caps.next_cap_req_id.wrapping_add(1).max(1);
+    let now_unix_ms = user::wall_clock_ms();
+    let mut rand_seed = [0u8; 32];
+    if user::getrandom(&mut rand_seed) != Ok(32) {
+        if lock_rw {
+            release_do_lock_best_effort(caps, full_key.as_bytes());
+        }
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_IO,
+        };
+    }
+    let encoded_first = encode_do_call_input(
+        do_in_buf,
+        call_id,
+        inv.mode,
+        now_unix_ms,
+        &rand_seed,
+        inv.key.as_bytes(),
+        inv.method.as_bytes(),
+        &cur_state,
+        &inv.payload,
+    );
+    rand_seed.zeroize();
+    let Some(mut cur_in_len) = encoded_first else {
+        do_in_buf.zeroize();
+        if lock_rw {
+            release_do_lock_best_effort(caps, full_key.as_bytes());
+        }
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_IO,
+        };
+    };
+
+    let mut turn_inputs: VecDeque<TurnInput> = VecDeque::new();
+
+    for turn in 0..max_turns {
+        if turn > 0 {
+            if user::clock_ms() >= do_deadline_ms {
+                reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoTimeout");
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_TIMEOUT,
+                };
+            }
+            let Some(next_in) = turn_inputs.pop_front() else {
+                reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoNoReply");
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            };
+            let encoded = match next_in {
+                TurnInput::Err {
+                    io_id: sub_io,
+                    code,
+                } => encode_cmd_err_input(do_in_buf, sub_io, code),
+                TurnInput::Done {
+                    io_id: sub_io,
+                    status,
+                    payload,
+                } => encode_user_cap_done(do_in_buf, sub_io, status, &payload),
+            };
+            let Some(n) = encoded else {
+                do_in_buf.zeroize();
+                reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoEncode");
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            };
+            cur_in_len = n;
+        }
+
+        let step_res = slot.objects[target_idx]
+            .inst
+            .as_mut()
+            .expect("do inst checked Some")
+            .step_turn(&do_in_buf[..cur_in_len], do_out_buf);
+        do_in_buf[..cur_in_len].zeroize();
+
+        let out_len = match step_res {
+            Ok(n) => n,
+            Err(StepError::Trap(trap)) => {
+                let reason = match trap {
+                    Some(Trap::OutOfFuel) => "DoOutOfFuel",
+                    Some(Trap::UnreachableCodeReached) => "DoUnreachable",
+                    _ => "DoTrap",
+                };
+                reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, reason);
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            }
+            Err(StepError::InputTooLarge) if turn == 0 => {
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            }
+            Err(_) => {
+                reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoStepErr");
+                if lock_rw {
+                    release_do_lock_best_effort(caps, full_key.as_bytes());
+                }
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            }
+        };
+
+        let Some(iter) = CmdBatchIter::new(&do_out_buf[..out_len]) else {
+            do_out_buf[..out_len].zeroize();
+            reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoBadCmd");
+            if lock_rw {
+                release_do_lock_best_effort(caps, full_key.as_bytes());
+            }
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_IO,
+            };
+        };
+
+        let mut do_reply: Option<DoReplyData> = None;
+        let mut pending_caps: Vec<RawUserCap<'_>> = Vec::with_capacity(MAX_USER_CAPS_PER_BATCH);
+        let mut fatal: Option<(&'static str, bool)> = None;
+
+        for cmd in iter {
+            match cmd {
+                ActorCmd::ReplyDo {
+                    call_id: rid,
+                    status,
+                    save_state,
+                    state,
+                    body,
+                } => {
+                    if do_reply.is_some()
+                        || !pending_caps.is_empty()
+                        || rid != call_id
+                        || !(200..=599).contains(&status)
+                    {
+                        fatal = Some(("DoBadReply", false));
+                        break;
+                    }
+                    // Enforce `DO_MODE_RO` immutability at runtime: RO calls CANNOT save state!
+                    if inv.mode == DO_MODE_RO && save_state {
+                        fatal = Some(("DoRoWriteDenied", true));
+                        break;
+                    }
+                    let Some(state_owned) = try_copy_zeroizing(state) else {
+                        fatal = Some(("DoOom", false));
+                        break;
+                    };
+                    let body_owned = if inv.mode == DO_MODE_CAST {
+                        Zeroizing::new(Vec::new())
+                    } else {
+                        let Some(b) = try_copy_zeroizing(body) else {
+                            fatal = Some(("DoOom", false));
+                            break;
+                        };
+                        b
+                    };
+                    do_reply = Some(DoReplyData {
+                        status,
+                        save_state,
+                        state: state_owned,
+                        body: body_owned,
+                    });
+                }
+                ActorCmd::UserCap {
+                    tag,
+                    io_id: sub_io,
+                    op,
+                    target,
+                    payload,
+                } => {
+                    if do_reply.is_some()
+                        || pending_caps.len() >= MAX_USER_CAPS_PER_BATCH
+                        || turn_inputs.len() + pending_caps.len() >= MAX_QUEUED_CMD_ERRS
+                    {
+                        fatal = Some(("DoBadCapBatch", false));
+                        break;
+                    }
+                    pending_caps.push(RawUserCap {
+                        tag,
+                        io_id: sub_io,
+                        op,
+                        target,
+                        payload,
+                    });
+                }
+                _ => {
+                    fatal = Some(("DoForbiddenCmd", true));
+                    break;
+                }
+            }
+        }
+
+        if let Some((reason, is_cap_deny)) = fatal {
+            do_out_buf[..out_len].zeroize();
+            if is_cap_deny {
+                unsafe {
+                    (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, reason);
+            if lock_rw {
+                release_do_lock_best_effort(caps, full_key.as_bytes());
+            }
+            return TurnInput::Err {
+                io_id,
+                code: if is_cap_deny {
+                    CMD_ERR_CAP_DENIED
+                } else {
+                    CMD_ERR_IO
+                },
+            };
+        }
+
+        if let Some(DoReplyData {
+            status,
+            save_state,
+            state: new_state,
+            body: reply_body,
+        }) = do_reply
+        {
+            do_out_buf[..out_len].zeroize();
+            if save_state {
+                drain_stale_cap_cqs(caps);
+                let now_ms = user::clock_ms();
+                if now_ms >= do_deadline_ms {
+                    if lock_rw {
+                        release_do_lock_best_effort(caps, full_key.as_bytes());
+                    }
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_TIMEOUT,
+                    };
+                }
+                let Some(put_n) = encode_worker_sys_do_put(
+                    caps.cap_buf,
+                    full_key.as_bytes(),
+                    ver,
+                    &new_state,
+                ) else {
+                    if lock_rw {
+                        release_do_lock_best_effort(caps, full_key.as_bytes());
+                    }
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_IO,
+                    };
+                };
+                let put_dl = sub_cap_deadline(now_ms, do_deadline_ms);
+                // `DoPut` releases the per-key lock atomically in `wasm-sys` upon completion.
+                match call_ring_cap(
+                    caps.deploy_shm,
+                    caps.worker_bit,
+                    WORKER_CAP_SYS_EP,
+                    caps.sys_sq,
+                    caps.sys_cq,
+                    caps.cap_buf,
+                    caps.next_cap_req_id,
+                    io_id,
+                    put_n,
+                    put_dl,
+                ) {
+                    TurnInput::Done { status: 200, .. } => {}
+                    TurnInput::Err { code, .. } => {
+                        if lock_rw {
+                            release_do_lock_best_effort(caps, full_key.as_bytes());
+                        }
+                        return TurnInput::Err { io_id, code };
+                    }
+                    _ => {
+                        if lock_rw {
+                            release_do_lock_best_effort(caps, full_key.as_bytes());
+                        }
+                        return TurnInput::Err {
+                            io_id,
+                            code: CMD_ERR_IO,
+                        };
+                    }
+                }
+            } else if lock_rw {
+                release_do_lock_best_effort(caps, full_key.as_bytes());
+            }
+            if inv.mode == DO_MODE_CAST {
+                return TurnInput::Done {
+                    io_id,
+                    status: 202,
+                    payload: Zeroizing::new(Vec::new()),
+                };
+            }
+            return TurnInput::Done {
+                io_id,
+                status,
+                payload: reply_body,
+            };
+        }
+
+        // Pass 2 inside DO: authorize sub-caps with `instance_key: Some(&inv.key)` (`$self` binding!)
+        // and plan all actions BEFORE releasing `&slot.objects` so mixed batches execute in exact order!
+        let mut actions: Vec<PendingAction> = Vec::with_capacity(pending_caps.len());
+        {
+            let do_obj = &slot.objects[target_idx];
+            let ro_only = inv.mode == DO_MODE_RO;
+            for raw_cap in pending_caps {
+                let sub_io = raw_cap.io_id;
+                let per_target_calls = extract_do_target_obj(raw_cap.target)
+                    .and_then(|t| do_calls_by_target.get(t).copied())
+                    .unwrap_or(0);
+                let do_caller = CallerContext {
+                    app_name,
+                    object_name: do_obj.name.as_str(),
+                    object_kind: do_obj.kind,
+                    caps: &do_obj.caps,
+                    instance_key: Some(inv.key.as_str()),
+                    auth_sub: None,
+                    do_calls_used: per_target_calls,
+                };
+                match CapGate::authorize(&do_caller, raw_cap) {
+                    Ok(auth) => {
+                        if !ro_only
+                            && let AuthorizedCapKind::CallDo { target_object, .. } = auth.kind()
+                        {
+                            let entry = do_calls_by_target
+                                .entry(String::from(*target_object))
+                                .or_insert(0);
+                            *entry = entry.saturating_add(1);
+                        } else if ro_only
+                            && let AuthorizedCapKind::CallDo {
+                                target_object,
+                                mode,
+                                ..
+                            } = auth.kind()
+                            && *mode == DO_MODE_RO
+                        {
+                            let entry = do_calls_by_target
+                                .entry(String::from(*target_object))
+                                .or_insert(0);
+                            *entry = entry.saturating_add(1);
+                        }
+                        actions.push(plan_authorized_cap(
+                            auth,
+                            slot.version,
+                            do_obj.name.as_str(),
+                            sub_io,
+                            do_deadline_ms,
+                            ro_only,
+                            caps.cap_buf,
+                        ));
+                    }
+                    Err(_) => {
+                        actions.push(PendingAction::ImmediateErr {
+                            io_id: sub_io,
+                            code: CMD_ERR_CAP_DENIED,
+                            count_deny: true,
+                        });
+                    }
+                }
+            }
+        }
+        do_out_buf[..out_len].zeroize();
+        execute_pending_actions(
+            worker_id,
+            engine,
+            app_name,
+            slot,
+            ack_ptr,
+            caps,
+            rest_do_bufs,
+            do_calls_by_target,
+            next_do_mask,
+            do_deadline_ms,
+            actions,
+            &mut turn_inputs,
+        );
+        if turn_inputs.is_empty() {
+            reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoEmptyBatch");
+            if lock_rw {
+                release_do_lock_best_effort(caps, full_key.as_bytes());
+            }
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_IO,
+            };
+        }
+    }
+
+    reset_object(worker_id, engine, app_name, slot, target_idx, ack_ptr, "DoTooManyTurns");
+    if lock_rw {
+        release_do_lock_best_effort(caps, full_key.as_bytes());
+    }
+    TurnInput::Err {
+        io_id,
+        code: CMD_ERR_IO,
     }
 }
 
@@ -1726,12 +2666,8 @@ fn run_multi_turn(
     slot: &mut AppSlot,
     obj_idx: usize,
     ack_ptr: *const WorkerAckShm,
-    deploy_shm: *const DeployShm,
-    worker_bit: u32,
-    tls_sq: &mut NetSqProducer,
-    tls_cq: &mut NetCqConsumer,
-    tls_buf: &mut [u8],
-    next_cap_req_id: &mut u64,
+    caps: &mut CapChannels<'_>,
+    do_bufs: &mut [DoIoBufPair],
     req_id: u64,
     max_turns: usize,
     first_in_len: usize,
@@ -1764,7 +2700,7 @@ fn run_multi_turn(
                 } => encode_user_cap_done(in_buf, io_id, status, &payload),
             };
             let Some(n) = encoded else {
-                in_buf[..cur_in_len].zeroize();
+                in_buf.zeroize();
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "EncodeErr");
                 return make_cqe(req_id, 500, b"worker error\n");
             };
@@ -1814,6 +2750,7 @@ fn run_multi_turn(
         };
 
         let Some(iter) = CmdBatchIter::new(&out_buf[..out_len]) else {
+            out_buf[..out_len].zeroize();
             reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "BadCmd");
             return make_cqe(req_id, 500, b"worker bad cmd\n");
         };
@@ -1888,8 +2825,9 @@ fn run_multi_turn(
                 | ActorCmd::BlockWrite { .. }
                 | ActorCmd::BlockFlush { .. }
                 | ActorCmd::SendPeer { .. }
-                | ActorCmd::EgressHttp { .. } => {
-                    // System-only commands are immediately fatal for user workers!
+                | ActorCmd::EgressHttp { .. }
+                | ActorCmd::ReplyDo { .. } => {
+                    // System-only / DO-only commands are immediately fatal for HTTP workers!
                     batch_fatal = Some(("ForbiddenSysCmd", true));
                     break;
                 }
@@ -1897,6 +2835,7 @@ fn run_multi_turn(
         }
 
         if let Some((reason, is_cap_deny)) = batch_fatal {
+            out_buf[..out_len].zeroize();
             if is_cap_deny {
                 unsafe {
                     (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
@@ -1907,68 +2846,72 @@ fn run_multi_turn(
         }
 
         if let Some(cqe) = reply {
+            out_buf[..out_len].zeroize();
             return cqe;
         }
 
-        // Pass 2: Authorize and dispatch buffered `UserCap`s through the single sealed `CapGate`.
-        let obj = &slot.objects[obj_idx];
-        for raw_cap in pending_caps {
-            let io_id = raw_cap.io_id;
-            let per_target_calls = extract_do_target_obj(raw_cap.target)
-                .and_then(|t| do_calls_by_target.get(t).copied())
-                .unwrap_or(0);
-            let caller = CallerContext {
-                app_name,
-                object_name: obj.name.as_str(),
-                object_kind: obj.kind,
-                caps: &obj.caps,
-                instance_key: None,
-                auth_sub: None,
-                do_calls_used: per_target_calls,
-            };
-            match CapGate::authorize(&caller, raw_cap) {
-                Ok(auth) => {
-                    if let AuthorizedCapKind::CallDo { target_object, .. } = auth.kind() {
-                        let entry = do_calls_by_target
-                            .entry(String::from(*target_object))
-                            .or_insert(0);
-                        *entry = entry.saturating_add(1);
-                    }
-                    let result = dispatch_authorized_cap(
-                        auth,
-                        slot.version,
-                        obj.name.as_str(),
-                        io_id,
-                        req_deadline_ms,
-                        deploy_shm,
-                        worker_bit,
-                        tls_sq,
-                        tls_cq,
-                        tls_buf,
-                        next_cap_req_id,
-                    );
-                    if let TurnInput::Err {
-                        code: CMD_ERR_CAP_DENIED,
-                        ..
-                    } = result
-                    {
-                        unsafe {
-                            (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+        // Pass 2: Authorize & plan ALL buffered `UserCap`s through the single sealed `CapGate`,
+        // then execute sequentially in exact `0..len` batch order!
+        let mut actions: Vec<PendingAction> = Vec::with_capacity(pending_caps.len());
+        {
+            let obj = &slot.objects[obj_idx];
+            for raw_cap in pending_caps {
+                let io_id = raw_cap.io_id;
+                let per_target_calls = extract_do_target_obj(raw_cap.target)
+                    .and_then(|t| do_calls_by_target.get(t).copied())
+                    .unwrap_or(0);
+                let caller = CallerContext {
+                    app_name,
+                    object_name: obj.name.as_str(),
+                    object_kind: obj.kind,
+                    caps: &obj.caps,
+                    instance_key: None,
+                    auth_sub: None,
+                    do_calls_used: per_target_calls,
+                };
+                match CapGate::authorize(&caller, raw_cap) {
+                    Ok(auth) => {
+                        if let AuthorizedCapKind::CallDo { target_object, .. } = auth.kind() {
+                            let entry = do_calls_by_target
+                                .entry(String::from(*target_object))
+                                .or_insert(0);
+                            *entry = entry.saturating_add(1);
                         }
+                        actions.push(plan_authorized_cap(
+                            auth,
+                            slot.version,
+                            obj.name.as_str(),
+                            io_id,
+                            req_deadline_ms,
+                            false,
+                            caps.cap_buf,
+                        ));
                     }
-                    turn_inputs.push_back(result);
-                }
-                Err(_) => {
-                    unsafe {
-                        (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                    Err(_) => {
+                        actions.push(PendingAction::ImmediateErr {
+                            io_id,
+                            code: CMD_ERR_CAP_DENIED,
+                            count_deny: true,
+                        });
                     }
-                    turn_inputs.push_back(TurnInput::Err {
-                        io_id,
-                        code: CMD_ERR_CAP_DENIED,
-                    });
                 }
             }
         }
+        out_buf[..out_len].zeroize();
+        execute_pending_actions(
+            worker_id,
+            engine,
+            app_name,
+            slot,
+            ack_ptr,
+            caps,
+            do_bufs,
+            &mut do_calls_by_target,
+            0,
+            req_deadline_ms,
+            actions,
+            &mut turn_inputs,
+        );
 
         if turn_inputs.is_empty() {
             reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "EmptyBatch");
@@ -2000,6 +2943,7 @@ fn reset_object(
     );
     // Drop ONLY the targeted object's poisoned Store FIRST to reclaim linear memory before re-instantiating!
     slot.objects[obj_idx].inst = None;
+    slot.objects[obj_idx].last_do_key = None;
     let _ = slot.objects[obj_idx].instantiate_fresh(engine, &slot.modules);
 }
 

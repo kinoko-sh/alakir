@@ -353,6 +353,10 @@ pub const WASM_CAP_BLK_EP: CapSlot = CapSlot(2);
 pub const WASM_CAP_SHM_BLK: CapSlot = CapSlot(3);
 pub const WASM_CAP_TLS_EP: CapSlot = CapSlot(4);
 pub const WASM_CAP_SHM_TLS: CapSlot = CapSlot(5);
+pub const WASM_CAP_SHM_W0: CapSlot = CapSlot(6);
+pub const WASM_CAP_SHM_W1: CapSlot = CapSlot(7);
+pub const WASM_CAP_WORKER0_EP: CapSlot = CapSlot(8);
+pub const WASM_CAP_WORKER1_EP: CapSlot = CapSlot(9);
 
 /// Well-known capability slots granted by `supervisor` to `tlsd` (ZERO MMIO/DMA/disk/Wasm caps!).
 pub const TLSD_CAP_EP: CapSlot = CapSlot(0);
@@ -375,6 +379,8 @@ pub const WORKER_CAP_SHM_DEPLOY: CapSlot = CapSlot(2);
 pub const WORKER_CAP_SHM_ACK: CapSlot = CapSlot(3);
 pub const WORKER_CAP_TLS_EP: CapSlot = CapSlot(4);
 pub const WORKER_CAP_SHM_TLS: CapSlot = CapSlot(5);
+pub const WORKER_CAP_SHM_SYS: CapSlot = CapSlot(6);
+pub const WORKER_CAP_SYS_EP: CapSlot = CapSlot(7);
 
 /// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
 /// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
@@ -383,11 +389,14 @@ pub const WASM_BLK_BADGE: Badge = Badge(2);
 pub const NETD_WASM_BADGE: Badge = Badge(1 << 0);
 pub const BLKD_WASM_BADGE: Badge = Badge(1 << 1);
 pub const TLSD_WASM_BADGE: Badge = Badge(1 << 2);
+pub const WORKER0_WASM_BADGE: Badge = Badge(1 << 3);
+pub const WORKER1_WASM_BADGE: Badge = Badge(1 << 4);
 pub const NETD_TLSD_BADGE: Badge = Badge(1 << 0);
 pub const WASM_TLSD_BADGE: Badge = Badge(1 << 1);
 pub const WORKER_TLSD_BADGE: Badge = Badge(1 << 2);
 pub const NETD_WORKER_BADGE: Badge = Badge(1 << 0);
 pub const TLSD_WORKER_BADGE: Badge = Badge(1 << 1);
+pub const WASM_WORKER_BADGE: Badge = Badge(1 << 2);
 
 /// Block layout granted to `wasm-sys` by `blkd` (relative to `wasm-sys`'s region start):
 /// - `0..4`: `counter-actor` app data

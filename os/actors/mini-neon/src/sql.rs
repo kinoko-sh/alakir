@@ -20,27 +20,33 @@ pub enum Stmt {
     Unsupported(&'static str),
     CreateTable {
         table: String,
+        if_not_exists: bool,
         cols: Vec<String>,
         col_types: Vec<ColType>,
     },
     Insert {
         table: String,
+        cols: Option<Vec<String>>,
         vals: Vec<String>,
     },
     Select {
         table: String,
-        filter: Option<(String, String)>,
+        /// `None` => `SELECT *`, `Some(cols)` => explicit column projection.
+        proj: Option<Vec<String>>,
+        filters: Vec<(String, String)>,
+        /// Optional `(column, descending)` sort.
+        order_by: Option<(String, bool)>,
+        limit: Option<usize>,
         at_lsn: Option<Lsn>,
     },
     Update {
         table: String,
-        set_col: String,
-        set_val: String,
-        filter: Option<(String, String)>,
+        sets: Vec<(String, String)>,
+        filters: Vec<(String, String)>,
     },
     Delete {
         table: String,
-        filter: Option<(String, String)>,
+        filters: Vec<(String, String)>,
     },
     Branch {
         new_branch: String,
@@ -62,10 +68,63 @@ pub struct ParsedSql {
 fn unquote(raw: &str) -> Result<String, &'static str> {
     let s = raw.trim();
     let val = if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        s[1..s.len() - 1].replace("''", "'")
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Err("unescaped quote in string literal");
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1].replace("\"\"", "\"")
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    return Err("unescaped double quote in literal");
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
+        if s.is_empty() {
+            return Err("empty value");
+        }
+        let is_num = {
+            let b = s.as_bytes();
+            let digits = if b[0] == b'-' { &b[1..] } else { b };
+            let mut dots = 0usize;
+            !digits.is_empty()
+                && digits.iter().all(|&c| {
+                    if c == b'.' {
+                        dots += 1;
+                        dots <= 1
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                })
+                && !digits.starts_with(b".")
+                && !digits.ends_with(b".")
+        };
+        let is_simple_word = s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !is_num && !is_simple_word {
+            return Err("unsupported SQL expression");
+        }
         s.to_string()
     };
     if val
@@ -81,6 +140,7 @@ fn split_csv(raw: &str) -> Result<Vec<String>, &'static str> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
+    let mut saw_comma = false;
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -94,8 +154,13 @@ fn split_csv(raw: &str) -> Result<Vec<String>, &'static str> {
                 }
             }
             ',' if !in_quote => {
-                parts.push(cur.trim().to_string());
+                let t = cur.trim();
+                if t.is_empty() {
+                    return Err("empty CSV item");
+                }
+                parts.push(t.to_string());
                 cur.clear();
+                saw_comma = true;
             }
             _ => cur.push(ch),
         }
@@ -103,20 +168,51 @@ fn split_csv(raw: &str) -> Result<Vec<String>, &'static str> {
     if in_quote {
         return Err("unterminated string literal");
     }
-    if !cur.trim().is_empty() {
-        parts.push(cur.trim().to_string());
+    let tail = cur.trim();
+    if tail.is_empty() {
+        if saw_comma {
+            return Err("trailing comma in list");
+        }
+    } else {
+        parts.push(tail.to_string());
     }
     Ok(parts)
 }
 
 fn parse_eq_clause(raw: &str) -> Result<(String, String), &'static str> {
     let (lhs, rhs) = raw.split_once('=').ok_or("expected col = val")?;
-    let col = lhs.trim().to_ascii_lowercase();
+    let lhs_t = lhs.trim();
+    if lhs_t.ends_with('!') || lhs_t.ends_with('<') || lhs_t.ends_with('>') {
+        return Err("only '=' predicates are supported");
+    }
+    let col = lhs_t.to_ascii_lowercase();
     let val = unquote(rhs)?;
-    if col.is_empty() {
-        return Err("empty column name");
+    if !is_valid_ident(&col) {
+        return Err("invalid column name in predicate");
     }
     Ok((col, val))
+}
+
+/// Parse one or more `col = val` predicates joined by `AND` (quote-aware, up to 8 predicates).
+fn parse_where_and(raw: &str) -> Result<Vec<(String, String)>, &'static str> {
+    let mut out = Vec::new();
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Err("empty WHERE clause");
+    }
+    loop {
+        if out.len() >= 8 {
+            return Err("too many WHERE predicates");
+        }
+        if let Some(idx) = find_keyword_ci(rest, " AND ") {
+            out.push(parse_eq_clause(&rest[..idx])?);
+            rest = rest[idx + 5..].trim();
+        } else {
+            out.push(parse_eq_clause(rest)?);
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Quote-aware ASCII case-insensitive keyword search (never matches inside `'...'` literals).
@@ -232,6 +328,56 @@ fn parse_safe_set(rest: &str) -> Stmt {
     }
 }
 
+/// Collapse unquoted ASCII whitespace (`\t`, `\r`, `\n`) to single `' '` while preserving `'...'`.
+fn normalize_unquoted_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_quote = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            out.push(ch);
+            if in_quote && chars.peek() == Some(&'\'') {
+                out.push(chars.next().unwrap());
+            } else {
+                in_quote = !in_quote;
+            }
+        } else if !in_quote && matches!(ch, '\t' | '\r' | '\n') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Find `" VALUES"` followed strictly by whitespace or `'('` outside quotes.
+fn find_values_kw(s: &str) -> Option<usize> {
+    let sb = s.as_bytes();
+    let kb = b" VALUES";
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < sb.len() {
+        if sb[i] == b'\'' {
+            if in_quote && i + 1 < sb.len() && sb[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote
+            && i + kb.len() < sb.len()
+            && sb[i..i + kb.len()].eq_ignore_ascii_case(kb)
+            && matches!(sb[i + kb.len()], b' ' | b'(')
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Strip an optional leading `public.` schema qualifier from a lowercased table name.
 fn normalize_table_ident(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
@@ -335,6 +481,9 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         }
         CatalogParse::NotCatalog => {}
     }
+    let norm_owned = normalize_unquoted_ws(s);
+    let s = norm_owned.trim();
+    let upper = s.to_ascii_uppercase();
     if upper == "FLUSH S3" {
         return Ok(ParsedSql {
             fence_override,
@@ -372,10 +521,18 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         });
     }
     if upper.starts_with("CREATE TABLE ") {
-        let rest = s[13..].trim();
+        let mut rest = s[13..].trim();
+        let if_not_exists = if rest.len() >= 14
+            && rest.as_bytes()[..14].eq_ignore_ascii_case(b"IF NOT EXISTS ")
+        {
+            rest = rest[14..].trim();
+            true
+        } else {
+            false
+        };
         let open = rest.find('(').ok_or("missing '(' in CREATE TABLE")?;
         let close = rest.rfind(')').ok_or("missing ')' in CREATE TABLE")?;
-        if close <= open {
+        if close <= open || !rest[close + 1..].trim().is_empty() {
             return Err("malformed column list");
         }
         let table = normalize_table_ident(&rest[..open]);
@@ -405,6 +562,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             fence_override,
             stmt: Stmt::CreateTable {
                 table,
+                if_not_exists,
                 cols,
                 col_types,
             },
@@ -412,19 +570,37 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
     }
     if upper.starts_with("INSERT INTO ") {
         let rest = s[12..].trim();
-        let v_idx = find_keyword_ci(rest, " VALUES").ok_or("missing VALUES")?;
+        let v_idx = find_values_kw(rest).ok_or("missing VALUES")?;
         let table_part = rest[..v_idx].trim();
-        if table_part.contains('(') {
-            return Err("explicit column list in INSERT not supported");
-        }
-        let table = normalize_table_ident(table_part);
+        let (table_str, insert_cols) = if let Some(open) = table_part.find('(') {
+            let close = table_part.rfind(')').ok_or("missing ')' in INSERT column list")?;
+            if close <= open || !table_part[close + 1..].trim().is_empty() {
+                return Err("malformed INSERT column list");
+            }
+            let raw_cols = split_csv(&table_part[open + 1..close])?;
+            if raw_cols.is_empty() || raw_cols.len() > MAX_COLS {
+                return Err("invalid INSERT column count");
+            }
+            let mut cols = Vec::with_capacity(raw_cols.len());
+            for c in raw_cols {
+                let cname = c.trim().to_ascii_lowercase();
+                if !is_valid_ident(&cname) || cols.iter().any(|e| e == &cname) {
+                    return Err("invalid or duplicate INSERT column");
+                }
+                cols.push(cname);
+            }
+            (table_part[..open].trim(), Some(cols))
+        } else {
+            (table_part, None)
+        };
+        let table = normalize_table_ident(table_str);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
         }
         let val_part = rest[v_idx + 7..].trim();
         let open = val_part.find('(').ok_or("missing '(' after VALUES")?;
         let close = val_part.rfind(')').ok_or("missing ')' after VALUES")?;
-        if close <= open {
+        if close <= open || !val_part[close + 1..].trim().is_empty() {
             return Err("malformed VALUES");
         }
         let mut vals = Vec::new();
@@ -434,18 +610,86 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         if vals.is_empty() || vals.len() > MAX_COLS {
             return Err("invalid VALUES count");
         }
+        if let Some(ref cols) = insert_cols
+            && cols.len() != vals.len()
+        {
+            return Err("INSERT column/value count mismatch");
+        }
         return Ok(ParsedSql {
             fence_override,
-            stmt: Stmt::Insert { table, vals },
+            stmt: Stmt::Insert {
+                table,
+                cols: insert_cols,
+                vals,
+            },
         });
     }
-    if upper.starts_with("SELECT * FROM ") {
-        let (head, at_lsn) = parse_at_lsn(&s[14..])?;
-        let (table_str, filter) = if let Some(w_idx) = find_keyword_ci(head, " WHERE ") {
-            (head[..w_idx].trim(), Some(parse_eq_clause(&head[w_idx + 7..])?))
+    if upper.starts_with("SELECT ")
+        && let Some(from_idx) = find_keyword_ci(&s[7..], " FROM ")
+    {
+        let after_sel = &s[7..];
+        let proj_raw = after_sel[..from_idx].trim();
+        let proj = if proj_raw == "*" {
+            None
         } else {
-            (head.trim(), None)
+            let parts = split_csv(proj_raw)?;
+            if parts.is_empty() || parts.len() > MAX_COLS {
+                return Err("invalid SELECT projection");
+            }
+            let mut cols = Vec::with_capacity(parts.len());
+            for p in parts {
+                let cname = p.trim().to_ascii_lowercase();
+                if !is_valid_ident(&cname) {
+                    return Err("invalid SELECT column");
+                }
+                cols.push(cname);
+            }
+            Some(cols)
         };
+        let after_from = after_sel[from_idx + 6..].trim();
+        // Peel optional `LIMIT n` from the tail.
+        let (before_limit, limit) = if let Some(l_idx) = find_keyword_ci(after_from, " LIMIT ") {
+            let n = after_from[l_idx + 7..]
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "invalid LIMIT")?;
+            (after_from[..l_idx].trim(), Some(n))
+        } else {
+            (after_from, None)
+        };
+        // Peel optional `ORDER BY col [ASC|DESC]` from the tail.
+        let (before_order, order_by) =
+            if let Some(o_idx) = find_keyword_ci(before_limit, " ORDER BY ") {
+                let ob_str = before_limit[o_idx + 10..].trim();
+                let mut ob_parts = ob_str.split_whitespace();
+                let col = ob_parts.next().ok_or("missing ORDER BY column")?.to_ascii_lowercase();
+                if !is_valid_ident(&col) {
+                    return Err("invalid ORDER BY column");
+                }
+                let desc = match ob_parts.next() {
+                    None => false,
+                    Some(dir) if dir.eq_ignore_ascii_case("ASC") => false,
+                    Some(dir) if dir.eq_ignore_ascii_case("DESC") => true,
+                    Some(_) => return Err("invalid ORDER BY direction"),
+                };
+                if ob_parts.next().is_some() {
+                    return Err("unsupported multi-column ORDER BY");
+                }
+                (before_limit[..o_idx].trim(), Some((col, desc)))
+            } else {
+                (before_limit, None)
+            };
+        // Peel optional `WHERE ...` (supports `c1 = v1 AND c2 = v2 ...`).
+        let (before_where, filters) = if let Some(w_idx) = find_keyword_ci(before_order, " WHERE ")
+        {
+            (
+                before_order[..w_idx].trim(),
+                parse_where_and(&before_order[w_idx + 7..])?,
+            )
+        } else {
+            (before_order, Vec::new())
+        };
+        let (table_str, at_lsn) = parse_at_lsn(before_where)?;
         let table = normalize_table_ident(table_str);
         if !is_valid_ident(&table) {
             return Err("invalid table name");
@@ -454,7 +698,10 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             fence_override,
             stmt: Stmt::Select {
                 table,
-                filter,
+                proj,
+                filters,
+                order_by,
+                limit,
                 at_lsn,
             },
         });
@@ -467,31 +714,40 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
             return Err("invalid table name");
         }
         let after_set = &rest[set_idx + 5..];
-        let (set_part, filter) = if let Some(w_idx) = find_keyword_ci(after_set, " WHERE ") {
+        let (set_part, filters) = if let Some(w_idx) = find_keyword_ci(after_set, " WHERE ") {
             (
                 after_set[..w_idx].trim(),
-                Some(parse_eq_clause(&after_set[w_idx + 7..])?),
+                parse_where_and(&after_set[w_idx + 7..])?,
             )
         } else {
-            (after_set.trim(), None)
+            (after_set.trim(), Vec::new())
         };
-        let (set_col, set_val) = parse_eq_clause(set_part)?;
+        let raw_sets = split_csv(set_part)?;
+        if raw_sets.is_empty() || raw_sets.len() > MAX_COLS {
+            return Err("invalid SET clause");
+        }
+        let mut sets = Vec::with_capacity(raw_sets.len());
+        for s_item in raw_sets {
+            sets.push(parse_eq_clause(&s_item)?);
+        }
         return Ok(ParsedSql {
             fence_override,
             stmt: Stmt::Update {
                 table,
-                set_col,
-                set_val,
-                filter,
+                sets,
+                filters,
             },
         });
     }
     if upper.starts_with("DELETE FROM ") {
         let rest = s[12..].trim();
-        let (table_str, filter) = if let Some(w_idx) = find_keyword_ci(rest, " WHERE ") {
-            (rest[..w_idx].trim(), Some(parse_eq_clause(&rest[w_idx + 7..])?))
+        let (table_str, filters) = if let Some(w_idx) = find_keyword_ci(rest, " WHERE ") {
+            (
+                rest[..w_idx].trim(),
+                parse_where_and(&rest[w_idx + 7..])?,
+            )
         } else {
-            (rest.trim(), None)
+            (rest.trim(), Vec::new())
         };
         let table = normalize_table_ident(table_str);
         if !is_valid_ident(&table) {
@@ -499,7 +755,7 @@ pub fn parse_sql(input: &str) -> Result<ParsedSql, &'static str> {
         }
         return Ok(ParsedSql {
             fence_override,
-            stmt: Stmt::Delete { table, filter },
+            stmt: Stmt::Delete { table, filters },
         });
     }
     Err("unsupported SQL statement")

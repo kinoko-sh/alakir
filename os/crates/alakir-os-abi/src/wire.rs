@@ -4,13 +4,15 @@
 //! Every decoder enforces exact byte length (zero trailing bytes) and checked arithmetic.
 
 use crate::{
-    BLOCK_SIZE, EGRESS_METHOD_ALL_MASK, EGRESS_METHOD_GET, EGRESS_METHOD_HEAD,
-    MAX_DEPLOY_APP_NAME_LEN, MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_HEADER_BYTES,
+    BLOCK_SIZE, DO_MODE_ALL_MASK, DO_STATE_OP_GET, DO_STATE_OP_PUT, EGRESS_METHOD_ALL_MASK,
+    EGRESS_METHOD_GET, EGRESS_METHOD_HEAD, MAX_DEPLOY_APP_NAME_LEN, MAX_DO_KEY_LEN,
+    MAX_DO_STATE_BYTES, MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_HEADER_BYTES,
     MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_REQ_BODY_LEN_V2, MAX_HTTP_RESP_BODY_LEN_V2, MAX_PEER_MSG_LEN,
     MAX_PG_BRANCH_LEN, MAX_PG_QUERY_LEN, MAX_USER_ACTOR_IO_LEN, MAX_USER_CMD_PAYLOAD_LEN,
-    MAX_USER_CMD_TARGET_LEN, MAX_USER_EGRESS_RESP_BYTES, OS_MAX_REPLY_TIMEOUT_MS,
-    is_valid_app_name, is_valid_cmd_err_code, is_valid_egress_request_path, is_valid_hostname,
-    is_valid_secret_name, validate_http_headers_wire,
+    MAX_USER_CMD_TARGET_LEN, MAX_USER_DB_SQL_LEN, MAX_USER_DB_TIMELINE_LEN,
+    MAX_USER_EGRESS_RESP_BYTES, OS_MAX_DB_MAX_ROWS, OS_MAX_REPLY_TIMEOUT_MS, is_valid_app_name,
+    is_valid_cmd_err_code, is_valid_egress_request_path, is_valid_hostname, is_valid_lease_key,
+    is_valid_method_name, is_valid_secret_name, is_valid_sql_ident, validate_http_headers_wire,
 };
 
 /// Tags for `ActorInput` encoded into Wasm linear memory (and `NetSqe::data[0]`).
@@ -26,6 +28,9 @@ pub const TAG_IN_PG_QUERY: u8 = 9;
 pub const TAG_IN_HTTP_REQ_V2: u8 = 10;
 pub const TAG_IN_CMD_ERR: u8 = 16;
 pub const TAG_IN_USER_CAP_DONE: u8 = 17;
+pub const TAG_IN_DO_CALL: u8 = 18;
+pub const TAG_IN_USER_DB_QUERY: u8 = 19;
+pub const TAG_IN_DO_STATE_OP: u8 = 20;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -35,6 +40,7 @@ pub const TAG_CMD_REPLY_HTTP: u8 = 4;
 pub const TAG_CMD_SEND_PEER: u8 = 5;
 pub const TAG_CMD_EGRESS_HTTP: u8 = 6;
 pub const TAG_CMD_REPLY_HTTP_V2: u8 = 7;
+pub const TAG_CMD_REPLY_DO: u8 = 8;
 pub const TAG_CMD_CALL_DO: u8 = 16;
 pub const TAG_CMD_CAST_DO: u8 = 17;
 pub const TAG_CMD_QUERY_DB: u8 = 18;
@@ -122,6 +128,34 @@ pub enum ActorInput<'a> {
         status: u16,
         payload: &'a [u8],
     },
+    /// Intra-app Durable Object invocation delivered to `[do.<name>]` in `wasm-worker`.
+    DoCall {
+        call_id: u64,
+        mode: u8,
+        now_unix_ms: u64,
+        rand_seed: [u8; 32],
+        key: &'a [u8],
+        method: &'a [u8],
+        state: &'a [u8],
+        payload: &'a [u8],
+    },
+    /// Capability-authorized per-app SQL query delivered by `wasm-sys` into `mini-neon`.
+    UserDbQuery {
+        req_id: u64,
+        timeline: &'a [u8],
+        sql: &'a [u8],
+        max_rows: u32,
+        scope_col: &'a [u8],
+        scope_val: &'a [u8],
+    },
+    /// Durable Object state load/CAS-store delivered by `wasm-sys` into `mini-neon`.
+    DoStateOp {
+        req_id: u64,
+        op: u8,
+        key: &'a [u8],
+        expected_ver: u64,
+        state: &'a [u8],
+    },
 }
 
 /// Unified borrowed HTTP request view returned by [`ActorInput::as_http_req`].
@@ -208,6 +242,14 @@ pub enum ActorCmd<'a> {
         req_id: u64,
         status: u16,
         headers: &'a [u8],
+        body: &'a [u8],
+    },
+    /// Durable Object reply emitted by `[do.<name>]` for an active `ActorInput::DoCall`.
+    ReplyDo {
+        call_id: u64,
+        status: u16,
+        save_state: bool,
+        state: &'a [u8],
         body: &'a [u8],
     },
     SendPeer {
@@ -760,6 +802,240 @@ pub fn decode_worker_cap_req(buf: &[u8]) -> Option<WorkerCapReq<'_>> {
     Some(req)
 }
 
+/// Wire opcodes spoken between `wasm-worker-{0,1}` (client) and `wasm-sys` (server) over `SHM_SYS_WORKER{0,1}`.
+pub const WORKER_SYS_OP_QUERY_DB: u8 = 1;
+pub const WORKER_SYS_OP_DO_GET: u8 = 2;
+pub const WORKER_SYS_OP_DO_PUT: u8 = 3;
+pub const WORKER_SYS_OP_DO_UNLOCK: u8 = 4;
+
+/// Decoded capability IPC request sent by `wasm-worker` to `wasm-sys` (`mini-neon`) after `CapGate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerSysReq<'a> {
+    QueryDb {
+        timeline: &'a [u8],
+        sql: &'a [u8],
+        max_rows: u32,
+        scope_col: &'a [u8],
+        scope_val: &'a [u8],
+    },
+    DoGet {
+        full_key: &'a [u8],
+        lock_rw: bool,
+    },
+    DoPut {
+        full_key: &'a [u8],
+        expected_ver: u64,
+        state: &'a [u8],
+    },
+    DoUnlock {
+        full_key: &'a [u8],
+    },
+}
+
+/// Validate a user DB timeline identifier (`u/<app>/<db>/<branch>`, supporting hierarchical
+/// branches like `pr/42`, strictly disjoint from `:5432` system branch names which never contain `/`).
+pub fn is_valid_user_db_timeline(tl: &[u8]) -> bool {
+    if tl.len() < 7 || tl.len() > MAX_USER_DB_TIMELINE_LEN || !tl.starts_with(b"u/") {
+        return false;
+    }
+    let rest = &tl[2..];
+    let mut parts = rest.splitn(3, |&b| b == b'/');
+    let (Some(app), Some(db), Some(br)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    is_valid_app_name(app) && is_valid_app_name(db) && is_valid_lease_key(br) && br.len() <= 32
+}
+
+/// Validate a composite Durable Object storage key (`<app>:<obj>:<instance_key>`).
+pub fn is_valid_do_full_key(k: &[u8]) -> bool {
+    if k.len() < 5 || k.len() > MAX_DO_KEY_LEN + 68 {
+        return false;
+    }
+    let Some(c1) = k.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let app = &k[..c1];
+    let rest = &k[c1 + 1..];
+    let Some(c2) = rest.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let obj = &rest[..c2];
+    let inst = &rest[c2 + 1..];
+    is_valid_app_name(app)
+        && is_valid_app_name(obj)
+        && !inst.is_empty()
+        && inst.len() <= MAX_DO_KEY_LEN
+        && is_valid_lease_key(inst)
+}
+
+pub fn encode_worker_sys_query_db(
+    buf: &mut [u8],
+    timeline: &[u8],
+    sql: &[u8],
+    max_rows: u32,
+    scope_col: &[u8],
+    scope_val: &[u8],
+) -> Option<usize> {
+    if !is_valid_user_db_timeline(timeline)
+        || sql.is_empty()
+        || sql.len() > MAX_USER_DB_SQL_LEN
+        || max_rows == 0
+        || max_rows > OS_MAX_DB_MAX_ROWS
+    {
+        return None;
+    }
+    if scope_col.is_empty() != scope_val.is_empty() {
+        return None;
+    }
+    if !scope_col.is_empty()
+        && (!is_valid_sql_ident(scope_col)
+            || scope_val.len() > MAX_DO_KEY_LEN
+            || scope_val.iter().any(|&b| b < 0x20 || b == 0x7F))
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_SYS_OP_QUERY_DB)?;
+    w.u8(u8::try_from(timeline.len()).ok()?)?;
+    w.bytes(timeline)?;
+    w.u32(max_rows)?;
+    w.u8(u8::try_from(scope_col.len()).ok()?)?;
+    w.bytes(scope_col)?;
+    w.u8(u8::try_from(scope_val.len()).ok()?)?;
+    w.bytes(scope_val)?;
+    w.u16(u16::try_from(sql.len()).ok()?)?;
+    w.bytes(sql)?;
+    Some(w.finish())
+}
+
+pub fn encode_worker_sys_do_get(buf: &mut [u8], full_key: &[u8], lock_rw: bool) -> Option<usize> {
+    if !is_valid_do_full_key(full_key) {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_SYS_OP_DO_GET)?;
+    w.u8(u8::from(lock_rw))?;
+    w.u16(u16::try_from(full_key.len()).ok()?)?;
+    w.bytes(full_key)?;
+    Some(w.finish())
+}
+
+pub fn encode_worker_sys_do_unlock(buf: &mut [u8], full_key: &[u8]) -> Option<usize> {
+    if !is_valid_do_full_key(full_key) {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_SYS_OP_DO_UNLOCK)?;
+    w.u16(u16::try_from(full_key.len()).ok()?)?;
+    w.bytes(full_key)?;
+    Some(w.finish())
+}
+
+pub fn encode_worker_sys_do_put(
+    buf: &mut [u8],
+    full_key: &[u8],
+    expected_ver: u64,
+    state: &[u8],
+) -> Option<usize> {
+    if !is_valid_do_full_key(full_key) || state.len() > MAX_DO_STATE_BYTES {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_SYS_OP_DO_PUT)?;
+    w.u16(u16::try_from(full_key.len()).ok()?)?;
+    w.bytes(full_key)?;
+    w.u64(expected_ver)?;
+    w.u16(u16::try_from(state.len()).ok()?)?;
+    w.bytes(state)?;
+    Some(w.finish())
+}
+
+pub fn decode_worker_sys_req(buf: &[u8]) -> Option<WorkerSysReq<'_>> {
+    let mut r = WireReader::new(buf);
+    let op = r.u8()?;
+    let req = match op {
+        WORKER_SYS_OP_QUERY_DB => {
+            let tlen = r.u8()? as usize;
+            let timeline = r.bytes(tlen)?;
+            if !is_valid_user_db_timeline(timeline) {
+                return None;
+            }
+            let max_rows = r.u32()?;
+            if max_rows == 0 || max_rows > OS_MAX_DB_MAX_ROWS {
+                return None;
+            }
+            let sclen = r.u8()? as usize;
+            let scope_col = r.bytes(sclen)?;
+            let svlen = r.u8()? as usize;
+            let scope_val = r.bytes(svlen)?;
+            if scope_col.is_empty() != scope_val.is_empty() {
+                return None;
+            }
+            if !scope_col.is_empty()
+                && (!is_valid_sql_ident(scope_col)
+                    || scope_val.len() > MAX_DO_KEY_LEN
+                    || scope_val.iter().any(|&b| b < 0x20 || b == 0x7F))
+            {
+                return None;
+            }
+            let qlen = r.u16()? as usize;
+            if qlen == 0 || qlen > MAX_USER_DB_SQL_LEN {
+                return None;
+            }
+            let sql = r.bytes(qlen)?;
+            WorkerSysReq::QueryDb {
+                timeline,
+                sql,
+                max_rows,
+                scope_col,
+                scope_val,
+            }
+        }
+        WORKER_SYS_OP_DO_GET => {
+            let lock_rw = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let klen = r.u16()? as usize;
+            let full_key = r.bytes(klen)?;
+            if !is_valid_do_full_key(full_key) {
+                return None;
+            }
+            WorkerSysReq::DoGet { full_key, lock_rw }
+        }
+        WORKER_SYS_OP_DO_UNLOCK => {
+            let klen = r.u16()? as usize;
+            let full_key = r.bytes(klen)?;
+            if !is_valid_do_full_key(full_key) {
+                return None;
+            }
+            WorkerSysReq::DoUnlock { full_key }
+        }
+        WORKER_SYS_OP_DO_PUT => {
+            let klen = r.u16()? as usize;
+            let full_key = r.bytes(klen)?;
+            if !is_valid_do_full_key(full_key) {
+                return None;
+            }
+            let expected_ver = r.u64()?;
+            let slen = r.u16()? as usize;
+            if slen > MAX_DO_STATE_BYTES {
+                return None;
+            }
+            let state = r.bytes(slen)?;
+            WorkerSysReq::DoPut {
+                full_key,
+                expected_ver,
+                state,
+            }
+        }
+        _ => return None,
+    };
+    r.finish_exact()?;
+    Some(req)
+}
+
 /// Encode `ActorInput::HttpReq` (`[TAG | req_id:u64 | mlen:u16 | plen:u16 | blen:u16 | method | path | body]`).
 pub fn encode_http_input(
     buf: &mut [u8],
@@ -944,6 +1220,116 @@ pub fn encode_user_cap_done(
     Some(w.finish())
 }
 
+/// Encode `ActorInput::DoCall` (`TAG_IN_DO_CALL = 18`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_do_call_input(
+    buf: &mut [u8],
+    call_id: u64,
+    mode: u8,
+    now_unix_ms: u64,
+    rand_seed: &[u8; 32],
+    key: &[u8],
+    method: &[u8],
+    state: &[u8],
+    payload: &[u8],
+) -> Option<usize> {
+    if mode.count_ones() != 1
+        || (mode & !DO_MODE_ALL_MASK) != 0
+        || key.is_empty()
+        || key.len() > MAX_DO_KEY_LEN
+        || !is_valid_lease_key(key)
+        || !is_valid_method_name(method)
+        || state.len() > MAX_DO_STATE_BYTES
+        || payload.len() > MAX_USER_CMD_PAYLOAD_LEN
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_DO_CALL)?;
+    w.u64(call_id)?;
+    w.u8(mode)?;
+    w.u64(now_unix_ms)?;
+    w.bytes(rand_seed)?;
+    w.u8(u8::try_from(key.len()).ok()?)?;
+    w.bytes(key)?;
+    w.u8(u8::try_from(method.len()).ok()?)?;
+    w.bytes(method)?;
+    w.u16(u16::try_from(state.len()).ok()?)?;
+    w.bytes(state)?;
+    w.u32(u32::try_from(payload.len()).ok()?)?;
+    w.bytes(payload)?;
+    Some(w.finish())
+}
+
+/// Encode `ActorInput::UserDbQuery` (`TAG_IN_USER_DB_QUERY = 19`).
+pub fn encode_user_db_query_input(
+    buf: &mut [u8],
+    req_id: u64,
+    timeline: &[u8],
+    sql: &[u8],
+    max_rows: u32,
+    scope_col: &[u8],
+    scope_val: &[u8],
+) -> Option<usize> {
+    if !is_valid_user_db_timeline(timeline)
+        || sql.is_empty()
+        || sql.len() > MAX_USER_DB_SQL_LEN
+        || max_rows == 0
+        || max_rows > OS_MAX_DB_MAX_ROWS
+        || scope_col.is_empty() != scope_val.is_empty()
+    {
+        return None;
+    }
+    if !scope_col.is_empty()
+        && (!is_valid_sql_ident(scope_col)
+            || scope_val.len() > MAX_DO_KEY_LEN
+            || scope_val.iter().any(|&b| b < 0x20 || b == 0x7F))
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_USER_DB_QUERY)?;
+    w.u64(req_id)?;
+    w.u8(u8::try_from(timeline.len()).ok()?)?;
+    w.bytes(timeline)?;
+    w.u32(max_rows)?;
+    w.u8(u8::try_from(scope_col.len()).ok()?)?;
+    w.bytes(scope_col)?;
+    w.u8(u8::try_from(scope_val.len()).ok()?)?;
+    w.bytes(scope_val)?;
+    w.u16(u16::try_from(sql.len()).ok()?)?;
+    w.bytes(sql)?;
+    Some(w.finish())
+}
+
+/// Encode `ActorInput::DoStateOp` (`TAG_IN_DO_STATE_OP = 20`).
+pub fn encode_do_state_op_input(
+    buf: &mut [u8],
+    req_id: u64,
+    op: u8,
+    key: &[u8],
+    expected_ver: u64,
+    state: &[u8],
+) -> Option<usize> {
+    if !matches!(op, DO_STATE_OP_GET | DO_STATE_OP_PUT)
+        || !is_valid_do_full_key(key)
+        || state.len() > MAX_DO_STATE_BYTES
+        || (op == DO_STATE_OP_GET && !state.is_empty())
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_DO_STATE_OP)?;
+    w.u64(req_id)?;
+    w.u8(op)?;
+    w.u16(u16::try_from(key.len()).ok()?)?;
+    w.bytes(key)?;
+    w.u64(expected_ver)?;
+    w.u16(u16::try_from(state.len()).ok()?)?;
+    w.bytes(state)?;
+    Some(w.finish())
+}
+
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let mut r = WireReader::new(buf);
     let tag = r.u8()?;
@@ -1076,6 +1462,111 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
                 payload: r.bytes(len)?,
             }
         }
+        TAG_IN_DO_CALL => {
+            let call_id = r.u64()?;
+            let mode = r.u8()?;
+            if mode.count_ones() != 1 || (mode & !DO_MODE_ALL_MASK) != 0 {
+                return None;
+            }
+            let now_unix_ms = r.u64()?;
+            let seed_slice = r.bytes(32)?;
+            let mut rand_seed = [0u8; 32];
+            rand_seed.copy_from_slice(seed_slice);
+            let klen = r.u8()? as usize;
+            let key = r.bytes(klen)?;
+            if key.is_empty() || key.len() > MAX_DO_KEY_LEN || !is_valid_lease_key(key) {
+                return None;
+            }
+            let mlen = r.u8()? as usize;
+            let method = r.bytes(mlen)?;
+            if !is_valid_method_name(method) {
+                return None;
+            }
+            let slen = r.u16()? as usize;
+            if slen > MAX_DO_STATE_BYTES {
+                return None;
+            }
+            let state = r.bytes(slen)?;
+            let plen = r.u32()? as usize;
+            if plen > MAX_USER_CMD_PAYLOAD_LEN {
+                return None;
+            }
+            let payload = r.bytes(plen)?;
+            ActorInput::DoCall {
+                call_id,
+                mode,
+                now_unix_ms,
+                rand_seed,
+                key,
+                method,
+                state,
+                payload,
+            }
+        }
+        TAG_IN_USER_DB_QUERY => {
+            let req_id = r.u64()?;
+            let tlen = r.u8()? as usize;
+            let timeline = r.bytes(tlen)?;
+            if !is_valid_user_db_timeline(timeline) {
+                return None;
+            }
+            let max_rows = r.u32()?;
+            if max_rows == 0 || max_rows > OS_MAX_DB_MAX_ROWS {
+                return None;
+            }
+            let sclen = r.u8()? as usize;
+            let scope_col = r.bytes(sclen)?;
+            let svlen = r.u8()? as usize;
+            let scope_val = r.bytes(svlen)?;
+            if scope_col.is_empty() != scope_val.is_empty() {
+                return None;
+            }
+            if !scope_col.is_empty()
+                && (!is_valid_sql_ident(scope_col)
+                    || scope_val.len() > MAX_DO_KEY_LEN
+                    || scope_val.iter().any(|&b| b < 0x20 || b == 0x7F))
+            {
+                return None;
+            }
+            let qlen = r.u16()? as usize;
+            if qlen == 0 || qlen > MAX_USER_DB_SQL_LEN {
+                return None;
+            }
+            let sql = r.bytes(qlen)?;
+            ActorInput::UserDbQuery {
+                req_id,
+                timeline,
+                sql,
+                max_rows,
+                scope_col,
+                scope_val,
+            }
+        }
+        TAG_IN_DO_STATE_OP => {
+            let req_id = r.u64()?;
+            let op = r.u8()?;
+            if !matches!(op, DO_STATE_OP_GET | DO_STATE_OP_PUT) {
+                return None;
+            }
+            let klen = r.u16()? as usize;
+            let key = r.bytes(klen)?;
+            if !is_valid_do_full_key(key) {
+                return None;
+            }
+            let expected_ver = r.u64()?;
+            let slen = r.u16()? as usize;
+            if slen > MAX_DO_STATE_BYTES || (op == DO_STATE_OP_GET && slen != 0) {
+                return None;
+            }
+            let state = r.bytes(slen)?;
+            ActorInput::DoStateOp {
+                req_id,
+                op,
+                key,
+                expected_ver,
+                state,
+            }
+        }
         _ => return None,
     };
     r.finish_exact()?;
@@ -1149,6 +1640,32 @@ pub fn encode_cmd_reply_http_v2(
     w.u16(hlen)?;
     w.u32(blen)?;
     w.bytes(headers)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
+pub fn encode_cmd_reply_do(
+    buf: &mut [u8],
+    call_id: u64,
+    status: u16,
+    save_state: bool,
+    state: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if state.len() > MAX_DO_STATE_BYTES || body.len() > MAX_USER_EGRESS_RESP_BYTES {
+        return None;
+    }
+    if !save_state && !state.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_CMD_REPLY_DO)?;
+    w.u64(call_id)?;
+    w.u16(status)?;
+    w.u8(u8::from(save_state))?;
+    w.u16(u16::try_from(state.len()).ok()?)?;
+    w.u32(u32::try_from(body.len()).ok()?)?;
+    w.bytes(state)?;
     w.bytes(body)?;
     Some(w.finish())
 }
@@ -1261,6 +1778,28 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
                 req_id,
                 status,
                 headers,
+                body,
+            }
+        }
+        TAG_CMD_REPLY_DO => {
+            let call_id = r.u64()?;
+            let status = r.u16()?;
+            let save_state = r.bool_u8()?;
+            let slen = r.u16()? as usize;
+            let blen = r.u32()? as usize;
+            if slen > MAX_DO_STATE_BYTES
+                || blen > MAX_USER_EGRESS_RESP_BYTES
+                || (!save_state && slen != 0)
+            {
+                return None;
+            }
+            let state = r.bytes(slen)?;
+            let body = r.bytes(blen)?;
+            ActorCmd::ReplyDo {
+                call_id,
+                status,
+                save_state,
+                state,
                 body,
             }
         }
@@ -1461,6 +2000,18 @@ impl<'a> CmdBatchWriter<'a> {
         } else {
             self.push_with(|b| encode_cmd_reply_http_v2(b, req_id, status, headers, body))
         }
+    }
+
+    #[must_use]
+    pub fn push_reply_do(
+        &mut self,
+        call_id: u64,
+        status: u16,
+        save_state: bool,
+        state: &[u8],
+        body: &[u8],
+    ) -> bool {
+        self.push_with(|b| encode_cmd_reply_do(b, call_id, status, save_state, state, body))
     }
 
     #[must_use]

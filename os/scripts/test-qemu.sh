@@ -187,7 +187,7 @@ TOML
     # multi-chunk bundle (`> DEPLOY_SHM_MAX_BUNDLE` = 248 KiB!) (`multi` v3, rolling upgrade from v2!)
     mkdir -p "$BASE_TARGET_DIR/multi-v3-capv2"
     cargo build --offline --manifest-path actors/multi-app/Cargo.toml \
-        --target wasm32-unknown-unknown --features v2,large-io,big-bundle --release
+        --target wasm32-unknown-unknown --features v2,large-io,big-bundle,billing-do --release
     cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-capv2/multi_app.wasm"
     cat > "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" <<'TOML'
 schema = 2
@@ -203,10 +203,19 @@ export = "edge"
 limits = { max_fuel = 4_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 3_500 }
 caps.secrets = ["JWT_SECRET"]
 caps.db = [
-  { db = "main", table = "revenue_events", ops = ["select", "insert"] },
+  { db = "main", table = "items", ops = ["ddl", "select", "insert", "update", "delete"], max_rows = 2 },
+  { db = "main", table = "ledger", ops = ["ddl", "select"] },
+  { db = "main", table = "revenue_events", ops = ["ddl", "select", "insert"] },
+  { db = "main", table = "sessions", ops = ["ddl", "insert"] },
   { db = "main", table = "sessions", ops = ["select"], columns = ["id", "rev"] },
 ]
-caps.dos = ["billing/get_entitlement:ro@acct/*"]
+caps.dos = [
+  "billing/bad_ro_write:ro@acct/*",
+  "billing/get_entitlement:ro@acct/*",
+  "billing/read_ledger:ro@acct/*",
+  "billing/trap:ro@acct/*",
+  { target = "billing", methods = ["credit", "spoof_ledger"], mode = "rw", key = "acct/*", create = true },
+]
 caps.egress = [
   { host = "appleid.apple.com", methods = ["GET", "HEAD"], paths = ["/auth/keys"] },
   { host = "generativelanguage.googleapis.com", methods = ["POST"], paths = ["/v1beta/models/*"], inject_secret = { header = "x-goog-api-key", secret = "GEMINI_API_KEY" } },
@@ -219,8 +228,11 @@ limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_tim
 
 [do.billing]
 wasm = "multi_app.wasm"
-export = "restricted"
+export = "billing"
 limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
+caps.db = [
+  { db = "main", table = "ledger", ops = ["select", "insert"], row_scope = { col = "acct_id", bind = "$self" } },
+]
 TOML
     "$ALAKIR_DEPLOY_BIN" check --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml"
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" \
@@ -1469,9 +1481,9 @@ def run_boot(
             post_413_count = int(b.strip().split("=")[1])
             assert post_413_count >= 3, f"edge Store was reset by 413 InputTooLarge! count={post_413_count}"
 
-            # Proof (6): Per-object capability enforcement (NotImplemented vs CapDenied vs BlockRead 500)!
+            # Proof (6): Per-object capability enforcement (live DB vs CapDenied vs BlockRead 500)!
             cap_checks = [
-                ("/w/multi/edge/db-ok", 200, "db main ro: NotImplemented\n"),
+                ("/w/multi/edge/db-ok", 200, 'db main ro: Ok(200)={"cols":["?column?"],"rows":[["1"]]}\n'),
                 ("/w/multi/edge/db-denied", 200, "db other ro: CapDenied\n"),
                 ("/w/multi/edge/db-rw-denied", 200, "db main rw: CapDenied\n"),
                 ("/w/multi/edge/egress-ok", 200, "egress stripe: IoErr\n"),
@@ -1583,14 +1595,24 @@ def run_boot(
             # Verify BOTH `demo` v2 and `multi` v3 (> 248 KiB) were persisted to S3 CAS!
             assert any(k.startswith("/alakir-os/apps/demo/2-") for k in neon_s3.store), f"demo v2 missing from S3 CAS: {list(neon_s3.store)}"
             assert any(k.startswith("/alakir-os/apps/multi/3-") for k in neon_s3.store), f"multi v3 missing from S3 CAS: {list(neon_s3.store)}"
+            # Initialize `revenue_events` and `sessions` in `multi`'s isolated Mini-Neon timeline
+            # (`u/multi/main/main`) so Proof (9) exercises live DB/DO capabilities alongside denials!
+            for init_path, exp_init in (
+                ("/w/multi/edge/v2-db-init-rev", 'v2 db init rev: Ok(200)={"tag":"CREATE TABLE","affected":0}\n'),
+                ("/w/multi/edge/v2-db-init-sess", 'v2 db init sess: Ok(200)={"tag":"CREATE TABLE","affected":0}\n'),
+                ("/w/multi/edge/v2-db-ins-sess", 'v2 db ins sess: Ok(200)={"tag":"INSERT 0 1","affected":1}\n'),
+            ):
+                st, b = http_req(port, "GET", init_path)
+                assert st == 200 and b == exp_init, f"{init_path} failed: {st} {b!r}"
+
             v2_cap_checks = [
-                ("/w/multi/edge/v2-rev-insert", 200, "v2 rev insert: NotImplemented\n"),
+                ("/w/multi/edge/v2-rev-insert", 200, 'v2 rev insert: Ok(200)={"tag":"INSERT 0 1","affected":1}\n'),
                 ("/w/multi/edge/v2-rev-delete", 200, "v2 rev delete: CapDenied\n"),
                 ("/w/multi/edge/v2-rev-spoof", 200, "v2 rev spoof: CapDenied\n"),
-                ("/w/multi/edge/v2-sess-ok", 200, "v2 sess ok: NotImplemented\n"),
+                ("/w/multi/edge/v2-sess-ok", 200, 'v2 sess ok: Ok(200)={"cols":["id","rev"],"rows":[["1","7"]]}\n'),
                 ("/w/multi/edge/v2-sess-star-spoof", 200, "v2 sess star spoof: CapDenied\n"),
                 ("/w/multi/edge/v2-sess-col-spoof", 200, "v2 sess col spoof: CapDenied\n"),
-                ("/w/multi/edge/v2-do-ro-ok", 200, "v2 do ro ok: NotImplemented\n"),
+                ("/w/multi/edge/v2-do-ro-ok", 200, "v2 do ro ok: NotFound\n"),
                 ("/w/multi/edge/v2-do-rw-denied", 200, "v2 do rw denied: CapDenied\n"),
                 ("/w/multi/edge/v2-do-key-denied", 200, "v2 do key denied: CapDenied\n"),
                 ("/w/multi/edge/v2-egress-get", 200, "v2 egress get: IoErr\n"),
@@ -1904,6 +1926,147 @@ def run_boot(
                 st, b = http_req(port, "GET", "/w/multi/edge/hello")
                 assert st == 200 and b == "edge v2\n", f"edge must recover after {bad_v2_path}: {st} {b!r}"
 
+            # Proof (12) — Slice 19: Live `caps.db` (per-app Mini-Neon timeline `u/multi/main/main`,
+            #              DDL/INSERT/SELECT/ORDER BY/LIMIT/max_rows/multi-SET UPDATE/DELETE,
+            #              cross-timeline isolation) & Live `caps.dos` (strongly consistent CAS DO
+            #              state across SMP workers, `$self` row_scope isolation, RO write denial,
+            #              and DO trap isolation)!
+            for db_path, exp_db in (
+                ("/w/multi/edge/v2-db-init-items", 'v2 db init items: Ok(200)={"tag":"CREATE TABLE","affected":0}\n'),
+                ("/w/multi/edge/v2-db-ins-items-1", 'v2 db ins item1: Ok(200)={"tag":"INSERT 0 1","affected":1}\n'),
+                ("/w/multi/edge/v2-db-ins-items-2", 'v2 db ins item2: Ok(200)={"tag":"INSERT 0 1","affected":1}\n'),
+                ("/w/multi/edge/v2-db-ins-items-3", 'v2 db ins item3: Ok(200)={"tag":"INSERT 0 1","affected":1}\n'),
+                # `max_rows = 2` on `items` caps `ORDER BY id DESC` to the top 2 rows (3, 2)!
+                (
+                    "/w/multi/edge/v2-db-sel-items",
+                    'v2 db sel items: Ok(200)={"cols":["id","name","qty"],"rows":[["3","gamma","30"],["2","beta","20"]]}\n',
+                ),
+                ("/w/multi/edge/v2-db-upd-item", 'v2 db upd item: Ok(200)={"tag":"UPDATE 1","affected":1}\n'),
+                ("/w/multi/edge/v2-db-del-item", 'v2 db del item: Ok(200)={"tag":"DELETE 1","affected":1}\n'),
+                (
+                    "/w/multi/edge/v2-db-sel-items-asc",
+                    'v2 db sel items asc: Ok(200)={"cols":["id","name","qty"],"rows":[["2","beta2","25"],["3","gamma","30"]]}\n',
+                ),
+                ("/w/multi/edge/v2-db-init-ledger", 'v2 db init ledger: Ok(200)={"tag":"CREATE TABLE","affected":0}\n'),
+            ):
+                st, b = http_req(port, "GET", db_path)
+                print(f"    Slice 19 live caps.db {db_path} -> {st} {b.strip()!r}", flush=True)
+                assert st == 200 and b == exp_db, f"{db_path}: expected {exp_db!r}, got {st} {b!r}"
+
+            # Cross-timeline isolation & `:5432` privacy:
+            # - `:5432` `main` MUST NOT see `multi`'s `items`/`ledger` tables
+            # - `:5432` MUST reject connecting to `_do` or `u/multi/main/main` (3D000)
+            # - `:5432` `\l` (`pg_database`) MUST NEVER expose `_do` or `u/...` timelines!
+            pg_iso = PgClient(pg_port, database="main")
+            try:
+                _, _, err_iso = pg_iso.query("SELECT * FROM items")
+                assert err_iso is not None and err_iso.get("C") == "42P01", f"main saw multi's items table! {err_iso}"
+                db_rows, _, err_db = pg_iso.query("SELECT * FROM pg_catalog.pg_database")
+                assert err_db is None and [r[1] for r in db_rows] == ["main"], f":5432 pg_database leaked internal timelines! {db_rows} {err_db}"
+            finally:
+                pg_iso.close()
+            for priv_db in ("_do", "u/multi/main/main"):
+                rejected_3d = False
+                try:
+                    pg_priv = PgClient(pg_port, database=priv_db)
+                    try:
+                        _, _, err_p = pg_priv.query("SELECT 1")
+                        rejected_3d = err_p is not None and err_p.get("C") == "3D000"
+                    finally:
+                        pg_priv.close()
+                except RuntimeError as exc:
+                    rejected_3d = "'3D000'" in str(exc)
+                assert rejected_3d, f":5432 must reject {priv_db!r} with 3D000"
+
+            # Live `caps.dos`: 4 sequential credits to `acct/1` -> `10 -> 20 -> 30 -> 40`,
+            # followed by a 4-way BARRIER-SYNCHRONIZED CONCURRENT SMP BURST across BOTH workers ->
+            # exact set `{50, 60, 70, 80}` with ZERO lost updates and ZERO ledger split-brain!
+            for expected_bal in (10, 20, 30, 40):
+                st, b = http_req(port, "GET", "/w/multi/edge/v2-do-credit-1")
+                print(f"    Slice 19 live DO credit acct/1 -> {st} {b.strip()!r}", flush=True)
+                assert st == 200 and b == f"v2 do credit 1: Ok(200)=bal={expected_bal}\n", f"credit acct/1 bad: {st} {b!r}"
+
+            b_do = threading.Barrier(4)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(barrier_http_req, port, "/w/multi/edge/v2-do-credit-1", b_do) for _ in range(4)]
+                do_burst = [f.result() for f in futs]
+            burst_bodies = sorted(b.strip() for _, b in do_burst)
+            print(f"    Slice 19 4x CONCURRENT SMP DO credits acct/1 -> {burst_bodies}", flush=True)
+            assert all(st == 200 for st, _ in do_burst), f"concurrent DO burst failed: {do_burst}"
+            assert burst_bodies == [
+                "v2 do credit 1: Ok(200)=bal=50",
+                "v2 do credit 1: Ok(200)=bal=60",
+                "v2 do credit 1: Ok(200)=bal=70",
+                "v2 do credit 1: Ok(200)=bal=80",
+            ], f"concurrent SMP DO lost/split-brain updates: {burst_bodies}"
+
+            st, b = http_req(port, "GET", "/w/multi/edge/v2-do-credit-2")
+            print(f"    Slice 19 live DO credit acct/2 -> {st} {b.strip()!r}", flush=True)
+            assert st == 200 and b == "v2 do credit 2: Ok(200)=bal=25\n", f"credit acct/2 bad: {st} {b!r}"
+
+            # RO reads across both keys verify cross-key state isolation!
+            for rpath, rexp in (
+                ("/w/multi/edge/v2-do-ro-ok", "v2 do ro ok: Ok(200)=bal=80\n"),
+                ("/w/multi/edge/v2-do-ro-2", "v2 do ro 2: Ok(200)=bal=25\n"),
+            ):
+                st, b = http_req(port, "GET", rpath)
+                assert st == 200 and b == rexp, f"{rpath}: expected {rexp!r}, got {st} {b!r}"
+
+            # `$self` row_scope enforcement inside `do.billing`:
+            # - `acct/1` sees ONLY its exact 8 ledger rows (zero split-brain, zero `acct/2` rows!);
+            # - `acct/2` sees ONLY its 1 row;
+            # - `spoof_ledger` (acct/1 inserting `acct/999`) MUST be rejected with 403!
+            st, b_l1 = http_req(port, "GET", "/w/multi/edge/v2-do-ledger-1")
+            st2, b_l2 = http_req(port, "GET", "/w/multi/edge/v2-do-ledger-2")
+            print(f"    Slice 19 $self row_scope ledger acct/1={b_l1.strip()!r} acct/2={b_l2.strip()!r}", flush=True)
+            assert st == 200 and b_l1.count('["acct/1","10"]') == 8 and "acct/2" not in b_l1, (
+                f"row_scope leak or split-brain in acct/1: {b_l1!r}"
+            )
+            assert st2 == 200 and b_l2 == 'v2 do ledger 2: Ok(200)={"cols":["acct_id","delta"],"rows":[["acct/2","25"]]}\n', f"row_scope leak in acct/2: {b_l2!r}"
+
+            st_sp, b_sp = http_req(port, "GET", "/w/multi/edge/v2-do-spoof-1")
+            print(f"    Slice 19 $self row_scope cross-tenant INSERT spoof -> {st_sp} {b_sp.strip()!r}", flush=True)
+            assert st_sp == 200 and b_sp == "v2 do spoof 1: Ok(403)=spoof_status=403\n", f"row_scope spoof not blocked: {st_sp} {b_sp!r}"
+
+            # `DO_MODE_RO` write prohibition: `bad_ro_write` MUST return CapDenied & preserve `bal=80`!
+            st_ro, b_ro = http_req(port, "GET", "/w/multi/edge/v2-do-bad-ro")
+            print(f"    Slice 19 DO_MODE_RO write attempt -> {st_ro} {b_ro.strip()!r}", flush=True)
+            assert st_ro == 200 and b_ro == "v2 do bad ro: CapDenied\n", f"RO write not denied: {st_ro} {b_ro!r}"
+            st_ro2, b_ro2 = http_req(port, "GET", "/w/multi/edge/v2-do-ro-ok")
+            assert st_ro2 == 200 and b_ro2 == "v2 do ro ok: Ok(200)=bal=80\n", f"RO write corrupted DO state: {b_ro2!r}"
+
+            # Operator mTLS `FLUSH S3` + `EVICT CACHE` on `_do` & `u/multi/main/main` + cold S3 hydration!
+            for tl_flush in ("_do", "u/multi/main/main"):
+                st_fl, b_fl = https_mtls_req(
+                    admin_port, "POST", f"/admin/pg/sql?branch={tl_flush}", admin_cert, admin_key, body=b"FLUSH S3"
+                )
+                print(f"    Slice 19 mTLS FLUSH S3 branch={tl_flush} -> {st_fl} {b_fl.strip()!r}", flush=True)
+                assert st_fl == 200 and b_fl.startswith("FLUSHED "), f"FLUSH S3 on {tl_flush} failed: {st_fl} {b_fl!r}"
+            assert https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"EVICT CACHE")[0] == 200
+            st_hyd_do, b_hyd_do = http_req(port, "GET", "/w/multi/edge/v2-do-ro-ok")
+            assert st_hyd_do == 200 and b_hyd_do == "v2 do ro ok: Ok(200)=bal=80\n", f"cold S3 DO hydration failed: {b_hyd_do!r}"
+
+            # DO trap isolation: trapping `do.billing` MUST reset ONLY `do.billing` Store while
+            # leaving `worker.edge`'s in-memory `bump_counter` on BOTH workers and persisted DO state untouched!
+            edge_pre_counts = []
+            for _ in range(4):
+                st_b, b_b = http_req(port, "GET", "/w/multi/edge/bump")
+                assert st_b == 200 and b_b.startswith("edge count=")
+                edge_pre_counts.append(int(b_b.strip().split("=")[1]))
+            st_tr, b_tr = http_req(port, "GET", "/w/multi/edge/v2-do-trap")
+            print(f"    Slice 19 DO trap isolation -> {st_tr} {b_tr.strip()!r}", flush=True)
+            assert st_tr == 200 and b_tr == "v2 do trap: IoErr\n", f"DO trap unexpected reply: {st_tr} {b_tr!r}"
+            edge_post_counts = []
+            for _ in range(4):
+                st_b, b_b = http_req(port, "GET", "/w/multi/edge/bump")
+                assert st_b == 200 and b_b.startswith("edge count=")
+                edge_post_counts.append(int(b_b.strip().split("=")[1]))
+            assert min(edge_post_counts) > min(edge_pre_counts) and max(edge_post_counts) > max(edge_pre_counts), (
+                f"worker.edge Store was reset by DO trap! pre={edge_pre_counts} post={edge_post_counts}"
+            )
+            st_after_tr, b_after_tr = http_req(port, "GET", "/w/multi/edge/v2-do-ro-ok")
+            assert st_after_tr == 200 and b_after_tr == "v2 do ro ok: Ok(200)=bal=80\n", f"DO state lost after DO trap: {b_after_tr!r}"
+
             # Dual-review H1: `schema = 2 (v3, AP02)` -> `schema = 1 (v4, AP01)` format downgrade MUST return 409!
             with open(f"{bundle_dir}/multi_v4_schema1_downgrade.alkrap", "rb") as f:
                 multi_v4_schema1 = f.read()
@@ -2019,6 +2182,28 @@ def run_boot(
             assert st_rb_sec == 200 and b_rb_sec == "v2 secret jwt: Ok(200)=reboot-jwt-key\n", (
                 f"Boot #2 AppCapPolicy not restored on cold-reboot reload: {st_rb_sec} {b_rb_sec!r}"
             )
+
+            # Slice 19 Boot #2: verify BOTH `multi`'s isolated Mini-Neon tables (`u/multi/main/main`)
+            # AND `do.billing` persisted state (`_do` timeline) survived cold reboot via VirtIO-Blk WAL!
+            for rb_path, rb_exp in (
+                (
+                    "/w/multi/edge/v2-db-sel-items-asc",
+                    'v2 db sel items asc: Ok(200)={"cols":["id","name","qty"],"rows":[["2","beta2","25"],["3","gamma","30"]]}\n',
+                ),
+                (
+                    "/w/multi/edge/v2-sess-ok",
+                    'v2 sess ok: Ok(200)={"cols":["id","rev"],"rows":[["1","7"]]}\n',
+                ),
+                ("/w/multi/edge/v2-do-ro-ok", "v2 do ro ok: Ok(200)=bal=80\n"),
+                ("/w/multi/edge/v2-do-ro-2", "v2 do ro 2: Ok(200)=bal=25\n"),
+                (
+                    "/w/multi/edge/v2-do-ledger-2",
+                    'v2 do ledger 2: Ok(200)={"cols":["acct_id","delta"],"rows":[["acct/2","25"]]}\n',
+                ),
+            ):
+                st_rb, b_rb = http_req(port, "GET", rb_path)
+                print(f"    Boot #2 Slice 19 cold-reboot {rb_path} -> {st_rb} {b_rb.strip()!r}", flush=True)
+                assert st_rb == 200 and b_rb == rb_exp, f"Boot #2 Slice 19 lost data on {rb_path}: expected {rb_exp!r}, got {st_rb} {b_rb!r}"
 
             pg_main = PgClient(pg_port, database="main")
             try:

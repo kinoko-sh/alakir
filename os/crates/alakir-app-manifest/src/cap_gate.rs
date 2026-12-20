@@ -462,20 +462,14 @@ fn authorize_v2<'a>(
     }
 }
 
-/// Parse `<db>/<branch>/<table>` or `<db>/<table>` (default branch `"main"`).
+/// Parse `<db>/<branch...>/<table>` (supporting hierarchical branches like `pr/42`) or
+/// `<db>/<table>` (default branch `"main"`).
 fn parse_db_target(raw: &[u8]) -> Result<(&str, &str, &str), CapReject> {
     let s = core::str::from_utf8(raw).map_err(|_| CapReject::MalformedRequest)?;
-    let mut parts = s.split('/');
-    let db = parts.next().ok_or(CapReject::MalformedRequest)?;
-    let second = parts.next().ok_or(CapReject::MalformedRequest)?;
-    let (branch, table) = match parts.next() {
-        Some(tbl) => {
-            if parts.next().is_some() {
-                return Err(CapReject::MalformedRequest);
-            }
-            (second, tbl)
-        }
-        None => ("main", second),
+    let (db, rem) = s.split_once('/').ok_or(CapReject::MalformedRequest)?;
+    let (branch, table) = match rem.rsplit_once('/') {
+        Some((br, tbl)) => (br, tbl),
+        None => ("main", rem),
     };
     if !is_valid_app_name(db.as_bytes())
         || !is_valid_lease_key(branch.as_bytes())
@@ -802,14 +796,34 @@ fn is_forbidden_sql_keyword(w: &str) -> bool {
         || w.eq_ignore_ascii_case("RETURNING")
 }
 
+fn is_sql_literal_keyword(w: &str) -> bool {
+    w.eq_ignore_ascii_case("NULL")
+        || w.eq_ignore_ascii_case("TRUE")
+        || w.eq_ignore_ascii_case("FALSE")
+        || w.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+}
+
+fn is_sql_type_keyword(w: &str) -> bool {
+    w.eq_ignore_ascii_case("INT")
+        || w.eq_ignore_ascii_case("INTEGER")
+        || w.eq_ignore_ascii_case("BIGINT")
+        || w.eq_ignore_ascii_case("TEXT")
+        || w.eq_ignore_ascii_case("BOOLEAN")
+        || w.eq_ignore_ascii_case("REAL")
+        || w.eq_ignore_ascii_case("DOUBLE")
+        || w.eq_ignore_ascii_case("PRECISION")
+        || w.eq_ignore_ascii_case("NUMERIC")
+        || w.eq_ignore_ascii_case("TIMESTAMP")
+        || w.eq_ignore_ascii_case("VARCHAR")
+        || w.eq_ignore_ascii_case("BLOB")
+}
+
 fn is_sql_expr_keyword(w: &str) -> bool {
-    w.eq_ignore_ascii_case("AND")
+    is_sql_literal_keyword(w)
+        || w.eq_ignore_ascii_case("AND")
         || w.eq_ignore_ascii_case("OR")
         || w.eq_ignore_ascii_case("NOT")
         || w.eq_ignore_ascii_case("IS")
-        || w.eq_ignore_ascii_case("NULL")
-        || w.eq_ignore_ascii_case("TRUE")
-        || w.eq_ignore_ascii_case("FALSE")
         || w.eq_ignore_ascii_case("IN")
         || w.eq_ignore_ascii_case("LIKE")
         || w.eq_ignore_ascii_case("ILIKE")
@@ -845,20 +859,7 @@ fn is_sql_expr_keyword(w: &str) -> bool {
         || w.eq_ignore_ascii_case("EXCLUDED")
         || w.eq_ignore_ascii_case("AT")
         || w.eq_ignore_ascii_case("LSN")
-        || w.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
         || w.eq_ignore_ascii_case("CAST")
-        || w.eq_ignore_ascii_case("INT")
-        || w.eq_ignore_ascii_case("INTEGER")
-        || w.eq_ignore_ascii_case("BIGINT")
-        || w.eq_ignore_ascii_case("TEXT")
-        || w.eq_ignore_ascii_case("BOOLEAN")
-        || w.eq_ignore_ascii_case("REAL")
-        || w.eq_ignore_ascii_case("DOUBLE")
-        || w.eq_ignore_ascii_case("PRECISION")
-        || w.eq_ignore_ascii_case("NUMERIC")
-        || w.eq_ignore_ascii_case("TIMESTAMP")
-        || w.eq_ignore_ascii_case("VARCHAR")
-        || w.eq_ignore_ascii_case("BLOB")
 }
 
 fn is_safe_sql_function(w: &str) -> bool {
@@ -891,15 +892,43 @@ fn extract_expr_columns<'a>(
     allow_as_alias: bool,
 ) -> Result<(), CapReject> {
     let mut i = 0usize;
+    let mut paren_depth: usize = 0;
+    let mut cast_depths: Vec<usize> = Vec::new();
     while i < toks.len() {
         match toks[i] {
+            SqlTok::LParen => {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+            }
+            SqlTok::RParen => {
+                if cast_depths.last().copied() == Some(paren_depth) {
+                    cast_depths.pop();
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
             SqlTok::Star => {
                 *uses_wildcard = true;
                 i += 1;
             }
             SqlTok::Word(w) => {
+                // Handle `CAST(<expr> AS <type>)`: skip SQL type keywords ONLY inside `CAST(...)`.
+                if !cast_depths.is_empty() && w.eq_ignore_ascii_case("AS") {
+                    match toks.get(i + 1) {
+                        Some(SqlTok::Word(ty)) if is_sql_type_keyword(ty) => {
+                            i += 2;
+                            if ty.eq_ignore_ascii_case("DOUBLE")
+                                && matches!(toks.get(i), Some(SqlTok::Word(p)) if p.eq_ignore_ascii_case("PRECISION"))
+                            {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        _ => return Err(CapReject::MalformedRequest),
+                    }
+                }
                 // Handle `AS <alias>` in SELECT projections so aliases aren't treated as table columns.
-                if allow_as_alias && w.eq_ignore_ascii_case("AS") {
+                if allow_as_alias && paren_depth == 0 && w.eq_ignore_ascii_case("AS") {
                     if !matches!(toks.get(i + 1), Some(SqlTok::Word(_))) {
                         return Err(CapReject::MalformedRequest);
                     }
@@ -930,13 +959,51 @@ fn extract_expr_columns<'a>(
                 }
                 // Function call: `<fn>(`
                 if matches!(toks.get(i + 1), Some(SqlTok::LParen)) {
+                    if w.eq_ignore_ascii_case("CAST") {
+                        cast_depths.push(paren_depth.saturating_add(1));
+                        i += 1;
+                        continue;
+                    }
                     if is_sql_expr_keyword(w) || is_safe_sql_function(w) {
                         i += 1;
                         continue;
                     }
                     return Err(CapReject::Denied);
                 }
-                if !is_sql_expr_keyword(w) {
+                // Detect unambiguous column positions where even keyword-named columns
+                // (e.g., `text`, `timestamp`, `default`, `first`, `last`, `limit`, `offset`)
+                // MUST be recorded and checked against `DbCapRule.columns`:
+                // 1. LHS of a comparison/assignment (`SET default = 1`, `WHERE text = 'x'`)
+                // 2. Standalone SELECT projection item (`SELECT id, default, limit FROM t`)
+                // 3. Immediately after `ORDER BY` / `GROUP BY` (`ORDER BY default DESC`)
+                let lhs_of_op = matches!(toks.get(i + 1), Some(SqlTok::Op));
+                let standalone_select_col = allow_as_alias
+                    && paren_depth == 0
+                    && !is_sql_literal_keyword(w)
+                    && !(w.eq_ignore_ascii_case("END")
+                        && i > 0
+                        && !matches!(toks[i - 1], SqlTok::Comma))
+                    && (i == 0
+                        || matches!(toks[i - 1], SqlTok::Comma)
+                        || (i == 1
+                            && matches!(
+                                toks[0],
+                                SqlTok::Word(p)
+                                    if p.eq_ignore_ascii_case("DISTINCT")
+                                        || p.eq_ignore_ascii_case("ALL")
+                            )))
+                    && matches!(
+                        toks.get(i + 1),
+                        None | Some(SqlTok::Comma)
+                            | Some(SqlTok::Word("AS"))
+                            | Some(SqlTok::Word("as"))
+                            | Some(SqlTok::Word("As"))
+                            | Some(SqlTok::Word("aS"))
+                    );
+                let after_by = i >= 1
+                    && matches!(toks[i - 1], SqlTok::Word(p) if p.eq_ignore_ascii_case("BY"))
+                    && !is_sql_literal_keyword(w);
+                if lhs_of_op || standalone_select_col || after_by || !is_sql_expr_keyword(w) {
                     if !is_valid_sql_word_ident(w) {
                         return Err(CapReject::Denied);
                     }

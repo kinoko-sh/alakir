@@ -29,8 +29,9 @@ use alakir_core::safekeeper::{
 };
 use alakir_core::types::NodeId;
 use alakir_os_abi::{
-    ActorInput, BLOCK_SIZE, CmdBatchWriter, EGRESS_TARGET_S3, FmtBuf, MAX_ACTOR_IO_LEN,
-    is_valid_app_name,
+    ActorInput, BLOCK_SIZE, CmdBatchWriter, DO_STATE_OP_GET, DO_STATE_OP_PUT, EGRESS_TARGET_S3,
+    FmtBuf, MAX_ACTOR_IO_LEN, MAX_USER_EGRESS_RESP_BYTES, is_valid_app_name,
+    is_valid_do_full_key, is_valid_user_db_timeline,
 };
 
 use codec::{
@@ -47,6 +48,12 @@ use pgwire::PgWireBuf;
 use sql::{Stmt, parse_sql};
 
 const MAX_QUEUED_REQS: usize = 8;
+const MAX_USER_TIMELINES: usize = 16;
+const MAX_TIMELINES_PER_APP: usize = 4;
+const MAX_SCAN_ROWS: usize = 2048;
+const DO_STATE_TIMELINE: &str = "_do";
+const DO_STATE_TABLE: &str = "_do_state";
+const DO_STATE_REL: u32 = 1;
 /// Byte-bounded S3 layer cache cap (evicts oldest layers when total weight exceeds 256 KiB).
 const MAX_LAYER_CACHE_BYTES: usize = 256 * 1024;
 const MIN_PUMP_BATCH_BYTES: usize = codec::MAX_DELTA_LAYER_BYTES + 320;
@@ -87,6 +94,21 @@ fn layer_byte_size(obj: &LayerObject) -> usize {
 enum ReplyKind {
     PgWire,
     HttpText,
+    UserJson,
+    DoStateGet,
+    DoStatePut(u64),
+}
+
+#[derive(Clone)]
+enum DoStateReq {
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        expected_ver: u64,
+        state: Vec<u8>,
+    },
 }
 
 #[derive(Clone)]
@@ -94,8 +116,109 @@ struct IncomingReq {
     req_id: u64,
     kind: ReplyKind,
     privileged: bool,
+    /// True ONLY for internal capability RPCs (`UserDbQuery` / `DoStateOp`) from `wasm-worker`.
+    is_internal_cap: bool,
     branch: String,
     sql: String,
+    max_rows: Option<usize>,
+    row_scope: Option<(String, String)>,
+    do_req: Option<DoStateReq>,
+    auto_flush_retries: u8,
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let chunks = bytes.as_chunks::<4>().0;
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if ci != last_idx || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if chunk[3] == b'=' {
+            if ci != last_idx {
+                return None;
+            }
+            let c = b64_val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+        } else {
+            let c = b64_val(chunk[2])?;
+            let d = b64_val(chunk[3])?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            out.push((((c & 0x03) << 6) | d) as u8);
+        }
+    }
+    Some(out)
 }
 
 enum BootPhase {
@@ -202,6 +325,7 @@ struct MiniNeonActor {
     io_inflight: Option<(u64, IoOp)>,
     active_task: Option<ActiveTask>,
     queued_reqs: VecDeque<IncomingReq>,
+    auto_flush_waiter: Option<IncomingReq>,
 }
 
 fn new_elected_safekeeper(timeline_id: &str, fork_lsn: Lsn, fence_token: u64) -> SafekeeperGroup {
@@ -264,6 +388,7 @@ impl MiniNeonActor {
             io_inflight: None,
             active_task: None,
             queued_reqs: VecDeque::new(),
+            auto_flush_waiter: None,
         }
     }
 
@@ -371,14 +496,16 @@ impl MiniNeonActor {
     }
 
     fn ensure_root_timeline(&mut self) {
-        if !self.pageserver.timelines.contains_key("main") {
-            let _ = self.pageserver.create_root_timeline("main");
-        }
-        if !self.safekeepers.contains_key("main") {
-            self.safekeepers.insert(
-                "main".to_string(),
-                new_elected_safekeeper("main", 0, self.active_fence),
-            );
+        for root_tl in ["main", DO_STATE_TIMELINE] {
+            if !self.pageserver.timelines.contains_key(root_tl) {
+                let _ = self.pageserver.create_root_timeline(root_tl);
+            }
+            if !self.safekeepers.contains_key(root_tl) {
+                self.safekeepers.insert(
+                    root_tl.to_string(),
+                    new_elected_safekeeper(root_tl, 0, self.active_fence),
+                );
+            }
         }
     }
 
@@ -406,6 +533,9 @@ impl MiniNeonActor {
         self.phase = BootPhase::Failed(reason);
         self.io_inflight = None;
         self.active_task = None;
+        if let Some(waiter) = self.auto_flush_waiter.take() {
+            self.queued_reqs.push_front(waiter);
+        }
         while let Some(req) = self.queued_reqs.pop_front() {
             if batch.remaining_bytes() < ERROR_REPLY_HEADROOM {
                 self.queued_reqs.push_front(req);
@@ -468,6 +598,24 @@ impl MiniNeonActor {
                         timeline_id: rec.timeline_id.clone(),
                         lsn: rec.entry.lsn,
                     });
+                }
+            }
+            if !self.pageserver.timelines.contains_key(&rec.timeline_id) {
+                if rec.timeline_id == DO_STATE_TIMELINE
+                    || is_valid_user_db_timeline(rec.timeline_id.as_bytes())
+                {
+                    if rec.entry.lsn == 1 {
+                        let _ = self.pageserver.create_root_timeline(&rec.timeline_id);
+                        self.safekeepers.insert(
+                            rec.timeline_id.clone(),
+                            new_elected_safekeeper(&rec.timeline_id, 0, self.active_fence),
+                        );
+                    } else {
+                        self.fail_boot_recovery("WAL gap detected on auto-timeline recovery", batch);
+                        return;
+                    }
+                } else {
+                    continue;
                 }
             }
             let Some(tl) = self.pageserver.timelines.get(&rec.timeline_id) else {
@@ -569,7 +717,13 @@ impl MiniNeonActor {
         });
     }
 
-    fn reply_cmd_ok(&self, req: &IncomingReq, tag: &str, batch: &mut CmdBatchWriter<'_>) {
+    fn reply_cmd_ok(&mut self, req: &IncomingReq, tag: &str, batch: &mut CmdBatchWriter<'_>) {
+        if req.req_id == 0 {
+            if let Some(waiter) = self.auto_flush_waiter.take() {
+                self.queued_reqs.push_front(waiter);
+            }
+            return;
+        }
         match req.kind {
             ReplyKind::PgWire => {
                 let mut w = PgWireBuf::new();
@@ -582,11 +736,27 @@ impl MiniNeonActor {
                 let _ = writeln!(out, "{tag}");
                 let _ = batch.push_reply_http(req.req_id, 200, out.as_bytes());
             }
+            ReplyKind::UserJson => {
+                let affected: u64 = tag
+                    .split_whitespace()
+                    .last()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let mut out = String::with_capacity(64);
+                out.push_str("{\"tag\":");
+                push_json_str(&mut out, tag);
+                let _ = write!(out, ",\"affected\":{affected}}}");
+                let _ = batch.push_reply_http(req.req_id, 200, out.as_bytes());
+            }
+            ReplyKind::DoStatePut(new_ver) => {
+                let _ = batch.push_reply_http(req.req_id, 200, &new_ver.to_le_bytes());
+            }
+            ReplyKind::DoStateGet => {}
         }
     }
 
     fn reply_rows(
-        &self,
+        &mut self,
         req: &IncomingReq,
         cols: &[&str],
         rows: &[Vec<String>],
@@ -657,11 +827,49 @@ impl MiniNeonActor {
                     self.reply_error(req, "54000", "result too large", batch);
                 }
             }
+            ReplyKind::UserJson => {
+                let mut out = String::with_capacity(256);
+                out.push_str("{\"cols\":[");
+                for (i, c) in cols.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    push_json_str(&mut out, c);
+                }
+                out.push_str("],\"rows\":[");
+                let mut ok = out.len() <= MAX_USER_EGRESS_RESP_BYTES;
+                if ok {
+                    for (ri, row) in rows.iter().enumerate() {
+                        if ri > 0 {
+                            out.push(',');
+                        }
+                        out.push('[');
+                        for (ci, v) in row.iter().enumerate() {
+                            if ci > 0 {
+                                out.push(',');
+                            }
+                            push_json_str(&mut out, v);
+                        }
+                        out.push(']');
+                        if out.len() + 2 > MAX_USER_EGRESS_RESP_BYTES {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                out.push_str("]}");
+                if ok && out.len() <= MAX_USER_EGRESS_RESP_BYTES {
+                    let _ = batch.push_reply_http(req.req_id, 200, out.as_bytes());
+                } else {
+                    self.reply_error(req, "54000", "result too large", batch);
+                }
+            }
+            ReplyKind::DoStateGet | ReplyKind::DoStatePut(_) => {}
         }
     }
 
     fn reply_rows_opt(
-        &self,
+        &mut self,
         req: &IncomingReq,
         cols: &[&str],
         rows: &[Vec<Option<String>>],
@@ -734,25 +942,37 @@ impl MiniNeonActor {
                     self.reply_error(req, "54000", "result too large", batch);
                 }
             }
+            ReplyKind::UserJson | ReplyKind::DoStateGet | ReplyKind::DoStatePut(_) => {
+                self.reply_error(req, "0A000", "unsupported catalog query", batch);
+            }
         }
     }
 
     fn reply_error(
-        &self,
+        &mut self,
         req: &IncomingReq,
         sqlstate: &str,
         msg: &str,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        if req.req_id == 0 {
+            if let Some(waiter) = self.auto_flush_waiter.take() {
+                let mut wmsg = FmtBuf::<96>::new();
+                let _ = write!(wmsg, "WAL ring full (auto-flush failed: {msg})");
+                self.reply_error(&waiter, "53100", wmsg.as_str(), batch);
+            }
+            return;
+        }
         match req.kind {
             ReplyKind::PgWire => {
                 let bytes = PgWireBuf::finish_error(sqlstate, msg);
                 let _ = batch.push_reply_http(req.req_id, 200, &bytes);
             }
-            ReplyKind::HttpText => {
+            ReplyKind::HttpText | ReplyKind::UserJson | ReplyKind::DoStateGet | ReplyKind::DoStatePut(_) => {
                 let status = match sqlstate {
-                    "40001" => 409,
+                    "40001" | "23505" => 409,
                     "42501" => 403,
+                    "42P01" => 404,
                     "57P03" | "53300" => 503,
                     "53100" | "58030" => 500,
                     _ => 400,
@@ -1024,7 +1244,27 @@ impl MiniNeonActor {
         tag: String,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        self.propose_and_write_wal_ex(req, fence_token, records, tag, None, false, batch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_and_write_wal_ex(
+        &mut self,
+        mut req: IncomingReq,
+        fence_token: u64,
+        records: Vec<WalRecord>,
+        tag: String,
+        orig_do_req: Option<DoStateReq>,
+        created_tl: bool,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
         let timeline = req.branch.clone();
+        let rollback_tl = |actor: &mut Self| {
+            if created_tl {
+                actor.pageserver.timelines.remove(&timeline);
+                actor.safekeepers.remove(&timeline);
+            }
+        };
         if !self.safekeepers.contains_key(&timeline) {
             self.reply_error(&req, "3D000", "unknown branch", batch);
             return;
@@ -1034,6 +1274,7 @@ impl MiniNeonActor {
         // 1. This transaction's standalone single-LSN DeltaLayer fits inside `MAX_DELTA_LAYER_BYTES`, AND
         // 2. The A/B MetaSnapshot superblock still has room to record a flushed `DeltaLayerMeta`.
         if !check_s3_flushable(&timeline, &records) {
+            rollback_tl(self);
             self.reply_error(
                 &req,
                 "54000",
@@ -1043,6 +1284,7 @@ impl MiniNeonActor {
             return;
         }
         if !self.meta_has_headroom_for_flush(&timeline) {
+            rollback_tl(self);
             self.reply_error(
                 &req,
                 "54000",
@@ -1056,24 +1298,59 @@ impl MiniNeonActor {
         // `SafekeeperGroup` so an oversized entry can NEVER advance `sk.committed_lsn`.
         let base_wal_seq = self.wal_seq.saturating_add(1);
         let Some(block_count) = wal_blocks_needed(&timeline, &records) else {
+            rollback_tl(self);
             self.reply_error(&req, "54000", "wal record too large", batch);
             return;
         };
 
         // Guard against WAL ring wraparound across ALL `block_count` contiguous ring slots:
         // never overwrite ANY slot whose entry has not yet been durably flushed to S3!
+        // For `_do` and `u/...` timelines (and internal cap writes), automatically trigger an S3
+        // `DeltaLayer` flush on the blocking timeline and transparently replay this write once durable!
         for i in 0..u64::from(block_count) {
             let slot_idx = ((base_wal_seq + i - 1) % WAL_SLOTS) as usize;
-            if let Some(occ) = &self.wal_slots[slot_idx]
-                && let Some(occ_tl) = self.pageserver.timelines.get(&occ.timeline_id)
-                && occ.lsn > occ_tl.disk_consistent_lsn
-            {
+            let blocking_tl = self.wal_slots[slot_idx].as_ref().and_then(|occ| {
+                let occ_tl = self.pageserver.timelines.get(&occ.timeline_id)?;
+                if occ.lsn > occ_tl.disk_consistent_lsn {
+                    Some(occ.timeline_id.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(occ_tl_id) = blocking_tl {
+                rollback_tl(self);
+                let is_auto_flushable = occ_tl_id == DO_STATE_TIMELINE
+                    || occ_tl_id.starts_with("u/")
+                    || req.is_internal_cap;
+                if is_auto_flushable
+                    && req.auto_flush_retries < 2
+                    && self.auto_flush_waiter.is_none()
+                    && self
+                        .pageserver
+                        .timelines
+                        .get(&occ_tl_id)
+                        .is_some_and(|t| !t.ephemeral.is_empty())
+                {
+                    req.do_req = orig_do_req;
+                    req.auto_flush_retries = req.auto_flush_retries.saturating_add(1);
+                    self.auto_flush_waiter = Some(req);
+                    let synth = IncomingReq {
+                        req_id: 0,
+                        kind: ReplyKind::HttpText,
+                        privileged: true,
+                        is_internal_cap: true,
+                        branch: occ_tl_id.clone(),
+                        sql: "FLUSH S3".to_string(),
+                        max_rows: None,
+                        row_scope: None,
+                        do_req: None,
+                        auto_flush_retries: 0,
+                    };
+                    self.start_s3_flush_chunk(synth, occ_tl_id, 0, batch);
+                    return;
+                }
                 let mut msg = FmtBuf::<96>::new();
-                let _ = write!(
-                    msg,
-                    "WAL ring full: run FLUSH S3 on branch {}",
-                    occ.timeline_id
-                );
+                let _ = write!(msg, "WAL ring full: run FLUSH S3 on branch {occ_tl_id}");
                 self.reply_error(&req, "53100", msg.as_str(), batch);
                 return;
             }
@@ -1091,12 +1368,14 @@ impl MiniNeonActor {
         }) {
             Ok(o) => o,
             Err(e) => {
-                self.safekeepers.insert(timeline, prev_sk);
+                self.safekeepers.insert(timeline.clone(), prev_sk);
+                rollback_tl(self);
                 self.reply_error(&req, "58000", e, batch);
                 return;
             }
         };
         if let Some(rej) = step_out.fenced_rejections.first() {
+            rollback_tl(self);
             let mut msg = FmtBuf::<96>::new();
             let _ = write!(
                 msg,
@@ -1107,7 +1386,8 @@ impl MiniNeonActor {
             return;
         }
         let Some(committed) = step_out.newly_committed.into_iter().next() else {
-            self.safekeepers.insert(timeline, prev_sk);
+            self.safekeepers.insert(timeline.clone(), prev_sk);
+            rollback_tl(self);
             self.reply_error(&req, "58000", "safekeeper did not commit", batch);
             return;
         };
@@ -1119,7 +1399,8 @@ impl MiniNeonActor {
             entry: committed.clone(),
         };
         let Some(blocks) = encode_wal_blocks(&wal_rec) else {
-            self.safekeepers.insert(timeline, prev_sk);
+            self.safekeepers.insert(timeline.clone(), prev_sk);
+            rollback_tl(self);
             self.reply_error(&req, "54000", "wal record too large", batch);
             return;
         };
@@ -1133,14 +1414,17 @@ impl MiniNeonActor {
             })
             .collect();
         let Some((first_lba, first_blk)) = remaining_blocks.pop_front() else {
-            self.safekeepers.insert(timeline, prev_sk);
+            self.safekeepers.insert(timeline.clone(), prev_sk);
+            rollback_tl(self);
             self.reply_error(&req, "58000", "empty wal block batch", batch);
             return;
         };
 
         let io_id = self.alloc_io_id();
         if !batch.push_blk_write(io_id, first_lba, &first_blk) {
-            self.safekeepers.insert(timeline, prev_sk);
+            self.safekeepers.insert(timeline.clone(), prev_sk);
+            rollback_tl(self);
+            req.do_req = orig_do_req;
             self.queued_reqs.push_front(req);
             return;
         }
@@ -1158,12 +1442,405 @@ impl MiniNeonActor {
         });
     }
 
+    /// Lazily create an isolated per-app root timeline (`u/<app>/<db>/<branch>`), enforcing both
+    /// global (`MAX_USER_TIMELINES`) and per-app (`MAX_TIMELINES_PER_APP`) caps plus `MetaSnapshot`
+    /// 4 KiB superblock headroom. Returns `(ok, newly_created)`.
+    fn ensure_user_root_timeline(&mut self, timeline_id: &str) -> (bool, bool) {
+        if self.pageserver.timelines.contains_key(timeline_id) {
+            return (true, false);
+        }
+        if !is_valid_user_db_timeline(timeline_id.as_bytes()) {
+            return (false, false);
+        }
+        let user_tl_count = self
+            .pageserver
+            .timelines
+            .keys()
+            .filter(|k| k.starts_with("u/"))
+            .count();
+        if user_tl_count >= MAX_USER_TIMELINES {
+            return (false, false);
+        }
+        // Extract `u/<app>/` prefix for per-app quota.
+        let app_prefix_len = timeline_id[2..]
+            .find('/')
+            .map(|p| 2 + p + 1)
+            .unwrap_or(timeline_id.len());
+        let app_prefix = &timeline_id[..app_prefix_len];
+        let app_tl_count = self
+            .pageserver
+            .timelines
+            .keys()
+            .filter(|k| k.starts_with(app_prefix))
+            .count();
+        if app_tl_count >= MAX_TIMELINES_PER_APP {
+            return (false, false);
+        }
+        if self.pageserver.create_root_timeline(timeline_id).is_err() {
+            return (false, false);
+        }
+        if !self.meta_has_headroom_for_flush(timeline_id) {
+            self.pageserver.timelines.remove(timeline_id);
+            return (false, false);
+        }
+        self.safekeepers.insert(
+            timeline_id.to_string(),
+            new_elected_safekeeper(timeline_id, 0, self.active_fence),
+        );
+        (true, true)
+    }
+
+    /// Execute a Durable Object state Get/CAS-Put on the hidden `_do` timeline (`_do_state` table,
+    /// `rel = 1`, `k TEXT, ver BIGINT, b64 TEXT`), reusing `SlottedPage` + `NEONWL02` WAL + S3!
+    fn execute_do_state_req(
+        &mut self,
+        mut req: IncomingReq,
+        do_req: DoStateReq,
+        fetches_done: usize,
+        mut req_pages: BTreeMap<PageId, Vec<u8>>,
+        pinned_layers: BTreeSet<String>,
+        batch: &mut CmdBatchWriter<'_>,
+    ) {
+        match do_req {
+            DoStateReq::Get { key } => {
+                let Some(tl) = self.pageserver.timelines.get(DO_STATE_TIMELINE) else {
+                    // Timeline not yet created -> DO does not exist (`exists = 0, ver = 0`).
+                    let _ = batch.push_reply_http(req.req_id, 200, &[0u8; 9]);
+                    return;
+                };
+                let lsn = tl.last_record_lsn;
+                let cat_page = match self.read_page_cached(DO_STATE_TIMELINE, CATALOG_PAGE, lsn, &mut req_pages) {
+                    Ok(p) => p,
+                    Err(PageServerError::MissingLayerObject(lid)) => {
+                        req.do_req = Some(DoStateReq::Get { key });
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                        return;
+                    }
+                    Err(e) => {
+                        self.trim_cache();
+                        let mut msg = FmtBuf::<96>::new();
+                        let _ = write!(msg, "{e}");
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
+                        return;
+                    }
+                };
+                let tables = decode_catalog(&cat_page);
+                let Some(tmeta) = tables.iter().find(|t| t.name == DO_STATE_TABLE) else {
+                    self.trim_cache();
+                    let _ = batch.push_reply_http(req.req_id, 200, &[0u8; 9]);
+                    return;
+                };
+                for blkno in 0..tmeta.page_count {
+                    let pid = PageId::new(tmeta.rel, blkno);
+                    let raw = match self.read_page_cached(DO_STATE_TIMELINE, pid, lsn, &mut req_pages) {
+                        Ok(p) => p,
+                        Err(PageServerError::MissingLayerObject(lid)) => {
+                            req.do_req = Some(DoStateReq::Get { key });
+                            self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                            return;
+                        }
+                        Err(e) => {
+                            self.trim_cache();
+                            let mut msg = FmtBuf::<96>::new();
+                            let _ = write!(msg, "{e}");
+                            self.reply_error(&req, "58000", msg.as_str(), batch);
+                            return;
+                        }
+                    };
+                    for r in decode_rows_on_page(blkno, &raw) {
+                        if r.vals.first().map(String::as_str) == Some(key.as_str()) {
+                            let Some(ver) = r
+                                .vals
+                                .get(1)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .filter(|&v| v > 0)
+                            else {
+                                self.trim_cache();
+                                self.reply_error(&req, "58000", "corrupt do version", batch);
+                                return;
+                            };
+                            let raw_b64 = r.vals.get(2).map(String::as_str).unwrap_or("");
+                            let Some(decoded) = b64_decode(raw_b64) else {
+                                self.trim_cache();
+                                self.reply_error(&req, "58000", "corrupt do state", batch);
+                                return;
+                            };
+                            self.trim_cache();
+                            let mut resp = Vec::with_capacity(9 + decoded.len());
+                            resp.push(1u8);
+                            resp.extend_from_slice(&ver.to_le_bytes());
+                            resp.extend_from_slice(&decoded);
+                            let _ = batch.push_reply_http(req.req_id, 200, &resp);
+                            return;
+                        }
+                    }
+                }
+                self.trim_cache();
+                let _ = batch.push_reply_http(req.req_id, 200, &[0u8; 9]);
+            }
+            DoStateReq::Put {
+                key,
+                expected_ver,
+                state,
+            } => {
+                let Some(new_ver) = expected_ver.checked_add(1) else {
+                    self.reply_error(&req, "22003", "do version overflow", batch);
+                    return;
+                };
+                self.ensure_root_timeline();
+                let fence_token = self.active_fence;
+                let lsn = self.pageserver.timelines[DO_STATE_TIMELINE].last_record_lsn;
+                let cat_page = match self.read_page_cached(DO_STATE_TIMELINE, CATALOG_PAGE, lsn, &mut req_pages) {
+                    Ok(p) => p,
+                    Err(PageServerError::MissingLayerObject(lid)) => {
+                        req.do_req = Some(DoStateReq::Put {
+                            key,
+                            expected_ver,
+                            state,
+                        });
+                        self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                        return;
+                    }
+                    Err(e) => {
+                        self.trim_cache();
+                        let mut msg = FmtBuf::<96>::new();
+                        let _ = write!(msg, "{e}");
+                        self.reply_error(&req, "58000", msg.as_str(), batch);
+                        return;
+                    }
+                };
+                let tables = decode_catalog(&cat_page);
+                let mut records: Vec<WalRecord> = Vec::new();
+                let row_vals = vec![key.clone(), format!("{new_ver}"), b64_encode(&state)];
+                let Some(tup) = encode_row_tuple(&row_vals) else {
+                    self.trim_cache();
+                    self.reply_error(&req, "22001", "do state exceeds tuple limit", batch);
+                    return;
+                };
+                if let Some(tmeta) = tables.iter().find(|t| t.name == DO_STATE_TABLE) {
+                    let mut pages: Vec<SlottedPage> = Vec::with_capacity(tmeta.page_count as usize);
+                    for blkno in 0..tmeta.page_count {
+                        let pid = PageId::new(tmeta.rel, blkno);
+                        let raw = match self.read_page_cached(DO_STATE_TIMELINE, pid, lsn, &mut req_pages) {
+                            Ok(p) => p,
+                            Err(PageServerError::MissingLayerObject(lid)) => {
+                                req.do_req = Some(DoStateReq::Put {
+                                    key,
+                                    expected_ver,
+                                    state,
+                                });
+                                self.begin_s3_fetch_for_req(req, lid, fetches_done, req_pages, pinned_layers, batch);
+                                return;
+                            }
+                            Err(e) => {
+                                self.trim_cache();
+                                let mut msg = FmtBuf::<96>::new();
+                                let _ = write!(msg, "{e}");
+                                self.reply_error(&req, "58000", msg.as_str(), batch);
+                                return;
+                            }
+                        };
+                        let Some(sp) = SlottedPage::open(&raw, FLAG_DATA_PAGE) else {
+                            self.trim_cache();
+                            self.reply_error(&req, "58000", "corrupt do page", batch);
+                            return;
+                        };
+                        pages.push(sp);
+                    }
+                    self.trim_cache();
+                    // Locate existing key (if any) and verify atomic CAS `cur_ver == expected_ver`!
+                    let mut found: Option<(u32, usize, u64)> = None;
+                    'scan: for blkno in 0..tmeta.page_count {
+                        for r in decode_rows_on_page(blkno, pages[blkno as usize].as_bytes()) {
+                            if r.vals.first().map(String::as_str) == Some(key.as_str()) {
+                                let Some(cur_ver) = r
+                                    .vals
+                                    .get(1)
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .filter(|&v| v > 0)
+                                else {
+                                    self.reply_error(&req, "58000", "corrupt do version", batch);
+                                    return;
+                                };
+                                found = Some((blkno, r.slot_idx, cur_ver));
+                                break 'scan;
+                            }
+                        }
+                    }
+                    match (found, expected_ver) {
+                        (None, 0) => {}
+                        (Some((_, _, cv)), ev) if cv == ev => {}
+                        _ => {
+                            self.reply_error(&req, "40001", "do state cas conflict", batch);
+                            return;
+                        }
+                    }
+                    if let Some((blkno, slot_idx, _)) = found {
+                        let pid = PageId::new(tmeta.rel, blkno);
+                        if let Some(recs) =
+                            pages[blkno as usize].update_slot_in_page_with_wal(pid, slot_idx, &tup)
+                        {
+                            records.extend(recs);
+                        } else {
+                            if let Some(del_recs) = pages[blkno as usize].delete_slot(pid, slot_idx) {
+                                records.extend(del_recs);
+                            } else {
+                                records.push(pages[blkno as usize].to_page_image(pid));
+                            }
+                            let mut placed = false;
+                            for b2 in 0..tmeta.page_count {
+                                if b2 == blkno {
+                                    continue;
+                                }
+                                let p2 = PageId::new(tmeta.rel, b2);
+                                if let Some((_, ins_recs)) = pages[b2 as usize].insert_tuple(p2, &tup) {
+                                    records.extend(ins_recs);
+                                    placed = true;
+                                    break;
+                                }
+                            }
+                            if !placed {
+                                if tmeta.page_count >= MAX_PAGES_PER_TABLE {
+                                    self.reply_error(&req, "54000", "do table page limit reached", batch);
+                                    return;
+                                }
+                                let nb = tmeta.page_count;
+                                let npid = PageId::new(tmeta.rel, nb);
+                                let mut nsp =
+                                    SlottedPage::open(&[0u8; PAGE_SIZE], FLAG_DATA_PAGE).expect("z");
+                                let Some((_, nrecs)) = nsp.insert_tuple(npid, &tup) else {
+                                    self.reply_error(&req, "22001", "do row too large", batch);
+                                    return;
+                                };
+                                records.extend(nrecs);
+                                let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                                    self.reply_error(&req, "58000", "corrupt do catalog", batch);
+                                    return;
+                                };
+                                let Some(ncat) = encode_catalog_tuple(
+                                    tmeta.rel,
+                                    nb + 1,
+                                    &tmeta.name,
+                                    &tmeta.cols,
+                                    &tmeta.col_types,
+                                ) else {
+                                    self.reply_error(&req, "58000", "do catalog encode failed", batch);
+                                    return;
+                                };
+                                if !cat_sp.update_slot_in_page(tmeta.slot_idx, &ncat) {
+                                    self.reply_error(&req, "54000", "do catalog full", batch);
+                                    return;
+                                }
+                                records.push(cat_sp.to_page_image(CATALOG_PAGE));
+                            }
+                        }
+                    } else {
+                        // Insert new DO key
+                        let mut placed = false;
+                        for b2 in 0..tmeta.page_count {
+                            let p2 = PageId::new(tmeta.rel, b2);
+                            if let Some((_, recs)) = pages[b2 as usize].insert_tuple(p2, &tup) {
+                                records.extend(recs);
+                                placed = true;
+                                break;
+                            }
+                        }
+                        if !placed {
+                            if tmeta.page_count >= MAX_PAGES_PER_TABLE {
+                                self.reply_error(&req, "54000", "do table page limit reached", batch);
+                                return;
+                            }
+                            let nb = tmeta.page_count;
+                            let npid = PageId::new(tmeta.rel, nb);
+                            let mut nsp =
+                                SlottedPage::open(&[0u8; PAGE_SIZE], FLAG_DATA_PAGE).expect("z");
+                            let Some((_, nrecs)) = nsp.insert_tuple(npid, &tup) else {
+                                self.reply_error(&req, "22001", "do row too large", batch);
+                                return;
+                            };
+                            records.extend(nrecs);
+                            let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                                self.reply_error(&req, "58000", "corrupt do catalog", batch);
+                                return;
+                            };
+                            let Some(ncat) = encode_catalog_tuple(
+                                tmeta.rel,
+                                nb + 1,
+                                &tmeta.name,
+                                &tmeta.cols,
+                                &tmeta.col_types,
+                            ) else {
+                                self.reply_error(&req, "58000", "do catalog encode failed", batch);
+                                return;
+                            };
+                            if !cat_sp.update_slot_in_page(tmeta.slot_idx, &ncat) {
+                                self.reply_error(&req, "54000", "do catalog full", batch);
+                                return;
+                            }
+                            records.push(cat_sp.to_page_image(CATALOG_PAGE));
+                        }
+                    }
+                } else {
+                    // First DO write ever: check `expected_ver == 0` and create `_do_state` + row atomically!
+                    self.trim_cache();
+                    if expected_ver != 0 {
+                        self.reply_error(&req, "40001", "do state cas conflict", batch);
+                        return;
+                    }
+                    let cols = vec!["k".to_string(), "ver".to_string(), "b64".to_string()];
+                    let ctypes = vec![
+                        page_store::ColType::Text,
+                        page_store::ColType::Int8,
+                        page_store::ColType::Text,
+                    ];
+                    let Some(ctup) = encode_catalog_tuple(DO_STATE_REL, 1, DO_STATE_TABLE, &cols, &ctypes) else {
+                        self.reply_error(&req, "58000", "do catalog encode failed", batch);
+                        return;
+                    };
+                    let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                        self.reply_error(&req, "58000", "corrupt do catalog", batch);
+                        return;
+                    };
+                    let Some((_, crecs)) = cat_sp.insert_tuple(CATALOG_PAGE, &ctup) else {
+                        self.reply_error(&req, "54000", "do catalog full", batch);
+                        return;
+                    };
+                    records.extend(crecs);
+                    let pid = PageId::new(DO_STATE_REL, 0);
+                    let mut sp = SlottedPage::open(&[0u8; PAGE_SIZE], FLAG_DATA_PAGE).expect("z");
+                    let Some((_, drecs)) = sp.insert_tuple(pid, &tup) else {
+                        self.reply_error(&req, "22001", "do row too large", batch);
+                        return;
+                    };
+                    records.extend(drecs);
+                }
+                req.kind = ReplyKind::DoStatePut(new_ver);
+                self.propose_and_write_wal_ex(
+                    req,
+                    fence_token,
+                    records,
+                    "DO PUT".to_string(),
+                    Some(DoStateReq::Put {
+                        key,
+                        expected_ver,
+                        state,
+                    }),
+                    false,
+                    batch,
+                );
+            }
+        }
+    }
+
     fn require_write_fence(
-        &self,
+        &mut self,
         req: &IncomingReq,
         fence_override: Option<u64>,
         batch: &mut CmdBatchWriter<'_>,
     ) -> Option<u64> {
+        if req.is_internal_cap {
+            return Some(self.active_fence);
+        }
         match fence_override {
             Some(tok) => {
                 if tok < self.active_fence {
@@ -1196,12 +1873,16 @@ impl MiniNeonActor {
 
     fn execute_req(
         &mut self,
-        req: IncomingReq,
+        mut req: IncomingReq,
         fetches_done: usize,
         mut req_pages: BTreeMap<PageId, Vec<u8>>,
         pinned_layers: BTreeSet<String>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
+        if let Some(do_req) = req.do_req.take() {
+            self.execute_do_state_req(req, do_req, fetches_done, req_pages, pinned_layers, batch);
+            return;
+        }
         let parsed = match parse_sql(&req.sql) {
             Ok(p) => p,
             Err(e) => {
@@ -1239,6 +1920,10 @@ impl MiniNeonActor {
                 ReplyKind::HttpText => {
                     let _ = batch.push_reply_http(req.req_id, 200, b"ok\n");
                 }
+                ReplyKind::UserJson => {
+                    let _ = batch.push_reply_http(req.req_id, 200, b"{\"tag\":\"OK\",\"affected\":0}");
+                }
+                ReplyKind::DoStateGet | ReplyKind::DoStatePut(_) => {}
             },
             Stmt::SelectOne => {
                 self.reply_rows(&req, &["?column?"], &[vec!["1".to_string()]], batch);
@@ -1347,9 +2032,15 @@ impl MiniNeonActor {
                     Vec::new()
                 };
                 // Branch privacy: unprivileged `:5432` clients only see their connected branch;
-                // mTLS-authenticated `/admin/pg/sql` sees all Copy-on-Write branches.
+                // mTLS-authenticated `/admin/pg/sql` sees public Copy-on-Write branches (excluding
+                // internal `_do` and per-app `u/...` timelines).
                 let branches: Vec<String> = if req.privileged {
-                    self.pageserver.timelines.keys().cloned().collect()
+                    self.pageserver
+                        .timelines
+                        .keys()
+                        .filter(|k| *k != DO_STATE_TIMELINE && !k.starts_with("u/"))
+                        .cloned()
+                        .collect()
                 } else {
                     vec![req.branch.clone()]
                 };
@@ -1358,6 +2049,10 @@ impl MiniNeonActor {
                 self.reply_rows_opt(&req, &res.cols, &res.rows, batch);
             }
             Stmt::ShowStatus => {
+                if req.is_internal_cap {
+                    self.reply_error(&req, "42501", "SHOW STATUS not permitted for user caps", batch);
+                    return;
+                }
                 let Some(tl) = self.pageserver.timelines.get(&req.branch) else {
                     self.reply_error(&req, "3D000", "unknown branch", batch);
                     return;
@@ -1461,12 +2156,29 @@ impl MiniNeonActor {
             }
             Stmt::CreateTable {
                 table,
+                if_not_exists,
                 cols,
                 col_types,
             } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
                 else {
                     return;
+                };
+                let created_tl = if req.is_internal_cap && req.branch.starts_with("u/") {
+                    let (ok, created) = self.ensure_user_root_timeline(&req.branch);
+                    if !ok {
+                        self.reply_error(&req, "54000", "timeline limit reached", batch);
+                        return;
+                    }
+                    created
+                } else {
+                    false
+                };
+                let rollback_new_tl = |actor: &mut Self, br: &str| {
+                    if created_tl {
+                        actor.pageserver.timelines.remove(br);
+                        actor.safekeepers.remove(br);
+                    }
                 };
                 let Some(tl) = self.pageserver.timelines.get(&req.branch) else {
                     self.reply_error(&req, "3D000", "unknown branch", batch);
@@ -1481,6 +2193,7 @@ impl MiniNeonActor {
                     }
                     Err(e) => {
                         self.trim_cache();
+                        rollback_new_tl(self, &req.branch);
                         let mut msg = FmtBuf::<96>::new();
                         let _ = write!(msg, "{e}");
                         self.reply_error(&req, "58000", msg.as_str(), batch);
@@ -1490,35 +2203,49 @@ impl MiniNeonActor {
                 self.trim_cache();
                 let tables = decode_catalog(&cat_page);
                 if tables.iter().any(|t| t.name == table) {
-                    self.reply_error(&req, "42P07", "table already exists", batch);
+                    if if_not_exists {
+                        self.reply_cmd_ok(&req, "CREATE TABLE", batch);
+                    } else {
+                        self.reply_error(&req, "42P07", "table already exists", batch);
+                    }
                     return;
                 }
                 if tables.len() >= MAX_TABLES {
+                    rollback_new_tl(self, &req.branch);
                     self.reply_error(&req, "54000", "catalog full", batch);
                     return;
                 }
                 let rel = tables.iter().map(|t| t.rel).max().unwrap_or(0).saturating_add(1);
                 let Some(tup) = encode_catalog_tuple(rel, 1, &table, &cols, &col_types) else {
+                    rollback_new_tl(self, &req.branch);
                     self.reply_error(&req, "42602", "table/column definition exceeds limit", batch);
                     return;
                 };
                 let Some(mut cat_sp) = SlottedPage::open(&cat_page, FLAG_CATALOG_PAGE) else {
+                    rollback_new_tl(self, &req.branch);
                     self.reply_error(&req, "58000", "corrupt catalog page", batch);
                     return;
                 };
                 let Some((_, records)) = cat_sp.insert_tuple(CATALOG_PAGE, &tup) else {
+                    rollback_new_tl(self, &req.branch);
                     self.reply_error(&req, "54000", "catalog page full", batch);
                     return;
                 };
-                self.propose_and_write_wal(
+                self.propose_and_write_wal_ex(
                     req,
                     fence_token,
                     records,
                     "CREATE TABLE".to_string(),
+                    None,
+                    created_tl,
                     batch,
                 );
             }
-            Stmt::Insert { table, vals } => {
+            Stmt::Insert {
+                table,
+                cols: insert_cols,
+                vals,
+            } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
                 else {
                     return;
@@ -1548,12 +2275,39 @@ impl MiniNeonActor {
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
-                if vals.len() != tmeta.cols.len() {
-                    self.trim_cache();
-                    self.reply_error(&req, "42601", "column count mismatch", batch);
-                    return;
+                let full_vals: Vec<String> = if let Some(ref ic) = insert_cols {
+                    let mut row = vec![String::new(); tmeta.cols.len()];
+                    for (col_name, val) in ic.iter().zip(vals) {
+                        let Some(idx) = tmeta.cols.iter().position(|c| c == col_name) else {
+                            self.trim_cache();
+                            self.reply_error(&req, "42703", "unknown column in INSERT", batch);
+                            return;
+                        };
+                        row[idx] = val;
+                    }
+                    row
+                } else {
+                    if vals.len() != tmeta.cols.len() {
+                        self.trim_cache();
+                        self.reply_error(&req, "42601", "column count mismatch", batch);
+                        return;
+                    }
+                    vals
+                };
+                // Enforce `row_scope` on INSERT: `scope_col` MUST exist and equal `scope_val`!
+                if let Some((ref scol, ref sval)) = req.row_scope {
+                    let Some(sidx) = tmeta.cols.iter().position(|c| c == scol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope column missing", batch);
+                        return;
+                    };
+                    if full_vals.get(sidx).map(String::as_str) != Some(sval.as_str()) {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope violation on INSERT", batch);
+                        return;
+                    }
                 }
-                let Some(tup) = encode_row_tuple(&vals) else {
+                let Some(tup) = encode_row_tuple(&full_vals) else {
                     self.trim_cache();
                     self.reply_error(&req, "22001", "row exceeds 3584-byte tuple limit", batch);
                     return;
@@ -1633,11 +2387,14 @@ impl MiniNeonActor {
             }
             Stmt::Select {
                 table,
-                filter,
+                proj,
+                filters,
+                order_by,
+                limit,
                 at_lsn,
             } => {
                 let Some(tl) = self.pageserver.timelines.get(&req.branch) else {
-                    self.reply_error(&req, "3D000", "unknown branch", batch);
+                    self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
                 let target_lsn = at_lsn.unwrap_or(tl.last_record_lsn);
@@ -1661,18 +2418,58 @@ impl MiniNeonActor {
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
-                let filter_idx = if let Some((ref fcol, _)) = filter {
+                // Resolve projection column indices
+                let proj_indices: Vec<usize> = if let Some(ref pcols) = proj {
+                    let mut idxs = Vec::with_capacity(pcols.len());
+                    for pc in pcols {
+                        let Some(idx) = tmeta.cols.iter().position(|c| c == pc) else {
+                            self.trim_cache();
+                            self.reply_error(&req, "42703", "unknown column in SELECT", batch);
+                            return;
+                        };
+                        idxs.push(idx);
+                    }
+                    idxs
+                } else {
+                    (0..tmeta.cols.len()).collect()
+                };
+                // Resolve WHERE AND filters + mandatory `row_scope` predicate
+                let mut resolved_filters: Vec<(usize, String)> = Vec::with_capacity(filters.len() + 1);
+                for (fcol, fval) in &filters {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
                         self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
-                    Some(idx)
+                    resolved_filters.push((idx, fval.clone()));
+                }
+                if let Some((ref scol, ref sval)) = req.row_scope {
+                    let Some(idx) = tmeta.cols.iter().position(|c| c == scol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope column missing", batch);
+                        return;
+                    };
+                    resolved_filters.push((idx, sval.clone()));
+                }
+                let order_idx = if let Some((ref ocol, desc)) = order_by {
+                    let Some(idx) = tmeta.cols.iter().position(|c| c == ocol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42703", "unknown column in ORDER BY", batch);
+                        return;
+                    };
+                    Some((idx, desc))
                 } else {
                     None
                 };
-                let mut out_rows = Vec::new();
-                for blkno in 0..tmeta.page_count {
+                let eff_limit = match (limit, req.max_rows) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let mut matched_rows: Vec<Vec<String>> = Vec::new();
+                let mut scanned_rows: usize = 0;
+                'scan_pages: for blkno in 0..tmeta.page_count {
                     let data_pid = PageId::new(tmeta.rel, blkno);
                     let data_page = match self.read_page_cached(&req.branch, data_pid, target_lsn, &mut req_pages) {
                         Ok(p) => p,
@@ -1689,23 +2486,72 @@ impl MiniNeonActor {
                         }
                     };
                     for r in decode_rows_on_page(blkno, &data_page) {
-                        if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
-                            && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
+                        scanned_rows = scanned_rows.saturating_add(1);
+                        if scanned_rows > MAX_SCAN_ROWS {
+                            self.trim_cache();
+                            self.reply_error(&req, "54000", "query scan limit exceeded", batch);
+                            return;
+                        }
+                        if !resolved_filters
+                            .iter()
+                            .all(|(idx, fval)| r.vals.get(*idx).map(String::as_str) == Some(fval.as_str()))
                         {
                             continue;
                         }
-                        out_rows.push(r.vals);
+                        matched_rows.push(r.vals);
+                        if order_idx.is_none()
+                            && let Some(lim) = eff_limit
+                            && matched_rows.len() >= lim
+                        {
+                            break 'scan_pages;
+                        }
                     }
                 }
                 self.trim_cache();
-                let col_refs: Vec<&str> = tmeta.cols.iter().map(String::as_str).collect();
+                if let Some((oidx, desc)) = order_idx {
+                    let is_num = matches!(
+                        tmeta.col_types.get(oidx),
+                        Some(page_store::ColType::Int4 | page_store::ColType::Int8)
+                    );
+                    matched_rows.sort_by(|a, b| {
+                        let va = a.get(oidx).map(String::as_str).unwrap_or("");
+                        let vb = b.get(oidx).map(String::as_str).unwrap_or("");
+                        // Strict total order: valid i64s sort numerically before non-numeric strings.
+                        let ord = if is_num {
+                            match (va.parse::<i64>(), vb.parse::<i64>()) {
+                                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                                (Ok(_), Err(_)) => core::cmp::Ordering::Less,
+                                (Err(_), Ok(_)) => core::cmp::Ordering::Greater,
+                                (Err(_), Err(_)) => va.cmp(vb),
+                            }
+                        } else {
+                            va.cmp(vb)
+                        };
+                        if desc { ord.reverse() } else { ord }
+                    });
+                }
+                if let Some(lim) = eff_limit {
+                    matched_rows.truncate(lim);
+                }
+                let out_rows: Vec<Vec<String>> = matched_rows
+                    .into_iter()
+                    .map(|row| {
+                        proj_indices
+                            .iter()
+                            .map(|&i| row.get(i).cloned().unwrap_or_default())
+                            .collect()
+                    })
+                    .collect();
+                let col_refs: Vec<&str> = proj_indices
+                    .iter()
+                    .map(|&i| tmeta.cols[i].as_str())
+                    .collect();
                 self.reply_rows(&req, &col_refs, &out_rows, batch);
             }
             Stmt::Update {
                 table,
-                set_col,
-                set_val,
-                filter,
+                sets,
+                filters,
             } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
                 else {
@@ -1736,21 +2582,40 @@ impl MiniNeonActor {
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
-                let Some(set_idx) = tmeta.cols.iter().position(|c| c == &set_col) else {
-                    self.trim_cache();
-                    self.reply_error(&req, "42703", "unknown column in SET", batch);
-                    return;
-                };
-                let filter_idx = if let Some((ref fcol, _)) = filter {
+                let mut resolved_sets: Vec<(usize, String)> = Vec::with_capacity(sets.len());
+                for (scol, sval) in &sets {
+                    let Some(idx) = tmeta.cols.iter().position(|c| c == scol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42703", "unknown column in SET", batch);
+                        return;
+                    };
+                    if let Some((ref rcol, ref rval)) = req.row_scope
+                        && scol == rcol
+                        && sval != rval
+                    {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope violation on UPDATE", batch);
+                        return;
+                    }
+                    resolved_sets.push((idx, sval.clone()));
+                }
+                let mut resolved_filters: Vec<(usize, String)> = Vec::with_capacity(filters.len() + 1);
+                for (fcol, fval) in &filters {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
                         self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
-                    Some(idx)
-                } else {
-                    None
-                };
+                    resolved_filters.push((idx, fval.clone()));
+                }
+                if let Some((ref rcol, ref rval)) = req.row_scope {
+                    let Some(idx) = tmeta.cols.iter().position(|c| c == rcol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope column missing", batch);
+                        return;
+                    };
+                    resolved_filters.push((idx, rval.clone()));
+                }
 
                 let mut pages: Vec<SlottedPage> = Vec::with_capacity(tmeta.page_count as usize);
                 for blkno in 0..tmeta.page_count {
@@ -1789,13 +2654,16 @@ impl MiniNeonActor {
                     let mut page_deltas: Vec<WalRecord> = Vec::new();
                     let mut needs_image = false;
                     for mut r in rows {
-                        if let (Some(idx), Some((_, fval))) = (filter_idx, &filter)
-                            && r.vals.get(idx).map(String::as_str) != Some(fval.as_str())
+                        if !resolved_filters
+                            .iter()
+                            .all(|(idx, fval)| r.vals.get(*idx).map(String::as_str) == Some(fval.as_str()))
                         {
                             continue;
                         }
-                        if set_idx < r.vals.len() {
-                            r.vals[set_idx] = set_val.clone();
+                        for (sidx, sval) in &resolved_sets {
+                            if *sidx < r.vals.len() {
+                                r.vals[*sidx] = sval.clone();
+                            }
                         }
                         let Some(new_tup) = encode_row_tuple(&r.vals) else {
                             self.reply_error(
@@ -1910,7 +2778,7 @@ impl MiniNeonActor {
                 let _ = write!(tag, "UPDATE {updated_count}");
                 self.propose_and_write_wal(req, fence_token, records, tag.as_str().to_string(), batch);
             }
-            Stmt::Delete { table, filter } => {
+            Stmt::Delete { table, filters } => {
                 let Some(fence_token) = self.require_write_fence(&req, parsed.fence_override, batch)
                 else {
                     return;
@@ -1940,16 +2808,23 @@ impl MiniNeonActor {
                     self.reply_error(&req, "42P01", "relation does not exist", batch);
                     return;
                 };
-                let filter_idx = if let Some((ref fcol, _)) = filter {
+                let mut resolved_filters: Vec<(usize, String)> = Vec::with_capacity(filters.len() + 1);
+                for (fcol, fval) in &filters {
                     let Some(idx) = tmeta.cols.iter().position(|c| c == fcol) else {
                         self.trim_cache();
                         self.reply_error(&req, "42703", "unknown column in WHERE", batch);
                         return;
                     };
-                    Some(idx)
-                } else {
-                    None
-                };
+                    resolved_filters.push((idx, fval.clone()));
+                }
+                if let Some((ref rcol, ref rval)) = req.row_scope {
+                    let Some(idx) = tmeta.cols.iter().position(|c| c == rcol) else {
+                        self.trim_cache();
+                        self.reply_error(&req, "42501", "row scope column missing", batch);
+                        return;
+                    };
+                    resolved_filters.push((idx, rval.clone()));
+                }
 
                 let mut records: Vec<WalRecord> = Vec::new();
                 let mut deleted_count = 0usize;
@@ -1977,11 +2852,9 @@ impl MiniNeonActor {
                     let matching: Vec<usize> = decode_rows_on_page(blkno, sp.as_bytes())
                         .into_iter()
                         .filter(|r| {
-                            filter_idx.is_none_or(|idx| {
-                                filter.as_ref().is_some_and(|(_, fval)| {
-                                    r.vals.get(idx).map(String::as_str) == Some(fval.as_str())
-                                })
-                            })
+                            resolved_filters
+                                .iter()
+                                .all(|(idx, fval)| r.vals.get(*idx).map(String::as_str) == Some(fval.as_str()))
                         })
                         .map(|r| r.slot_idx)
                         .collect();
@@ -2080,11 +2953,18 @@ impl MiniNeonActor {
                 break;
             }
         }
-        let branch = branch_raw.to_ascii_lowercase();
-        if !is_valid_app_name(branch.as_bytes()) {
-            let _ = batch.push_reply_http(req_id, 400, b"invalid branch name\n");
-            return;
-        }
+        let branch = if branch_raw == DO_STATE_TIMELINE
+            || is_valid_user_db_timeline(branch_raw.as_bytes())
+        {
+            branch_raw.to_string()
+        } else {
+            let lower = branch_raw.to_ascii_lowercase();
+            if !is_valid_app_name(lower.as_bytes()) {
+                let _ = batch.push_reply_http(req_id, 400, b"invalid branch name\n");
+                return;
+            }
+            lower
+        };
 
         if method == b"GET" && route == "/admin/pg/status" {
             self.enqueue_req(
@@ -2092,8 +2972,13 @@ impl MiniNeonActor {
                     req_id,
                     kind: ReplyKind::HttpText,
                     privileged: true,
+                    is_internal_cap: false,
                     branch,
                     sql: "SHOW STATUS".to_string(),
+                    max_rows: None,
+                    row_scope: None,
+                    do_req: None,
+                    auto_flush_retries: 0,
                 },
                 batch,
             );
@@ -2109,8 +2994,13 @@ impl MiniNeonActor {
                     req_id,
                     kind: ReplyKind::HttpText,
                     privileged: true,
+                    is_internal_cap: false,
                     branch,
                     sql: sql_str.to_string(),
+                    max_rows: None,
+                    row_scope: None,
+                    do_req: None,
+                    auto_flush_retries: 0,
                 },
                 batch,
             );
@@ -2128,9 +3018,12 @@ impl MiniNeonActor {
                 branch,
                 sql,
             } => {
-                let branch_str = core::str::from_utf8(branch)
-                    .unwrap_or("main")
-                    .to_ascii_lowercase();
+                let Ok(branch_utf8) = core::str::from_utf8(branch) else {
+                    let err = PgWireBuf::finish_error("3D000", "invalid UTF-8 branch name");
+                    let _ = batch.push_reply_http(req_id, 200, &err);
+                    return batch.finish().unwrap_or(0);
+                };
+                let branch_str = branch_utf8.to_ascii_lowercase();
                 if !is_valid_app_name(branch_str.as_bytes()) {
                     let err = PgWireBuf::finish_error("3D000", "invalid branch name");
                     let _ = batch.push_reply_http(req_id, 200, &err);
@@ -2146,8 +3039,117 @@ impl MiniNeonActor {
                         req_id,
                         kind: ReplyKind::PgWire,
                         privileged: false,
+                        is_internal_cap: false,
                         branch: branch_str,
                         sql: sql_str.to_string(),
+                        max_rows: None,
+                        row_scope: None,
+                        do_req: None,
+                        auto_flush_retries: 0,
+                    },
+                    &mut batch,
+                );
+            }
+            ActorInput::UserDbQuery {
+                req_id,
+                timeline,
+                sql,
+                max_rows,
+                scope_col,
+                scope_val,
+            } => {
+                let (Ok(tl_s), Ok(sql_s)) = (
+                    core::str::from_utf8(timeline),
+                    core::str::from_utf8(sql),
+                ) else {
+                    let _ = batch.push_reply_http(req_id, 400, b"invalid utf8\n");
+                    return batch.finish().unwrap_or(0);
+                };
+                if !is_valid_user_db_timeline(timeline) {
+                    let _ = batch.push_reply_http(req_id, 400, b"invalid user timeline\n");
+                    return batch.finish().unwrap_or(0);
+                }
+                let row_scope = if !scope_col.is_empty() {
+                    let (Ok(sc), Ok(sv)) = (
+                        core::str::from_utf8(scope_col),
+                        core::str::from_utf8(scope_val),
+                    ) else {
+                        let _ = batch.push_reply_http(req_id, 400, b"invalid scope\n");
+                        return batch.finish().unwrap_or(0);
+                    };
+                    Some((sc.to_ascii_lowercase(), sv.to_string()))
+                } else {
+                    None
+                };
+                self.enqueue_req(
+                    IncomingReq {
+                        req_id,
+                        kind: ReplyKind::UserJson,
+                        privileged: false,
+                        is_internal_cap: true,
+                        branch: tl_s.to_string(),
+                        sql: sql_s.to_string(),
+                        max_rows: Some(max_rows as usize),
+                        row_scope,
+                        do_req: None,
+                        auto_flush_retries: 0,
+                    },
+                    &mut batch,
+                );
+            }
+            ActorInput::DoStateOp {
+                req_id,
+                op,
+                key,
+                expected_ver,
+                state,
+            } => {
+                if !is_valid_do_full_key(key) {
+                    let _ = batch.push_reply_http(req_id, 400, b"invalid do key\n");
+                    return batch.finish().unwrap_or(0);
+                }
+                let Ok(key_s) = core::str::from_utf8(key) else {
+                    let _ = batch.push_reply_http(req_id, 400, b"invalid do key\n");
+                    return batch.finish().unwrap_or(0);
+                };
+                let (kind, do_req) = match op {
+                    DO_STATE_OP_GET => (
+                        ReplyKind::DoStateGet,
+                        DoStateReq::Get {
+                            key: key_s.to_string(),
+                        },
+                    ),
+                    DO_STATE_OP_PUT => {
+                        let Some(next_ver) = expected_ver.checked_add(1) else {
+                            let _ = batch.push_reply_http(req_id, 400, b"do version overflow\n");
+                            return batch.finish().unwrap_or(0);
+                        };
+                        (
+                            ReplyKind::DoStatePut(next_ver),
+                            DoStateReq::Put {
+                                key: key_s.to_string(),
+                                expected_ver,
+                                state: state.to_vec(),
+                            },
+                        )
+                    }
+                    _ => {
+                        let _ = batch.push_reply_http(req_id, 400, b"bad do state op\n");
+                        return batch.finish().unwrap_or(0);
+                    }
+                };
+                self.enqueue_req(
+                    IncomingReq {
+                        req_id,
+                        kind,
+                        privileged: false,
+                        is_internal_cap: true,
+                        branch: DO_STATE_TIMELINE.to_string(),
+                        sql: String::new(),
+                        max_rows: None,
+                        row_scope: None,
+                        do_req: Some(do_req),
+                        auto_flush_retries: 0,
                     },
                     &mut batch,
                 );
@@ -2580,7 +3582,8 @@ impl MiniNeonActor {
             | ActorInput::PeerMsg { .. }
             | ActorInput::CmdErr { .. }
             | ActorInput::HttpReqV2 { .. }
-            | ActorInput::UserCapDone { .. } => {}
+            | ActorInput::UserCapDone { .. }
+            | ActorInput::DoCall { .. } => {}
         }
 
         batch.finish().unwrap_or(0)
@@ -2690,7 +3693,8 @@ mod tests {
                         }
                         ActorCmd::SendPeer { .. }
                         | ActorCmd::UserCap { .. }
-                        | ActorCmd::ReplyHttpV2 { .. } => {
+                        | ActorCmd::ReplyHttpV2 { .. }
+                        | ActorCmd::ReplyDo { .. } => {
                             panic!("unexpected cmd")
                         }
                     }
@@ -3746,5 +4750,306 @@ FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{notes_oid}' AND a.attnum > 0
         let wire_ovf = h.pg_query("main", "SELECT * FROM information_schema.columns");
         let (_, _, _, err_ovf) = decode_pg_wire(&wire_ovf);
         assert_eq!(err_ovf.as_deref(), Some("54000"), "expected 54000 overflow on giant catalog result");
+    }
+
+    #[test]
+    fn user_db_query_row_scope_and_do_state_cas_reboot_persistence() {
+        let mut h = Harness::new();
+        let run_user_db = |h: &mut Harness,
+                           tl: &str,
+                           sql: &str,
+                           max_rows: u32,
+                           scol: &str,
+                           sval: &str|
+         -> (u16, String) {
+            let rid = h.next_req;
+            h.next_req += 1;
+            let mut in_buf = vec![0u8; MAX_ACTOR_IO_LEN];
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
+            let n = alakir_os_abi::encode_user_db_query_input(
+                &mut in_buf,
+                rid,
+                tl.as_bytes(),
+                sql.as_bytes(),
+                max_rows,
+                scol.as_bytes(),
+                sval.as_bytes(),
+            )
+            .expect("encode user_db_query");
+            let init_n = h.actor.step(alakir_os_abi::decode_input(&in_buf[..n]).unwrap(), &mut out);
+            let (st, raw) = h.drive_until_reply(rid, init_n, &mut out);
+            (st, String::from_utf8_lossy(&raw).into_owned())
+        };
+        let run_do_op = |h: &mut Harness, op: u8, key: &str, ver: u64, state: &[u8]| -> (u16, Vec<u8>) {
+            let rid = h.next_req;
+            h.next_req += 1;
+            let mut in_buf = vec![0u8; MAX_ACTOR_IO_LEN];
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
+            let n = alakir_os_abi::encode_do_state_op_input(
+                &mut in_buf,
+                rid,
+                op,
+                key.as_bytes(),
+                ver,
+                state,
+            )
+            .expect("encode do_state_op");
+            let init_n = h.actor.step(alakir_os_abi::decode_input(&in_buf[..n]).unwrap(), &mut out);
+            h.drive_until_reply(rid, init_n, &mut out)
+        };
+
+        // 1. System `:5432` table `users` on `main` is strictly isolated from `u/katari/main/main`!
+        assert_eq!(h.sql("main", "CREATE TABLE users (id INT, name TEXT)").0, 200);
+        assert_eq!(h.sql("main", "INSERT INTO users VALUES (1, 'sys-only')").0, 200);
+        assert_eq!(run_user_db(&mut h, "u/katari/main/main", "SELECT id FROM users", 10, "", "").0, 404);
+
+        // 2. Per-app DDL (`IF NOT EXISTS`), explicit-column INSERT, SELECT cols + WHERE AND + ORDER BY + LIMIT!
+        let (st, body) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "CREATE TABLE IF NOT EXISTS events (id INT PRIMARY KEY, acct_id TEXT NOT NULL, amount INT, note TEXT)",
+            100,
+            "",
+            "",
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "CREATE TABLE IF NOT EXISTS events (id INT, acct_id TEXT, amount INT, note TEXT)",
+                100,
+                "",
+                "",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO events (id, acct_id, amount, note) VALUES (1, 'acct/1', 10, 'first')",
+                100,
+                "acct_id",
+                "acct/1",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO events (id, acct_id, amount, note) VALUES (2, 'acct/1', 30, 'second')",
+                100,
+                "acct_id",
+                "acct/1",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO events (id, acct_id, amount, note) VALUES (3, 'acct/2', 99, 'other')",
+                100,
+                "acct_id",
+                "acct/2",
+            )
+            .0,
+            200
+        );
+        // Row-scope violation on INSERT (acct/1 trying to insert acct/2) MUST fail closed (403)!
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO events (id, acct_id, amount, note) VALUES (4, 'acct/2', 5, 'spoof')",
+                100,
+                "acct_id",
+                "acct/1",
+            )
+            .0,
+            403
+        );
+        // Scoped SELECT with projection + ORDER BY DESC + LIMIT 1 + max_rows!
+        let (st, js) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "SELECT id, amount FROM events ORDER BY amount DESC LIMIT 1",
+            10,
+            "acct_id",
+            "acct/1",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(js, r#"{"cols":["id","amount"],"rows":[["2","30"]]}"#);
+        // Scoped UPDATE multi-SET cannot mutate scope column or other accounts' rows!
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "UPDATE events SET acct_id = 'acct/2' WHERE id = 1",
+                10,
+                "acct_id",
+                "acct/1",
+            )
+            .0,
+            403
+        );
+        let (st, js) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "UPDATE events SET amount = 50, note = 'bumped' WHERE id = 1",
+            10,
+            "acct_id",
+            "acct/1",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(js, r#"{"tag":"UPDATE 1","affected":1}"#);
+        // Scoped DELETE for acct/1 MUST NOT delete acct/2!
+        let (st, js) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "DELETE FROM events WHERE id = 3",
+            10,
+            "acct_id",
+            "acct/1",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(js, r#"{"tag":"DELETE 0","affected":0}"#);
+
+        // 3. Durable Object state GET / CAS PUT / conflict 409 / binary roundtrip!
+        let (st, raw) = run_do_op(&mut h, DO_STATE_OP_GET, "multi:billing:acct/1", 0, b"");
+        assert_eq!(st, 200);
+        assert_eq!(raw, vec![0u8; 9]); // not found
+
+        // Wrong expected_ver=1 on non-existent DO MUST fail with 409 CAS conflict!
+        assert_eq!(run_do_op(&mut h, DO_STATE_OP_PUT, "multi:billing:acct/1", 1, b"\x00\xFFhi").0, 409);
+        let (st, raw) = run_do_op(&mut h, DO_STATE_OP_PUT, "multi:billing:acct/1", 0, b"\x00\xFFhi");
+        assert_eq!(st, 200);
+        assert_eq!(u64::from_le_bytes(raw.try_into().unwrap()), 1);
+        // Stale ver=0 MUST fail with 409 CAS conflict!
+        assert_eq!(run_do_op(&mut h, DO_STATE_OP_PUT, "multi:billing:acct/1", 0, b"stale").0, 409);
+        let (st, raw) = run_do_op(&mut h, DO_STATE_OP_PUT, "multi:billing:acct/1", 1, b"bal=40");
+        assert_eq!(st, 200);
+        assert_eq!(u64::from_le_bytes(raw.try_into().unwrap()), 2);
+
+        // 4. Cold reboot recovery MUST preserve BOTH `u/katari/main/main` AND `_do` state!
+        h.reboot();
+        let (st, js) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "SELECT id, amount, note FROM events WHERE id = 1 AND note = 'bumped'",
+            10,
+            "acct_id",
+            "acct/1",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(js, r#"{"cols":["id","amount","note"],"rows":[["1","50","bumped"]]}"#);
+        let (st, raw) = run_do_op(&mut h, DO_STATE_OP_GET, "multi:billing:acct/1", 0, b"");
+        assert_eq!(st, 200);
+        assert_eq!(raw[0], 1);
+        assert_eq!(u64::from_le_bytes(raw[1..9].try_into().unwrap()), 2);
+        assert_eq!(&raw[9..], b"bal=40");
+
+        // 5. Dual-review C1 + C2 + M3 + M4 regressions:
+        // (a) UTF-8 char-boundary safety on CREATE TABLE (no panic!)
+        assert!(parse_sql("CREATE TABLE aaaaaaaaaaaaaé (id INT)").is_err());
+        // (b) Strict base64 validation (reject mid-stream `=` and non-zero pad bits)
+        assert!(b64_decode("AA==AA==").is_none());
+        assert!(b64_decode("AB==").is_none());
+        assert_eq!(b64_decode("AA=="), Some(vec![0u8]));
+        // (c) `values_json` column name + newline SQL + reject arithmetic expression `qty + 1`!
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "CREATE TABLE IF NOT EXISTS kv (\n\tid INT,\n\tvalues_json TEXT\n)",
+                10,
+                "",
+                "",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO kv (id, values_json) VALUES (2, 'two')",
+                10,
+                "",
+                "",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO kv (id, values_json) VALUES (10, 'ten')",
+                10,
+                "",
+                "",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "INSERT INTO kv (id, values_json) VALUES ('1a', 'str')",
+                10,
+                "",
+                "",
+            )
+            .0,
+            200
+        );
+        // Non-transitive numeric/string ORDER BY MUST sort cleanly without panicking!
+        let (st, js) = run_user_db(
+            &mut h,
+            "u/katari/main/main",
+            "SELECT id FROM kv ORDER BY id ASC",
+            10,
+            "",
+            "",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(js, r#"{"cols":["id"],"rows":[["2"],["10"],["1a"]]}"#);
+        // Expression `id = id + 1` MUST fail with 400 (42601), NEVER silently write literal `"id + 1"`!
+        assert_eq!(
+            run_user_db(
+                &mut h,
+                "u/katari/main/main",
+                "UPDATE kv SET id = id + 1 WHERE id = 2",
+                10,
+                "",
+                "",
+            )
+            .0,
+            400
+        );
+        // (d) C1: > 70 DO writes exceed WAL_SLOTS=62 -> automatic S3 DeltaLayer flush keeps going
+        //     without bricking, and cold reboot + cold S3 hydration recovers the latest version!
+        let mut ver = 2u64;
+        for step in 0..70u64 {
+            let val = format!("bal={}", 50 + step);
+            let (st, raw) = run_do_op(&mut h, DO_STATE_OP_PUT, "multi:billing:acct/1", ver, val.as_bytes());
+            assert_eq!(st, 200, "auto-flush DO put #{step} failed");
+            ver = u64::from_le_bytes(raw.try_into().unwrap());
+        }
+        assert_eq!(ver, 72);
+        assert!(h.actor.s3_puts >= 1, "expected automatic S3 flush past 62 WAL slots");
+        h.reboot();
+        let (st, raw) = run_do_op(&mut h, DO_STATE_OP_GET, "multi:billing:acct/1", 0, b"");
+        assert_eq!(st, 200);
+        assert_eq!(raw[0], 1);
+        assert_eq!(u64::from_le_bytes(raw[1..9].try_into().unwrap()), 72);
+        assert_eq!(&raw[9..], b"bal=119");
     }
 }

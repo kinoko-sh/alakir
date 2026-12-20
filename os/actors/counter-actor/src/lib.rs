@@ -374,7 +374,10 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8]) -
         | ActorInput::PgQuery { .. }
         | ActorInput::CmdErr { .. }
         | ActorInput::HttpReqV2 { .. }
-        | ActorInput::UserCapDone { .. } => {}
+        | ActorInput::UserCapDone { .. }
+        | ActorInput::DoCall { .. }
+        | ActorInput::UserDbQuery { .. }
+        | ActorInput::DoStateOp { .. } => {}
     }
 
     StepOut::BatchLen(batch.finish().unwrap_or(0))

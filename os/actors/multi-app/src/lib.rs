@@ -9,11 +9,11 @@ use core::fmt::Write as _;
 use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
     ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_NOT_FOUND,
-    CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT, DB_OP_DELETE, DB_OP_INSERT, DB_OP_SELECT,
-    DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_GET, EGRESS_METHOD_HEAD, EGRESS_METHOD_POST, FmtBuf,
-    HttpHeaderWriter, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB, TAG_CMD_READ_SECRET,
-    TAG_CMD_REPLY_HTTP_V2, TAG_CMD_USER_EGRESS, export_guest_alloc, find_http_header,
-    wasm_trap_panic_handler,
+    CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT, DB_OP_DDL, DB_OP_DELETE, DB_OP_INSERT,
+    DB_OP_SELECT, DB_OP_UPDATE, DO_MODE_RO, DO_MODE_RW, DO_REQ_FLAG_CREATE, EGRESS_METHOD_GET, EGRESS_METHOD_HEAD,
+    EGRESS_METHOD_POST, FmtBuf, HttpHeaderWriter, SECRET_OP_READ, TAG_CMD_CALL_DO,
+    TAG_CMD_QUERY_DB, TAG_CMD_READ_SECRET, TAG_CMD_REPLY_HTTP_V2, TAG_CMD_USER_EGRESS,
+    export_guest_alloc, find_http_header, wasm_trap_panic_handler,
 };
 
 wasm_trap_panic_handler!();
@@ -410,6 +410,161 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                             b"{}".as_slice(),
                             "v2 do key denied",
                         )),
+                        // Slice 19: live `caps.db` (DDL/DML/ORDER BY/LIMIT/max_rows/columns) & live `caps.dos`!
+                        b"/v2-db-init-rev" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DDL,
+                            b"main/main/revenue_events".as_slice(),
+                            b"CREATE TABLE IF NOT EXISTS revenue_events (id INT)".as_slice(),
+                            "v2 db init rev",
+                        )),
+                        b"/v2-db-select-rev" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/revenue_events".as_slice(),
+                            b"SELECT id FROM revenue_events ORDER BY id ASC".as_slice(),
+                            "v2 db sel rev",
+                        )),
+                        b"/v2-db-init-sess" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DDL,
+                            b"main/main/sessions".as_slice(),
+                            b"CREATE TABLE IF NOT EXISTS sessions (id INT, rev INT, email TEXT)".as_slice(),
+                            "v2 db init sess",
+                        )),
+                        b"/v2-db-ins-sess" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_INSERT,
+                            b"main/main/sessions".as_slice(),
+                            b"INSERT INTO sessions (id, rev, email) VALUES (1, 7, 'secret@example.com')".as_slice(),
+                            "v2 db ins sess",
+                        )),
+                        b"/v2-db-init-ledger" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DDL,
+                            b"main/main/ledger".as_slice(),
+                            b"CREATE TABLE IF NOT EXISTS ledger (acct_id TEXT, delta INT)".as_slice(),
+                            "v2 db init ledger",
+                        )),
+                        b"/v2-db-select-ledger" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/ledger".as_slice(),
+                            b"SELECT acct_id, delta FROM ledger".as_slice(),
+                            "v2 db sel ledger",
+                        )),
+                        b"/v2-db-init-items" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DDL,
+                            b"main/main/items".as_slice(),
+                            b"CREATE TABLE IF NOT EXISTS items (id INT, name TEXT, qty INT)".as_slice(),
+                            "v2 db init items",
+                        )),
+                        b"/v2-db-ins-items-1" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_INSERT,
+                            b"main/main/items".as_slice(),
+                            b"INSERT INTO items (id, name, qty) VALUES (1, 'alpha', 10)".as_slice(),
+                            "v2 db ins item1",
+                        )),
+                        b"/v2-db-ins-items-2" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_INSERT,
+                            b"main/main/items".as_slice(),
+                            b"INSERT INTO items (id, name, qty) VALUES (2, 'beta', 20)".as_slice(),
+                            "v2 db ins item2",
+                        )),
+                        b"/v2-db-ins-items-3" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_INSERT,
+                            b"main/main/items".as_slice(),
+                            b"INSERT INTO items (id, name, qty) VALUES (3, 'gamma', 30)".as_slice(),
+                            "v2 db ins item3",
+                        )),
+                        b"/v2-db-sel-items" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/items".as_slice(),
+                            b"SELECT id, name, qty FROM items ORDER BY id DESC".as_slice(),
+                            "v2 db sel items",
+                        )),
+                        b"/v2-db-upd-item" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_UPDATE,
+                            b"main/main/items".as_slice(),
+                            b"UPDATE items SET name = 'beta2', qty = 25 WHERE id = 2".as_slice(),
+                            "v2 db upd item",
+                        )),
+                        b"/v2-db-del-item" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DELETE,
+                            b"main/main/items".as_slice(),
+                            b"DELETE FROM items WHERE id = 1".as_slice(),
+                            "v2 db del item",
+                        )),
+                        b"/v2-db-sel-items-asc" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/items".as_slice(),
+                            b"SELECT id, name, qty FROM items ORDER BY id ASC LIMIT 5".as_slice(),
+                            "v2 db sel items asc",
+                        )),
+                        b"/v2-do-credit-1" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RW | DO_REQ_FLAG_CREATE,
+                            b"billing/credit@acct/1".as_slice(),
+                            b"10".as_slice(),
+                            "v2 do credit 1",
+                        )),
+                        b"/v2-do-credit-2" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RW | DO_REQ_FLAG_CREATE,
+                            b"billing/credit@acct/2".as_slice(),
+                            b"25".as_slice(),
+                            "v2 do credit 2",
+                        )),
+                        b"/v2-do-ro-2" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/get_entitlement@acct/2".as_slice(),
+                            b"".as_slice(),
+                            "v2 do ro 2",
+                        )),
+                        b"/v2-do-ledger-1" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/read_ledger@acct/1".as_slice(),
+                            b"".as_slice(),
+                            "v2 do ledger 1",
+                        )),
+                        b"/v2-do-ledger-2" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/read_ledger@acct/2".as_slice(),
+                            b"".as_slice(),
+                            "v2 do ledger 2",
+                        )),
+                        b"/v2-do-spoof-1" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RW,
+                            b"billing/spoof_ledger@acct/1".as_slice(),
+                            b"".as_slice(),
+                            "v2 do spoof 1",
+                        )),
+                        b"/v2-do-bad-ro" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/bad_ro_write@acct/1".as_slice(),
+                            b"".as_slice(),
+                            "v2 do bad ro",
+                        )),
+                        b"/v2-do-trap" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/trap@acct/1".as_slice(),
+                            b"".as_slice(),
+                            "v2 do trap",
+                        )),
                         _ => None,
                     } {
                         let io_id = st.next_io();
@@ -472,4 +627,205 @@ pub extern "C" fn alakir_step_restricted(ptr: u32, len: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn alakir_healthcheck_restricted() -> u32 {
     if cfg!(feature = "v3-broken") { 0 } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 19: `do.billing` Durable Object (`export = "billing"`).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "billing-do")]
+mod billing_do {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum DoPendingKind {
+        Credit { new_bal: i64 },
+        ReadLedger,
+        SpoofLedger,
+    }
+
+    #[derive(Clone, Copy)]
+    struct DoPending {
+        call_id: u64,
+        io_id: u64,
+        kind: DoPendingKind,
+    }
+
+    struct BillingState {
+        next_io_id: u64,
+        pending: Option<DoPending>,
+    }
+
+    static BILLING_STATE: WasmCell<BillingState> = WasmCell::new(BillingState {
+        next_io_id: 1,
+        pending: None,
+    });
+
+    fn parse_balance(state: &[u8]) -> i64 {
+        core::str::from_utf8(state)
+            .ok()
+            .and_then(|s| s.strip_prefix("bal="))
+            .and_then(|n| n.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_step_billing(ptr: u32, len: u32) -> u64 {
+        unsafe {
+            IO.step(ptr, len, |event, batch| {
+                let st = &mut *BILLING_STATE.get();
+                match event {
+                    ActorInput::DoCall {
+                        call_id,
+                        key,
+                        method,
+                        state,
+                        payload,
+                        ..
+                    } => {
+                        st.pending = None;
+                        let bal = parse_balance(state);
+                        if method == b"get_entitlement" {
+                            let mut body = FmtBuf::<64>::new();
+                            let _ = write!(body, "bal={bal}");
+                            let _ = batch.push_reply_do(call_id, 200, false, b"", body.as_bytes());
+                        } else if method == b"credit" {
+                            let delta = core::str::from_utf8(payload)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .unwrap_or(1);
+                            let new_bal = bal.saturating_add(delta);
+                            let key_str = core::str::from_utf8(key).unwrap_or("");
+                            let mut sql = FmtBuf::<256>::new();
+                            let _ = write!(
+                                sql,
+                                "INSERT INTO ledger (acct_id, delta) VALUES ('{key_str}', {delta})"
+                            );
+                            let io_id = st.next_io_id;
+                            st.next_io_id = st.next_io_id.wrapping_add(1).max(1);
+                            st.pending = Some(DoPending {
+                                call_id,
+                                io_id,
+                                kind: DoPendingKind::Credit { new_bal },
+                            });
+                            let _ = batch.push_user_cap(
+                                TAG_CMD_QUERY_DB,
+                                io_id,
+                                DB_OP_INSERT,
+                                b"main/main/ledger",
+                                sql.as_bytes(),
+                            );
+                        } else if method == b"read_ledger" {
+                            let io_id = st.next_io_id;
+                            st.next_io_id = st.next_io_id.wrapping_add(1).max(1);
+                            st.pending = Some(DoPending {
+                                call_id,
+                                io_id,
+                                kind: DoPendingKind::ReadLedger,
+                            });
+                            let _ = batch.push_user_cap(
+                                TAG_CMD_QUERY_DB,
+                                io_id,
+                                DB_OP_SELECT,
+                                b"main/main/ledger",
+                                b"SELECT acct_id, delta FROM ledger",
+                            );
+                        } else if method == b"spoof_ledger" {
+                            let io_id = st.next_io_id;
+                            st.next_io_id = st.next_io_id.wrapping_add(1).max(1);
+                            st.pending = Some(DoPending {
+                                call_id,
+                                io_id,
+                                kind: DoPendingKind::SpoofLedger,
+                            });
+                            let _ = batch.push_user_cap(
+                                TAG_CMD_QUERY_DB,
+                                io_id,
+                                DB_OP_INSERT,
+                                b"main/main/ledger",
+                                b"INSERT INTO ledger (acct_id, delta) VALUES ('acct/999', 100)",
+                            );
+                        } else if method == b"bad_ro_write" {
+                            // Deliberately attempt to persist state under `DO_MODE_RO` -> worker MUST
+                            // reject with `CMD_ERR_CAP_DENIED` and reset `do.billing` Store!
+                            let _ =
+                                batch.push_reply_do(call_id, 200, true, b"bal=9999", b"pwned");
+                        } else if method == b"trap" {
+                            #[cfg(target_arch = "wasm32")]
+                            core::arch::wasm32::unreachable();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            unreachable!();
+                        } else {
+                            let _ =
+                                batch.push_reply_do(call_id, 404, false, b"", b"unknown method");
+                        }
+                    }
+                    ActorInput::UserCapDone {
+                        io_id,
+                        status,
+                        payload,
+                    } => {
+                        if let Some(p) = st.pending.take()
+                            && p.io_id == io_id
+                        {
+                            match p.kind {
+                                DoPendingKind::Credit { new_bal } => {
+                                    if status == 200 {
+                                        let mut val = FmtBuf::<64>::new();
+                                        let _ = write!(val, "bal={new_bal}");
+                                        let _ = batch.push_reply_do(
+                                            p.call_id,
+                                            200,
+                                            true,
+                                            val.as_bytes(),
+                                            val.as_bytes(),
+                                        );
+                                    } else {
+                                        let _ = batch.push_reply_do(
+                                            p.call_id,
+                                            status,
+                                            false,
+                                            b"",
+                                            payload,
+                                        );
+                                    }
+                                }
+                                DoPendingKind::ReadLedger => {
+                                    let _ =
+                                        batch.push_reply_do(p.call_id, status, false, b"", payload);
+                                }
+                                DoPendingKind::SpoofLedger => {
+                                    let mut msg = FmtBuf::<64>::new();
+                                    let _ = write!(msg, "spoof_status={status}");
+                                    let _ = batch.push_reply_do(
+                                        p.call_id,
+                                        status,
+                                        false,
+                                        b"",
+                                        msg.as_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ActorInput::CmdErr { io_id, code } => {
+                        if let Some(p) = st.pending.take()
+                            && p.io_id == io_id
+                        {
+                            let mut msg = FmtBuf::<64>::new();
+                            let _ = write!(msg, "sub_err={code}");
+                            let _ =
+                                batch.push_reply_do(p.call_id, 500, false, b"", msg.as_bytes());
+                        }
+                    }
+                    _ => {}
+                }
+            })
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alakir_healthcheck_billing() -> u32 {
+        1
+    }
 }

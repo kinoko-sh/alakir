@@ -10,24 +10,29 @@ use core::panic::PanicInfo;
 
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    ActorCmd, ActorInput, BLOCK_SIZE, CmdBatchIter, EGRESS_TARGET_S3, MAX_ACTOR_IO_LEN,
+    ActorCmd, ActorInput, BLOCK_SIZE, CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_TIMEOUT,
+    CmdBatchIter, DO_STATE_OP_GET, DO_STATE_OP_PUT, EGRESS_TARGET_S3, MAX_ACTOR_IO_LEN,
     MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_BODY_LEN, MAX_NET_IPC_REQ_LEN,
-    MAX_PEER_MSG_LEN, ReleaseSuperblock, SUPERBLOCK_LBA_A, SUPERBLOCK_LBA_B,
-    TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG, TAG_IN_EGRESS_DONE,
-    TAG_IN_PEER_MSG, TAG_IN_PG_QUERY, decode_http_wire, decode_input, decode_pg_wire,
-    encode_blk_read_done, encode_blk_status_done, encode_cluster_cfg, encode_egress_done,
+    MAX_PEER_MSG_LEN, MAX_USER_EGRESS_RESP_BYTES, ReleaseSuperblock, SUPERBLOCK_LBA_A,
+    SUPERBLOCK_LBA_B, TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG,
+    TAG_IN_EGRESS_DONE, TAG_IN_PEER_MSG, TAG_IN_PG_QUERY, WorkerSysReq, decode_http_wire,
+    decode_input, decode_pg_wire, decode_worker_sys_req, encode_blk_read_done,
+    encode_blk_status_done, encode_cluster_cfg, encode_do_state_op_input, encode_egress_done,
     encode_egress_wire, encode_http_input, encode_pg_input, encode_tick_input,
+    encode_user_db_query_input,
 };
 use alakir_ring::{
     BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, BlkSqe, Consumer,
-    INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetWasmChannel, Producer,
-    RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
+    INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetSqConsumer,
+    NetWasmChannel, Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, TLSD_WASM_BADGE, VirtAddr,
     WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS,
-    WASM_CAP_TLS_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS,
-    WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS, uprintln, user,
+    WASM_CAP_SHM_W0, WASM_CAP_SHM_W1, WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP,
+    WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS, WASM_MINI_NEON_BLOCKS,
+    WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS, WORKER0_WASM_BADGE, WORKER1_WASM_BADGE,
+    WORKER_COUNT, uprintln, user,
 };
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
 use wasmtime::{Engine, Module, Trap};
@@ -49,6 +54,17 @@ static MINI_NEON_CWASM: &[u8] = include_bytes!(env!("ALAKIR_MINI_NEON_CWASM"));
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_BLK_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_TLS_VA: VirtAddr = VirtAddr(0x0320_0000);
+const SHM_W0_VA: VirtAddr = VirtAddr(0x0330_0000);
+const SHM_W1_VA: VirtAddr = VirtAddr(0x0340_0000);
+
+const WORKER_SYS_REQ_BIT: u64 = 1u64 << 61;
+const MAX_PENDING_WORKER_CQES: usize = 16;
+const MAX_ACTIVE_REQS: usize = 32;
+/// Reserved active request slots exclusively for mTLS `tlsd` (`/_internal/app-floor/*`, `/admin/*`)
+/// so public `:8080` / `:5432` or worker DB traffic can never starve the control plane.
+const TLS_RESERVED_REQS: usize = 4;
+const MAX_DO_LOCKS: usize = 8;
+const DO_LOCK_TTL_MS: u64 = 4_000;
 
 const COUNTER_STEP_FUEL: u64 = 500_000;
 const COUNTER_MAX_MEM_BYTES: usize = 256 * 1024; // 4 Wasm pages (counter-actor links with 16 KiB stack)
@@ -68,7 +84,17 @@ const RAFT_TICK_INTERVAL_MS: u64 = 50;
 const MINI_NEON_TICK_INTERVAL_MS: u64 = 250;
 const STATE_SNAPSHOT_LEN: usize = 48;
 const MAX_INFLIGHT_EGRESS: usize = 4;
-const EXPIRED_RAFT_RING_CAP: usize = 16;
+const EXPIRED_RAFT_RING_CAP: usize = 64;
+
+#[inline(never)]
+fn scrub_bytes(buf: &mut [u8]) {
+    for b in buf {
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActorId {
@@ -239,12 +265,31 @@ enum BlkIoKind {
     Flush,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyDest {
+    Net,
+    Tls,
+    Worker(usize),
+}
+
 #[derive(Clone, Copy)]
 struct TrackedReq {
     actor: ActorId,
+    /// Internal `req_id` delivered into the Wasm actor.
     req_id: u64,
+    /// Original caller `req_id` returned on `dest`'s CQ (differs from `req_id` for `Worker(_)`).
+    orig_req_id: u64,
     deadline_ms: u64,
-    reply_to_tls: bool,
+    dest: ReplyDest,
+    /// Optional `(slot_idx, lock_gen)` of a per-key DO write lock to release once this `DoPut` completes.
+    unlock_do_lock: Option<(u8, u64)>,
+}
+
+struct DoKeyLock {
+    key: Vec<u8>,
+    worker_id: usize,
+    gen_id: u64,
+    expires_ms: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +433,20 @@ fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> SysReply {
     }
 }
 
+#[inline]
+fn make_dest_err_cqe(
+    dest: ReplyDest,
+    orig_req_id: u64,
+    http_status: u16,
+    http_body: &[u8],
+    worker_err: u8,
+) -> SysReply {
+    match dest {
+        ReplyDest::Worker(_) => make_cqe(orig_req_id, 0, &[worker_err]),
+        ReplyDest::Net | ReplyDest::Tls => make_cqe(orig_req_id, http_status, http_body),
+    }
+}
+
 /// Blocking single-op helper used ONLY during startup A/B superblock recovery and quiesced
 /// admin upgrade commits (when `inflight_ios` is strictly empty).
 fn sync_blk_op(
@@ -431,10 +490,17 @@ struct Dispatcher {
     scratch: Scratch,
     net_cq: NetCqProducer,
     tls_cq: NetCqProducer,
+    worker_cq: [NetCqProducer; WORKER_COUNT],
     pending_net_cqes: VecDeque<SysReply>,
     pending_tls_cqes: VecDeque<SysReply>,
+    pending_worker_cqes: [VecDeque<SysReply>; WORKER_COUNT],
+    worker_pushed: [bool; WORKER_COUNT],
+    worker_dead: [bool; WORKER_COUNT],
+    next_worker_req_seq: u64,
+    do_locks: [Option<DoKeyLock>; MAX_DO_LOCKS],
+    next_do_lock_gen: u64,
     blk_sq: Producer<BlkSqe, BLK_RING_CAP>,
-    active_reqs: [Option<TrackedReq>; NET_RING_CAP],
+    active_reqs: [Option<TrackedReq>; MAX_ACTIVE_REQS],
     inflight_ios: [Option<InFlightIo>; BLK_RING_CAP],
     inflight_egress: [Option<InFlightEgress>; MAX_INFLIGHT_EGRESS],
     next_host_io_id: u64,
@@ -531,7 +597,97 @@ impl Dispatcher {
                 }
             }
         }
+        for w in 0..WORKER_COUNT {
+            if self.worker_dead[w] {
+                self.pending_worker_cqes[w].clear();
+                continue;
+            }
+            while let Some(cqe) = self.pending_worker_cqes[w].pop_front() {
+                match self.worker_cq[w].try_send(cqe.req_id, cqe.status, &cqe.body) {
+                    Ok(()) => {
+                        self.worker_pushed[w] = true;
+                        did = true;
+                    }
+                    Err(RingErr::Full) => {
+                        self.pending_worker_cqes[w].push_front(cqe);
+                        break;
+                    }
+                    Err(RingErr::TooLarge) => {
+                        let fb = make_cqe(cqe.req_id, 0, &[CMD_ERR_IO]);
+                        match self.worker_cq[w].try_send(fb.req_id, fb.status, &fb.body) {
+                            Ok(()) => {
+                                self.worker_pushed[w] = true;
+                                did = true;
+                            }
+                            Err(RingErr::Full) => {
+                                self.pending_worker_cqes[w].push_front(fb);
+                                break;
+                            }
+                            Err(_) => {
+                                uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys CQ ring");
+                                self.worker_dead[w] = true;
+                                self.pending_worker_cqes[w].clear();
+                                self.release_worker_do_locks(w);
+                                break;
+                            }
+                        }
+                    }
+                    Err(RingErr::CorruptPeer) => {
+                        uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys CQ ring");
+                        self.worker_dead[w] = true;
+                        self.pending_worker_cqes[w].clear();
+                        self.release_worker_do_locks(w);
+                        break;
+                    }
+                }
+            }
+        }
         did
+    }
+
+    fn push_worker_cqe(&mut self, w: usize, cqe: SysReply) {
+        if w >= WORKER_COUNT || self.worker_dead[w] {
+            return;
+        }
+        if self.pending_worker_cqes[w].is_empty() {
+            match self.worker_cq[w].try_send(cqe.req_id, cqe.status, &cqe.body) {
+                Ok(()) => {
+                    self.worker_pushed[w] = true;
+                    return;
+                }
+                Err(RingErr::Full) => {}
+                Err(RingErr::TooLarge) => {
+                    let fb = make_cqe(cqe.req_id, 0, &[CMD_ERR_IO]);
+                    match self.worker_cq[w].try_send(fb.req_id, fb.status, &fb.body) {
+                        Ok(()) => {
+                            self.worker_pushed[w] = true;
+                            return;
+                        }
+                        Err(RingErr::Full) => {
+                            if self.pending_worker_cqes[w].len() < MAX_PENDING_WORKER_CQES {
+                                self.pending_worker_cqes[w].push_back(fb);
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys CQ ring");
+                            self.worker_dead[w] = true;
+                            self.release_worker_do_locks(w);
+                            return;
+                        }
+                    }
+                }
+                Err(RingErr::CorruptPeer) => {
+                    uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys CQ ring");
+                    self.worker_dead[w] = true;
+                    self.release_worker_do_locks(w);
+                    return;
+                }
+            }
+        }
+        if self.pending_worker_cqes[w].len() < MAX_PENDING_WORKER_CQES {
+            self.pending_worker_cqes[w].push_back(cqe);
+        }
     }
 
     fn push_net_cqe(&mut self, cqe: SysReply) {
@@ -622,13 +778,76 @@ impl Dispatcher {
         }
     }
 
-    fn track_req(&mut self, actor: ActorId, req_id: u64, now_ms: u64, reply_to_tls: bool) -> bool {
+    fn release_worker_do_locks(&mut self, w: usize) {
+        for slot in &mut self.do_locks {
+            if slot.as_ref().is_some_and(|l| l.worker_id == w) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn release_do_lock_ref(&mut self, lock_ref: Option<(u8, u64)>) {
+        if let Some((idx, gen_id)) = lock_ref
+            && let Some(slot) = self.do_locks.get_mut(idx as usize)
+            && slot.as_ref().is_some_and(|l| l.gen_id == gen_id)
+        {
+            *slot = None;
+        }
+    }
+
+    fn expire_do_locks(&mut self, now_ms: u64) {
+        for slot in &mut self.do_locks {
+            if slot
+                .as_ref()
+                .is_some_and(|l| now_ms >= l.expires_ms || self.worker_dead[l.worker_id])
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    fn track_req(
+        &mut self,
+        actor: ActorId,
+        req_id: u64,
+        orig_req_id: u64,
+        now_ms: u64,
+        dest: ReplyDest,
+    ) -> bool {
+        self.track_req_with_unlock(actor, req_id, orig_req_id, now_ms, dest, None)
+    }
+
+    fn track_req_with_unlock(
+        &mut self,
+        actor: ActorId,
+        req_id: u64,
+        orig_req_id: u64,
+        now_ms: u64,
+        dest: ReplyDest,
+        unlock_do_lock: Option<(u8, u64)>,
+    ) -> bool {
+        // Reserve `TLS_RESERVED_REQS` slots exclusively for `ReplyDest::Tls`.
+        if dest != ReplyDest::Tls
+            && self.active_total_req_count() >= MAX_ACTIVE_REQS - TLS_RESERVED_REQS
+        {
+            return false;
+        }
+        // Reject duplicate active `(actor, req_id)` to eliminate any req_id aliasing.
+        if self
+            .active_reqs
+            .iter()
+            .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id))
+        {
+            return false;
+        }
         if let Some(slot) = self.active_reqs.iter_mut().find(|s| s.is_none()) {
             *slot = Some(TrackedReq {
                 actor,
                 req_id,
+                orig_req_id,
                 deadline_ms: now_ms.saturating_add(REQ_TIMEOUT_MS),
-                reply_to_tls,
+                dest,
+                unlock_do_lock,
             });
             true
         } else {
@@ -639,7 +858,11 @@ impl Dispatcher {
     fn untrack_req(&mut self, actor: ActorId, req_id: u64) -> Option<TrackedReq> {
         for slot in &mut self.active_reqs {
             if slot.is_some_and(|r| r.actor == actor && r.req_id == req_id) {
-                return slot.take();
+                let tracked = slot.take();
+                if let Some(t) = tracked {
+                    self.release_do_lock_ref(t.unlock_do_lock);
+                }
+                return tracked;
             }
         }
         None
@@ -648,15 +871,26 @@ impl Dispatcher {
     fn active_net_req_count(&self) -> usize {
         self.active_reqs
             .iter()
-            .filter(|s| s.is_some_and(|r| !r.reply_to_tls))
+            .filter(|s| s.is_some_and(|r| r.dest == ReplyDest::Net))
             .count()
     }
 
     fn active_tls_req_count(&self) -> usize {
         self.active_reqs
             .iter()
-            .filter(|s| s.is_some_and(|r| r.reply_to_tls))
+            .filter(|s| s.is_some_and(|r| r.dest == ReplyDest::Tls))
             .count()
+    }
+
+    fn active_worker_req_count(&self, w: usize) -> usize {
+        self.active_reqs
+            .iter()
+            .filter(|s| s.is_some_and(|r| r.dest == ReplyDest::Worker(w)))
+            .count()
+    }
+
+    fn active_total_req_count(&self) -> usize {
+        self.active_reqs.iter().filter(|s| s.is_some()).count()
     }
 
     fn has_active_reqs(&self) -> bool {
@@ -664,6 +898,7 @@ impl Dispatcher {
             || self.inflight_egress.iter().any(Option::is_some)
             || !self.pending_net_cqes.is_empty()
             || !self.pending_tls_cqes.is_empty()
+            || self.pending_worker_cqes.iter().any(|q| !q.is_empty())
     }
 
     fn actor_inflight_empty(&self, id: ActorId) -> bool {
@@ -677,18 +912,33 @@ impl Dispatcher {
     fn can_accept_net_req(&self) -> Result<bool, RingErr> {
         let used_cq = self.net_cq.used_slots()?;
         let active_net = self.active_net_req_count();
-        let active_total = active_net + self.active_tls_req_count();
+        let active_total = self.active_total_req_count();
         Ok(self.pending_net_cqes.is_empty()
-            && active_total < NET_RING_CAP
+            && active_total < MAX_ACTIVE_REQS - TLS_RESERVED_REQS
             && active_net + used_cq < NET_RING_CAP)
     }
 
-    fn push_reply_cqe(&mut self, reply_to_tls: bool, cqe: SysReply) {
-        if reply_to_tls {
-            self.push_tls_cqe(cqe);
-        } else {
-            self.push_net_cqe(cqe);
+    fn can_accept_worker_req(&self, w: usize) -> Result<bool, RingErr> {
+        let used_cq = self.worker_cq[w].used_slots()?;
+        let active_w = self.active_worker_req_count(w);
+        let active_total = self.active_total_req_count();
+        Ok(self.pending_worker_cqes[w].is_empty()
+            && active_total < MAX_ACTIVE_REQS - TLS_RESERVED_REQS
+            && active_w + used_cq < NET_RING_CAP)
+    }
+
+    fn push_reply_cqe(&mut self, dest: ReplyDest, cqe: SysReply) {
+        match dest {
+            ReplyDest::Net => self.push_net_cqe(cqe),
+            ReplyDest::Tls => self.push_tls_cqe(cqe),
+            ReplyDest::Worker(w) => self.push_worker_cqe(w, cqe),
         }
+    }
+
+    fn alloc_worker_req_id(&mut self) -> u64 {
+        let seq = (self.next_worker_req_seq & ((1u64 << 60) - 1)).max(1);
+        self.next_worker_req_seq = seq.wrapping_add(1).max(1);
+        WORKER_SYS_REQ_BIT | seq
     }
 
     fn reap_expired_reqs(&mut self, now_ms: u64) {
@@ -734,15 +984,25 @@ impl Dispatcher {
                 } else {
                     b"pg timeout\n"
                 };
-                for i in 0..NET_RING_CAP {
+                for i in 0..MAX_ACTIVE_REQS {
                     if self.active_reqs[i]
                         .is_some_and(|r| r.actor == id && now_ms >= r.deadline_ms)
                         && let Some(req) = self.active_reqs[i].take()
                     {
+                        self.release_do_lock_ref(req.unlock_do_lock);
                         self.expired_raft_reqs[self.expired_raft_cursor] = req.req_id;
                         self.expired_raft_cursor =
                             (self.expired_raft_cursor + 1) % EXPIRED_RAFT_RING_CAP;
-                        self.push_reply_cqe(req.reply_to_tls, make_cqe(req.req_id, 504, msg));
+                        self.push_reply_cqe(
+                            req.dest,
+                            make_dest_err_cqe(
+                                req.dest,
+                                req.orig_req_id,
+                                504,
+                                msg,
+                                CMD_ERR_TIMEOUT,
+                            ),
+                        );
                     }
                 }
             } else if self
@@ -778,11 +1038,15 @@ impl Dispatcher {
         uprintln!("{TAG}: Wasm actor aborted ({reason}) -- resetting Store");
         self.actor_slot_mut(actor).inst = None;
 
-        for i in 0..NET_RING_CAP {
+        for i in 0..MAX_ACTIVE_REQS {
             if self.active_reqs[i].is_some_and(|r| r.actor == actor)
                 && let Some(req) = self.active_reqs[i].take()
             {
-                self.push_reply_cqe(req.reply_to_tls, make_cqe(req.req_id, 500, body));
+                self.release_do_lock_ref(req.unlock_do_lock);
+                self.push_reply_cqe(
+                    req.dest,
+                    make_dest_err_cqe(req.dest, req.orig_req_id, 500, body, CMD_ERR_IO),
+                );
             }
         }
         let mut orphaned = [None; BLK_RING_CAP];
@@ -1013,7 +1277,7 @@ impl Dispatcher {
         &mut self,
         actor: ActorId,
         initial_in_len: usize,
-        trigger_req: Option<(u64, bool)>,
+        trigger_req: Option<(u64, u64, ReplyDest)>,
     ) {
         let mut pending_rejected = [0u64; NET_RING_CAP];
         let mut pending_head = 0usize;
@@ -1059,11 +1323,17 @@ impl Dispatcher {
                     return;
                 }
                 Err(StepError::InputTooLarge) => {
-                    if let Some((req_id, reply_to_tls)) = cur_trigger.take() {
+                    if let Some((req_id, orig_req_id, dest)) = cur_trigger.take() {
                         let _ = self.untrack_req(actor, req_id);
                         self.push_reply_cqe(
-                            reply_to_tls,
-                            make_cqe(req_id, 413, b"payload too large\n"),
+                            dest,
+                            make_dest_err_cqe(
+                                dest,
+                                orig_req_id,
+                                413,
+                                b"payload too large\n",
+                                CMD_ERR_IO,
+                            ),
                         );
                     } else {
                         self.abort_and_begin_reset(actor, "InputTooLarge", b"payload too large\n");
@@ -1143,14 +1413,24 @@ impl Dispatcher {
                             self.abort_and_begin_reset(actor, "BadStatus", b"bad status\n");
                             return;
                         }
-                        if body.len() > MAX_HTTP_BODY_LEN {
+                        let tracked_dest = self
+                            .active_reqs
+                            .iter()
+                            .flatten()
+                            .find(|r| r.actor == actor && r.req_id == req_id)
+                            .map(|r| r.dest);
+                        let is_tracked = tracked_dest.is_some();
+                        let max_body = if actor == ActorId::MiniNeon
+                            && matches!(tracked_dest, Some(ReplyDest::Worker(_)))
+                        {
+                            MAX_USER_EGRESS_RESP_BYTES
+                        } else {
+                            MAX_HTTP_BODY_LEN
+                        };
+                        if body.len() > max_body {
                             self.abort_and_begin_reset(actor, "BodyTooLarge", b"body too large\n");
                             return;
                         }
-                        let is_tracked = self
-                            .active_reqs
-                            .iter()
-                            .any(|s| s.is_some_and(|r| r.actor == actor && r.req_id == req_id));
                         let is_dup = seen_replies[..seen_reply_len].contains(&req_id);
                         // For `CoreRaft`/`MiniNeon`, allow dropping late replies ONLY for req_ids
                         // that genuinely timed out in `expired_raft_reqs`.
@@ -1199,7 +1479,9 @@ impl Dispatcher {
                         // Transient egress saturation is handled fail-closed in Pass 2 by delivering
                         // `EgressDone(status=0)` instead of resetting stateful actors.
                     }
-                    ActorCmd::UserCap { .. } | ActorCmd::ReplyHttpV2 { .. } => {
+                    ActorCmd::UserCap { .. }
+                    | ActorCmd::ReplyHttpV2 { .. }
+                    | ActorCmd::ReplyDo { .. } => {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }
@@ -1253,10 +1535,11 @@ impl Dispatcher {
                         status,
                         body,
                     } => {
-                        let cqe = make_cqe(req_id, status, body);
+                        let mut cqe = make_cqe(0, status, body);
                         if let Some(tracked) = self.untrack_req(actor, req_id) {
                             self.actor_slot_mut(actor).consecutive_blk_steps = 0;
-                            self.push_reply_cqe(tracked.reply_to_tls, cqe);
+                            cqe.req_id = tracked.orig_req_id;
+                            self.push_reply_cqe(tracked.dest, cqe);
                         } else if matches!(actor, ActorId::CoreRaft | ActorId::MiniNeon) {
                             // Drop late reply for an individually timed-out stateful actor request cleanly.
                             for slot in &mut self.expired_raft_reqs {
@@ -1318,7 +1601,9 @@ impl Dispatcher {
                         );
                         self.push_tls_cqe(cqe);
                     }
-                    ActorCmd::UserCap { .. } | ActorCmd::ReplyHttpV2 { .. } => {
+                    ActorCmd::UserCap { .. }
+                    | ActorCmd::ReplyHttpV2 { .. }
+                    | ActorCmd::ReplyDo { .. } => {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }
@@ -1504,6 +1789,10 @@ impl Dispatcher {
             self.push_tls_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
             return;
         };
+        if (req_id & WORKER_SYS_REQ_BIT) != 0 {
+            self.push_tls_cqe(make_cqe(req_id, 400, b"bad req id\n"));
+            return;
+        }
 
         // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>` & `/_internal/app-floors`):
         // ONLY accepted when tagged with `INTERNAL_WASM_REQ_BIT` by `tlsd` itself (external `:8443`
@@ -1569,6 +1858,12 @@ impl Dispatcher {
     /// Structurally rejects `ClusterCfg`, `PeerMsg`, `EgressDone`, and all `/admin/*` control routes.
     fn on_net_sqe(&mut self, req_id: u64, data: &[u8], now_ms: u64) {
         let req_len = data.len();
+        if (req_id & WORKER_SYS_REQ_BIT) != 0 {
+            if req_id != 0 {
+                self.push_net_cqe(make_cqe(req_id, 400, b"bad req id\n"));
+            }
+            return;
+        }
         if !(5..=MAX_NET_IPC_REQ_LEN).contains(&req_len) {
             if req_id != 0 {
                 self.push_net_cqe(make_cqe(req_id, 400, b"bad ipc\n"));
@@ -1593,7 +1888,7 @@ impl Dispatcher {
                 self.push_net_cqe(make_cqe(req_id, 503, b"pg resetting\n"));
                 return;
             }
-            if !self.track_req(ActorId::MiniNeon, req_id, now_ms, false) {
+            if !self.track_req(ActorId::MiniNeon, req_id, req_id, now_ms, ReplyDest::Net) {
                 self.push_net_cqe(make_cqe(req_id, 503, b"busy\n"));
                 return;
             }
@@ -1603,7 +1898,15 @@ impl Dispatcher {
                 self.push_net_cqe(make_cqe(req_id, 413, b"query too large\n"));
                 return;
             };
-            self.step_and_dispatch_req(ActorId::MiniNeon, in_len, Some((req_id, false)));
+            self.step_and_dispatch_req(
+                ActorId::MiniNeon,
+                in_len,
+                Some((req_id, req_id, ReplyDest::Net)),
+            );
+            return;
+        }
+        if (req_id & INTERNAL_WASM_REQ_BIT) != 0 {
+            self.push_net_cqe(make_cqe(req_id, 400, b"bad req id\n"));
             return;
         }
         let Some((method, path, body)) = decode_http_wire(data) else {
@@ -1628,6 +1931,160 @@ impl Dispatcher {
         self.dispatch_http_to_actor(target, req_id, method, path, body, now_ms, false);
     }
 
+    /// Handle capability-authorized `caps.db` & `caps.dos` state RPCs from isolated
+    /// `wasm-worker-{0,1}` over `SHM_SYS_WORKER{0,1}`, routing strictly to `mini-neon`
+    /// and enforcing per-key exclusive DO write locks across SMP workers.
+    fn on_worker_sqe(&mut self, w: usize, cap_req_id: u64, data: &[u8], now_ms: u64) {
+        let Some(req) = decode_worker_sys_req(data) else {
+            self.push_worker_cqe(w, make_cqe(cap_req_id, 0, &[CMD_ERR_CAP_DENIED]));
+            return;
+        };
+        self.expire_do_locks(now_ms);
+
+        // `DoUnlock` releases a per-key write lock directly in `wasm-sys` without stepping `mini-neon`.
+        if let WorkerSysReq::DoUnlock { full_key } = req {
+            for slot in &mut self.do_locks {
+                if slot
+                    .as_ref()
+                    .is_some_and(|l| l.worker_id == w && l.key.as_slice() == full_key)
+                {
+                    *slot = None;
+                }
+            }
+            self.push_worker_cqe(w, make_cqe(cap_req_id, 200, b""));
+            return;
+        }
+
+        if self.mini_neon.resetting {
+            self.push_worker_cqe(w, make_cqe(cap_req_id, 0, &[CMD_ERR_IO]));
+            return;
+        }
+
+        // Per-key exclusive lock acquisition (`DoGet { lock_rw: true }`) or release-on-commit (`DoPut`).
+        let mut acquired_lock: Option<(u8, u64)> = None;
+        let mut unlock_on_complete: Option<(u8, u64)> = None;
+        match req {
+            WorkerSysReq::DoGet {
+                full_key,
+                lock_rw: true,
+            } => {
+                if let Some(existing) = self
+                    .do_locks
+                    .iter_mut()
+                    .flatten()
+                    .find(|l| l.key.as_slice() == full_key)
+                {
+                    if existing.worker_id != w {
+                        self.push_worker_cqe(w, make_cqe(cap_req_id, 423, b"do locked"));
+                        return;
+                    }
+                    existing.expires_ms = now_ms.saturating_add(DO_LOCK_TTL_MS);
+                } else {
+                    let Some(free_idx) = self.do_locks.iter().position(Option::is_none) else {
+                        self.push_worker_cqe(w, make_cqe(cap_req_id, 423, b"do lock busy"));
+                        return;
+                    };
+                    let mut owned_key = Vec::new();
+                    if owned_key.try_reserve_exact(full_key.len()).is_err() {
+                        self.push_worker_cqe(w, make_cqe(cap_req_id, 0, &[CMD_ERR_IO]));
+                        return;
+                    }
+                    owned_key.extend_from_slice(full_key);
+                    let gen_id = self.next_do_lock_gen;
+                    self.next_do_lock_gen = self.next_do_lock_gen.wrapping_add(1).max(1);
+                    self.do_locks[free_idx] = Some(DoKeyLock {
+                        key: owned_key,
+                        worker_id: w,
+                        gen_id,
+                        expires_ms: now_ms.saturating_add(DO_LOCK_TTL_MS),
+                    });
+                    acquired_lock = Some((free_idx as u8, gen_id));
+                }
+            }
+            WorkerSysReq::DoPut { full_key, .. } => {
+                for (i, slot) in self.do_locks.iter().enumerate() {
+                    if let Some(l) = slot.as_ref()
+                        && l.key.as_slice() == full_key
+                    {
+                        if l.worker_id != w {
+                            self.push_worker_cqe(w, make_cqe(cap_req_id, 409, b"do lock conflict"));
+                            return;
+                        }
+                        unlock_on_complete = Some((i as u8, l.gen_id));
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let internal_id = self.alloc_worker_req_id();
+        let dest = ReplyDest::Worker(w);
+        if !self.track_req_with_unlock(
+            ActorId::MiniNeon,
+            internal_id,
+            cap_req_id,
+            now_ms,
+            dest,
+            unlock_on_complete,
+        ) {
+            self.release_do_lock_ref(acquired_lock);
+            self.release_do_lock_ref(unlock_on_complete);
+            self.push_worker_cqe(w, make_cqe(cap_req_id, 0, &[CMD_ERR_IO]));
+            return;
+        }
+        let encoded = match req {
+            WorkerSysReq::QueryDb {
+                timeline,
+                sql,
+                max_rows,
+                scope_col,
+                scope_val,
+            } => encode_user_db_query_input(
+                &mut self.scratch.in_buf,
+                internal_id,
+                timeline,
+                sql,
+                max_rows,
+                scope_col,
+                scope_val,
+            ),
+            WorkerSysReq::DoGet { full_key, .. } => encode_do_state_op_input(
+                &mut self.scratch.in_buf,
+                internal_id,
+                DO_STATE_OP_GET,
+                full_key,
+                0,
+                b"",
+            ),
+            WorkerSysReq::DoPut {
+                full_key,
+                expected_ver,
+                state,
+            } => encode_do_state_op_input(
+                &mut self.scratch.in_buf,
+                internal_id,
+                DO_STATE_OP_PUT,
+                full_key,
+                expected_ver,
+                state,
+            ),
+            WorkerSysReq::DoUnlock { .. } => None,
+        };
+        let Some(in_len) = encoded else {
+            let _ = self.untrack_req(ActorId::MiniNeon, internal_id);
+            self.release_do_lock_ref(acquired_lock);
+            self.push_worker_cqe(w, make_cqe(cap_req_id, 0, &[CMD_ERR_IO]));
+            return;
+        };
+        self.step_and_dispatch_req(
+            ActorId::MiniNeon,
+            in_len,
+            Some((internal_id, cap_req_id, dest)),
+        );
+        scrub_bytes(&mut self.scratch.in_buf[..in_len]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_http_to_actor(
         &mut self,
@@ -1639,34 +2096,39 @@ impl Dispatcher {
         now_ms: u64,
         reply_to_tls: bool,
     ) {
+        let dest = if reply_to_tls {
+            ReplyDest::Tls
+        } else {
+            ReplyDest::Net
+        };
         let resetting_msg: &[u8] = match actor {
             ActorId::CoreRaft => b"raft resetting\n",
             ActorId::MiniNeon => b"pg resetting\n",
             ActorId::Counter => b"busy\n",
         };
         if self.actor_slot(actor).resetting {
-            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, resetting_msg));
+            self.push_reply_cqe(dest, make_cqe(req_id, 503, resetting_msg));
             return;
         }
         // Keep `core-raft`'s logical clock fresh to the millisecond before lease/KV/AppFloor ops.
         if actor == ActorId::CoreRaft && now_ms > self.last_raft_tick_ms {
             self.deliver_raft_tick(now_ms);
             if self.core_raft.resetting {
-                self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, resetting_msg));
+                self.push_reply_cqe(dest, make_cqe(req_id, 503, resetting_msg));
                 return;
             }
         }
-        if !self.track_req(actor, req_id, now_ms, reply_to_tls) {
-            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 503, b"busy\n"));
+        if !self.track_req(actor, req_id, req_id, now_ms, dest) {
+            self.push_reply_cqe(dest, make_cqe(req_id, 503, b"busy\n"));
             return;
         }
         let Some(in_len) = encode_http_input(&mut self.scratch.in_buf, req_id, method, path, body)
         else {
             let _ = self.untrack_req(actor, req_id);
-            self.push_reply_cqe(reply_to_tls, make_cqe(req_id, 413, b"payload too large\n"));
+            self.push_reply_cqe(dest, make_cqe(req_id, 413, b"payload too large\n"));
             return;
         };
-        self.step_and_dispatch_req(actor, in_len, Some((req_id, reply_to_tls)));
+        self.step_and_dispatch_req(actor, in_len, Some((req_id, req_id, dest)));
     }
 }
 
@@ -1715,13 +2177,13 @@ fn init_storage_and_recover_release(
 }
 
 fn run() -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 6..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 10..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
         TAG,
-        6,
+        10,
         true,
         VirtAddr(0x0050_0000),
-        VirtAddr(0x0330_0000),
+        VirtAddr(0x0350_0000),
         VirtAddr(0x0070_0000),
     )?;
 
@@ -1733,6 +2195,12 @@ fn run() -> Result<(), SysError> {
 
     let blk_chan = user::map_shared_typed::<WasmBlkChannel>(WASM_CAP_SHM_BLK, SHM_BLK_VA)?;
     let (mut blk_sq, mut blk_cq) = unsafe { WasmBlkChannel::split_client(blk_chan) };
+
+    let w0_chan = user::map_shared_typed::<NetWasmChannel>(WASM_CAP_SHM_W0, SHM_W0_VA)?;
+    let (w0_sq, w0_cq) = unsafe { NetWasmChannel::split_server(w0_chan) };
+    let w1_chan = user::map_shared_typed::<NetWasmChannel>(WASM_CAP_SHM_W1, SHM_W1_VA)?;
+    let (w1_sq, w1_cq) = unsafe { NetWasmChannel::split_server(w1_chan) };
+    let mut worker_sq: [NetSqConsumer; WORKER_COUNT] = [w0_sq, w1_sq];
 
     let (boot_release, boot_seq, boot_swaps) =
         init_storage_and_recover_release(&mut blk_sq, &mut blk_cq)?;
@@ -1770,10 +2238,17 @@ fn run() -> Result<(), SysError> {
         scratch,
         net_cq,
         tls_cq,
+        worker_cq: [w0_cq, w1_cq],
         pending_net_cqes: VecDeque::new(),
         pending_tls_cqes: VecDeque::new(),
+        pending_worker_cqes: [VecDeque::new(), VecDeque::new()],
+        worker_pushed: [false; WORKER_COUNT],
+        worker_dead: [false; WORKER_COUNT],
+        next_worker_req_seq: 1,
+        do_locks: core::array::from_fn(|_| None),
+        next_do_lock_gen: 1,
         blk_sq,
-        active_reqs: [None; NET_RING_CAP],
+        active_reqs: [None; MAX_ACTIVE_REQS],
         inflight_ios: [None; BLK_RING_CAP],
         inflight_egress: [None; MAX_INFLIGHT_EGRESS],
         next_host_io_id: 100,
@@ -1893,7 +2368,48 @@ fn run() -> Result<(), SysError> {
             }
         }
 
-        // 4. Batch-notify `blkd` and `tlsd` once if any SQEs/CQEs were enqueued this tick.
+        // 3c. Drain capability-authorized `caps.db` & `caps.dos` state RPCs from isolated
+        //     `wasm-worker-{0,1}` (`SHM_SYS_WORKER{0,1}`).
+        if !disp.mini_neon.resetting {
+            for (w, sq) in worker_sq.iter_mut().enumerate() {
+                if disp.worker_dead[w] {
+                    continue;
+                }
+                for _ in 0..NET_RING_CAP {
+                    if disp.mini_neon.resetting {
+                        break;
+                    }
+                    let has_room = match disp.can_accept_worker_req(w) {
+                        Ok(ok) => ok,
+                        Err(_) => {
+                            uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys CQ ring");
+                            disp.worker_dead[w] = true;
+                            disp.release_worker_do_locks(w);
+                            break;
+                        }
+                    };
+                    if !has_room {
+                        backpressured = true;
+                        break;
+                    }
+                    let (cap_req_id, plen) = match sq.try_recv(&mut ipc_buf) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(_) => {
+                            uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} sys SQ ring");
+                            disp.worker_dead[w] = true;
+                            disp.release_worker_do_locks(w);
+                            break;
+                        }
+                    };
+                    did_work = true;
+                    disp.on_worker_sqe(w, cap_req_id, &ipc_buf[..plen], now_ms);
+                    scrub_bytes(&mut ipc_buf[..plen]);
+                }
+            }
+        }
+
+        // 4. Batch-notify `blkd`, `tlsd`, and `wasm-worker-{0,1}` once if any SQEs/CQEs were enqueued.
         if disp.blk_pushed {
             disp.blk_pushed = false;
             if let Err(e) = user::notify(WASM_CAP_BLK_EP) {
@@ -1906,6 +2422,14 @@ fn run() -> Result<(), SysError> {
             if let Err(e) = user::notify(WASM_CAP_TLS_EP) {
                 uprintln!("{TAG}: FAIL tlsd notify error {e} -- exiting loudly");
                 return Err(e);
+            }
+        }
+        for (w, ep) in [WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP].into_iter().enumerate() {
+            if disp.worker_pushed[w] {
+                disp.worker_pushed[w] = false;
+                if !disp.worker_dead[w] && user::notify(ep).is_err() {
+                    disp.worker_dead[w] = true;
+                }
             }
         }
 
@@ -1922,8 +2446,12 @@ fn run() -> Result<(), SysError> {
             }
             let (badge, words) = user::ipc_recv(WASM_CAP_EP)?;
             if badge == NOTIFY_BADGE {
-                let _mask =
-                    words[0] & (NETD_WASM_BADGE.0 | BLKD_WASM_BADGE.0 | TLSD_WASM_BADGE.0);
+                let _mask = words[0]
+                    & (NETD_WASM_BADGE.0
+                        | BLKD_WASM_BADGE.0
+                        | TLSD_WASM_BADGE.0
+                        | WORKER0_WASM_BADGE.0
+                        | WORKER1_WASM_BADGE.0);
             } else {
                 // Sync IPC on #wasm is disabled (only supervisor's negative Badge(0) probe reaches here).
                 let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);

@@ -3053,6 +3053,73 @@ mod tests {
         bad.version = u64::from(u32::MAX) + 1;
         assert_eq!(validate_manifest(&bad), Err(ManifestError::InvalidVersion));
 
+        // Slice 19 dual-review H1 + H6 regression:
+        // 1. Keyword-named columns (`text`, `timestamp`, `default`, `first`, `end`, `limit`) MUST NOT
+        //    bypass `DbCapRule.columns` in SELECT / UPDATE / DELETE / ORDER BY.
+        // 2. `CAST(id AS TEXT)` still succeeds when `id` is allowed.
+        // 3. Hierarchical branches (`main/pr/42/sessions`) parse & match `pr/*`.
+        let kw_caps = ObjectCaps::V2(ObjectCapsV2 {
+            dbs: vec![DbCapRule {
+                db: String::from("main"),
+                table: String::from("sessions"),
+                branches: vec![String::from("main"), String::from("pr/*")],
+                ops: DB_OP_SELECT | DB_OP_UPDATE | DB_OP_DELETE,
+                columns: Some(vec![String::from("id")]),
+                row_scope: None,
+                max_rows: 100,
+            }],
+            ..ObjectCapsV2::default()
+        });
+        let kw_ctx = CallerContext {
+            app_name: "multi",
+            object_name: "edge",
+            object_kind: ObjectKind::Worker,
+            caps: &kw_caps,
+            instance_key: None,
+            auth_sub: None,
+            do_calls_used: 0,
+        };
+        for (op, sql) in [
+            (DB_OP_SELECT, b"SELECT id, text FROM sessions".as_slice()),
+            (DB_OP_SELECT, b"SELECT id, timestamp FROM sessions".as_slice()),
+            (DB_OP_SELECT, b"SELECT id, default FROM sessions".as_slice()),
+            (DB_OP_SELECT, b"SELECT id, first FROM sessions".as_slice()),
+            (DB_OP_SELECT, b"SELECT id, end FROM sessions".as_slice()),
+            (DB_OP_SELECT, b"SELECT id FROM sessions WHERE text = 'x'".as_slice()),
+            (DB_OP_SELECT, b"SELECT id FROM sessions ORDER BY timestamp DESC".as_slice()),
+            (DB_OP_UPDATE, b"UPDATE sessions SET text = 'x' WHERE id = 1".as_slice()),
+            (DB_OP_DELETE, b"DELETE FROM sessions WHERE limit = 1".as_slice()),
+        ] {
+            assert_eq!(
+                CapGate::authorize(
+                    &kw_ctx,
+                    RawUserCap {
+                        tag: TAG_CMD_QUERY_DB,
+                        io_id: 300,
+                        op,
+                        target: b"main/main/sessions",
+                        payload: sql,
+                    }
+                ),
+                Err(CapReject::Denied),
+                "keyword column bypass must be denied: {:?}",
+                core::str::from_utf8(sql)
+            );
+        }
+        assert!(
+            CapGate::authorize(
+                &kw_ctx,
+                RawUserCap {
+                    tag: TAG_CMD_QUERY_DB,
+                    io_id: 301,
+                    op: DB_OP_SELECT,
+                    target: b"main/pr/42/sessions",
+                    payload: b"SELECT CAST(id AS TEXT) AS id_s FROM sessions WHERE id = 1 ORDER BY id DESC",
+                }
+            )
+            .is_ok()
+        );
+
         // Dual-review M1/M4: V1 hardening (multi-bit op, verb mismatch, write SQL under CAP_DB_RO).
         let v1_caps = ObjectCaps::V1(ObjectCapsV1 {
             dbs: vec![TargetOps {
