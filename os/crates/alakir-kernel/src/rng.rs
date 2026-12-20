@@ -4,12 +4,13 @@
 //! entropy from QEMU's `virtio-rng-pci` device. Fails closed (`SysError::Io`) if absent
 //! or unresponsive—never silently falls back to predictable boot uptime.
 
-use core::arch::asm;
 use core::mem::offset_of;
 
 use alakir_syscall::{MAX_GETRANDOM_LEN, PhysAddr, SysError};
 
 use crate::cap::KernelCap;
+use crate::mmio::{self, dmb_sy, dsb_sy};
+use crate::pci;
 use crate::pmm::{self, phys_to_virt};
 use crate::spin::SpinLock;
 use crate::timer;
@@ -71,6 +72,7 @@ struct RngDmaPage {
 const _: () = assert!(core::mem::size_of::<RngDmaPage>() <= 4096);
 
 struct VirtioRng {
+    pci_bdf: u16,
     bar_va: usize,
     bar_bytes: u64,
     common_va: usize,
@@ -84,6 +86,17 @@ struct VirtioRng {
 }
 
 impl VirtioRng {
+    fn reset_and_disable(&self) {
+        w8(self.common_va + 0x14, 0);
+        for _ in 0..100_000 {
+            if r8(self.common_va + 0x14) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        dsb_sy();
+        pci::disable_bus_master(self.pci_bdf);
+    }
     /// Reset and re-initialize VirtIO-RNG virtqueue 0 cleanly after a device timeout so
     /// `avail_idx` and `used_idx` can NEVER desync and hand out stale/scrubbed bytes.
     fn reset_and_reinit(&mut self) -> Result<(), SysError> {
@@ -171,38 +184,28 @@ unsafe impl Send for VirtioRng {}
 static RNG: SpinLock<Option<VirtioRng>> = SpinLock::new(None);
 
 #[inline(always)]
-fn dmb_sy() {
-    unsafe { asm!("dmb sy", options(nostack)) };
-}
-
-#[inline(always)]
-fn dsb_sy() {
-    unsafe { asm!("dsb sy", options(nostack)) };
-}
-
-#[inline]
 fn r8(addr: usize) -> u8 {
-    unsafe { core::ptr::read_volatile(addr as *const u8) }
+    unsafe { mmio::r8(addr) }
 }
-#[inline]
+#[inline(always)]
 fn w8(addr: usize, v: u8) {
-    unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
+    unsafe { mmio::w8(addr, v) }
 }
-#[inline]
+#[inline(always)]
 fn r16(addr: usize) -> u16 {
-    unsafe { core::ptr::read_volatile(addr as *const u16) }
+    unsafe { mmio::r16(addr) }
 }
-#[inline]
+#[inline(always)]
 fn w16(addr: usize, v: u16) {
-    unsafe { core::ptr::write_volatile(addr as *mut u16, v) }
+    unsafe { mmio::w16(addr, v) }
 }
-#[inline]
+#[inline(always)]
 fn r32(addr: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+    unsafe { mmio::r32(addr) }
 }
-#[inline]
+#[inline(always)]
 fn w32(addr: usize, v: u32) {
-    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+    unsafe { mmio::w32(addr, v) }
 }
 
 /// Initialize EL1 `virtio-rng-pci` from the BAR discovered during PCIe ECAM scan.
@@ -210,6 +213,7 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     let Some(KernelCap::Mmio {
         paddr,
         pages,
+        pci_bdf,
         layout,
         ..
     }) = cap
@@ -218,10 +222,23 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     };
     let bar_bytes = (pages as u64) * 4096;
     if (layout.common_off as u64) + 0x38 > bar_bytes {
+        pci::disable_bus_master(pci_bdf);
         return Err(SysError::OutOfBounds);
     }
     let bar_va = phys_to_virt(paddr) as usize;
     let common_va = bar_va + (layout.common_off as usize);
+    let fail = |err: SysError| -> Result<(), SysError> {
+        w8(common_va + 0x14, 0);
+        for _ in 0..100_000 {
+            if r8(common_va + 0x14) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        dsb_sy();
+        pci::disable_bus_master(pci_bdf);
+        Err(err)
+    };
 
     // Reset -> ACKNOWLEDGE -> DRIVER
     w8(common_va + 0x14, 0);
@@ -231,9 +248,10 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
             reset_ok = true;
             break;
         }
+        core::hint::spin_loop();
     }
     if !reset_ok {
-        return Err(SysError::Io);
+        return fail(SysError::Io);
     }
     w8(common_va + 0x14, STATUS_ACK);
     w8(common_va + 0x14, STATUS_ACK | STATUS_DRIVER);
@@ -241,7 +259,7 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     // Negotiate mandatory VIRTIO_F_VERSION_1 (feature word 1 bit 0).
     w32(common_va, 1);
     if r32(common_va + 0x04) & VIRTIO_F_VERSION_1_WORD1 == 0 {
-        return Err(SysError::Io);
+        return fail(SysError::Io);
     }
     w32(common_va + 0x08, 0);
     w32(common_va + 0x0C, 0);
@@ -250,25 +268,30 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
 
     w8(common_va + 0x14, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
     if r8(common_va + 0x14) & STATUS_FEATURES_OK == 0 {
-        return Err(SysError::Io);
+        return fail(SysError::Io);
     }
 
-    let dma_pa = pmm::alloc_contiguous_dma_zeroed(1).ok_or(SysError::NoMem)?;
+    let Some(dma_pa) = pmm::alloc_contiguous_dma_zeroed(1) else {
+        return fail(SysError::NoMem);
+    };
     let dma = phys_to_virt(dma_pa).cast::<RngDmaPage>();
 
     // Configure VirtQueue 0 (entropy requestq).
     w16(common_va + 0x16, 0);
     let max_size = r16(common_va + 0x18);
     if max_size < QUEUE_SIZE as u16 {
-        return Err(SysError::Io);
+        return fail(SysError::Io);
     }
     w16(common_va + 0x18, QUEUE_SIZE as u16);
     let notify_off = r16(common_va + 0x1E);
-    let notify_rel = (layout.notify_off as u64)
-        .checked_add((notify_off as u64).checked_mul(layout.notify_mult as u64).ok_or(SysError::OutOfBounds)?)
-        .ok_or(SysError::OutOfBounds)?;
+    let Some(notify_rel) = (notify_off as u64)
+        .checked_mul(layout.notify_mult as u64)
+        .and_then(|d| (layout.notify_off as u64).checked_add(d))
+    else {
+        return fail(SysError::OutOfBounds);
+    };
     if notify_rel + 2 > bar_bytes {
-        return Err(SysError::OutOfBounds);
+        return fail(SysError::OutOfBounds);
     }
     let notify_va = bar_va + (notify_rel as usize);
 
@@ -281,17 +304,19 @@ pub fn init(cap: Option<KernelCap>) -> Result<(), SysError> {
     w32(common_va + 0x2C, (avail_pa >> 32) as u32);
     w32(common_va + 0x30, used_pa as u32);
     w32(common_va + 0x34, (used_pa >> 32) as u32);
-    w16(common_va + 0x1C, 1);
-
     unsafe {
         core::ptr::write_volatile(&raw mut (*dma).avail.flags, VIRTQ_AVAIL_F_NO_INTERRUPT);
     }
+    dsb_sy();
+    w16(common_va + 0x1C, 1);
+
     w8(
         common_va + 0x14,
         STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
     );
 
     *RNG.lock() = Some(VirtioRng {
+        pci_bdf,
         bar_va,
         bar_bytes,
         common_va,
@@ -400,6 +425,15 @@ pub fn fill_bytes(out: &mut [u8]) -> Result<(), SysError> {
 pub fn quiesce() {
     let mut guard = RNG.lock();
     if let Some(dev) = guard.take() {
-        w8(dev.common_va + 0x14, 0);
+        dev.reset_and_disable();
+    }
+}
+
+/// Non-blocking panic-path quiesce for VirtIO-RNG (avoids deadlock if panic occurred inside `RNG`).
+pub fn try_quiesce() {
+    if let Some(mut guard) = RNG.try_lock_bounded(100_000)
+        && let Some(dev) = guard.take()
+    {
+        dev.reset_and_disable();
     }
 }

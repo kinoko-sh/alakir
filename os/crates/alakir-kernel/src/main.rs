@@ -5,6 +5,8 @@ mod cap;
 mod elf;
 mod fdt;
 mod gic;
+mod gpu;
+mod mmio;
 mod mmu;
 mod pci;
 mod percpu;
@@ -17,8 +19,9 @@ mod timer;
 mod uart;
 
 use core::arch::global_asm;
+use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use alakir_syscall::{
     INIT_MODE_ANON_MEM_TEST, INIT_MODE_EXIT_SILENT, INIT_MODE_FAULT_KERNEL_READ,
@@ -105,6 +108,13 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
     // IMMEDIATELY after TTBR1_EL1 maps ECAM/MMIO, BEFORE reclaiming UEFI BootServicesData
     // frames in PMM self-tests or EL0 runs so lingering UEFI DMA rings can never corrupt RAM!
     let devs = pci::probe_virtio_pci();
+    if let Some(gpu_bar) = gpu::init(devs.gpu) {
+        Uart::replay_ring_to_gpu();
+        kprintln!(
+            "EL1: virtio-gpu-pci 640x480 console active (bar={:#x})",
+            gpu_bar
+        );
+    }
     let allow_pl031 = !topo.from_uefi || topo.from_dtb;
     let (boot_unix_secs, rtc_src) = timer::init_wall_clock(topo.boot_unix_secs, allow_pl031);
     gic::init_distributor();
@@ -339,29 +349,64 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
         proc::preempt_irq_count(),
         percpu::total_ipi_irqs()
     );
+    gpu::quiesce();
+    psci::system_off();
+}
+
+static PANIC_OWNER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn claim_panic_and_halt(args: fmt::Arguments<'_>) -> ! {
+    unsafe { core::arch::asm!("msr daifset, #0xf", "isb", options(nomem, nostack)) };
+    let me = percpu::try_current();
+    let my_cpu = me.map_or(0, |p| p.cpu_idx);
+    proc::broadcast_panic_stop();
+
+    if PANIC_OWNER
+        .compare_exchange(u32::MAX, my_cpu, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Another CPU already owns the fatal panic/trap report; park cleanly without touching locks.
+        if let Some(p) = me {
+            p.panicked_parked.store(true, Ordering::Release);
+        }
+        loop {
+            unsafe { core::arch::asm!("msr daifset, #0xf", "wfe", options(nomem, nostack)) };
+        }
+    }
+
+    proc::wait_for_other_cpus_parked_and_quiesce(my_cpu);
+    Uart::write_panic_line(args);
+
+    if gpu::is_active() {
+        Uart::render_ring_panic_screen();
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            // Keep the crimson VNC panic screen alive so operators can inspect the exact trap/panic line.
+            loop {
+                unsafe { core::arch::asm!("msr daifset, #0xf", "wfe", options(nomem, nostack)) };
+            }
+        }
+    }
     psci::system_off();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn el1_trap_handler(esr: u64, far: u64, elr: u64) -> ! {
-    Uart::write_panic_line(format_args!(
+    claim_panic_and_halt(format_args!(
         "EL1 FATAL SYNC TRAP: esr={:#x} far={:#x} elr={:#x}",
         esr, far, elr
     ));
-    psci::system_off();
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn el1_unhandled_handler(esr: u64, far: u64, elr: u64) -> ! {
-    Uart::write_panic_line(format_args!(
+    claim_panic_and_halt(format_args!(
         "EL1 FATAL UNHANDLED VECTOR: esr={:#x} far={:#x} elr={:#x}",
         esr, far, elr
     ));
-    psci::system_off();
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    Uart::write_panic_line(format_args!("EL1 PANIC: {}", info));
-    psci::system_off();
+    claim_panic_and_halt(format_args!("EL1 PANIC: {}", info));
 }

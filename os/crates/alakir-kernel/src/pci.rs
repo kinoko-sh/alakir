@@ -49,6 +49,7 @@ pub struct DiscoveredDevices {
     pub blk: Option<KernelCap>,
     pub net: Option<KernelCap>,
     pub rng: Option<KernelCap>,
+    pub gpu: Option<KernelCap>,
 }
 
 #[inline]
@@ -74,24 +75,29 @@ impl PciFunc {
         }
     }
 
+    #[inline(always)]
     fn r8(&self, off: usize) -> u8 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u8) }
+        unsafe { crate::mmio::r8(self.base + off) }
     }
 
+    #[inline(always)]
     fn r16(&self, off: usize) -> u16 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u16) }
+        unsafe { crate::mmio::r16(self.base + off) }
     }
 
+    #[inline(always)]
     fn w16(&self, off: usize, v: u16) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u16, v) }
+        unsafe { crate::mmio::w16(self.base + off, v) }
     }
 
+    #[inline(always)]
     fn r32(&self, off: usize) -> u32 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u32) }
+        unsafe { crate::mmio::r32(self.base + off) }
     }
 
+    #[inline(always)]
     fn w32(&self, off: usize, v: u32) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, v) }
+        unsafe { crate::mmio::w32(self.base + off, v) }
     }
 
     /// Clear PCI MSI (Cap `0x05`) and MSI-X (Cap `0x11`) enable bits so firmware-configured
@@ -306,6 +312,13 @@ impl PciFunc {
         if notify_bar != bar_idx || isr_bar != bar_idx || device_bar != bar_idx {
             return None;
         }
+        if (common_off & 3) != 0
+            || (notify_off & 1) != 0
+            || (notify_mult & 1) != 0
+            || (require_device_cfg && (device_off & 3) != 0)
+        {
+            return None;
+        }
 
         let orig_cmd = self.r16(0x04);
         self.w16(0x04, orig_cmd & !0x7);
@@ -407,19 +420,23 @@ impl PciFunc {
         let cmd_mem_only = (orig_cmd & !0x0007) | (1 << 1) | (1 << 10);
         self.w16(0x04, cmd_mem_only);
 
-        let status_ptr = phys_to_virt(PhysAddr(
+        let status_addr = phys_to_virt(PhysAddr(
             bar_pa + u64::from(common_off) + VIRTIO_COMMON_DEVICE_STATUS_OFF,
-        ));
-        unsafe { core::ptr::write_volatile(status_ptr, 0u8) };
+        )) as usize;
+        unsafe { crate::mmio::w8(status_addr, 0u8) };
         let mut reset_ok = false;
         for _ in 0..100_000u32 {
-            if unsafe { core::ptr::read_volatile(status_ptr) } == 0 {
+            if unsafe { crate::mmio::r8(status_addr) } == 0 {
                 reset_ok = true;
                 break;
             }
             core::hint::spin_loop();
         }
         if !reset_ok {
+            crate::kprintln!(
+                "EL1: WARN pci {:02x}:{:02x}.{} dev={:#x} virtio reset timed out (bar_pa={:#x} off={:#x})",
+                bus, dev, func, device_id, bar_pa, common_off
+            );
             restore_and_fail();
             if opened_parent_bridge && let Some((b_dev, b_func)) = parent_bridge {
                 PciFunc::ecam(0, b_dev, b_func).close_bridge();
@@ -461,10 +478,10 @@ pub fn disable_bus_master(pci_bdf: u16) {
 /// before handing the BAR to EL0 `netd`, deriving trusted `(node_id, cluster_size)`.
 pub fn read_trusted_cluster_cfg(net_cap: &KernelCap) -> (u64, u8) {
     if let KernelCap::Mmio { paddr, layout, .. } = *net_cap {
-        let base = phys_to_virt(paddr.add(layout.device_off as u64));
+        let base = phys_to_virt(paddr.add(layout.device_off as u64)) as usize;
         let mut mac = [0u8; 6];
         for (i, b) in mac.iter_mut().enumerate() {
-            *b = unsafe { core::ptr::read_volatile(base.add(i)) };
+            *b = unsafe { crate::mmio::r8(base + i) };
         }
         if mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0xA1 && (1..=3).contains(&mac[5]) {
             return (mac[5] as u64, 3u8);
@@ -578,6 +595,7 @@ pub fn probe_virtio_pci() -> DiscoveredDevices {
         blk: None,
         net: None,
         rng: None,
+        gpu: None,
     };
     let mut scsi_candidate: Option<(u8, u8, u8)> = None;
 
@@ -634,6 +652,20 @@ pub fn probe_virtio_pci() -> DiscoveredDevices {
                     }
                     VIRTIO_PCI_DEV_RNG if found.rng.is_none() => {
                         found.rng = f.configure_virtio_bar(
+                            bus,
+                            dev,
+                            func,
+                            device,
+                            &mut bus_next_pa[b],
+                            bus_active_limit[b],
+                            &mut bus_park_pa[b],
+                            bus_park_limit[b],
+                            parent_bridge,
+                            false,
+                        );
+                    }
+                    crate::gpu::VIRTIO_PCI_DEV_GPU if found.gpu.is_none() => {
+                        found.gpu = f.configure_virtio_bar(
                             bus,
                             dev,
                             func,

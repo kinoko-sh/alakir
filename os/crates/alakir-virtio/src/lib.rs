@@ -71,11 +71,17 @@ pub struct VirtioPci {
 }
 
 impl VirtioPci {
-    /// Validate that all VirtIO-PCI capability windows fit strictly inside the mapped BAR.
+    /// Validate that all VirtIO-PCI capability windows fit strictly inside the mapped BAR
+    /// and satisfy ARM64 Device-nGnRnE natural alignment requirements.
     pub fn new(mmio: MappedMmio) -> Result<Self, SysError> {
         let bar = mmio.bar_bytes();
         let l = mmio.layout();
-        let ok = (l.common_off as u64).checked_add(COMMON_CFG_MIN_BYTES).is_some_and(|e| e <= bar)
+        let aligned = (l.common_off & 3) == 0
+            && (l.notify_off & 1) == 0
+            && (l.notify_mult & 1) == 0
+            && (l.device_off & 3) == 0;
+        let ok = aligned
+            && (l.common_off as u64).checked_add(COMMON_CFG_MIN_BYTES).is_some_and(|e| e <= bar)
             && (l.notify_off as u64).checked_add(2).is_some_and(|e| e <= bar)
             && (l.isr_off as u64).checked_add(1).is_some_and(|e| e <= bar)
             && (l.device_off as u64).checked_add(8).is_some_and(|e| e <= bar);
@@ -118,34 +124,56 @@ impl VirtioPci {
         Ok(self.mmio.base().as_usize() + rel as usize)
     }
 
-    #[inline]
+    // Explicit unsigned non-writeback ARM64 MMIO instructions so LLVM can NEVER fold checks into
+    // `ldrsb`/`ldrsh` or emit writeback MMIO loads that break KVM Stage-2 MMIO emulation.
+    #[inline(always)]
     fn r8(&self, addr: usize) -> u8 {
-        unsafe { core::ptr::read_volatile(addr as *const u8) }
+        let v: u32;
+        unsafe {
+            asm!("ldrb {v:w}, [{addr}]", addr = in(reg) addr, v = out(reg) v, options(nostack, preserves_flags));
+        }
+        v as u8
     }
 
-    #[inline]
+    #[inline(always)]
     fn w8(&self, addr: usize, v: u8) {
-        unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
+        let val = v as u32;
+        unsafe {
+            asm!("strb {val:w}, [{addr}]", addr = in(reg) addr, val = in(reg) val, options(nostack, preserves_flags));
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn r16(&self, addr: usize) -> u16 {
-        unsafe { core::ptr::read_volatile(addr as *const u16) }
+        let v: u32;
+        unsafe {
+            asm!("ldrh {v:w}, [{addr}]", addr = in(reg) addr, v = out(reg) v, options(nostack, preserves_flags));
+        }
+        v as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn w16(&self, addr: usize, v: u16) {
-        unsafe { core::ptr::write_volatile(addr as *mut u16, v) }
+        let val = v as u32;
+        unsafe {
+            asm!("strh {val:w}, [{addr}]", addr = in(reg) addr, val = in(reg) val, options(nostack, preserves_flags));
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn r32(&self, addr: usize) -> u32 {
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+        let v: u32;
+        unsafe {
+            asm!("ldr {v:w}, [{addr}]", addr = in(reg) addr, v = out(reg) v, options(nostack, preserves_flags));
+        }
+        v
     }
 
-    #[inline]
+    #[inline(always)]
     fn w32(&self, addr: usize, v: u32) {
-        unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+        unsafe {
+            asm!("str {v:w}, [{addr}]", addr = in(reg) addr, v = in(reg) v, options(nostack, preserves_flags));
+        }
     }
 
     fn w64_pair(&self, lo_off: usize, hi_off: usize, val: u64) {

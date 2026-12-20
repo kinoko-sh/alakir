@@ -44,6 +44,8 @@ pub struct PerCpu {
     pub in_run_loop: AtomicBool,
     /// True while this core is parked in `wfi` waiting for work.
     pub idle: AtomicBool,
+    /// Set true once this core has permanently parked in DAIF-masked `wfe` during fatal panic halt.
+    pub panicked_parked: AtomicBool,
     /// Per-CPU ARM Generic Timer preemption IRQ counter.
     pub timer_irqs: AtomicU64,
     /// Per-CPU GICv3 SGI reschedule IPI counter.
@@ -69,6 +71,7 @@ impl PerCpu {
             in_el0: AtomicBool::new(false),
             in_run_loop: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            panicked_parked: AtomicBool::new(false),
             timer_irqs: AtomicU64::new(0),
             ipi_irqs: AtomicU64::new(0),
             el0_entries: AtomicU64::new(0),
@@ -121,10 +124,19 @@ pub fn init_secondary_slot(cpu_idx: usize, mpidr: u64, stack_top: u64) {
 }
 
 #[inline(always)]
-pub fn current() -> &'static PerCpu {
+pub fn try_current() -> Option<&'static PerCpu> {
     let ptr: u64;
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) ptr, options(nomem, nostack)) };
-    unsafe { &*(ptr as *const PerCpu) }
+    if ptr == 0 {
+        None
+    } else {
+        Some(unsafe { &*(ptr as *const PerCpu) })
+    }
+}
+
+#[inline(always)]
+pub fn current() -> &'static PerCpu {
+    try_current().expect("TPIDR_EL1 not initialized")
 }
 
 #[inline]

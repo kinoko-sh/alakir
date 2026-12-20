@@ -89,6 +89,66 @@ const PREEMPT_QUANTUM_MS: u64 = 5;
 static SYSTEM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 static FINAL_HALT: AtomicBool = AtomicBool::new(false);
+static PANIC_HALT: AtomicBool = AtomicBool::new(false);
+
+/// Park the calling CPU permanently with DAIF masked, timer disarmed, and TTBR0 disabled
+/// during a fatal kernel panic/trap (never acquires `SCHED_LOCK`).
+fn park_this_cpu_for_panic(me: &PerCpu) -> ! {
+    unsafe { asm!("msr daifset, #0xf", "isb", options(nomem, nostack)) };
+    timer::disarm();
+    mmu::switch_user_ttbr0(None);
+    me.current_pid.store(0, Ordering::Relaxed);
+    me.current_pt_root.store(0, Ordering::Relaxed);
+    me.in_el0.store(false, Ordering::Release);
+    me.in_run_loop.store(false, Ordering::Release);
+    me.idle.store(false, Ordering::Release);
+    me.panicked_parked.store(true, Ordering::Release);
+    loop {
+        unsafe { asm!("msr daifset, #0xf", "wfe", options(nomem, nostack)) };
+    }
+}
+
+/// Immediately signal all online CPUs to stop EL0/scheduler activity and park on fatal panic.
+pub fn broadcast_panic_stop() {
+    PANIC_HALT.store(true, Ordering::Release);
+    SHUTDOWN_FLAG.store(true, Ordering::Release);
+    FINAL_HALT.store(true, Ordering::Release);
+    gic::broadcast_resched_ipi();
+}
+
+/// Wait briefly for all other online CPUs to park in `park_this_cpu_for_panic`, then best-effort
+/// quiesce all EL0 PCI Bus Master devices and VirtIO-RNG without blocking or `force_unlock()`.
+pub fn wait_for_other_cpus_parked_and_quiesce(owner_cpu: u32) {
+    let n = percpu::discovered_count();
+    let deadline_ms = timer::uptime_ms().saturating_add(50);
+    let mut next_kick_ms = timer::uptime_ms().saturating_add(2);
+    while timer::uptime_ms() < deadline_ms {
+        let mut all_parked = true;
+        for i in 0..n {
+            if i as u32 == owner_cpu {
+                continue;
+            }
+            let s = percpu::slot(i);
+            if s.online.load(Ordering::Acquire) && !s.panicked_parked.load(Ordering::Acquire) {
+                all_parked = false;
+                break;
+            }
+        }
+        if all_parked {
+            break;
+        }
+        let now = timer::uptime_ms();
+        if now >= next_kick_ms {
+            gic::broadcast_resched_ipi();
+            next_kick_ms = now.saturating_add(2);
+        }
+        core::hint::spin_loop();
+    }
+    if let Some(s) = SCHED.try_lock_bounded(100_000) {
+        s.quiesce_all_mmio();
+    }
+    crate::rng::try_quiesce();
+}
 
 /// Total hardware ARM Generic Timer preemption IRQs handled across all online CPUs.
 pub fn preempt_irq_count() -> u64 {
@@ -621,6 +681,9 @@ fn run_cpu_loop() {
         wake.fire();
 
         if let Some((root_paddr, frame)) = picked {
+            if PANIC_HALT.load(Ordering::Acquire) {
+                park_this_cpu_for_panic(me);
+            }
             me.el0_entries.fetch_add(1, Ordering::Relaxed);
             mmu::switch_user_ttbr0(Some(root_paddr));
             timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
@@ -630,7 +693,13 @@ fn run_cpu_loop() {
             me.current_pid.store(0, Ordering::Relaxed);
             me.current_pt_root.store(0, Ordering::Relaxed);
             me.in_el0.store(false, Ordering::Release);
+            if PANIC_HALT.load(Ordering::Acquire) {
+                park_this_cpu_for_panic(me);
+            }
         } else {
+            if PANIC_HALT.load(Ordering::Acquire) {
+                park_this_cpu_for_panic(me);
+            }
             if shutting_down
                 || SHUTDOWN_FLAG.load(Ordering::Acquire)
                 || FINAL_HALT.load(Ordering::Acquire)
@@ -641,6 +710,9 @@ fn run_cpu_loop() {
             mmu::switch_user_ttbr0(None);
             unsafe { asm!("wfi", options(nomem, nostack)) };
             gic::drain_pending();
+            if PANIC_HALT.load(Ordering::Acquire) {
+                park_this_cpu_for_panic(me);
+            }
         }
     }
     me.idle.store(false, Ordering::Release);
@@ -652,6 +724,9 @@ fn run_cpu_loop() {
 pub fn secondary_entry_loop() -> ! {
     let me = percpu::current();
     loop {
+        if PANIC_HALT.load(Ordering::Acquire) {
+            park_this_cpu_for_panic(me);
+        }
         if FINAL_HALT.load(Ordering::Acquire) {
             me.idle.store(false, Ordering::Release);
             me.in_el0.store(false, Ordering::Release);
@@ -797,6 +872,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
     }
 
     let me = percpu::current();
+    if PANIC_HALT.load(Ordering::Acquire) {
+        park_this_cpu_for_panic(me);
+    }
     let cpu = me.cpu_idx as usize;
     let ec = (esr >> 26) & 0x3F;
 
@@ -816,6 +894,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 let pt = PageTableView::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
                 let res = mem_sys::handle_sys_write(pt, VirtAddr(frame.x[0]), frame.x[1]);
                 frame.x[0] = encode_result(res);
+                if PANIC_HALT.load(Ordering::Acquire) {
+                    park_this_cpu_for_panic(me);
+                }
                 if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
                     return 0;
                 }
@@ -824,6 +905,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 let pt = PageTableView::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
                 let res = mem_sys::handle_sys_getrandom(pt, VirtAddr(frame.x[0]), frame.x[1]);
                 frame.x[0] = encode_result(res);
+                if PANIC_HALT.load(Ordering::Acquire) {
+                    park_this_cpu_for_panic(me);
+                }
                 if !SHUTDOWN_FLAG.load(Ordering::Acquire) {
                     return 0;
                 }
@@ -1054,6 +1138,10 @@ extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
         me.ipi_irqs.fetch_add(1, Ordering::Relaxed);
     }
     gic::eoi(intid);
+
+    if PANIC_HALT.load(Ordering::Acquire) {
+        park_this_cpu_for_panic(me);
+    }
 
     if SHUTDOWN_FLAG.load(Ordering::Acquire) {
         return with_sched(|s| {

@@ -27,8 +27,7 @@ pub fn init_wall_clock(uefi_unix_secs: u64, allow_pl031: bool) -> (u64, &'static
             (uefi_unix_secs, "uefi-rtc")
         } else if allow_pl031 {
             let raw_secs =
-                unsafe { core::ptr::read_volatile((KERNEL_VMA_BASE + PL031_PHYS) as *const u32) }
-                    as u64;
+                unsafe { crate::mmio::r32((KERNEL_VMA_BASE + PL031_PHYS) as usize) } as u64;
             if raw_secs != (u32::MAX as u64)
                 && (MIN_PLAUSIBLE_EPOCH_SECS..=MAX_PLAUSIBLE_EPOCH_SECS).contains(&raw_secs)
             {

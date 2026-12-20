@@ -124,7 +124,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_TLSD_ELF="$BIN_DIR/alakir-tlsd" \
     ALAKIR_WASM_WORKER_ELF="$BIN_DIR/alakir-wasm-worker" \
     ALAKIR_INGRESSD_ELF="$BIN_DIR/alakir-ingressd" \
-        cargo build --offline -p alakir-kernel $CARGO_FLAG
+        cargo build --offline -p alakir-kernel --features test-hooks $CARGO_FLAG
 
     echo "==> Building & Ed25519-signing external user-worker Wasm bundles (NOT embedded in OS)..."
     cargo build --offline --manifest-path actors/user-worker/Cargo.toml \

@@ -14,7 +14,8 @@ mod uefi_entry {
     use alakir_os_abi::{AlakirBootInfo, BOOT_FLAG_UEFI};
     use alakir_uefi_boot::loader::{
         EFI_LOADER_DATA, MAX_LOAD_SEGMENTS, PAGE_SIZE, ParsedKernelElf, RAM_BASE,
-        compute_contiguous_ram_size, efi_time_to_unix_secs, parse_kernel_elf, ranges_disjoint,
+        compute_contiguous_ram_size, compute_raw_contiguous_ram_size, efi_time_to_unix_secs,
+        parse_kernel_elf, ranges_disjoint,
     };
 
     type EfiStatus = usize;
@@ -91,8 +92,13 @@ mod uefi_entry {
 
     #[repr(C)]
     struct EfiSimpleTextOutputProtocol {
-        reset: extern "efiapi" fn(*mut Self, u8) -> EfiStatus,
-        output_string: extern "efiapi" fn(*mut Self, *const u16) -> EfiStatus,
+        reset: Option<extern "efiapi" fn(*mut Self, u8) -> EfiStatus>,
+        output_string: Option<extern "efiapi" fn(*mut Self, *const u16) -> EfiStatus>,
+        test_string: *const c_void,
+        query_mode: *const c_void,
+        set_mode: *const c_void,
+        set_attribute: *const c_void,
+        clear_screen: Option<extern "efiapi" fn(*mut Self) -> EfiStatus>,
     }
 
     #[repr(C)]
@@ -273,17 +279,18 @@ mod uefi_entry {
     };
 
     fn con_print(con_out: *mut EfiSimpleTextOutputProtocol, msg: &str) {
-        if con_out.is_null() {
+        if con_out.is_null() || !(con_out as usize).is_multiple_of(8) {
             return;
         }
+        let Some(output_string) = (unsafe { (*con_out).output_string }) else {
+            return;
+        };
         let mut utf16 = [0u16; 128];
         let mut i = 0usize;
         for b in msg.bytes() {
             if i + 2 >= utf16.len() {
                 utf16[i] = 0;
-                unsafe {
-                    ((*con_out).output_string)(con_out, utf16.as_ptr());
-                }
+                output_string(con_out, utf16.as_ptr());
                 i = 0;
             }
             if b == b'\n' {
@@ -294,9 +301,7 @@ mod uefi_entry {
             i += 1;
         }
         utf16[i] = 0;
-        unsafe {
-            ((*con_out).output_string)(con_out, utf16.as_ptr());
-        }
+        output_string(con_out, utf16.as_ptr());
     }
 
     fn con_print_u64(con_out: *mut EfiSimpleTextOutputProtocol, mut val: u64) {
@@ -554,23 +559,33 @@ mod uefi_entry {
         image_handle: EfiHandle,
         system_table: *mut EfiSystemTable,
     ) -> EfiStatus {
-        if system_table.is_null() {
+        if system_table.is_null() || !(system_table as usize).is_multiple_of(8) {
             return EFI_INVALID_PARAMETER;
         }
         let st = unsafe { &*system_table };
-        if st.hdr.signature != EFI_SYSTEM_TABLE_SIGNATURE {
+        if st.hdr.signature != EFI_SYSTEM_TABLE_SIGNATURE
+            || (st.hdr.header_size as usize) < core::mem::size_of::<EfiSystemTable>()
+        {
             return EFI_UNSUPPORTED;
         }
         let con_out = st.con_out;
         let bs_ptr = st.boot_services;
-        if bs_ptr.is_null() {
+        if bs_ptr.is_null() || !(bs_ptr as usize).is_multiple_of(8) {
             return EFI_UNSUPPORTED;
         }
         let bs = unsafe { &*bs_ptr };
-        if bs.hdr.signature != EFI_BOOT_SERVICES_SIGNATURE {
+        if bs.hdr.signature != EFI_BOOT_SERVICES_SIGNATURE
+            || (bs.hdr.header_size as usize) < core::mem::size_of::<EfiBootServices>()
+        {
             return EFI_UNSUPPORTED;
         }
 
+        if !con_out.is_null() && (con_out as usize).is_multiple_of(8) {
+            let clear = unsafe { (*con_out).clear_screen };
+            if let Some(f) = clear {
+                let _ = f(con_out);
+            }
+        }
         con_print(con_out, "AlakirOS UEFI Boot Stub (BOOTAA64.EFI)\n");
 
         // 1. Open EFI_LOADED_IMAGE_PROTOCOL to locate our boot ESP device handle & own image bounds.
@@ -828,25 +843,57 @@ mod uefi_entry {
             }
         }
 
-        // Pre-probe GetMemoryMap size so large server/cloud memory maps (> 32 KiB) allocate dynamically
-        // BEFORE we enter the ExitBootServices retry loop.
+        con_print(con_out, "Loaded KERNEL.ELF (");
+        con_print_u64(con_out, file_size / 1024);
+        con_print(con_out, " KiB, ");
+        con_print_u64(con_out, parsed.count as u64);
+        con_print(con_out, " PT_LOAD segs); probing time + memmap...\n");
+
+        // Sample UTC wall-clock time from UEFI RuntimeServices->GetTime() BEFORE ExitBootServices
+        // so cloud VMs without a PL031 RTC (e.g. Hetzner CAX21 ACPI) still have exact UTC time.
+        let mut boot_unix_secs: u64 = 0;
+        if !st.runtime_services.is_null()
+            && (st.runtime_services as usize).is_multiple_of(8)
+        {
+            let rt = unsafe { &*st.runtime_services };
+            if rt.hdr.signature == EFI_RUNTIME_SERVICES_SIGNATURE
+                && (rt.hdr.header_size as usize) >= core::mem::size_of::<EfiRuntimeServices>()
+                && let Some(get_time) = rt.get_time
+            {
+                let mut t = EfiTime::default();
+                if get_time(&mut t, core::ptr::null_mut()) == EFI_SUCCESS
+                    && let Some(secs) = efi_time_to_unix_secs(
+                        t.year, t.month, t.day, t.hour, t.minute, t.second, t.timezone,
+                    )
+                {
+                    boot_unix_secs = secs;
+                }
+            }
+        }
+
+        // Single unified pre-exit GetMemoryMap probe AFTER GetTime(): dynamically grow the buffer
+        // whenever the map overflows OR leaves fewer than 16 descriptors of headroom for final
+        // console output + ExitBootServices retries, then report the raw contiguous RAM size.
         let mut map_buf_ptr = unsafe { core::ptr::addr_of_mut!(MEM_MAP_BUF.0) as *mut u8 };
         let mut map_buf_cap = core::mem::size_of::<AlignedMapBuf>();
+        let mut probe_ram_mib: u64 = 0;
         {
             let mut probe_sz = map_buf_cap;
             let mut probe_key = 0usize;
             let mut probe_dsz = 0usize;
             let mut probe_dver = 0u32;
-            let st_probe = (bs.get_memory_map)(
+            let mut st_probe = (bs.get_memory_map)(
                 &mut probe_sz,
                 map_buf_ptr,
                 &mut probe_key,
                 &mut probe_dsz,
                 &mut probe_dver,
             );
-            if st_probe == EFI_BUFFER_TOO_SMALL {
-                let extra = probe_dsz.max(64).saturating_mul(16);
-                let need_bytes = align_up(probe_sz.saturating_add(extra) as u64, PAGE_SIZE);
+            let min_slack = probe_dsz.max(64).saturating_mul(16);
+            if st_probe == EFI_BUFFER_TOO_SMALL
+                || (st_probe == EFI_SUCCESS && map_buf_cap.saturating_sub(probe_sz) < min_slack)
+            {
+                let need_bytes = align_up(probe_sz.saturating_add(min_slack) as u64, PAGE_SIZE);
                 let need_pages = (need_bytes / PAGE_SIZE) as usize;
                 let mut pa = 0u64;
                 if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, need_pages, &mut pa)
@@ -874,36 +921,31 @@ mod uefi_entry {
                 };
                 map_buf_ptr = pa as *mut u8;
                 map_buf_cap = need_bytes as usize;
+                probe_sz = map_buf_cap;
+                st_probe = (bs.get_memory_map)(
+                    &mut probe_sz,
+                    map_buf_ptr,
+                    &mut probe_key,
+                    &mut probe_dsz,
+                    &mut probe_dver,
+                );
             }
-        }
-
-        con_print(con_out, "Loaded KERNEL.ELF (");
-        con_print_u64(con_out, file_size / 1024);
-        con_print(con_out, " KiB, ");
-        con_print_u64(con_out, parsed.count as u64);
-        con_print(con_out, " PT_LOAD segs); calling ExitBootServices...\n");
-
-        // Sample UTC wall-clock time from UEFI RuntimeServices->GetTime() BEFORE ExitBootServices
-        // so cloud VMs without a PL031 RTC (e.g. Hetzner CAX21 ACPI) still have exact UTC time.
-        let mut boot_unix_secs: u64 = 0;
-        if !st.runtime_services.is_null()
-            && (st.runtime_services as usize).is_multiple_of(8)
-        {
-            let rt = unsafe { &*st.runtime_services };
-            if rt.hdr.signature == EFI_RUNTIME_SERVICES_SIGNATURE
-                && (rt.hdr.header_size as usize) >= core::mem::size_of::<EfiRuntimeServices>()
-                && let Some(get_time) = rt.get_time
-            {
-                let mut t = EfiTime::default();
-                if get_time(&mut t, core::ptr::null_mut()) == EFI_SUCCESS
-                    && let Some(secs) = efi_time_to_unix_secs(
-                        t.year, t.month, t.day, t.hour, t.minute, t.second, t.timezone,
-                    )
-                {
-                    boot_unix_secs = secs;
+            if st_probe == EFI_SUCCESS && probe_dver == EFI_MEMORY_DESCRIPTOR_VERSION {
+                let sl = unsafe { core::slice::from_raw_parts(map_buf_ptr, probe_sz) };
+                if let Some(det) = compute_raw_contiguous_ram_size(sl, probe_dsz) {
+                    probe_ram_mib = det / (1024 * 1024);
                 }
             }
         }
+        con_print(con_out, "UEFI utc_secs=");
+        con_print_u64(con_out, boot_unix_secs);
+        con_print(con_out, " ram_mib=");
+        con_print_u64(con_out, probe_ram_mib);
+        con_print(con_out, " low_res=");
+        con_print_u64(con_out, u64::from(low_reserved));
+        con_print(con_out, " dtb=");
+        con_print_u64(con_out, dtb_len as u64);
+        con_print(con_out, "\n");
 
         // 7. GetMemoryMap + ExitBootServices retry loop.
         //    Per UEFI 2.10 §7.4, once ExitBootServices has been invoked, NO other boot services

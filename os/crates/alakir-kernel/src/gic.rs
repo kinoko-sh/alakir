@@ -46,17 +46,17 @@ const GICR_IGRPMODR0: usize = 0x0D00;
 
 #[inline]
 unsafe fn write_u32(addr: usize, val: u32) {
-    unsafe { core::ptr::write_volatile(addr as *mut u32, val) };
+    unsafe { crate::mmio::w32(addr, val) };
 }
 
 #[inline]
 unsafe fn read_u32(addr: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+    unsafe { crate::mmio::r32(addr) }
 }
 
 #[inline]
 unsafe fn read_u64(addr: usize) -> u64 {
-    unsafe { core::ptr::read_volatile(addr as *const u64) }
+    unsafe { crate::mmio::r64(addr) }
 }
 
 fn wait_gicd_rwp() {
@@ -189,12 +189,9 @@ pub fn init_cpu(mapped_gicr_bytes: usize) {
         write_u32(sgi_base + GICR_IGRPMODR0, 0);
         write_u32(sgi_base + GICR_ICENABLER0, 0xFFFF_FFFF);
         write_u32(sgi_base + GICR_ICPENDR0, 0xFFFF_FFFF);
-        core::ptr::write_volatile(
-            (sgi_base + GICR_IPRIORITYR + IRQ_SGI_RESCHED as usize) as *mut u8,
-            0x80,
-        );
-        core::ptr::write_volatile(
-            (sgi_base + GICR_IPRIORITYR + IRQ_EL1_VIRT_TIMER as usize) as *mut u8,
+        crate::mmio::w8(sgi_base + GICR_IPRIORITYR + IRQ_SGI_RESCHED as usize, 0x80);
+        crate::mmio::w8(
+            sgi_base + GICR_IPRIORITYR + IRQ_EL1_VIRT_TIMER as usize,
             0x80,
         );
         write_u32(

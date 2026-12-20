@@ -207,6 +207,9 @@ def wait_ready(http_port: int, proc, log_path: str, timeout: float = 55.0):
 
 def assert_hetzner_log(txt: str):
     assert "AlakirOS UEFI Boot Stub (BOOTAA64.EFI)" in txt, f"UEFI stub banner missing:\n{txt[:2000]}"
+    assert "EL1: virtio-gpu-pci 640x480 console active (bar=" in txt, (
+        f"VirtIO-GPU 640x480 console activation missing:\n{txt[:2500]}"
+    )
     assert "rtc=uefi-rtc)" in txt, f"UEFI GetTime() RTC handoff missing:\n{txt[:2500]}"
     assert "virtio-scsi-pci ready (target=1, lun=0, logical_block=512B," in txt, (
         f"VirtIO-SCSI target=1 (skipping target=0 CD-ROM) missing:\n{txt[:3500]}"

@@ -276,13 +276,9 @@ pub struct EfiMemoryDescriptor {
 }
 
 /// Compute the largest contiguous reclaimable physical RAM span starting at `RAM_BASE`
-/// (`0x4000_0000`), clamping strictly below any overlapping or upper non-reclaimable
-/// firmware/runtime region and clamped to `MAX_RAM_SIZE` (4 GiB).
-///
-/// Fails closed (`None`) on trailing bytes, unaligned `physical_start`, integer overflow,
-/// a non-reclaimable descriptor covering `RAM_BASE`, or `< MIN_RAM_SIZE` (128 MiB).
-/// Works on unsorted UEFI memory maps with zero heap allocation.
-pub fn compute_contiguous_ram_size(map_bytes: &[u8], descriptor_size: usize) -> Option<u64> {
+/// (`0x4000_0000`) clamped strictly below any overlapping/upper non-reclaimable region and
+/// capped at `MAX_RAM_SIZE` (4 GiB), without enforcing `MIN_RAM_SIZE` (used for diagnostics).
+pub fn compute_raw_contiguous_ram_size(map_bytes: &[u8], descriptor_size: usize) -> Option<u64> {
     if descriptor_size < core::mem::size_of::<EfiMemoryDescriptor>() || map_bytes.is_empty() {
         return None;
     }
@@ -345,7 +341,18 @@ pub fn compute_contiguous_ram_size(map_bytes: &[u8], descriptor_size: usize) -> 
         }
     }
 
-    let ram_size = cursor.checked_sub(RAM_BASE)? & !(PAGE_SIZE - 1);
+    Some(cursor.checked_sub(RAM_BASE)? & !(PAGE_SIZE - 1))
+}
+
+/// Compute the largest contiguous reclaimable physical RAM span starting at `RAM_BASE`
+/// (`0x4000_0000`), clamping strictly below any overlapping or upper non-reclaimable
+/// firmware/runtime region and clamped to `MAX_RAM_SIZE` (4 GiB).
+///
+/// Fails closed (`None`) on trailing bytes, unaligned `physical_start`, integer overflow,
+/// a non-reclaimable descriptor covering `RAM_BASE`, or `< MIN_RAM_SIZE` (128 MiB).
+/// Works on unsorted UEFI memory maps with zero heap allocation.
+pub fn compute_contiguous_ram_size(map_bytes: &[u8], descriptor_size: usize) -> Option<u64> {
+    let ram_size = compute_raw_contiguous_ram_size(map_bytes, descriptor_size)?;
     if ram_size < MIN_RAM_SIZE {
         return None;
     }
@@ -625,5 +632,20 @@ mod tests {
         assert_eq!(efi_time_to_unix_secs(2026, 1, 1, 0, 0, 0, 1441), None);
         assert_eq!(efi_time_to_unix_secs(2026, 1, 1, 0, 0, 0, -1441), None);
         assert_eq!(efi_time_to_unix_secs(1970, 1, 1, 0, 0, 0, -60), None);
+    }
+
+    #[test]
+    fn uefi_raw_contiguous_ram_reports_sub_min_size() {
+        let mut map = Vec::new();
+        // 64 MiB contiguous reclaimable RAM starting at RAM_BASE (below 128 MiB minimum)
+        map.extend_from_slice(&EFI_CONVENTIONAL_MEMORY.to_le_bytes());
+        map.extend_from_slice(&0u32.to_le_bytes());
+        map.extend_from_slice(&RAM_BASE.to_le_bytes());
+        map.extend_from_slice(&0u64.to_le_bytes());
+        map.extend_from_slice(&(64u64 * 256).to_le_bytes());
+        map.extend_from_slice(&EFI_MEMORY_WB.to_le_bytes());
+        map.extend_from_slice(&[0u8; 8]); // 48-byte stride
+        assert_eq!(compute_raw_contiguous_ram_size(&map, 48), Some(64 * 1024 * 1024));
+        assert_eq!(compute_contiguous_ram_size(&map, 48), None);
     }
 }
