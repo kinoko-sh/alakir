@@ -13,3 +13,4 @@ alakir-syscall = { path = "../alakir-syscall" }
 alakir-tls-crypto = { path = "../alakir-tls-crypto" }
 alakir-wasm-host = { path = "../alakir-wasm-host" }
 wasmtime = { version = "=42.0.2", default-features = false, features = ["runtime", "pulley"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }

@@ -364,6 +364,8 @@ pub fn is_valid_inject_header_name(name: &[u8]) -> bool {
         name,
         b"host"
             | b"content-length"
+            | b"content-type"
+            | b"user-agent"
             | b"transfer-encoding"
             | b"connection"
             | b"proxy-connection"

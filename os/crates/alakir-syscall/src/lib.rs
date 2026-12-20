@@ -30,6 +30,7 @@ pub const SYS_START: u64 = 17;
 pub const SYS_GETRANDOM: u64 = 18;
 pub const SYS_MAP_ANON: u64 = 19;
 pub const SYS_UNMAP_ANON: u64 = 20;
+pub const SYS_WALL_CLOCK_MS: u64 = 21;
 
 /// Strict W^X protection flags for `SYS_MAP_ANON` (never executable, never device).
 pub const ANON_PROT_RO: u64 = 1;
@@ -363,6 +364,8 @@ pub const TLSD_CAP_WORKER0_EP: CapSlot = CapSlot(5);
 pub const TLSD_CAP_SHM_WACK0: CapSlot = CapSlot(6);
 pub const TLSD_CAP_WORKER1_EP: CapSlot = CapSlot(7);
 pub const TLSD_CAP_SHM_WACK1: CapSlot = CapSlot(8);
+pub const TLSD_CAP_SHM_WCAP0: CapSlot = CapSlot(9);
+pub const TLSD_CAP_SHM_WCAP1: CapSlot = CapSlot(10);
 
 /// Well-known capability slots granted by `supervisor` to each isolated `alakir-wasm-worker` EL0 process
 /// (ZERO MMIO, ZERO DMA, ZERO `#blk`, ZERO private keys; deploy SHM is strictly ReadOnly!).
@@ -371,6 +374,7 @@ pub const WORKER_CAP_SHM_NET: CapSlot = CapSlot(1);
 pub const WORKER_CAP_SHM_DEPLOY: CapSlot = CapSlot(2);
 pub const WORKER_CAP_SHM_ACK: CapSlot = CapSlot(3);
 pub const WORKER_CAP_TLS_EP: CapSlot = CapSlot(4);
+pub const WORKER_CAP_SHM_TLS: CapSlot = CapSlot(5);
 
 /// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
 /// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
@@ -544,6 +548,22 @@ pub mod user {
             asm!(
                 "svc #0",
                 in("x8") SYS_CLOCK_MS,
+                lateout("x0") ret,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    /// Real UTC wall-clock timestamp in milliseconds since 1970-01-01T00:00:00Z,
+    /// anchored on boot from ARM PrimeCell PL031 RTC and monotonically advanced by CNTVCT_EL0.
+    #[inline(always)]
+    pub fn wall_clock_ms() -> u64 {
+        let ret: u64;
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_WALL_CLOCK_MS,
                 lateout("x0") ret,
                 options(nostack),
             );

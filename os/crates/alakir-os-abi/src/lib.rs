@@ -386,11 +386,18 @@ mod tests {
             z ^ (z >> 31)
         };
 
-        // 1. Fuzz all wire decoders & HTTP response parser across 10,000 arbitrary/mutated inputs.
-        let mut scratch = [0u8; 600];
+        // 1. Fuzz all wire decoders & HTTP response parser across 10,000 arbitrary/mutated inputs,
+        //    covering small frames plus 1 KiB / 4 KiB / 16 KiB / 24 KiB Slice 18 boundary sizes.
+        let mut scratch = alloc::vec![0u8; 28 * 1024];
         for i in 0..10_000u64 {
-            let len = (next_u64(&mut rng) as usize) % scratch.len();
-            for b in &mut scratch[..len] {
+            let len = if i % 64 == 0 {
+                // Exercise large multi-KiB boundaries (1..=28 KiB).
+                1024 + ((next_u64(&mut rng) as usize) % (scratch.len() - 1024))
+            } else {
+                (next_u64(&mut rng) as usize) % 600
+            };
+            let fill_len = len.min(600);
+            for b in &mut scratch[..fill_len] {
                 *b = (next_u64(&mut rng) & 0xFF) as u8;
             }
             let slice = &scratch[..len];
@@ -408,10 +415,15 @@ mod tests {
             let _ = decode_cmd(slice);
             let _ = validate_cmd_batch(slice);
             let _ = parse_http_response(slice, (i & 1) == 1);
-            let _ = parse_http_response_head_info(slice, MAX_APP_BUNDLE_BYTES);
-            let _ = parse_http_response_with_max_body(slice, (i & 1) == 1, MAX_APP_BUNDLE_BYTES);
+            let _ = parse_http_response_with_max_body_ex(
+                slice,
+                (i & 1) == 1,
+                (i & 2) == 2,
+                MAX_APP_BUNDLE_BYTES,
+            );
             let _ = AppFloorListIter::new(slice);
-            if slice.len() >= 32 {
+            let _ = decode_worker_cap_req(slice);
+            if slice.len() >= 32 && slice.len() <= 256 {
                 let sha: [u8; 32] = slice[..32].try_into().unwrap();
                 let _ = format_s3_app_bundle_path(&slice[32..], i, &sha);
             }
@@ -636,8 +648,12 @@ mod tests {
                 code: CMD_ERR_CAP_DENIED,
             })
         );
+        for code in [CMD_ERR_NOT_FOUND, CMD_ERR_IO, CMD_ERR_TIMEOUT] {
+            let n = encode_cmd_err_input(&mut inp, 78, code).unwrap();
+            assert_eq!(decode_input(&inp[..n]), Some(ActorInput::CmdErr { io_id: 78, code }));
+        }
         assert_eq!(encode_cmd_err_input(&mut inp, 77, 0), None);
-        assert_eq!(encode_cmd_err_input(&mut inp, 77, 3), None);
+        assert_eq!(encode_cmd_err_input(&mut inp, 77, 6), None);
 
         let mut out = [0u8; 256];
         let mut w = CmdBatchWriter::new(&mut out);
@@ -817,6 +833,8 @@ mod tests {
         assert!(!is_valid_inject_header_name(b"x-alakir-internal"));
         assert!(!is_valid_inject_header_name(b"x-amz-security-token"));
         assert!(!is_valid_inject_header_name(b"cookie"));
+        assert!(!is_valid_inject_header_name(b"content-type"));
+        assert!(!is_valid_inject_header_name(b"user-agent"));
 
         // CAS keys, prefixes & single-segment `$self` isolation
         assert!(is_valid_cas_key(b"avatars/u42/photo.png"));
@@ -927,14 +945,145 @@ mod tests {
         assert_eq!(dec_w.body.len(), 200 * 1024);
 
         let mut in_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
-        let ilen = encode_http_input_v2(&mut in_buf, 77, b"POST", b"/sync", hwire, &big_body)
-            .expect("encode input v2 200KiB");
+        let test_seed = [0xABu8; 32];
+        let ilen = encode_http_input_v2(
+            &mut in_buf,
+            77,
+            1_770_000_000_123,
+            &test_seed,
+            b"POST",
+            b"/sync",
+            hwire,
+            &big_body,
+        )
+        .expect("encode input v2 200KiB");
         let inp = decode_input(&in_buf[..ilen]).expect("decode input v2 200KiB");
         let view = inp.as_http_req().expect("as_http_req");
         assert!(view.is_v2);
         assert_eq!(view.req_id, 77);
+        assert_eq!(view.now_unix_ms, Some(1_770_000_000_123));
+        assert_eq!(view.rand_seed, Some(test_seed));
         assert_eq!(view.headers, hwire);
         assert_eq!(view.body.len(), 200 * 1024);
+        // Legacy v1 `HttpReq` MUST expose `None` (never an all-zero CSPRNG seed!).
+        let v1_view = ActorInput::HttpReq {
+            req_id: 1,
+            method: b"GET",
+            path: b"/",
+            body: b"",
+        }
+        .as_http_req()
+        .unwrap();
+        assert_eq!(v1_view.now_unix_ms, None);
+        assert_eq!(v1_view.rand_seed, None);
+
+        // RFC 9110 §9.3.2 HEAD response: large Content-Length + empty body MUST succeed!
+        let head_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n";
+        assert_eq!(
+            parse_http_response_with_max_body_ex(head_resp, false, true, 1024),
+            HttpRespParse::Complete {
+                status: 200,
+                body: b"",
+            }
+        );
+        // HEAD response carrying unexpected body bytes MUST be rejected!
+        let head_bad = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            parse_http_response_with_max_body_ex(head_bad, true, true, 1024),
+            HttpRespParse::Invalid
+        );
+
+        // UserCapDone + WorkerCapReq roundtrip & strict rejection checks.
+        let mut cap_buf = [0u8; 256];
+        let ulen = encode_user_cap_done(&mut cap_buf, 55, 200, b"secret-val").unwrap();
+        assert_eq!(
+            decode_input(&cap_buf[..ulen]),
+            Some(ActorInput::UserCapDone {
+                io_id: 55,
+                status: 200,
+                payload: b"secret-val",
+            })
+        );
+        assert_eq!(decode_input(&cap_buf[..ulen + 1]), None);
+        let too_big_done = alloc::vec![0xABu8; MAX_USER_EGRESS_RESP_BYTES + 1];
+        let mut big_cap_buf = alloc::vec![0u8; MAX_USER_EGRESS_RESP_BYTES + 64];
+        assert_eq!(encode_user_cap_done(&mut big_cap_buf, 55, 200, &too_big_done), None);
+
+        let slen = encode_worker_cap_read_secret(&mut cap_buf, b"multi", 3, b"edge", b"JWT_SECRET").unwrap();
+        assert_eq!(
+            decode_worker_cap_req(&cap_buf[..slen]),
+            Some(WorkerCapReq::ReadSecret {
+                app: b"multi",
+                app_version: 3,
+                obj: b"edge",
+                secret: b"JWT_SECRET",
+            })
+        );
+        assert_eq!(decode_worker_cap_req(&cap_buf[..slen + 1]), None);
+        assert_eq!(encode_worker_cap_read_secret(&mut cap_buf, b"multi", 0, b"edge", b"JWT_SECRET"), None);
+        assert_eq!(encode_worker_cap_read_secret(&mut cap_buf, b"multi", 3, b"edge", b"ALAKIR_KEY"), None);
+
+        let elen = encode_worker_cap_user_egress(
+            &mut cap_buf,
+            b"multi",
+            3,
+            b"edge",
+            b"generativelanguage.googleapis.com",
+            EGRESS_METHOD_POST,
+            16384,
+            2000,
+            b"/v1beta/models/gemini:generate",
+            b"{\"hi\":1}",
+        )
+        .unwrap();
+        assert_eq!(
+            decode_worker_cap_req(&cap_buf[..elen]),
+            Some(WorkerCapReq::UserEgress {
+                app: b"multi",
+                app_version: 3,
+                obj: b"edge",
+                host: b"generativelanguage.googleapis.com",
+                method_bit: EGRESS_METHOD_POST,
+                max_resp_bytes: 16384,
+                timeout_ms: 2000,
+                path: b"/v1beta/models/gemini:generate",
+                body: b"{\"hi\":1}",
+            })
+        );
+        assert_eq!(decode_worker_cap_req(&cap_buf[..elen + 1]), None);
+        // Reject GET/HEAD with non-empty body, version=0, timeout=0 or > max, multi-bit method, bad path!
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, 1000, b"/auth/keys", b"body"),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_HEAD, 1024, 1000, b"/auth/keys", b"body"),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 0, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, 1000, b"/auth/keys", b""),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, 0, b"/auth/keys", b""),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, OS_MAX_REPLY_TIMEOUT_MS + 1, b"/auth/keys", b""),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET | EGRESS_METHOD_POST, 1024, 1000, b"/auth/keys", b""),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 0, 1000, b"/auth/keys", b""),
+            None
+        );
+        assert_eq!(
+            encode_worker_cap_user_egress(&mut cap_buf, b"multi", 3, b"edge", b"appleid.apple.com", EGRESS_METHOD_GET, 1024, 1000, b"/../etc/passwd", b""),
+            None
+        );
 
         let mut out_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
         let mut bw = CmdBatchWriter::new(&mut out_buf);

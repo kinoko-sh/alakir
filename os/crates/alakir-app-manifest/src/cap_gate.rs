@@ -383,6 +383,9 @@ fn authorize_v1<'a>(
             let host = core::str::from_utf8(cmd.target).map_err(|_| CapReject::MalformedRequest)?;
             // Legacy v1 payload `"GET /v1"` (verb MUST match `cmd.op`) or `"/v1\0<body>"`.
             let (path, body) = parse_v1_egress_payload(cmd.op, cmd.payload)?;
+            if matches!(cmd.op, EGRESS_METHOD_GET | EGRESS_METHOD_HEAD) && !body.is_empty() {
+                return Err(CapReject::MalformedRequest);
+            }
             Ok(AuthorizedCapKind::UserEgress {
                 app: caller.app_name,
                 host,
@@ -1548,52 +1551,64 @@ fn authorize_v2_egress<'a>(
     if !is_valid_egress_request_path(path.as_bytes()) {
         return Err(CapReject::MalformedRequest);
     }
+    // RFC 9110 §9.3.1–9.3.2: GET and HEAD outbound egress MUST NOT carry a request body.
+    if matches!(cmd.op, EGRESS_METHOD_GET | EGRESS_METHOD_HEAD) && !body.is_empty() {
+        return Err(CapReject::MalformedRequest);
+    }
 
     let mut limit_exceeded = false;
-    for rule in &caps.egress {
-        // Fail-closed runtime guards: zero methods / empty paths / zero byte caps => denied!
-        if rule.methods == 0
-            || rule.paths.is_empty()
-            || rule.max_req_bytes == 0
-            || rule.max_resp_bytes == 0
-        {
-            continue;
+    // Two-pass precedence: evaluate exact-host rules before wildcard (`*.`) rules so a canonical
+    // wildcard entry (`b'*'` sorts before `b'a'`) never shadows an exact-host `inject_secret` rule!
+    for exact_pass in [true, false] {
+        for rule in &caps.egress {
+            let is_exact = !rule.host.starts_with("*.");
+            if is_exact != exact_pass {
+                continue;
+            }
+            // Fail-closed runtime guards: zero methods / empty paths / zero byte caps => denied!
+            if rule.methods == 0
+                || rule.paths.is_empty()
+                || rule.max_req_bytes == 0
+                || rule.max_resp_bytes == 0
+            {
+                continue;
+            }
+            // Never inject a secret into a wildcard host pattern or invalid header/secret name!
+            if let Some(inj) = &rule.inject_secret
+                && (rule.host.starts_with("*.")
+                    || !is_valid_hostname(rule.host.as_bytes())
+                    || !is_valid_inject_header_name(inj.header.as_bytes())
+                    || !is_valid_secret_name(inj.secret.as_bytes()))
+            {
+                continue;
+            }
+            if !egress_host_matches(rule.host.as_bytes(), host.as_bytes()) {
+                continue;
+            }
+            if (rule.methods & cmd.op) == 0 {
+                continue;
+            }
+            if !rule
+                .paths
+                .iter()
+                .any(|p| egress_path_matches(p.as_bytes(), path.as_bytes()))
+            {
+                continue;
+            }
+            if body.len() > rule.max_req_bytes as usize {
+                limit_exceeded = true;
+                continue;
+            }
+            return Ok(AuthorizedCapKind::UserEgress {
+                app: caller.app_name,
+                host,
+                method: cmd.op,
+                path,
+                body,
+                inject_secret: rule.inject_secret.as_ref(),
+                max_resp_bytes: rule.max_resp_bytes,
+            });
         }
-        // Never inject a secret into a wildcard host pattern or invalid header/secret name!
-        if let Some(inj) = &rule.inject_secret
-            && (rule.host.starts_with("*.")
-                || !is_valid_hostname(rule.host.as_bytes())
-                || !is_valid_inject_header_name(inj.header.as_bytes())
-                || !is_valid_secret_name(inj.secret.as_bytes()))
-        {
-            continue;
-        }
-        if !egress_host_matches(rule.host.as_bytes(), host.as_bytes()) {
-            continue;
-        }
-        if (rule.methods & cmd.op) == 0 {
-            continue;
-        }
-        if !rule
-            .paths
-            .iter()
-            .any(|p| egress_path_matches(p.as_bytes(), path.as_bytes()))
-        {
-            continue;
-        }
-        if body.len() > rule.max_req_bytes as usize {
-            limit_exceeded = true;
-            continue;
-        }
-        return Ok(AuthorizedCapKind::UserEgress {
-            app: caller.app_name,
-            host,
-            method: cmd.op,
-            path,
-            body,
-            inject_secret: rule.inject_secret.as_ref(),
-            max_resp_bytes: rule.max_resp_bytes,
-        });
     }
 
     if limit_exceeded {

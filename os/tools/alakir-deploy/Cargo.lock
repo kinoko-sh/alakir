@@ -16,6 +16,7 @@ name = "alakir-app-manifest"
 version = "0.1.0"
 dependencies = [
  "alakir-os-abi",
+ "zeroize",
 ]
 
 [[package]]

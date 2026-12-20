@@ -62,6 +62,8 @@ fn main() {
         && out_dir.join("node2.pem").is_file()
         && out_dir.join("admin.pem").is_file()
         && out_dir.join("s3.pem").is_file()
+        && out_dir.join("appleid.pem").is_file()
+        && out_dir.join("gemini.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
         && out_dir.join("deploy.key").is_file()
         && out_dir.join("deploy.pub").is_file()
@@ -106,6 +108,8 @@ fn main() {
         && out_dir.join("node2.pem").is_file()
         && out_dir.join("admin.pem").is_file()
         && out_dir.join("s3.pem").is_file()
+        && out_dir.join("appleid.pem").is_file()
+        && out_dir.join("gemini.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
     {
         return;
@@ -161,6 +165,28 @@ fn main() {
     );
     fs::write(out_dir.join("s3.pem"), s3_cert.pem()).unwrap();
     fs::write(out_dir.join("s3.key.pem"), s3_key.serialize_pem()).unwrap();
+
+    let (apple_cert, apple_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "appleid",
+        &["appleid.apple.com"],
+        false,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    fs::write(out_dir.join("appleid.pem"), apple_cert.pem()).unwrap();
+    fs::write(out_dir.join("appleid.key.pem"), apple_key.serialize_pem()).unwrap();
+
+    let (gem_cert, gem_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "gemini",
+        &["generativelanguage.googleapis.com"],
+        false,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    fs::write(out_dir.join("gemini.pem"), gem_cert.pem()).unwrap();
+    fs::write(out_dir.join("gemini.key.pem"), gem_key.serialize_pem()).unwrap();
 
     let (rogue_ca, rogue_ca_key) = make_ca("Untrusted Rogue CA");
     let (rogue_cert, rogue_key) = sign_leaf(

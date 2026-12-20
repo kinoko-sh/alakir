@@ -2579,7 +2579,8 @@ impl MiniNeonActor {
             ActorInput::ClusterCfg { .. }
             | ActorInput::PeerMsg { .. }
             | ActorInput::CmdErr { .. }
-            | ActorInput::HttpReqV2 { .. } => {}
+            | ActorInput::HttpReqV2 { .. }
+            | ActorInput::UserCapDone { .. } => {}
         }
 
         batch.finish().unwrap_or(0)

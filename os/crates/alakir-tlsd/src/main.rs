@@ -14,10 +14,11 @@
 
 extern crate alloc;
 
+mod caps;
 mod deploy;
 mod session;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,30 +28,37 @@ use core::sync::atomic::Ordering;
 
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    APP_FORMAT_AP01, APP_FORMAT_AP02, AppFloorListIter, AppFloorWire, EGRESS_TARGET_S3,
+    APP_FORMAT_AP01, APP_FORMAT_AP02, AppFloorListIter, AppFloorWire, CMD_ERR_CAP_DENIED,
+    CMD_ERR_IO, CMD_ERR_NOT_FOUND, CMD_ERR_TIMEOUT, EGRESS_METHOD_HEAD, EGRESS_TARGET_S3,
     MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN,
-    MAX_PEER_MSG_LEN, decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire,
-    encode_peer_msg, find_http_header_end, format_s3_app_bundle_path, is_valid_app_name,
-    parse_http_request_head_with_max_body,
+    MAX_PEER_MSG_LEN, WorkerCapReq, decode_egress_wire, decode_worker_cap_req, encode_cluster_cfg,
+    encode_egress_done, encode_http_wire, encode_peer_msg, find_http_header_end,
+    format_s3_app_bundle_path, is_valid_app_name, parse_http_request_head_with_max_body,
 };
 use alakir_ring::{
     ACK_OK, DEPLOY_OP_ABORT, DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE,
     DEPLOY_SHM_MAX_BUNDLE, DeployShm, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES,
-    NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED,
-    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
-    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP,
-    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    NetCqProducer, NetSqConsumer, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES,
+    TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
+    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_ACK,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_NET,
-    TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_WASM_EP, VirtAddr,
+    TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0,
+    TLSD_CAP_SHM_WCAP1, TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr,
     WASM_TLSD_BADGE, WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::{
     build_mtls_client_config, build_mtls_server_config, build_tls_client_config, seed_rng,
-    set_uptime_secs,
+    set_wall_clock_secs,
 };
 use zeroize::Zeroize;
+
+use crate::caps::{
+    ALLOW_QEMU_SLIRP_GATEWAY, AppPolicySlot, EgressHostTable, SecretStore,
+    build_user_egress_http_head, is_allowed_egress_ipv4,
+};
 
 use crate::deploy::{
     ActiveDeploy, BootReloadState, DEPLOY_PHASE_TIMEOUT_MS, DEPLOY_QUARANTINE_TIMEOUT_MS,
@@ -63,11 +71,11 @@ use crate::deploy::{
 use crate::session::{
     ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer, BUNDLE_S3_TIMEOUT_MS,
     CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT, MAX_ADMIN_HEADER_BYTES,
-    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE, PEER_FRAME_HDR,
-    S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession, build_signed_s3_http_head,
-    build_signed_s3_http_request, has_cross_site_browser_headers, node_identity, parse_ipv4_port,
-    push_egress_done, push_net_cq_or_queue, try_parse_http_response,
-    try_take_http_response_in_place,
+    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE,
+    MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR, S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession,
+    build_signed_s3_http_head, build_signed_s3_http_request, has_cross_site_browser_headers,
+    node_identity, parse_ipv4_port, push_egress_done, push_net_cq_or_queue,
+    try_parse_http_response, try_parse_http_response_max, try_take_http_response_in_place,
 };
 
 pub(crate) const TAG: &str = "EL0[tlsd]";
@@ -81,6 +89,8 @@ const SHM_WASM_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0320_0000);
 const SHM_WACK0_VA: VirtAddr = VirtAddr(0x0330_0000);
 const SHM_WACK1_VA: VirtAddr = VirtAddr(0x0331_0000);
+const SHM_WCAP0_VA: VirtAddr = VirtAddr(0x0340_0000);
+const SHM_WCAP1_VA: VirtAddr = VirtAddr(0x0350_0000);
 
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 
@@ -101,6 +111,33 @@ fn alloc_egress_conn_id(next: &mut u64) -> u64 {
     (1u64 << 63) | seq
 }
 
+const MAX_PENDING_WORKER_CAP_CQ: usize = 16;
+
+/// Zero-allocation error reply + zeroizing payload reply queued for `SHM_TLS_WORKER{0,1}` CQ.
+enum WorkerCapReply {
+    Err { cap_req_id: u64, code: u8 },
+    Ok { cap_req_id: u64, status: u16, body: Vec<u8> },
+}
+
+impl WorkerCapReply {
+    fn zeroize_payload(&mut self) {
+        if let Self::Ok { body, .. } = self {
+            body.zeroize();
+        }
+    }
+}
+
+/// Push a worker capability reply into the bounded queue (drops & zeroizes oldest on saturation
+/// so timed-out completions can NEVER grow `pending_worker_cap_cq` unboundedly!).
+fn push_worker_cap_reply(q: &mut VecDeque<WorkerCapReply>, reply: WorkerCapReply) {
+    while q.len() >= MAX_PENDING_WORKER_CAP_CQ {
+        if let Some(mut dropped) = q.pop_front() {
+            dropped.zeroize_payload();
+        }
+    }
+    q.push_back(reply);
+}
+
 fn abort_session_by_id(sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS], cid: u64) {
     if cid == 0 {
         return;
@@ -109,18 +146,19 @@ fn abort_session_by_id(sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS], ci
         sess.egress_replied = true;
         sess.closing = true;
         sess.abort_tx();
+        sess.rx_plain.zeroize();
         sess.rx_plain.clear();
     }
 }
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 9..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 11..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
         TAG,
-        9,
+        11,
         true,
         VirtAddr(0x0050_0000),
-        VirtAddr(0x0340_0000),
+        VirtAddr(0x0360_0000),
         VirtAddr(0x0070_0000),
     )?;
 
@@ -168,6 +206,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     user::verify_ro_shm(TAG, SHM_WACK1_VA, "wack1 UserRo check")?;
     let wacks = [wack0, wack1];
 
+    let wcap0_chan = user::map_shared_typed::<NetWasmChannel>(TLSD_CAP_SHM_WCAP0, SHM_WCAP0_VA)?;
+    let (wcap0_sq, wcap0_cq) = unsafe { NetWasmChannel::split_server(wcap0_chan) };
+    let wcap1_chan = user::map_shared_typed::<NetWasmChannel>(TLSD_CAP_SHM_WCAP1, SHM_WCAP1_VA)?;
+    let (wcap1_sq, wcap1_cq) = unsafe { NetWasmChannel::split_server(wcap1_chan) };
+    let mut worker_cap_sq: [NetSqConsumer; WORKER_COUNT] = [wcap0_sq, wcap1_sq];
+    let mut worker_cap_cq: [NetCqProducer; WORKER_COUNT] = [wcap0_cq, wcap1_cq];
+    let mut pending_worker_cap_cq: [VecDeque<WorkerCapReply>; WORKER_COUNT] =
+        [VecDeque::new(), VecDeque::new()];
+    let mut app_policies: BTreeMap<String, AppPolicySlot> = BTreeMap::new();
+    let mut secret_store = SecretStore::default();
+    let mut egress_hosts = EgressHostTable::default();
+
     let deploy_pubkey: [u8; 32] = DEPLOY_PUBKEY_RAW
         .try_into()
         .map_err(|_| SysError::InvalidArg)?;
@@ -193,6 +243,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut scratch = [0u8; 4096];
     let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
 
+    set_wall_clock_secs(user::wall_clock_ms() / 1000);
     uprintln!("{TAG}: rustls 0.23 TLS 1.3 mTLS ready in ring 3 (zero MMIO, zero DMA, zero #blk)");
     uprintln!(
         "{TAG}: mTLS PKI loaded (node-{self_node_id}.alakir.internal, cluster={cluster_size}, hw-rng=ok)"
@@ -201,8 +252,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     loop {
         let mut did_work = false;
         let mut notify_wasm = false;
+        let mut notify_worker = [false; WORKER_COUNT];
         let now_ms = user::clock_ms();
-        set_uptime_secs(now_ms / 1000);
+        set_wall_clock_secs(user::wall_clock_ms() / 1000);
 
         // 0-fence. Drive deferred `FenceWaitAbort` after a `PREPARE` timeout: NEVER touch
         //          `DeployShm` until late worker acks arrive or 30 s quarantine releases the fence,
@@ -480,6 +532,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             format: valid.format,
                                             body_sha256: valid.body_sha256,
                                             object_count: valid.object_count,
+                                            cap_policy: valid.cap_policy,
                                             phase_started_ms: now_ms,
                                         });
                                         boot_reload = BootReloadState::Deploying {
@@ -1085,6 +1138,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         dep.app.as_bytes(),
                         &[],
                     ) {
+                        app_policies
+                            .entry(dep.app.clone())
+                            .or_default()
+                            .stage_commit(dep.version, dep.cap_policy.clone());
                         dep.phase = DeployPhase::Committing;
                         dep.phase_seq = cseq;
                         dep.phase_started_ms = now_ms;
@@ -1199,6 +1256,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         } else {
                             all_ok = false;
                         }
+                    }
+                    if live_ok > 0 {
+                        if let Some(slot) = app_policies.get_mut(&dep.app) {
+                            slot.finish_commit();
+                        }
+                    } else if let Some(slot) = app_policies.get_mut(&dep.app) {
+                        slot.abort_commit();
                     }
                     if dep.is_boot_reload {
                         if all_ok && live_ok > 0 {
@@ -1336,6 +1400,318 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
         }
 
+        // 0c. Flush pending capability replies and drain inbound capability requests (`caps.secrets`
+        //     & `caps.egress` with opaque `inject_secret`) from isolated `wasm-worker-{0,1}`.
+        for w in 0..WORKER_COUNT {
+            if worker_dead[w] {
+                for mut rep in pending_worker_cap_cq[w].drain(..) {
+                    rep.zeroize_payload();
+                }
+                continue;
+            }
+            while let Some(mut rep) = pending_worker_cap_cq[w].pop_front() {
+                let send_res = match rep {
+                    WorkerCapReply::Err { cap_req_id, code } => {
+                        worker_cap_cq[w].try_send(cap_req_id, 0, &[code])
+                    }
+                    WorkerCapReply::Ok {
+                        cap_req_id,
+                        status,
+                        ref body,
+                    } => worker_cap_cq[w].try_send(cap_req_id, status, body),
+                };
+                match send_res {
+                    Ok(()) => {
+                        rep.zeroize_payload();
+                        notify_worker[w] = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full) => {
+                        pending_worker_cap_cq[w].push_front(rep);
+                        break;
+                    }
+                    Err(RingErr::TooLarge) => {
+                        let cid = match rep {
+                            WorkerCapReply::Err { cap_req_id, .. }
+                            | WorkerCapReply::Ok { cap_req_id, .. } => cap_req_id,
+                        };
+                        rep.zeroize_payload();
+                        let _ = worker_cap_cq[w].try_send(cid, 0, &[CMD_ERR_IO]);
+                        notify_worker[w] = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::CorruptPeer) => {
+                        rep.zeroize_payload();
+                        uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} cap CQ ring");
+                        worker_dead[w] = true;
+                        break;
+                    }
+                }
+            }
+            if worker_dead[w] {
+                continue;
+            }
+            for _ in 0..NET_RING_CAP {
+                if pending_worker_cap_cq[w].len() >= MAX_PENDING_WORKER_CAP_CQ {
+                    break;
+                }
+                let (cap_req_id, plen) = match worker_cap_sq[w].try_recv(&mut ipc_buf) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break,
+                    Err(_) => {
+                        uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} cap SQ ring");
+                        worker_dead[w] = true;
+                        break;
+                    }
+                };
+                did_work = true;
+                let Some(cap_req) = decode_worker_cap_req(&ipc_buf[..plen]) else {
+                    push_worker_cap_reply(
+                        &mut pending_worker_cap_cq[w],
+                        WorkerCapReply::Err {
+                            cap_req_id,
+                            code: CMD_ERR_CAP_DENIED,
+                        },
+                    );
+                    continue;
+                };
+                match cap_req {
+                    WorkerCapReq::ReadSecret {
+                        app,
+                        app_version,
+                        obj,
+                        secret,
+                    } => {
+                        let (Ok(app_s), Ok(obj_s), Ok(sec_s)) = (
+                            core::str::from_utf8(app),
+                            core::str::from_utf8(obj),
+                            core::str::from_utf8(secret),
+                        ) else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_CAP_DENIED,
+                                },
+                            );
+                            continue;
+                        };
+                        if !app_policies
+                            .get(app_s)
+                            .and_then(|slot| slot.policy_for_version(app_version))
+                            .is_some_and(|p| p.authorize_read_secret(obj_s, sec_s))
+                        {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_CAP_DENIED,
+                                },
+                            );
+                            continue;
+                        }
+                        if let Some(val) = secret_store.get(app_s, sec_s) {
+                            let mut copy = Vec::new();
+                            if copy.try_reserve_exact(val.len()).is_ok() {
+                                copy.extend_from_slice(val);
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[w],
+                                    WorkerCapReply::Ok {
+                                        cap_req_id,
+                                        status: 200,
+                                        body: copy,
+                                    },
+                                );
+                            } else {
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[w],
+                                    WorkerCapReply::Err {
+                                        cap_req_id,
+                                        code: CMD_ERR_IO,
+                                    },
+                                );
+                            }
+                        } else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_NOT_FOUND,
+                                },
+                            );
+                        }
+                    }
+                    WorkerCapReq::UserEgress {
+                        app,
+                        app_version,
+                        obj,
+                        host,
+                        method_bit,
+                        max_resp_bytes,
+                        timeout_ms,
+                        path,
+                        body,
+                    } => {
+                        let (Ok(app_s), Ok(obj_s), Ok(host_s), Ok(path_s)) = (
+                            core::str::from_utf8(app),
+                            core::str::from_utf8(obj),
+                            core::str::from_utf8(host),
+                            core::str::from_utf8(path),
+                        ) else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_CAP_DENIED,
+                                },
+                            );
+                            continue;
+                        };
+                        let Some(auth) = app_policies
+                            .get(app_s)
+                            .and_then(|slot| slot.policy_for_version(app_version))
+                            .and_then(|p| {
+                                p.authorize_user_egress(obj_s, host_s, method_bit, path_s, body.len())
+                            })
+                        else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_CAP_DENIED,
+                                },
+                            );
+                            continue;
+                        };
+                        let inject_hdr: Option<(&str, &[u8])> = match auth.inject_secret {
+                            Some((ref hdr, ref sec_name)) => {
+                                let Some(sec_val) = secret_store.get(app_s, sec_name) else {
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[w],
+                                        WorkerCapReply::Err {
+                                            cap_req_id,
+                                            code: CMD_ERR_NOT_FOUND,
+                                        },
+                                    );
+                                    continue;
+                                };
+                                Some((hdr.as_str(), sec_val))
+                            }
+                            None => None,
+                        };
+                        let Some((ip, port)) = egress_hosts.resolve(host_s) else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_IO,
+                                },
+                            );
+                            continue;
+                        };
+                        let Some(http_head) = build_user_egress_http_head(
+                            auth.method_str,
+                            host_s,
+                            path_s,
+                            body,
+                            inject_hdr,
+                        ) else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_IO,
+                                },
+                            );
+                            continue;
+                        };
+                        let mut body_owned = Vec::new();
+                        if !body.is_empty() {
+                            if body_owned.try_reserve_exact(body.len()).is_err() {
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[w],
+                                    WorkerCapReply::Err {
+                                        cap_req_id,
+                                        code: CMD_ERR_IO,
+                                    },
+                                );
+                                continue;
+                            }
+                            body_owned.extend_from_slice(body);
+                        }
+                        // Each worker is synchronous: cancel any orphaned prior `ClientUserEgress`
+                        // for this `worker_idx` (e.g. from a timed-out request) so stale connections
+                        // can NEVER accumulate or starve S3 / Admin / Raft!
+                        for old in sessions.iter_mut().flatten() {
+                            if matches!(
+                                old.role,
+                                TlsRole::ClientUserEgress { worker_idx, .. } if worker_idx == w
+                            ) {
+                                old.egress_replied = true;
+                                old.closing = true;
+                                old.abort_tx();
+                                old.rx_plain.zeroize();
+                                old.rx_plain.clear();
+                            }
+                        }
+                        let active_user_egress = sessions
+                            .iter()
+                            .flatten()
+                            .filter(|s| {
+                                !s.closing && matches!(s.role, TlsRole::ClientUserEgress { .. })
+                            })
+                            .count();
+                        let opened = if active_user_egress < MAX_USER_EGRESS_SESSIONS
+                            && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                        {
+                            let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                            let eff_max = (max_resp_bytes as usize).min(auth.max_resp_bytes);
+                            if let Some(sess) = TlsSession::new_client_user_egress(
+                                cid,
+                                w,
+                                cap_req_id,
+                                eff_max,
+                                timeout_ms,
+                                method_bit == EGRESS_METHOD_HEAD,
+                                host_s,
+                                egress_cli_cfg.clone(),
+                                http_head,
+                                body_owned,
+                                now_ms,
+                            ) {
+                                let open_rec = TlsNetRec::with_data(
+                                    cid,
+                                    TLS_NET_OPEN_CLIENT_EGRESS,
+                                    port as u32,
+                                    &ip,
+                                );
+                                push_net_cq_or_queue(
+                                    &mut net_cq,
+                                    &mut pending_net_cq,
+                                    open_rec,
+                                )?;
+                                *dst = Some(sess);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !opened {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[w],
+                                WorkerCapReply::Err {
+                                    cap_req_id,
+                                    code: CMD_ERR_IO,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Drain inbound TCP events & ciphertext from `netd` (`SHM_NET_TLS`).
         for _ in 0..TLS_RING_CAP {
             let rec = match net_sq.try_pop() {
@@ -1447,7 +1823,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             s.conn_id == rec.conn_id
                                 && matches!(
                                     s.role,
-                                    TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
+                                    TlsRole::ClientEgress { .. }
+                                        | TlsRole::ClientS3Bundle { .. }
+                                        | TlsRole::ClientUserEgress { .. }
                                 )
                         })
                     {
@@ -1553,6 +1931,49 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     )
                                     .unwrap_or((0, Vec::new()));
                                     pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
+                                }
+                                TlsRole::ClientUserEgress {
+                                    worker_idx,
+                                    cap_req_id,
+                                    max_resp_bytes,
+                                    is_head,
+                                    ..
+                                } if !sess.egress_replied => {
+                                    sess.abort_tx();
+                                    loop {
+                                        let before = sess.rx_cipher.len();
+                                        sess.drive(self_node_id, &mut scratch);
+                                        if sess.rx_cipher.is_empty()
+                                            || sess.rx_cipher.len() >= before
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let (st, body) = try_parse_http_response_max(
+                                        &sess.rx_plain,
+                                        sess.peer_closed,
+                                        is_head,
+                                        max_resp_bytes,
+                                    )
+                                    .unwrap_or((0, Vec::new()));
+                                    if st == 0 {
+                                        push_worker_cap_reply(
+                                            &mut pending_worker_cap_cq[worker_idx],
+                                            WorkerCapReply::Err {
+                                                cap_req_id,
+                                                code: CMD_ERR_IO,
+                                            },
+                                        );
+                                    } else {
+                                        push_worker_cap_reply(
+                                            &mut pending_worker_cap_cq[worker_idx],
+                                            WorkerCapReply::Ok {
+                                                cap_req_id,
+                                                status: st,
+                                                body,
+                                            },
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1770,6 +2191,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     &[],
                                 ) {
                                     dep.phase = DeployPhase::Committing;
+                                    app_policies
+                                        .entry(dep.app.clone())
+                                        .or_default()
+                                        .stage_commit(dep.version, dep.cap_policy.clone());
                                     dep.phase_seq = cseq;
                                     dep.phase_started_ms = now_ms;
                                     let _ = notify_workers(&mut worker_dead);
@@ -1956,6 +2381,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         && elapsed >= EGRESS_TIMEOUT_MS)
                     || (matches!(sess.role, TlsRole::ClientS3Bundle { .. })
                         && elapsed >= BUNDLE_S3_TIMEOUT_MS)
+                    || matches!(
+                        sess.role,
+                        TlsRole::ClientUserEgress { timeout_ms, .. } if elapsed >= timeout_ms
+                    )
                 {
                     sess.closing = true;
                 }
@@ -1969,6 +2398,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 && !sess.admin_req_sent
                 && sess.peer_closed
             {
+                sess.rx_plain.zeroize();
                 sess.rx_plain = Vec::new();
                 sess.rx_plain_cap = 0;
                 sess.closing = true;
@@ -2144,7 +2574,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                 }
                                                 let body = &sess.rx_plain[hdr_end..total_needed];
                                                 if method == b"POST" && path == b"/admin/egress/s3" {
-                                                    if let Some((ip, port)) = parse_ipv4_port(body) {
+                                                    if let Some((ip, port)) = parse_ipv4_port(body)
+                                                        && is_allowed_egress_ipv4(
+                                                            ip,
+                                                            ALLOW_QEMU_SLIRP_GATEWAY,
+                                                        )
+                                                    {
                                                         s3_endpoint = Some((ip, port));
                                                         match &boot_reload {
                                                             BootReloadState::FetchingBundle {
@@ -2183,6 +2618,194 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         sess.queue_admin_reply(
                                                             400,
                                                             b"bad s3 endpoint\n",
+                                                        );
+                                                    }
+                                                } else if method == b"GET"
+                                                    && path == b"/admin/egress/hosts"
+                                                {
+                                                    let mut out = String::new();
+                                                    for h in egress_hosts.list_hosts() {
+                                                        out.push_str(&h);
+                                                        out.push('\n');
+                                                    }
+                                                    sess.queue_admin_reply(200, out.as_bytes());
+                                                } else if let Some(host_bytes) =
+                                                    path.strip_prefix(b"/admin/egress/host/")
+                                                {
+                                                    if method == b"POST" {
+                                                        if let (Ok(host_s), Some((ip, port))) = (
+                                                            core::str::from_utf8(host_bytes),
+                                                            parse_ipv4_port(body),
+                                                        ) {
+                                                            match egress_hosts.set(
+                                                                host_s,
+                                                                ip,
+                                                                port,
+                                                                ALLOW_QEMU_SLIRP_GATEWAY,
+                                                            ) {
+                                                                Ok(()) => {
+                                                                    uprintln!(
+                                                                        "{TAG}: configured egress host '{host_s}' -> {}.{}.{}.{}:{port}",
+                                                                        ip[0], ip[1], ip[2], ip[3]
+                                                                    );
+                                                                    sess.queue_admin_reply(
+                                                                        200,
+                                                                        b"egress host configured\n",
+                                                                    );
+                                                                }
+                                                                Err((st, msg)) => {
+                                                                    sess.queue_admin_reply(st, msg);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad egress host\n",
+                                                            );
+                                                        }
+                                                    } else if method == b"DELETE" {
+                                                        if !body.is_empty() {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"unexpected body\n",
+                                                            );
+                                                        } else if let Ok(host_s) =
+                                                            core::str::from_utf8(host_bytes)
+                                                        {
+                                                            match egress_hosts.delete(host_s) {
+                                                                Ok(true) => {
+                                                                    uprintln!(
+                                                                        "{TAG}: deleted egress host '{host_s}'"
+                                                                    );
+                                                                    sess.queue_admin_reply(
+                                                                        200,
+                                                                        b"egress host deleted\n",
+                                                                    );
+                                                                }
+                                                                Ok(false) => {
+                                                                    sess.queue_admin_reply(
+                                                                        404,
+                                                                        b"egress host not found\n",
+                                                                    );
+                                                                }
+                                                                Err((st, msg)) => {
+                                                                    sess.queue_admin_reply(st, msg);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad egress host\n",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            405,
+                                                            b"method not allowed\n",
+                                                        );
+                                                    }
+                                                } else if let Some(sec_rest) =
+                                                    path.strip_prefix(b"/admin/secrets/")
+                                                {
+                                                    if method == b"GET" {
+                                                        if is_valid_app_name(sec_rest)
+                                                            && let Ok(app_s) =
+                                                                core::str::from_utf8(sec_rest)
+                                                        {
+                                                            let names =
+                                                                secret_store.list_names(app_s);
+                                                            let mut out = String::new();
+                                                            for n in names {
+                                                                out.push_str(&n);
+                                                                out.push('\n');
+                                                            }
+                                                            sess.queue_admin_reply(
+                                                                200,
+                                                                out.as_bytes(),
+                                                            );
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad app name\n",
+                                                            );
+                                                        }
+                                                    } else if let Some(slash) =
+                                                        sec_rest.iter().position(|&b| b == b'/')
+                                                    {
+                                                        let app_b = &sec_rest[..slash];
+                                                        let name_b = &sec_rest[slash + 1..];
+                                                        if let (Ok(app_s), Ok(name_s)) = (
+                                                            core::str::from_utf8(app_b),
+                                                            core::str::from_utf8(name_b),
+                                                        ) {
+                                                            if method == b"PUT" {
+                                                                match secret_store
+                                                                    .set(app_s, name_s, body)
+                                                                {
+                                                                    Ok(()) => {
+                                                                        uprintln!(
+                                                                            "{TAG}: stored secret '{app_s}/{name_s}' ({}B)",
+                                                                            body.len()
+                                                                        );
+                                                                        sess.queue_admin_reply(
+                                                                            200,
+                                                                            b"secret stored\n",
+                                                                        );
+                                                                    }
+                                                                    Err((st, msg)) => {
+                                                                        sess.queue_admin_reply(
+                                                                            st, msg,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            } else if method == b"DELETE" {
+                                                                if !body.is_empty() {
+                                                                    sess.queue_admin_reply(
+                                                                        400,
+                                                                        b"unexpected body\n",
+                                                                    );
+                                                                } else {
+                                                                    match secret_store
+                                                                        .delete(app_s, name_s)
+                                                                    {
+                                                                        Ok(true) => {
+                                                                            uprintln!(
+                                                                                "{TAG}: deleted secret '{app_s}/{name_s}'"
+                                                                            );
+                                                                            sess.queue_admin_reply(
+                                                                                200,
+                                                                                b"secret deleted\n",
+                                                                            );
+                                                                        }
+                                                                        Ok(false) => {
+                                                                            sess.queue_admin_reply(
+                                                                                404,
+                                                                                b"secret not found\n",
+                                                                            );
+                                                                        }
+                                                                        Err((st, msg)) => {
+                                                                            sess.queue_admin_reply(
+                                                                                st, msg,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    405,
+                                                                    b"method not allowed\n",
+                                                                );
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad secret path\n",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            400,
+                                                            b"bad secret path\n",
                                                         );
                                                     }
                                                 } else if method == b"GET" && path == b"/admin/workers" {
@@ -2392,6 +3015,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                                 .body_sha256,
                                                                             object_count: valid
                                                                                 .object_count,
+                                                                            cap_policy: valid
+                                                                                .cap_policy,
                                                                             phase_started_ms: now_ms,
                                                                         });
                                                                 } else {
@@ -2438,6 +3063,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         );
                                                     }
                                                 }
+                                                sess.rx_plain.zeroize();
                                                 sess.rx_plain = Vec::new();
                                                 sess.drive(self_node_id, &mut scratch);
                                                 did_work = true;
@@ -2499,6 +3125,49 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 did_work = true;
                             }
                         }
+                        TlsRole::ClientUserEgress {
+                            worker_idx,
+                            cap_req_id,
+                            max_resp_bytes,
+                            is_head,
+                            ..
+                        } if !sess.egress_replied => {
+                            if let Some((st, body)) = try_parse_http_response_max(
+                                &sess.rx_plain,
+                                sess.peer_closed,
+                                is_head,
+                                max_resp_bytes,
+                            ) {
+                                sess.egress_replied = true;
+                                sess.abort_tx();
+                                sess.rx_plain.zeroize();
+                                sess.rx_plain.clear();
+                                if st == 0 {
+                                    // Immediately tear down bad/oversize/chunked upstream without
+                                    // waiting on peer `tx_credit`!
+                                    sess.closing = true;
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[worker_idx],
+                                        WorkerCapReply::Err {
+                                            cap_req_id,
+                                            code: CMD_ERR_IO,
+                                        },
+                                    );
+                                } else {
+                                    sess.close_after_tx = true;
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[worker_idx],
+                                        WorkerCapReply::Ok {
+                                            cap_req_id,
+                                            status: st,
+                                            body,
+                                        },
+                                    );
+                                    sess.drive(self_node_id, &mut scratch);
+                                }
+                                did_work = true;
+                            }
+                        }
                         _ => {}
                     },
                     None => {}
@@ -2543,6 +3212,47 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
                         did_work = true;
                     }
+                    TlsRole::ClientUserEgress {
+                        worker_idx,
+                        cap_req_id,
+                        max_resp_bytes,
+                        timeout_ms,
+                        is_head,
+                    } => {
+                        let (st, body) = try_parse_http_response_max(
+                            &sess.rx_plain,
+                            sess.peer_closed,
+                            is_head,
+                            max_resp_bytes,
+                        )
+                        .unwrap_or((0, Vec::new()));
+                        let elapsed = now_ms.saturating_sub(sess.created_ms);
+                        let timed_out = (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
+                            || elapsed >= timeout_ms;
+                        sess.egress_replied = true;
+                        sess.closing = true;
+                        if st == 0 {
+                            let code = if timed_out {
+                                CMD_ERR_TIMEOUT
+                            } else {
+                                CMD_ERR_IO
+                            };
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[worker_idx],
+                                WorkerCapReply::Err { cap_req_id, code },
+                            );
+                        } else {
+                            push_worker_cap_reply(
+                                &mut pending_worker_cap_cq[worker_idx],
+                                WorkerCapReply::Ok {
+                                    cap_req_id,
+                                    status: st,
+                                    body,
+                                },
+                            );
+                        }
+                        did_work = true;
+                    }
                     _ => {}
                 }
             }
@@ -2551,6 +3261,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             // stalled peer with `tx_credit == 0` can never wedge `done_closing` or leak `tx_stream`.
             if sess.closing {
                 sess.abort_tx();
+                sess.rx_plain.zeroize();
                 sess.rx_plain.clear();
             }
 
@@ -2620,6 +3331,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             uprintln!("{TAG}: FAIL wasm-sys notify error {e} -- exiting loudly");
             return Err(e);
         }
+        let worker_eps = [TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP];
+        for w in 0..WORKER_COUNT {
+            if notify_worker[w] && !worker_dead[w] && let Err(e) = user::notify(worker_eps[w]) {
+                uprintln!("{TAG}: quarantining dead wasm-worker-{w} on cap notify ({e})");
+                worker_dead[w] = true;
+            }
+        }
 
         // Sleep in `ipc_recv` only when completely idle (zero pending runnable TX, zero active handshakes/egress/deploys).
         let has_pending_work = active_deploy.is_some()
@@ -2631,6 +3349,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             || !pending_net_cq.is_empty()
             || pending_cluster_cfg.is_some()
             || !pending_egress_replies.is_empty()
+            || pending_worker_cap_cq.iter().any(|q| !q.is_empty())
             || sessions.iter().flatten().any(|s| {
                 (!s.tx_cipher.is_empty() && s.tx_credit > 0)
                     || ((!s.tx_plain.is_empty() || s.tx_stream.is_some())
@@ -2641,7 +3360,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     || s.role == TlsRole::ServerAdmin
                     || matches!(
                         s.role,
-                        TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
+                        TlsRole::ClientEgress { .. }
+                            | TlsRole::ClientS3Bundle { .. }
+                            | TlsRole::ClientUserEgress { .. }
                     )
             });
         if !did_work {

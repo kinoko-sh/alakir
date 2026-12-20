@@ -130,13 +130,32 @@ pub const OS_MAX_STREAM_MAX_EVENT_BYTES: u32 = 64 * 1024;
 pub const OS_DEFAULT_LEASE_MAX_TTL_MS: u32 = 60_000;
 pub const OS_MAX_LEASE_MAX_TTL_MS: u32 = 300_000;
 
-/// User-capability command target & payload limits (`TAG_CMD_CALL_DO..=TAG_CMD_USER_EGRESS`).
+/// User-capability command target & payload limits (`TAG_CMD_CALL_DO..=TAG_CMD_READ_SECRET`).
 pub const MAX_USER_CMD_TARGET_LEN: usize = 128;
-pub const MAX_USER_CMD_PAYLOAD_LEN: usize = 512;
+pub const MAX_USER_CMD_PAYLOAD_LEN: usize = 16 * 1024;
+/// Maximum secret byte length stored in `tlsd` and returned via `ReadSecret` / `inject_secret`.
+pub const MAX_USER_SECRET_BYTES: usize = 4 * 1024;
+/// Maximum user outbound HTTPS egress response body delivered back to a worker over `SHM_TLS_WORKER`.
+pub const MAX_USER_EGRESS_RESP_BYTES: usize = 24 * 1024;
 
 /// Error codes returned via `ActorInput::CmdErr` (`TAG_IN_CMD_ERR = 16`).
 pub const CMD_ERR_CAP_DENIED: u8 = 1;
 pub const CMD_ERR_NOT_IMPLEMENTED: u8 = 2;
+pub const CMD_ERR_NOT_FOUND: u8 = 3;
+pub const CMD_ERR_IO: u8 = 4;
+pub const CMD_ERR_TIMEOUT: u8 = 5;
+
+#[inline]
+pub const fn is_valid_cmd_err_code(code: u8) -> bool {
+    matches!(
+        code,
+        CMD_ERR_CAP_DENIED
+            | CMD_ERR_NOT_IMPLEMENTED
+            | CMD_ERR_NOT_FOUND
+            | CMD_ERR_IO
+            | CMD_ERR_TIMEOUT
+    )
+}
 
 /// Fixed wire size for replicated `AppFloorWire` (`version: u64 + format: u8 + body_sha256: [u8; 32]`).
 pub const APP_FLOOR_WIRE_LEN: usize = 8 + 1 + 32;

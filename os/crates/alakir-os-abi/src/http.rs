@@ -877,6 +877,18 @@ pub enum HttpRespHeadParse {
 /// Inspect the final (non-1xx) HTTP/1.x response head to extract `(status, hdr_end, content_len)`
 /// before the entire body has arrived.
 pub fn parse_http_response_head_info(buf: &[u8], max_body: usize) -> HttpRespHeadParse {
+    parse_http_response_head_info_ex(buf, false, max_body)
+}
+
+/// Parse the HTTP/1.x response header block(s) (skipping up to 4 interim `1xx` responses)
+/// and return `(status, total_hdr_end, content_len)`.
+/// When `is_head == true`, RFC 9110 §9.3.2 allows any syntactically valid `Content-Length`
+/// regardless of `max_body` because no response body is transmitted on the wire.
+fn parse_http_response_head_info_ex(
+    buf: &[u8],
+    is_head: bool,
+    max_body: usize,
+) -> HttpRespHeadParse {
     let mut offset = 0usize;
     for _ in 0..4 {
         let cur = &buf[offset..];
@@ -956,7 +968,7 @@ pub fn parse_http_response_head_info(buf: &[u8], max_body: usize) -> HttpRespHea
                 let Some(n) = parse_http_content_length(val) else {
                     return HttpRespHeadParse::Invalid;
                 };
-                if n > max_body || ((status == 204 || status == 304) && n != 0) {
+                if (!is_head && n > max_body) || ((status == 204 || status == 304) && n != 0) {
                     return HttpRespHeadParse::Invalid;
                 }
                 content_len = Some(n);
@@ -982,23 +994,35 @@ pub fn parse_http_response_with_max_body(
     eof: bool,
     max_body: usize,
 ) -> HttpRespParse<'_> {
-    let (status, total_hdr_end, content_len) = match parse_http_response_head_info(buf, max_body) {
-        HttpRespHeadParse::Head {
-            status,
-            hdr_end,
-            content_len,
-        } => (status, hdr_end, content_len),
-        HttpRespHeadParse::Incomplete => {
-            return if eof && !buf.is_empty() {
-                HttpRespParse::Invalid
-            } else {
-                HttpRespParse::Incomplete
-            };
-        }
-        HttpRespHeadParse::Invalid => return HttpRespParse::Invalid,
-    };
+    parse_http_response_with_max_body_ex(buf, eof, false, max_body)
+}
+
+/// Strictly parse an HTTP/1.x response with optional RFC 9110 §9.3.2 `HEAD` semantics
+/// (`is_head = true`: accepts any valid `Content-Length`, requires empty wire body).
+pub fn parse_http_response_with_max_body_ex(
+    buf: &[u8],
+    eof: bool,
+    is_head: bool,
+    max_body: usize,
+) -> HttpRespParse<'_> {
+    let (status, total_hdr_end, content_len) =
+        match parse_http_response_head_info_ex(buf, is_head, max_body) {
+            HttpRespHeadParse::Head {
+                status,
+                hdr_end,
+                content_len,
+            } => (status, hdr_end, content_len),
+            HttpRespHeadParse::Incomplete => {
+                return if eof && !buf.is_empty() {
+                    HttpRespParse::Invalid
+                } else {
+                    HttpRespParse::Incomplete
+                };
+            }
+            HttpRespHeadParse::Invalid => return HttpRespParse::Invalid,
+        };
     let body_slice = &buf[total_hdr_end..];
-    if status == 204 || status == 304 {
+    if is_head || status == 204 || status == 304 {
         return if body_slice.is_empty() {
             HttpRespParse::Complete { status, body: &[] }
         } else {

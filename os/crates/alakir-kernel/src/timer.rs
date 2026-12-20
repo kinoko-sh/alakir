@@ -1,4 +1,44 @@
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use alakir_syscall::KERNEL_VMA_BASE;
+
+/// QEMU `virt` / ARM SBSA PrimeCell PL031 RTC physical base (`RTCDR` at offset `0x000`).
+pub const PL031_PHYS: u64 = 0x0901_0000;
+/// Fallback UTC baseline (2026-01-01T00:00:00Z) if PL031 RTC reads 0 or implausibly old.
+const FALLBACK_EPOCH_SECS: u64 = 1_767_225_600;
+/// Reject RTC values older than `FALLBACK_EPOCH_SECS` (2026-01-01, strictly after Cluster PKI
+/// `not_before = 2025-01-01`) so misconfigured RTC hardware never triggers `CertNotValidYet`.
+const MIN_PLAUSIBLE_EPOCH_SECS: u64 = FALLBACK_EPOCH_SECS;
+
+static BOOT_UNIX_MS: AtomicU64 = AtomicU64::new(FALLBACK_EPOCH_SECS * 1000);
+static BOOT_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sample ARM PrimeCell PL031 `RTCDR` once after `TTBR1_EL1` maps `PL031_PHYS` and anchor
+/// `wall_clock_ms()` so UTC time advances monotonically with millisecond resolution from `CNTVCT_EL0`
+/// even on bare-metal/hypervisor boots where `CNTVCT_EL0` starts non-zero.
+pub fn init_wall_clock() -> (u64, bool) {
+    let raw_secs = unsafe { core::ptr::read_volatile((KERNEL_VMA_BASE + PL031_PHYS) as *const u32) }
+        as u64;
+    let from_rtc = raw_secs >= MIN_PLAUSIBLE_EPOCH_SECS;
+    let unix_secs = if from_rtc {
+        raw_secs
+    } else {
+        FALLBACK_EPOCH_SECS
+    };
+    let anchor_uptime = uptime_ms();
+    BOOT_UPTIME_MS.store(anchor_uptime, Ordering::Release);
+    BOOT_UNIX_MS.store(unix_secs.saturating_mul(1000), Ordering::Release);
+    (unix_secs, from_rtc)
+}
+
+/// Real UTC wall-clock time in milliseconds since Unix epoch (monotonically non-decreasing).
+#[inline]
+pub fn wall_clock_ms() -> u64 {
+    let base_unix = BOOT_UNIX_MS.load(Ordering::Acquire);
+    let base_up = BOOT_UPTIME_MS.load(Ordering::Acquire);
+    base_unix.saturating_add(uptime_ms().saturating_sub(base_up))
+}
 
 #[inline]
 pub fn freq_hz() -> u64 {

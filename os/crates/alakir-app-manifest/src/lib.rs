@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod cap_gate;
+pub mod tls_caps;
 
 pub use cap_gate::{
     AuthorizedCap, AuthorizedCapKind, CallerContext, CapGate, CapReject, EnforcedRowScope,

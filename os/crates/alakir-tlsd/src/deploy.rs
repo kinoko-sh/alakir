@@ -26,9 +26,12 @@ use alakir_syscall::{
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
 
 use crate::TAG;
+use crate::caps::AppCapPolicy;
 use crate::session::{MAX_TLS_SESSIONS, TlsRole, TlsSession};
 
-pub(crate) const DEPLOY_PHASE_TIMEOUT_MS: u64 = 5_000;
+/// Exceeds `OS_MAX_REPLY_TIMEOUT_MS` (3.5 s) + 2x Wasm fuel turns so an in-flight `call_tlsd_cap`
+/// on a worker never triggers a spurious 2PC deploy phase timeout.
+pub(crate) const DEPLOY_PHASE_TIMEOUT_MS: u64 = 8_000;
 pub(crate) const DEPLOY_QUARANTINE_TIMEOUT_MS: u64 = 30_000;
 
 const _: () = assert!(WORKER_COUNT == 2);
@@ -81,6 +84,7 @@ pub(crate) struct ActiveDeploy {
     pub(crate) format: u8,
     pub(crate) body_sha256: [u8; 32],
     pub(crate) object_count: usize,
+    pub(crate) cap_policy: AppCapPolicy,
     pub(crate) phase_started_ms: u64,
 }
 
@@ -213,6 +217,7 @@ pub(crate) struct ValidatedBundle {
     pub(crate) body_sha256: [u8; 32],
     pub(crate) object_count: usize,
     pub(crate) cwasm_len: usize,
+    pub(crate) cap_policy: AppCapPolicy,
 }
 
 pub(crate) fn validate_incoming_bundle(
@@ -251,12 +256,14 @@ pub(crate) fn validate_incoming_bundle(
         } else {
             APP_FORMAT_AP01
         };
+        let cap_policy = AppCapPolicy::from_manifest(&parsed.manifest);
         Ok(ValidatedBundle {
             version: parsed.manifest.version,
             format,
             body_sha256: sha256_bytes(parsed.manifest_bytes),
             object_count: parsed.manifest.objects.len(),
             cwasm_len: total_cwasm,
+            cap_policy,
         })
     } else if body.starts_with(b"ALKRWM01") {
         let parsed = parse_deploy_bundle(body).ok_or((400u16, &b"bad deploy bundle\n"[..]))?;
@@ -273,6 +280,7 @@ pub(crate) fn validate_incoming_bundle(
             body_sha256: sha256_bytes(parsed.cwasm),
             object_count: 1,
             cwasm_len: parsed.cwasm.len(),
+            cap_policy: AppCapPolicy::default(),
         })
     } else {
         Err((400, b"bad deploy bundle\n"))

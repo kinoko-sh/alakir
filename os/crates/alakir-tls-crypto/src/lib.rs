@@ -53,19 +53,23 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroize;
 
-/// Baseline UNIX timestamp (2026-01-01T00:00:00Z) added to EL0 `uptime_ms` for X.509 validity checks.
+/// Baseline UNIX timestamp (2026-01-01T00:00:00Z) used before EL1 wall-clock is reported.
 pub const BUILD_EPOCH_SECS: u64 = 1_767_225_600;
 
-static UPTIME_SECS: AtomicU64 = AtomicU64::new(0);
+static WALL_CLOCK_SECS: AtomicU64 = AtomicU64::new(BUILD_EPOCH_SECS);
 
-/// Update monotonic uptime (seconds) used by `AlakirClock` for X.509 validity checks and SigV4 dates.
-pub fn set_uptime_secs(secs: u64) {
-    UPTIME_SECS.store(secs, Ordering::Relaxed);
+/// Update real UTC wall-clock timestamp (seconds since 1970-01-01T00:00:00Z) from EL1 PL031 RTC.
+/// Rejects values earlier than `BUILD_EPOCH_SECS` (2026-01-01) so implausible RTC timestamps
+/// cannot break Cluster PKI `not_before` verification.
+pub fn set_wall_clock_secs(unix_secs: u64) {
+    if unix_secs >= BUILD_EPOCH_SECS {
+        WALL_CLOCK_SECS.store(unix_secs, Ordering::Relaxed);
+    }
 }
 
 /// Current UNIX timestamp (seconds since 1970-01-01T00:00:00Z).
 pub fn current_unix_secs() -> u64 {
-    BUILD_EPOCH_SECS.saturating_add(UPTIME_SECS.load(Ordering::Relaxed))
+    WALL_CLOCK_SECS.load(Ordering::Relaxed)
 }
 
 #[derive(Debug)]
@@ -73,8 +77,9 @@ pub struct AlakirClock;
 
 impl TimeProvider for AlakirClock {
     fn current_time(&self) -> Option<UnixTime> {
-        let secs = BUILD_EPOCH_SECS.saturating_add(UPTIME_SECS.load(Ordering::Relaxed));
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(secs)))
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(
+            WALL_CLOCK_SECS.load(Ordering::Relaxed),
+        )))
     }
 }
 
@@ -1145,5 +1150,22 @@ mod tests {
             tampered[i] ^= 0x01;
             assert!(!verify_app_manifest(&pubkey, &tampered, body), "sig bit {i}");
         }
+    }
+
+    #[test]
+    fn alakir_clock_pl031_floor_and_update() {
+        let initial = current_unix_secs();
+        assert!(initial >= BUILD_EPOCH_SECS);
+        // Implausibly old timestamps (e.g. 2024, pre-2026) MUST be ignored.
+        set_wall_clock_secs(0);
+        set_wall_clock_secs(1_700_000_000);
+        set_wall_clock_secs(BUILD_EPOCH_SECS - 1);
+        assert!(current_unix_secs() >= BUILD_EPOCH_SECS);
+        // Valid >= BUILD_EPOCH_SECS updates both `current_unix_secs()` and `AlakirClock`.
+        let future = BUILD_EPOCH_SECS + 123_456;
+        set_wall_clock_secs(future);
+        assert_eq!(current_unix_secs(), future);
+        let t = AlakirClock.current_time().expect("time provider");
+        assert_eq!(t.as_secs(), future);
     }
 }

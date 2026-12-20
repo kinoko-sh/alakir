@@ -96,7 +96,10 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         "$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_PKI_DIR="$PKI_DIR" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-tlsd -p alakir-wasm-worker $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-worker $CARGO_FLAG
+    CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
+    ALAKIR_PKI_DIR="$PKI_DIR" \
+        cargo build --offline -p alakir-tlsd --features test-hooks $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_COUNTER_CWASM="$CWASM_PATH" \
     ALAKIR_COUNTER_V2_CWASM="$TEST_TARGET_DIR/counter_actor_v2.test-hooks.cwasm" \
@@ -205,7 +208,7 @@ caps.db = [
 ]
 caps.dos = ["billing/get_entitlement:ro@acct/*"]
 caps.egress = [
-  { host = "appleid.apple.com", methods = ["GET"], paths = ["/auth/keys"] },
+  { host = "appleid.apple.com", methods = ["GET", "HEAD"], paths = ["/auth/keys"] },
   { host = "generativelanguage.googleapis.com", methods = ["POST"], paths = ["/v1beta/models/*"], inject_secret = { header = "x-goog-api-key", secret = "GEMINI_API_KEY" } },
 ]
 
@@ -459,6 +462,91 @@ class MockSigV4S3Server:
                         tls.sendall(f"HTTP/1.1 404 Not Found\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
                 else:
                     tls.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _serve(self):
+        while not self.stop_evt.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def close(self):
+        self.stop_evt.set()
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        self.thread.join(timeout=2)
+
+class MockUserHttpsServer:
+    """TLS 1.3 HTTPS test server for Slice 18 user `caps.egress` + opaque `inject_secret` E2E."""
+    def __init__(self, cert_pem: str, key_pem: str, responder):
+        self.responder = responder
+        self.requests: list[tuple[str, str, dict[str, str], bytes]] = []
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.stop_evt = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _handle(self, conn: socket.socket):
+        try:
+            conn.settimeout(10.0)
+            with self.ctx.wrap_socket(conn, server_side=True) as tls:
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                if b"\r\n\r\n" not in buf:
+                    return
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                lines = head.decode("utf-8", errors="replace").split("\r\n")
+                method, path, _ = lines[0].split(" ", 2)
+                headers = {}
+                for ln in lines[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                cl = int(headers.get("content-length", "0"))
+                while len(rest) < cl:
+                    chunk = tls.recv(16384)
+                    if not chunk:
+                        break
+                    rest += chunk
+                body = rest[:cl]
+                self.requests.append((method, path, headers, body))
+                res = self.responder(method, path, headers, body)
+                if res is None:
+                    # Simulate a stalled upstream that never replies until closed.
+                    time.sleep(5.0)
+                    return
+                if isinstance(res, bytes):
+                    tls.sendall(res)
+                else:
+                    status, resp_body = res
+                    tls.sendall(
+                        f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+                        + resp_body
+                    )
         except Exception:
             pass
         finally:
@@ -1386,7 +1474,7 @@ def run_boot(
                 ("/w/multi/edge/db-ok", 200, "db main ro: NotImplemented\n"),
                 ("/w/multi/edge/db-denied", 200, "db other ro: CapDenied\n"),
                 ("/w/multi/edge/db-rw-denied", 200, "db main rw: CapDenied\n"),
-                ("/w/multi/edge/egress-ok", 200, "egress stripe: NotImplemented\n"),
+                ("/w/multi/edge/egress-ok", 200, "egress stripe: IoErr\n"),
                 ("/w/multi/edge/egress-denied", 200, "egress evil: CapDenied\n"),
                 ("/w/multi/restricted/db-ok", 200, "db main ro: CapDenied\n"),
                 ("/w/multi/restricted/egress-ok", 200, "egress stripe: CapDenied\n"),
@@ -1505,11 +1593,11 @@ def run_boot(
                 ("/w/multi/edge/v2-do-ro-ok", 200, "v2 do ro ok: NotImplemented\n"),
                 ("/w/multi/edge/v2-do-rw-denied", 200, "v2 do rw denied: CapDenied\n"),
                 ("/w/multi/edge/v2-do-key-denied", 200, "v2 do key denied: CapDenied\n"),
-                ("/w/multi/edge/v2-egress-get", 200, "v2 egress get: NotImplemented\n"),
+                ("/w/multi/edge/v2-egress-get", 200, "v2 egress get: IoErr\n"),
                 ("/w/multi/edge/v2-egress-post", 200, "v2 egress post: CapDenied\n"),
                 ("/w/multi/edge/v2-egress-badpath", 200, "v2 egress badpath: CapDenied\n"),
-                ("/w/multi/edge/v2-egress-gemini", 200, "v2 egress gemini: NotImplemented\n"),
-                ("/w/multi/edge/v2-secret-jwt", 200, "v2 secret jwt: NotImplemented\n"),
+                ("/w/multi/edge/v2-egress-gemini", 200, "v2 egress gemini: NotFound\n"),
+                ("/w/multi/edge/v2-secret-jwt", 200, "v2 secret jwt: NotFound\n"),
                 ("/w/multi/edge/v2-secret-gemini", 200, "v2 secret gemini: CapDenied\n"),
                 ("/w/multi/restricted/v2-rev-insert", 200, "v2 rev insert: CapDenied\n"),
                 ("/w/multi/restricted/v2-secret-jwt", 200, "v2 secret jwt: CapDenied\n"),
@@ -1518,6 +1606,161 @@ def run_boot(
                 st, b = http_req(port, "GET", cpath)
                 print(f"    HTTP GET {cpath} -> {st} {b.strip()!r}", flush=True)
                 assert st == exp_st and b == exp_b, f"{cpath}: expected ({exp_st}, {exp_b!r}), got ({st}, {b!r})"
+
+            # Proof (11) — Slice 18: Real PL031 UTC wall-clock, hardware VirtIO-RNG CSPRNG,
+            #              live `caps.secrets` (direct read vs inject-only), & live TLS 1.3 `caps.egress`
+            #              with opaque `inject_secret` + SSRF/SAN negative checks!
+            import json as _json
+            st_c1, _, b_c1 = http_req_full(port, "GET", "/w/multi/edge/runtime-ctx")
+            st_c2, _, b_c2 = http_req_full(port, "GET", "/w/multi/edge/runtime-ctx")
+            assert st_c1 == 200 and st_c2 == 200, f"runtime-ctx failed: {st_c1} {st_c2}"
+            ctx1 = _json.loads(b_c1.decode())
+            ctx2 = _json.loads(b_c2.decode())
+            host_now_ms = int(time.time() * 1000)
+            print(f"    Slice 18 /runtime-ctx -> utc_ms={ctx1['now_unix_ms']} (host={host_now_ms}) rand1={ctx1['rand_hex'][:16]}.. rand2={ctx2['rand_hex'][:16]}..", flush=True)
+            assert abs(ctx1["now_unix_ms"] - host_now_ms) < 120_000, f"PL031 UTC clock skewed: guest={ctx1['now_unix_ms']} host={host_now_ms}"
+            assert ctx2["now_unix_ms"] >= ctx1["now_unix_ms"], f"wall clock went backwards: {ctx1} -> {ctx2}"
+            assert len(ctx1["rand_hex"]) == 64 and len(ctx2["rand_hex"]) == 64
+            assert ctx1["rand_hex"] != "0" * 64 and ctx1["rand_hex"] != ctx2["rand_hex"], f"CSPRNG not fresh: {ctx1} {ctx2}"
+
+            # Negative secret & SSRF checks (full CIDR matrix + /admin/egress/s3 parity)!
+            st_sec_http, _ = http_req(port, "PUT", "/admin/secrets/multi/JWT_SECRET", body=b"plain")
+            assert st_sec_http == 403, f"plain HTTP secret PUT must 403: {st_sec_http}"
+            st_sec_res, _ = https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/ALAKIR_INTERNAL", admin_cert, admin_key, body=b"x")
+            assert st_sec_res == 400, f"ALAKIR_* secret must 400: {st_sec_res}"
+            for bad_ssrf in (
+                b"127.0.0.1:443",
+                b"169.254.169.254:80",
+                b"0.0.0.0:443",
+                b"10.0.2.15:443",
+                b"100.100.100.200:80",
+                b"172.16.0.1:443",
+                b"192.168.1.1:443",
+            ):
+                st_ssrf, b_ssrf = https_mtls_req(admin_port, "POST", "/admin/egress/host/appleid.apple.com", admin_cert, admin_key, body=bad_ssrf)
+                assert st_ssrf == 400 and "forbidden egress ip" in b_ssrf, f"SSRF {bad_ssrf!r} must 400: {st_ssrf} {b_ssrf!r}"
+            st_s3_ssrf, _ = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=b"169.254.169.254:80")
+            assert st_s3_ssrf == 400, f"S3 SSRF must 400: {st_s3_ssrf}"
+
+            # Store direct-read JWT_SECRET & inject-only GEMINI_API_KEY in Ring-3 tlsd!
+            st_s1, b_s1 = https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/JWT_SECRET", admin_cert, admin_key, body=b"super-jwt-key-18")
+            st_s2, b_s2 = https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/GEMINI_API_KEY", admin_cert, admin_key, body=b"opaque-gemini-secret-99")
+            assert st_s1 == 200 and st_s2 == 200, f"secret PUT failed: {st_s1} {b_s1!r} / {st_s2} {b_s2!r}"
+            st_sl, b_sl = https_mtls_req(admin_port, "GET", "/admin/secrets/multi", admin_cert, admin_key)
+            assert st_sl == 200 and b_sl == "GEMINI_API_KEY\nJWT_SECRET\n", f"secret list must expose names ONLY: {st_sl} {b_sl!r}"
+            # Secret VALUES must NEVER be readable over `:8443`!
+            st_sv, _ = https_mtls_req(admin_port, "GET", "/admin/secrets/multi/JWT_SECRET", admin_cert, admin_key)
+            assert st_sv == 400, f"GET /admin/secrets/multi/JWT_SECRET must 400, got {st_sv}"
+
+            st_jwt, b_jwt = http_req(port, "GET", "/w/multi/edge/v2-secret-jwt")
+            print(f"    Slice 18 live ReadSecret JWT_SECRET -> {st_jwt} {b_jwt.strip()!r}", flush=True)
+            assert st_jwt == 200 and b_jwt == "v2 secret jwt: Ok(200)=super-jwt-key-18\n", f"live JWT secret failed: {st_jwt} {b_jwt!r}"
+            # Inject-only secret MUST remain CapDenied to direct Wasm read, and restricted object MUST remain CapDenied!
+            st_gsec, b_gsec = http_req(port, "GET", "/w/multi/edge/v2-secret-gemini")
+            assert st_gsec == 200 and b_gsec == "v2 secret gemini: CapDenied\n", f"inject-only secret leaked! {st_gsec} {b_gsec!r}"
+            st_rsec, b_rsec = http_req(port, "GET", "/w/multi/restricted/v2-secret-jwt")
+            assert st_rsec == 200 and b_rsec == "v2 secret jwt: CapDenied\n", f"restricted object read secret! {st_rsec} {b_rsec!r}"
+
+            # Live TLS 1.3 user egress (`appleid.apple.com` GET + HEAD + negative chunked/oversize/timeout,
+            # & `generativelanguage.googleapis.com` POST with opaque `x-goog-api-key` + CRLF smuggling guard)!
+            apple_mode = ["ok"]
+            def apple_responder(m, p, h, b):
+                mode = apple_mode[0]
+                if mode == "stall":
+                    return None
+                if mode == "chunked":
+                    return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+                if mode == "oversize":
+                    big = b"X" * (25 * 1024)
+                    return f"HTTP/1.1 200 OK\r\nContent-Length: {len(big)}\r\nConnection: close\r\n\r\n".encode() + big
+                if m == "HEAD":
+                    return b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n"
+                return (200, b'{"keys":["apple-k1"]}')
+
+            apple_srv = MockUserHttpsServer(
+                f"{pki_dir}/appleid.pem",
+                f"{pki_dir}/appleid.key.pem",
+                apple_responder,
+            )
+            gemini_srv = MockUserHttpsServer(
+                f"{pki_dir}/gemini.pem",
+                f"{pki_dir}/gemini.key.pem",
+                lambda m, p, h, b: (
+                    200,
+                    b'{"ok":true,"key_ok":true}' if h.get("x-goog-api-key") == "opaque-gemini-secret-99" else b'{"ok":false}',
+                ),
+            )
+            try:
+                st_h1, _ = https_mtls_req(admin_port, "POST", "/admin/egress/host/appleid.apple.com", admin_cert, admin_key, body=f"10.0.2.2:{apple_srv.port}".encode())
+                st_h2, _ = https_mtls_req(admin_port, "POST", "/admin/egress/host/generativelanguage.googleapis.com", admin_cert, admin_key, body=f"10.0.2.2:{gemini_srv.port}".encode())
+                assert st_h1 == 200 and st_h2 == 200
+                st_hl, b_hl = https_mtls_req(admin_port, "GET", "/admin/egress/hosts", admin_cert, admin_key)
+                assert st_hl == 200 and b_hl == "appleid.apple.com\ngenerativelanguage.googleapis.com\n", f"egress hosts list bad: {st_hl} {b_hl!r}"
+
+                st_eg1, b_eg1 = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                print(f"    Slice 18 live TLS 1.3 egress appleid.apple.com -> {st_eg1} {b_eg1.strip()!r}", flush=True)
+                assert st_eg1 == 200 and b_eg1 == 'v2 egress get: Ok(200)={"keys":["apple-k1"]}\n', f"appleid egress failed: {st_eg1} {b_eg1!r}"
+
+                # RFC 9110 §9.3.2 HEAD egress with Content-Length: 999999 + 0 wire body -> MUST succeed!
+                st_head, b_head = http_req(port, "GET", "/w/multi/edge/v2-egress-head")
+                print(f"    Slice 18 live TLS 1.3 HEAD egress (CL=999999, 0B body) -> {st_head} {b_head.strip()!r}", flush=True)
+                assert st_head == 200 and b_head == "v2 egress head: Ok(200)=\n", f"HEAD egress failed: {st_head} {b_head!r}"
+
+                st_eg2, b_eg2 = http_req(port, "GET", "/w/multi/edge/v2-egress-gemini")
+                print(f"    Slice 18 live TLS 1.3 egress gemini (opaque x-goog-api-key) -> {st_eg2} {b_eg2.strip()!r}", flush=True)
+                assert st_eg2 == 200 and b_eg2 == 'v2 egress gemini: Ok(200)={"ok":true,"key_ok":true}\n', f"gemini opaque inject failed: {st_eg2} {b_eg2!r}"
+                assert len(gemini_srv.requests) == 1 and gemini_srv.requests[0][2].get("x-goog-api-key") == "opaque-gemini-secret-99"
+
+                # Secret CRLF smuggling MUST fail closed inside tlsd with 0 upstream requests sent!
+                st_crlf, _ = https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/GEMINI_API_KEY", admin_cert, admin_key, body=b"bad\r\nX-Smuggled: 1")
+                assert st_crlf == 200
+                st_eg_crlf, b_eg_crlf = http_req(port, "GET", "/w/multi/edge/v2-egress-gemini")
+                print(f"    Slice 18 negative CRLF secret injection -> {st_eg_crlf} {b_eg_crlf.strip()!r} (upstream_reqs={len(gemini_srv.requests)})", flush=True)
+                assert st_eg_crlf == 200 and b_eg_crlf == "v2 egress gemini: IoErr\n", f"CRLF secret must fail closed: {st_eg_crlf} {b_eg_crlf!r}"
+                assert len(gemini_srv.requests) == 1, f"CRLF secret reached upstream! reqs={len(gemini_srv.requests)}"
+                # Restore valid secret for any subsequent test.
+                assert https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/GEMINI_API_KEY", admin_cert, admin_key, body=b"opaque-gemini-secret-99")[0] == 200
+
+                # Negative upstream Transfer-Encoding: chunked & oversize (>24 KiB) MUST fail closed (IoErr)!
+                apple_mode[0] = "chunked"
+                st_ch, b_ch = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                assert st_ch == 200 and b_ch == "v2 egress get: IoErr\n", f"chunked upstream must IoErr: {st_ch} {b_ch!r}"
+                apple_mode[0] = "oversize"
+                st_ov, b_ov = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                assert st_ov == 200 and b_ov == "v2 egress get: IoErr\n", f"oversize upstream must IoErr: {st_ov} {b_ov!r}"
+
+                # Negative hanging upstream -> MUST return Timeout cleanly and recover immediately!
+                apple_mode[0] = "stall"
+                st_to, b_to = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                print(f"    Slice 18 negative hanging upstream -> {st_to} {b_to.strip()!r}", flush=True)
+                assert st_to == 200 and b_to == "v2 egress get: Timeout\n", f"hanging upstream must Timeout: {st_to} {b_to!r}"
+                # Immediate recovery after timeout: both ReadSecret and fresh egress MUST succeed!
+                apple_mode[0] = "ok"
+                st_rec_sec, b_rec_sec = http_req(port, "GET", "/w/multi/edge/v2-secret-jwt")
+                assert st_rec_sec == 200 and b_rec_sec == "v2 secret jwt: Ok(200)=super-jwt-key-18\n", f"post-timeout secret failed: {st_rec_sec} {b_rec_sec!r}"
+                st_rec_eg, b_rec_eg = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                assert st_rec_eg == 200 and b_rec_eg == 'v2 egress get: Ok(200)={"keys":["apple-k1"]}\n', f"post-timeout egress failed: {st_rec_eg} {b_rec_eg!r}"
+
+                # Negative TLS SAN check: point appleid.apple.com at gemini_srv (wrong SAN!) -> MUST fail closed with IoErr!
+                st_hmis, _ = https_mtls_req(admin_port, "POST", "/admin/egress/host/appleid.apple.com", admin_cert, admin_key, body=f"10.0.2.2:{gemini_srv.port}".encode())
+                assert st_hmis == 200
+                st_eg_bad, b_eg_bad = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                print(f"    Slice 18 negative TLS SAN mismatch appleid->gemini -> {st_eg_bad} {b_eg_bad.strip()!r}", flush=True)
+                assert st_eg_bad == 200 and b_eg_bad == "v2 egress get: IoErr\n", f"SAN mismatch must fail closed: {st_eg_bad} {b_eg_bad!r}"
+
+                # DELETE egress host -> removed cleanly (404 on second delete)!
+                st_dh1, _ = https_mtls_req(admin_port, "DELETE", "/admin/egress/host/appleid.apple.com", admin_cert, admin_key)
+                st_dh2, _ = https_mtls_req(admin_port, "DELETE", "/admin/egress/host/appleid.apple.com", admin_cert, admin_key)
+                assert st_dh1 == 200 and st_dh2 == 404, f"egress host delete bad: {st_dh1} {st_dh2}"
+            finally:
+                apple_srv.close()
+                gemini_srv.close()
+
+            # Delete secret -> zeroized and immediately returns NotFound!
+            st_del, _ = https_mtls_req(admin_port, "DELETE", "/admin/secrets/multi/JWT_SECRET", admin_cert, admin_key)
+            assert st_del == 200
+            st_jwt_after, b_jwt_after = http_req(port, "GET", "/w/multi/edge/v2-secret-jwt")
+            assert st_jwt_after == 200 and b_jwt_after == "v2 secret jwt: NotFound\n", f"deleted secret must return NotFound: {st_jwt_after} {b_jwt_after!r}"
             # Proof (10) — Slice 17b-1: Full HTTP v2 envelope (headers, DELETE, PATCH, HEAD zero-body,
             #              204 No Content, underscore X_Alakir_* + Connection-nominated stripping,
             #              256 KiB 9-chunk > 8-slab backpressure echo, duplicate Content-Type &
@@ -1768,6 +2011,14 @@ def run_boot(
                 time.sleep(0.2)
             print(f"    Boot #2 restored S3 CAS `demo` v2 GET /w/demo/hello -> reloaded={reloaded_demo}", flush=True)
             assert reloaded_demo, "restored demo v2 failed to auto-reload from S3 CAS!"
+
+            # Slice 18 Boot #2: verify cold-reboot S3 CAS auto-reload restored `AppCapPolicy` for `multi` v3!
+            assert https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/JWT_SECRET", admin_cert, admin_key, body=b"reboot-jwt-key")[0] == 200
+            st_rb_sec, b_rb_sec = http_req(port, "GET", "/w/multi/edge/v2-secret-jwt")
+            print(f"    Boot #2 cold-reboot AppCapPolicy ReadSecret -> {st_rb_sec} {b_rb_sec.strip()!r}", flush=True)
+            assert st_rb_sec == 200 and b_rb_sec == "v2 secret jwt: Ok(200)=reboot-jwt-key\n", (
+                f"Boot #2 AppCapPolicy not restored on cold-reboot reload: {st_rb_sec} {b_rb_sec!r}"
+            )
 
             pg_main = PgClient(pg_port, database="main")
             try:

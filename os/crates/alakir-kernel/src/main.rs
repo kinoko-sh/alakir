@@ -92,14 +92,17 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     pmm::init(kernel_end_phys);
     let (gicr_bytes, stack_tops) = mmu::install_kernel_wx_tables(topo.cpu_count);
     MAPPED_GICR_BYTES.store(gicr_bytes, Ordering::Release);
+    let (boot_unix_secs, from_rtc) = timer::init_wall_clock();
     gic::init_distributor();
     gic::init_cpu(gicr_bytes);
     kprintln!(
-        "EL1: strict 4 KiB W^X TTBR1_EL1 + GICv3 active (free_ram_start={:#x}, free_4k_frames={}/{}, free_contig_frames={})",
+        "EL1: strict 4 KiB W^X TTBR1_EL1 + GICv3 active (free_ram_start={:#x}, free_4k_frames={}/{}, free_contig_frames={}, utc_secs={}, rtc={})",
         kernel_end_phys.as_u64(),
         pmm::free_4k_frames(),
         pmm::total_4k_frames(),
-        pmm::free_contig_frames()
+        pmm::free_contig_frames(),
+        boot_unix_secs,
+        if from_rtc { "pl031" } else { "fallback" }
     );
 
     pmm::run_self_tests();

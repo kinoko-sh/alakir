@@ -10,8 +10,8 @@ use alakir_syscall::{
     Badge, CapSlot, ELF_COUNT, ElfId, PhysAddr, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT,
     SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV,
     SYS_IPC_REPLY, SYS_MAP_ANON, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED,
-    SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_UNMAP_ANON, SYS_WAIT_EXIT, SYS_WRITE, SYS_YIELD,
-    SysError, USER_ANON_LARGE_BASE, USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA,
+    SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_UNMAP_ANON, SYS_WAIT_EXIT, SYS_WALL_CLOCK_MS, SYS_WRITE,
+    SYS_YIELD, SysError, USER_ANON_LARGE_BASE, USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA,
     USER_STACK_PAGES, USER_VA_MAX, USER_VA_MIN, VirtAddr,
 };
 
@@ -780,6 +780,10 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 frame.x[0] = timer::uptime_ms();
                 return 0;
             }
+            SYS_WALL_CLOCK_MS => {
+                frame.x[0] = timer::wall_clock_ms();
+                return 0;
+            }
             SYS_WRITE => {
                 let pt = PageTableView::from_root(PhysAddr(me.current_pt_root.load(Ordering::Relaxed)));
                 let res = mem_sys::handle_sys_write(pt, VirtAddr(frame.x[0]), frame.x[1]);
@@ -895,6 +899,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                             mem_sys::handle_sys_write(pt, VirtAddr(a0), a1)
                         }
                         SYS_CLOCK_MS => Ok(timer::uptime_ms()),
+                        SYS_WALL_CLOCK_MS => Ok(timer::wall_clock_ms()),
                         SYS_GETRANDOM => {
                             let pt = s.procs[cur].page_table.as_ref().unwrap().view();
                             mem_sys::handle_sys_getrandom(pt, VirtAddr(a0), a1)

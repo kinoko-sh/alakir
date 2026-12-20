@@ -39,28 +39,31 @@ use alakir_app_manifest::{
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd,
-    CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN,
-    MAX_APP_BUNDLE_BYTES, MAX_APP_MODULES, MAX_NET_IPC_CHUNKED_LEN, MAX_USER_ACTOR_IO_LEN,
-    OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire,
-    decode_http_wire_v2, encode_cmd_err_input, encode_cqe_http_v2, encode_http_input,
-    encode_http_input_v2, is_valid_app_name, is_valid_http_reply, is_valid_http_reply_v2,
-    parse_deploy_bundle,
+    CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT, CmdBatchIter,
+    MAX_ACTOR_IO_LEN, MAX_APP_BUNDLE_BYTES, MAX_APP_MODULES, MAX_NET_IPC_CHUNKED_LEN,
+    MAX_USER_ACTOR_IO_LEN, OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, OS_MAX_REPLY_TIMEOUT_MS,
+    PULLEY_ABI_HASH, decode_http_wire, decode_http_wire_v2, encode_cmd_err_input,
+    encode_cqe_http_v2, encode_http_input, encode_http_input_v2, encode_user_cap_done,
+    encode_worker_cap_read_secret, encode_worker_cap_user_egress, is_valid_app_name,
+    is_valid_cmd_err_code, is_valid_http_reply, is_valid_http_reply_v2, parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
     DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
     DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES,
-    NetCqProducer, NetWasmChannel, RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END,
-    RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr, WorkerAckShm, volatile_copy_from_shm,
+    NetCqConsumer, NetCqProducer, NetSqProducer, NetWasmChannel, RING_FLAG_CHUNK_CONT,
+    RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr, WorkerAckShm,
+    volatile_copy_from_shm,
 };
 use alakir_syscall::{
     NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
-    WORKER_CAP_SHM_NET, WORKER_CAP_TLS_EP, uprintln, user,
+    WORKER_CAP_SHM_NET, WORKER_CAP_SHM_TLS, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
 use wasmtime::{Engine, Module, Trap};
+use zeroize::{Zeroize, Zeroizing};
 
 // Growing single-VA EL0 heap backed by EL1 `SYS_MAP_ANON` / `SYS_UNMAP_ANON` (24 MiB committed quota;
 // zero static `.bss` megabyte arena, immediate physical reclamation of >= 64 KiB Wasm/deploy buffers).
@@ -72,6 +75,7 @@ static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 const SHM_NET_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
+const SHM_TLS_VA: VirtAddr = VirtAddr(0x0330_0000);
 
 const MAX_USER_APPS: usize = MAX_WORKER_ACK_APPS;
 /// Worker-wide aggregate memory ceiling (`live Wasm linear mem + 1.5x live .cwasm + staged deploy
@@ -487,10 +491,10 @@ fn update_app_counters(
 }
 
 fn run(worker_id: u64) -> Result<(), SysError> {
-    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 5..32 empty.
+    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 6..32 empty.
     user::verify_cap_hygiene(
         "EL0[wasm-worker]",
-        5,
+        6,
         true,
         VirtAddr(0x0400_0000),
         VirtAddr(0x0340_0000),
@@ -506,8 +510,12 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     // Verify EL1 genuinely mapped `DeployShm` as `PagePerm::UserRo` (SYS_GETRANDOM requires writable RAM).
     user::verify_ro_shm("EL0[wasm-worker]", SHM_DEPLOY_VA, "deploy shm UserRo check")?;
     let ack_ptr = user::map_shared_typed::<WorkerAckShm>(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
+    let tls_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_TLS, SHM_TLS_VA)?;
 
     let (mut net_sq, mut net_cq) = unsafe { NetWasmChannel::split_server(net_ch) };
+    let (mut tls_sq, mut tls_cq) = unsafe { NetWasmChannel::split_client(tls_ch) };
+    let mut tls_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
+    let mut next_cap_req_id = 1u64;
     unsafe {
         (*ack_ptr).worker_id.store(worker_id as u32, Ordering::Relaxed);
     }
@@ -550,6 +558,19 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             }
             uprintln!("EL0[wasm-worker-{worker_id}]: quarantined by tlsd -- exiting cleanly");
             return Ok(());
+        }
+
+        // 0b. Unconditionally drain & zeroize any orphaned late completions on `SHM_TLS_WORKER` CQ
+        //     (e.g. from timed-out egress calls) so stale CQ slabs can NEVER wedge `SHM_TLS_WORKER`
+        //     or trap `tlsd` in a pending-flush spin!
+        for _ in 0..NET_RING_CAP {
+            match tls_cq.try_recv(&mut tls_buf) {
+                Ok(Some((_, _, plen))) => {
+                    tls_buf[..plen].zeroize();
+                    did_work = true;
+                }
+                Ok(None) | Err(_) => break,
+            }
         }
 
         // 1. Check for a new 2-phase seqlock deploy command (`PREPARE` / `COMMIT` / `ABORT`).
@@ -916,6 +937,12 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                     &engine,
                     &mut apps,
                     ack_ptr,
+                    deploy_shm,
+                    worker_bit,
+                    &mut tls_sq,
+                    &mut tls_cq,
+                    &mut tls_buf,
+                    &mut next_cap_req_id,
                     req_id,
                     wire_slice,
                     &mut in_buf,
@@ -1335,6 +1362,12 @@ fn dispatch_request(
     engine: &Engine,
     apps: &mut BTreeMap<String, AppSlot>,
     ack_ptr: *const WorkerAckShm,
+    deploy_shm: *const DeployShm,
+    worker_bit: u32,
+    tls_sq: &mut NetSqProducer,
+    tls_cq: &mut NetCqConsumer,
+    tls_buf: &mut [u8],
+    next_cap_req_id: &mut u64,
     req_id: u64,
     wire: &[u8],
     in_buf: &mut [u8],
@@ -1392,7 +1425,23 @@ fn dispatch_request(
         }
 
         let first_in_len = if slot.format == APP_FORMAT_AP02 {
-            let Some(n) = encode_http_input_v2(in_buf, req_id, method, subpath, headers, body) else {
+            let now_unix_ms = user::wall_clock_ms();
+            let mut rand_seed = [0u8; 32];
+            if user::getrandom(&mut rand_seed) != Ok(32) {
+                return make_cqe(req_id, 503, b"rng unavailable\n");
+            }
+            let encoded = encode_http_input_v2(
+                in_buf,
+                req_id,
+                now_unix_ms,
+                &rand_seed,
+                method,
+                subpath,
+                headers,
+                body,
+            );
+            rand_seed.zeroize();
+            let Some(n) = encoded else {
                 return make_cqe(req_id, 413, b"payload too large\n");
             };
             n
@@ -1428,6 +1477,12 @@ fn dispatch_request(
                 slot,
                 obj_idx,
                 ack_ptr,
+                deploy_shm,
+                worker_bit,
+                tls_sq,
+                tls_cq,
+                tls_buf,
+                next_cap_req_id,
                 req_id,
                 max_turns,
                 first_in_len,
@@ -1441,17 +1496,225 @@ fn dispatch_request(
     cqe
 }
 
+enum TurnInput {
+    Err {
+        io_id: u64,
+        code: u8,
+    },
+    Done {
+        io_id: u64,
+        status: u16,
+        payload: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// Synchronously execute one capability RPC against Ring-3 `tlsd` over `SHM_TLS_WORKER`
+/// bounded by `deadline_ms` and worker quarantine.
+#[allow(clippy::too_many_arguments)]
+fn call_tlsd_cap(
+    deploy_shm: *const DeployShm,
+    worker_bit: u32,
+    tls_sq: &mut NetSqProducer,
+    tls_cq: &mut NetCqConsumer,
+    tls_buf: &mut [u8],
+    next_cap_req_id: &mut u64,
+    io_id: u64,
+    wire_len: usize,
+    deadline_ms: u64,
+) -> TurnInput {
+    let cap_req_id = *next_cap_req_id;
+    *next_cap_req_id = next_cap_req_id.wrapping_add(1).max(1);
+    if tls_sq.try_send(cap_req_id, &tls_buf[..wire_len]).is_err() {
+        tls_buf[..wire_len].zeroize();
+        // Opportunistically drain stale CQ replies so a full CQ never permanently wedges `tlsd`.
+        for _ in 0..NET_RING_CAP {
+            match tls_cq.try_recv(tls_buf) {
+                Ok(Some((_, _, n))) => tls_buf[..n].zeroize(),
+                _ => break,
+            }
+        }
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_IO,
+        };
+    }
+    tls_buf[..wire_len].zeroize();
+    if user::notify(WORKER_CAP_TLS_EP).is_err() {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_IO,
+        };
+    }
+    loop {
+        if (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit) != 0 {
+            return TurnInput::Err {
+                io_id,
+                code: CMD_ERR_IO,
+            };
+        }
+        match tls_cq.try_recv(tls_buf) {
+            Ok(Some((rid, status, plen))) => {
+                if rid != cap_req_id {
+                    tls_buf[..plen].zeroize();
+                    continue;
+                }
+                if status == 0 {
+                    let code = if plen >= 1 && is_valid_cmd_err_code(tls_buf[0]) {
+                        tls_buf[0]
+                    } else {
+                        CMD_ERR_IO
+                    };
+                    tls_buf[..plen].zeroize();
+                    return TurnInput::Err { io_id, code };
+                }
+                let mut payload = Zeroizing::new(Vec::new());
+                if payload.try_reserve_exact(plen).is_err() {
+                    tls_buf[..plen].zeroize();
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_IO,
+                    };
+                }
+                payload.extend_from_slice(&tls_buf[..plen]);
+                tls_buf[..plen].zeroize();
+                return TurnInput::Done {
+                    io_id,
+                    status,
+                    payload,
+                };
+            }
+            Ok(None) => {
+                if user::clock_ms() >= deadline_ms {
+                    return TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_TIMEOUT,
+                    };
+                }
+                user::yield_now();
+            }
+            Err(_) => {
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_IO,
+                };
+            }
+        }
+    }
+}
+
 /// Single compile-time-sealed backend capability dispatcher for all user compute objects.
 /// Only reachable with an `AuthorizedCap` proof token produced by `CapGate::authorize`.
-fn dispatch_authorized_cap(auth: AuthorizedCap<'_>) -> u8 {
+#[allow(clippy::too_many_arguments)]
+fn dispatch_authorized_cap(
+    auth: AuthorizedCap<'_>,
+    app_version: u64,
+    obj_name: &str,
+    io_id: u64,
+    deadline_ms: u64,
+    deploy_shm: *const DeployShm,
+    worker_bit: u32,
+    tls_sq: &mut NetSqProducer,
+    tls_cq: &mut NetCqConsumer,
+    tls_buf: &mut [u8],
+    next_cap_req_id: &mut u64,
+) -> TurnInput {
+    // Drain stale CQ entries before writing the next request into `tls_buf` / `tls_sq`.
+    for _ in 0..NET_RING_CAP {
+        match tls_cq.try_recv(tls_buf) {
+            Ok(Some((_, _, n))) => tls_buf[..n].zeroize(),
+            _ => break,
+        }
+    }
+    let now_ms = user::clock_ms();
+    if now_ms >= deadline_ms {
+        return TurnInput::Err {
+            io_id,
+            code: CMD_ERR_TIMEOUT,
+        };
+    }
     match auth.kind() {
+        AuthorizedCapKind::ReadSecret { app, secret } => {
+            let Some(n) = encode_worker_cap_read_secret(
+                tls_buf,
+                app.as_bytes(),
+                app_version,
+                obj_name.as_bytes(),
+                secret.as_bytes(),
+            ) else {
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_CAP_DENIED,
+                };
+            };
+            call_tlsd_cap(
+                deploy_shm,
+                worker_bit,
+                tls_sq,
+                tls_cq,
+                tls_buf,
+                next_cap_req_id,
+                io_id,
+                n,
+                deadline_ms,
+            )
+        }
+        AuthorizedCapKind::UserEgress {
+            app,
+            host,
+            method,
+            path,
+            body,
+            max_resp_bytes,
+            ..
+        } => {
+            // Reserve 250 ms before the request's hard `reply_timeout_ms` deadline so a timed-out
+            // outbound HTTPS call delivers `CMD_ERR_TIMEOUT` back to Wasm for graceful error
+            // handling instead of tripping the hard `504 worker timeout` Store abort.
+            let full_rem = deadline_ms.saturating_sub(now_ms);
+            let egress_rem = if full_rem > 500 {
+                full_rem - 250
+            } else {
+                full_rem
+            };
+            let rem_ms = egress_rem.clamp(1, u64::from(OS_MAX_REPLY_TIMEOUT_MS)) as u32;
+            let cap_deadline_ms = now_ms.saturating_add(u64::from(rem_ms));
+            let Some(n) = encode_worker_cap_user_egress(
+                tls_buf,
+                app.as_bytes(),
+                app_version,
+                obj_name.as_bytes(),
+                host.as_bytes(),
+                *method,
+                *max_resp_bytes,
+                rem_ms,
+                path.as_bytes(),
+                body,
+            ) else {
+                return TurnInput::Err {
+                    io_id,
+                    code: CMD_ERR_CAP_DENIED,
+                };
+            };
+            call_tlsd_cap(
+                deploy_shm,
+                worker_bit,
+                tls_sq,
+                tls_cq,
+                tls_buf,
+                next_cap_req_id,
+                io_id,
+                n,
+                cap_deadline_ms,
+            )
+        }
         AuthorizedCapKind::QueryDb { .. }
         | AuthorizedCapKind::CallDo { .. }
-        | AuthorizedCapKind::UserEgress { .. }
-        | AuthorizedCapKind::ReadSecret { .. }
         | AuthorizedCapKind::CasOp { .. }
         | AuthorizedCapKind::StreamAppend { .. }
-        | AuthorizedCapKind::LeaseOp { .. } => CMD_ERR_NOT_IMPLEMENTED,
+        | AuthorizedCapKind::LeaseOp { .. } => TurnInput::Err {
+            io_id,
+            code: CMD_ERR_NOT_IMPLEMENTED,
+        },
     }
 }
 
@@ -1463,29 +1726,45 @@ fn run_multi_turn(
     slot: &mut AppSlot,
     obj_idx: usize,
     ack_ptr: *const WorkerAckShm,
+    deploy_shm: *const DeployShm,
+    worker_bit: u32,
+    tls_sq: &mut NetSqProducer,
+    tls_cq: &mut NetCqConsumer,
+    tls_buf: &mut [u8],
+    next_cap_req_id: &mut u64,
     req_id: u64,
     max_turns: usize,
     first_in_len: usize,
     in_buf: &mut [u8],
     out_buf: &mut [u8],
 ) -> WorkerReply {
-    let mut cmd_errs: VecDeque<(u64, u8)> = VecDeque::new();
+    let mut turn_inputs: VecDeque<TurnInput> = VecDeque::new();
     let mut cur_in_len = first_in_len;
     let mut do_calls_by_target: BTreeMap<String, u16> = BTreeMap::new();
     let req_start_ms = user::clock_ms();
     let reply_timeout_ms = u64::from(slot.objects[obj_idx].limits.reply_timeout_ms);
+    let req_deadline_ms = req_start_ms.saturating_add(reply_timeout_ms);
 
     for turn in 0..max_turns {
         if turn > 0 {
-            if user::clock_ms().saturating_sub(req_start_ms) > reply_timeout_ms {
+            if user::clock_ms() >= req_deadline_ms {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "Timeout");
                 return make_cqe(req_id, 504, b"worker timeout\n");
             }
-            let Some((io_id, code)) = cmd_errs.pop_front() else {
+            let Some(next_in) = turn_inputs.pop_front() else {
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "NoReply");
                 return make_cqe(req_id, 500, b"worker bad cmd\n");
             };
-            let Some(n) = encode_cmd_err_input(in_buf, io_id, code) else {
+            let encoded = match next_in {
+                TurnInput::Err { io_id, code } => encode_cmd_err_input(in_buf, io_id, code),
+                TurnInput::Done {
+                    io_id,
+                    status,
+                    payload,
+                } => encode_user_cap_done(in_buf, io_id, status, &payload),
+            };
+            let Some(n) = encoded else {
+                in_buf[..cur_in_len].zeroize();
                 reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "EncodeErr");
                 return make_cqe(req_id, 500, b"worker error\n");
             };
@@ -1497,6 +1776,7 @@ fn run_multi_turn(
             .as_mut()
             .expect("inst checked Some")
             .step_turn(&in_buf[..cur_in_len], out_buf);
+        in_buf[..cur_in_len].zeroize();
 
         let out_len = match step_res {
             Ok(n) => n,
@@ -1591,7 +1871,7 @@ fn run_multi_turn(
                 } => {
                     if reply.is_some()
                         || pending_caps.len() >= MAX_USER_CAPS_PER_BATCH
-                        || cmd_errs.len() + pending_caps.len() >= MAX_QUEUED_CMD_ERRS
+                        || turn_inputs.len() + pending_caps.len() >= MAX_QUEUED_CMD_ERRS
                     {
                         batch_fatal = Some(("BadUserCapBatch", false));
                         break;
@@ -1654,19 +1934,43 @@ fn run_multi_turn(
                             .or_insert(0);
                         *entry = entry.saturating_add(1);
                     }
-                    let code = dispatch_authorized_cap(auth);
-                    cmd_errs.push_back((io_id, code));
+                    let result = dispatch_authorized_cap(
+                        auth,
+                        slot.version,
+                        obj.name.as_str(),
+                        io_id,
+                        req_deadline_ms,
+                        deploy_shm,
+                        worker_bit,
+                        tls_sq,
+                        tls_cq,
+                        tls_buf,
+                        next_cap_req_id,
+                    );
+                    if let TurnInput::Err {
+                        code: CMD_ERR_CAP_DENIED,
+                        ..
+                    } = result
+                    {
+                        unsafe {
+                            (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    turn_inputs.push_back(result);
                 }
                 Err(_) => {
                     unsafe {
                         (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
                     }
-                    cmd_errs.push_back((io_id, CMD_ERR_CAP_DENIED));
+                    turn_inputs.push_back(TurnInput::Err {
+                        io_id,
+                        code: CMD_ERR_CAP_DENIED,
+                    });
                 }
             }
         }
 
-        if cmd_errs.is_empty() {
+        if turn_inputs.is_empty() {
             reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "EmptyBatch");
             return make_cqe(req_id, 500, b"worker bad cmd\n");
         }

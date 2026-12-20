@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 
 use alakir_os_abi::{
     FmtBuf, HttpRespHeadParse, HttpRespParse, MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
-    MAX_HTTP_HEADER_BYTES, encode_egress_done, find_http_header_end, parse_http_response,
-    parse_http_response_head_info, write_http_response_head,
+    MAX_HTTP_HEADER_BYTES, MAX_USER_EGRESS_RESP_BYTES, OS_MAX_REPLY_TIMEOUT_MS, encode_egress_done,
+    find_http_header_end, parse_http_response, parse_http_response_head_info,
+    parse_http_response_with_max_body_ex, write_http_response_head,
 };
 use alakir_ring::{
     NetSqProducer, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
@@ -22,11 +23,13 @@ use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncryptError, UnbufferedStatus};
 use rustls::{ClientConfig, ServerConfig};
 use rustls_pki_types::ServerName;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::TAG;
 
 pub(crate) const MAX_TLS_SESSIONS: usize = 16;
 pub(crate) const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
+pub(crate) const MAX_USER_EGRESS_SESSIONS: usize = 2; // At most 1 per worker; reserves >=4 netd egress sockets for S3/CAS!
 pub(crate) const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
 /// Initial per-connection TCP TX credit (`< 28 KiB` `netd` `tls_tx` socket buffer), replenished
 /// via `TLS_NET_TX_ACK` as TCP ACKs drain `netd`'s send queue.
@@ -44,6 +47,9 @@ pub(crate) const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 75_000;
 pub(crate) const EGRESS_TIMEOUT_MS: u64 = 3_500;
+/// Strictly `<= OS_MAX_REPLY_TIMEOUT_MS` (3.5 s < `netd`'s 6 s socket timeout) so `tlsd` times out
+/// cleanly before `netd` aborts and returns `CMD_ERR_TIMEOUT`.
+pub(crate) const USER_EGRESS_TIMEOUT_MS: u64 = OS_MAX_REPLY_TIMEOUT_MS as u64;
 pub(crate) const BUNDLE_S3_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
 
@@ -92,6 +98,13 @@ pub(crate) enum TlsRole {
     ServerAdmin,
     ClientEgress { host_io_id: u64 },
     ClientS3Bundle { op: S3BundleOp },
+    ClientUserEgress {
+        worker_idx: usize,
+        cap_req_id: u64,
+        max_resp_bytes: usize,
+        timeout_ms: u64,
+        is_head: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +142,16 @@ pub(crate) struct TlsSession {
     pub(crate) close_notify_sent: bool,
     pub(crate) closing: bool,
     pub(crate) close_after_tx: bool,
+}
+
+impl Drop for TlsSession {
+    fn drop(&mut self) {
+        for chunk in &mut self.tx_plain {
+            chunk.zeroize();
+        }
+        self.rx_plain.zeroize();
+        self.rx_cipher.zeroize();
+    }
 }
 
 impl TlsSession {
@@ -219,7 +242,7 @@ impl TlsSession {
     ) -> Option<Self> {
         let server_name = ServerName::try_from(sni).ok()?.to_owned();
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
-        let mut tx_plain = VecDeque::new();
+        let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
         for chunk in http_req.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
             tx_plain.push_back(chunk.to_vec());
         }
@@ -245,7 +268,7 @@ impl TlsSession {
     ) -> Option<Self> {
         let server_name = ServerName::try_from(sni).ok()?.to_owned();
         let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
-        let mut tx_plain = VecDeque::new();
+        let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
         for chunk in http_head.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
             tx_plain.push_back(chunk.to_vec());
         }
@@ -273,9 +296,65 @@ impl TlsSession {
         Some(sess)
     }
 
-    /// Immediately drop all pending TX plaintext, streaming body, and ciphertext buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_client_user_egress(
+        conn_id: u64,
+        worker_idx: usize,
+        cap_req_id: u64,
+        max_resp_bytes: usize,
+        timeout_ms: u32,
+        is_head: bool,
+        sni: &str,
+        cfg: Arc<ClientConfig>,
+        http_head: Zeroizing<Vec<u8>>,
+        body: Vec<u8>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let server_name = ServerName::try_from(sni).ok()?.to_owned();
+        let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
+        let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
+        for chunk in http_head.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
+            let mut v = Vec::new();
+            if v.try_reserve_exact(chunk.len()).is_err() {
+                for prev in &mut tx_plain {
+                    prev.zeroize();
+                }
+                return None;
+            }
+            v.extend_from_slice(chunk);
+            tx_plain.push_back(v);
+        }
+        drop(http_head);
+        let capped_resp = max_resp_bytes.min(MAX_USER_EGRESS_RESP_BYTES);
+        let capped_timeout = (timeout_ms as u64).clamp(1, USER_EGRESS_TIMEOUT_MS);
+        let rx_cap = capped_resp.saturating_add(MAX_HTTP_HEADER_BYTES);
+        let mut sess = Self::new_base(
+            conn_id,
+            TlsRole::ClientUserEgress {
+                worker_idx,
+                cap_req_id,
+                max_resp_bytes: capped_resp,
+                timeout_ms: capped_timeout,
+                is_head,
+            },
+            TlsConn::Client(conn),
+            true,
+            rx_cap,
+            tx_plain,
+            now_ms,
+        );
+        if !body.is_empty() {
+            sess.tx_stream = Some((body, 0));
+        }
+        Some(sess)
+    }
+
+    /// Immediately drop and zeroize all pending TX plaintext, streaming body, and ciphertext buffers.
     pub(crate) fn abort_tx(&mut self) {
         self.tx_stream = None;
+        for chunk in &mut self.tx_plain {
+            chunk.zeroize();
+        }
         self.tx_plain.clear();
         self.tx_cipher.clear();
     }
@@ -300,6 +379,7 @@ impl TlsSession {
         self.admin_req_sent = true;
         self.rx_plain_cap = 0;
         self.queue_admin_reply(status, body);
+        self.rx_plain.zeroize();
         self.rx_plain = Vec::new();
         self.drive(self_node_id, scratch);
     }
@@ -315,8 +395,10 @@ impl TlsSession {
                 self.authed = Some(AuthedPeer::Node(remote_node));
                 true
             }
-            TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. } => {
-                // Client already verified server SAN (`s3.alakir.internal`) against Cluster CA.
+            TlsRole::ClientEgress { .. }
+            | TlsRole::ClientS3Bundle { .. }
+            | TlsRole::ClientUserEgress { .. } => {
+                // Client already verified server SAN against Cluster CA during handshake.
                 self.authed = Some(AuthedPeer::Egress);
                 true
             }
@@ -421,6 +503,8 @@ impl TlsSession {
                 ),
             };
             if step.discard > 0 {
+                // rustls decrypts TLS 1.3 records in-place inside `rx_cipher`: zeroize before draining!
+                self.rx_cipher[..step.discard].zeroize();
                 self.rx_cipher.drain(..step.discard);
             }
             if step.sent_close_notify {
@@ -434,12 +518,10 @@ impl TlsSession {
                 }
             }
             if step.close {
-                if !matches!(
-                    self.role,
-                    TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
-                ) {
-                    self.rx_plain.clear();
-                }
+                // Fail-closed on ANY TLS/AEAD error, OOM, or `rx_plain_cap` overflow (even on
+                // `ClientUserEgress`!). Legitimate TLS EOF uses `step.peer_closed`, never `step.close`.
+                self.rx_plain.zeroize();
+                self.rx_plain.clear();
                 self.closing = true;
                 return;
             }
@@ -466,6 +548,7 @@ impl TlsSession {
                         if need > MAX_BUNDLE_S3_PLAIN_BUF
                             || self.rx_plain.try_reserve_exact(extra).is_err()
                         {
+                            self.rx_plain.zeroize();
                             self.rx_plain.clear();
                             self.closing = true;
                             return;
@@ -482,6 +565,7 @@ impl TlsSession {
                         if self.rx_plain.len() <= MAX_HTTP_HEADER_BYTES => {}
                     _ => {
                         // Reject 200 without valid non-zero Content-Length, >4 KiB headers, or malformed head.
+                        self.rx_plain.zeroize();
                         self.rx_plain.clear();
                         self.closing = true;
                         return;
@@ -490,6 +574,7 @@ impl TlsSession {
             }
             if step.verify_peer && !self.verify_peer_identity(self_node_id) {
                 uprintln!("{TAG}: rejected peer with unauthorized certificate SAN");
+                self.rx_plain.zeroize();
                 self.rx_plain.clear();
                 self.closing = true;
                 return;
@@ -568,7 +653,9 @@ fn step_tls_records<Data>(
                     out.stop = true;
                 } else {
                     tx_cipher.extend(&scratch[..n]);
-                    let _ = tx_plain.pop_front();
+                    if let Some(mut sent) = tx_plain.pop_front() {
+                        sent.zeroize();
+                    }
                     out.progressed = true;
                 }
             }
@@ -633,7 +720,9 @@ fn step_tls_records<Data>(
                                 out.stop = true;
                             } else {
                                 tx_cipher.extend(&scratch[..n]);
-                                let _ = tx_plain.pop_front();
+                                if let Some(mut sent) = tx_plain.pop_front() {
+                                    sent.zeroize();
+                                }
                                 out.progressed = true;
                             }
                         }
@@ -719,6 +808,27 @@ pub(crate) fn parse_ipv4_port(body: &[u8]) -> Option<([u8; 4], u16)> {
         return None;
     }
     Some((octets, port))
+}
+
+/// Strict outbound HTTP/1.x response parser with caller-specified `max_body`.
+pub(crate) fn try_parse_http_response_max(
+    buf: &[u8],
+    eof: bool,
+    is_head: bool,
+    max_body: usize,
+) -> Option<(u16, Vec<u8>)> {
+    match parse_http_response_with_max_body_ex(buf, eof, is_head, max_body) {
+        HttpRespParse::Incomplete => None,
+        HttpRespParse::Complete { status, body } => {
+            let mut out = Vec::new();
+            if out.try_reserve_exact(body.len()).is_err() {
+                return Some((0, Vec::new()));
+            }
+            out.extend_from_slice(body);
+            Some((status, out))
+        }
+        HttpRespParse::Invalid => Some((0, Vec::new())),
+    }
 }
 
 /// Strict outbound HTTP/1.x response parser delegating to `alakir_os_abi::parse_http_response`.

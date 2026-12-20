@@ -1661,7 +1661,16 @@ fn run() -> Result<(), SysError> {
 
         // 3. Always drain outbound egress connect requests, encrypted TX ciphertext, and close
         //    commands from `tlsd` (per-slot TX backpressure avoids global head-of-line blocking).
+        //    Guard `tls_sq` free headroom before popping so `TLS_NET_CLOSED` on `!opened` is never lost!
         for _ in 0..TLS_RING_CAP {
+            match tls_sq.used_slots() {
+                Ok(used) if used + 2 >= TLS_RING_CAP => break,
+                Ok(_) => {}
+                Err(_) => {
+                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                    return Err(SysError::Fault);
+                }
+            }
             let rec = match tls_cq.try_pop() {
                 Ok(Some(r)) => r,
                 Ok(None) => break,

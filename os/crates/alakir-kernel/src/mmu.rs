@@ -9,6 +9,7 @@ use crate::percpu::{
 use crate::pmm::{
     self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys,
 };
+use crate::timer::PL031_PHYS;
 use crate::uart::UART0_PHYS;
 
 const DESC_VALID: u64 = 1 << 0;
@@ -507,6 +508,14 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
         PagePerm::KernelDevice,
     )
     .expect("map UART");
+
+    // QEMU `virt` / ARM SBSA PrimeCell PL031 RTC (0x0901_0000, 4 KiB) for real UTC wall-clock.
+    pt.map_page(
+        VirtAddr(KERNEL_VMA_BASE + PL031_PHYS),
+        PhysAddr(PL031_PHYS),
+        PagePerm::KernelDevice,
+    )
+    .expect("map PL031 RTC");
 
     // QEMU `virt` GICv3 Distributor (0x0800_0000, full 64 KiB).
     let gicd_pages = GICD_SIZE / PAGE_SIZE;

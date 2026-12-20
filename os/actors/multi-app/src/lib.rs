@@ -8,11 +8,12 @@ use core::fmt::Write as _;
 
 use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
-    ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, DB_OP_DELETE,
-    DB_OP_INSERT, DB_OP_SELECT, DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_GET, EGRESS_METHOD_POST,
-    FmtBuf, HttpHeaderWriter, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB,
-    TAG_CMD_READ_SECRET, TAG_CMD_REPLY_HTTP_V2, TAG_CMD_USER_EGRESS, export_guest_alloc,
-    find_http_header, wasm_trap_panic_handler,
+    ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_IO, CMD_ERR_NOT_FOUND,
+    CMD_ERR_NOT_IMPLEMENTED, CMD_ERR_TIMEOUT, DB_OP_DELETE, DB_OP_INSERT, DB_OP_SELECT,
+    DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_GET, EGRESS_METHOD_HEAD, EGRESS_METHOD_POST, FmtBuf,
+    HttpHeaderWriter, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB, TAG_CMD_READ_SECRET,
+    TAG_CMD_REPLY_HTTP_V2, TAG_CMD_USER_EGRESS, export_guest_alloc, find_http_header,
+    wasm_trap_panic_handler,
 };
 
 wasm_trap_panic_handler!();
@@ -87,7 +88,31 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                 let body = req.body;
                 st.pending = None;
                 let who = if is_edge { "edge" } else { "restricted" };
-                if method == b"DELETE" && path == b"/account" {
+                if method == b"GET" && path == b"/runtime-ctx" {
+                    // Slice 18: return real UTC wall-clock (`now_unix_ms`) + 32-byte hardware CSPRNG seed!
+                    // Fail closed (501) on legacy v1 `HttpReq` where `now_unix_ms`/`rand_seed` are `None`.
+                    let (Some(now_unix_ms), Some(rand_seed)) = (req.now_unix_ms, req.rand_seed) else {
+                        let _ = batch.push_reply_http(req_id, 501, b"v2 runtime ctx required\n");
+                        return;
+                    };
+                    let mut hbuf = [0u8; 128];
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"content-type", b"application/json");
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut hex_seed = [0u8; 64];
+                    for (i, &b) in rand_seed.iter().enumerate() {
+                        hex_seed[i * 2] = HEX[(b >> 4) as usize];
+                        hex_seed[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+                    }
+                    let hex_str = core::str::from_utf8(&hex_seed).unwrap_or("");
+                    let mut msg = FmtBuf::<256>::new();
+                    let _ = write!(
+                        msg,
+                        "{{\"now_unix_ms\":{now_unix_ms},\"rand_hex\":\"{hex_str}\"}}"
+                    );
+                    let _ = batch.push_reply_http_v2(req_id, 200, hwire, msg.as_bytes());
+                } else if method == b"DELETE" && path == b"/account" {
                     let auth = find_http_header(headers, b"authorization")
                         .and_then(|v| core::str::from_utf8(v).ok())
                         .unwrap_or("");
@@ -301,6 +326,13 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                             b"/auth/keys".as_slice(),
                             "v2 egress get",
                         )),
+                        b"/v2-egress-head" => Some((
+                            TAG_CMD_USER_EGRESS,
+                            EGRESS_METHOD_HEAD,
+                            b"appleid.apple.com".as_slice(),
+                            b"/auth/keys".as_slice(),
+                            "v2 egress head",
+                        )),
                         b"/v2-egress-post" => Some((
                             TAG_CMD_USER_EGRESS,
                             EGRESS_METHOD_POST,
@@ -397,10 +429,25 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                 let code_str = match code {
                     CMD_ERR_CAP_DENIED => "CapDenied",
                     CMD_ERR_NOT_IMPLEMENTED => "NotImplemented",
+                    CMD_ERR_NOT_FOUND => "NotFound",
+                    CMD_ERR_IO => "IoErr",
+                    CMD_ERR_TIMEOUT => "Timeout",
                     _ => "Unknown",
                 };
                 let mut msg = FmtBuf::<96>::new();
                 let _ = writeln!(msg, "{}: {code_str}", p.label);
+                let _ = batch.push_reply_http(p.req_id, 200, msg.as_bytes());
+            } else if let ActorInput::UserCapDone {
+                io_id,
+                status,
+                payload,
+            } = event
+                && let Some(p) = st.pending.take()
+                && p.io_id == io_id
+            {
+                let val = core::str::from_utf8(payload).unwrap_or("<bin>");
+                let mut msg = FmtBuf::<512>::new();
+                let _ = writeln!(msg, "{}: Ok({status})={val}", p.label);
                 let _ = batch.push_reply_http(p.req_id, 200, msg.as_bytes());
             }
         })

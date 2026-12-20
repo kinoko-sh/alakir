@@ -4,11 +4,13 @@
 //! Every decoder enforces exact byte length (zero trailing bytes) and checked arithmetic.
 
 use crate::{
-    BLOCK_SIZE, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, MAX_EGRESS_BODY_LEN,
-    MAX_EGRESS_PATH_LEN, MAX_HTTP_HEADER_BYTES, MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_REQ_BODY_LEN_V2,
-    MAX_HTTP_RESP_BODY_LEN_V2, MAX_PEER_MSG_LEN, MAX_PG_BRANCH_LEN, MAX_PG_QUERY_LEN,
-    MAX_USER_ACTOR_IO_LEN, MAX_USER_CMD_PAYLOAD_LEN, MAX_USER_CMD_TARGET_LEN,
-    validate_http_headers_wire,
+    BLOCK_SIZE, EGRESS_METHOD_ALL_MASK, EGRESS_METHOD_GET, EGRESS_METHOD_HEAD,
+    MAX_DEPLOY_APP_NAME_LEN, MAX_EGRESS_BODY_LEN, MAX_EGRESS_PATH_LEN, MAX_HTTP_HEADER_BYTES,
+    MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_REQ_BODY_LEN_V2, MAX_HTTP_RESP_BODY_LEN_V2, MAX_PEER_MSG_LEN,
+    MAX_PG_BRANCH_LEN, MAX_PG_QUERY_LEN, MAX_USER_ACTOR_IO_LEN, MAX_USER_CMD_PAYLOAD_LEN,
+    MAX_USER_CMD_TARGET_LEN, MAX_USER_EGRESS_RESP_BYTES, OS_MAX_REPLY_TIMEOUT_MS,
+    is_valid_app_name, is_valid_cmd_err_code, is_valid_egress_request_path, is_valid_hostname,
+    is_valid_secret_name, validate_http_headers_wire,
 };
 
 /// Tags for `ActorInput` encoded into Wasm linear memory (and `NetSqe::data[0]`).
@@ -23,6 +25,7 @@ pub const TAG_IN_EGRESS_DONE: u8 = 8;
 pub const TAG_IN_PG_QUERY: u8 = 9;
 pub const TAG_IN_HTTP_REQ_V2: u8 = 10;
 pub const TAG_IN_CMD_ERR: u8 = 16;
+pub const TAG_IN_USER_CAP_DONE: u8 = 17;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -67,6 +70,10 @@ pub enum ActorInput<'a> {
     },
     HttpReqV2 {
         req_id: u64,
+        /// Real UTC wall-clock timestamp (ms since Unix epoch) stamped by `wasm-worker` from EL1 PL031 RTC.
+        now_unix_ms: u64,
+        /// 256-bit per-request CSPRNG seed stamped by `wasm-worker` from EL1 VirtIO-RNG (`SYS_GETRANDOM`).
+        rand_seed: [u8; 32],
         method: &'a [u8],
         path: &'a [u8],
         headers: &'a [u8],
@@ -110,12 +117,21 @@ pub enum ActorInput<'a> {
         io_id: u64,
         code: u8,
     },
+    UserCapDone {
+        io_id: u64,
+        status: u16,
+        payload: &'a [u8],
+    },
 }
 
 /// Unified borrowed HTTP request view returned by [`ActorInput::as_http_req`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpReqView<'a> {
     pub req_id: u64,
+    /// Real UTC epoch ms stamped by EL1 PL031 RTC (`Some` on `HttpReqV2`, `None` on legacy v1 `HttpReq`).
+    pub now_unix_ms: Option<u64>,
+    /// Per-request 256-bit hardware VirtIO-RNG CSPRNG seed (`Some` on `HttpReqV2`, `None` on legacy v1).
+    pub rand_seed: Option<[u8; 32]>,
     pub method: &'a [u8],
     pub path: &'a [u8],
     pub headers: &'a [u8],
@@ -124,8 +140,9 @@ pub struct HttpReqView<'a> {
 }
 
 impl<'a> ActorInput<'a> {
-    /// Extract a uniform HTTP request view from either `HttpReq` (legacy v1, empty headers)
-    /// or `HttpReqV2` (full headers + up to 256 KiB body).
+    /// Extract a uniform HTTP request view from either `HttpReq` (legacy v1, empty headers,
+    /// `now_unix_ms = None`, `rand_seed = None`) or `HttpReqV2` (full headers + up to 256 KiB body +
+    /// real UTC wall-clock + hardware CSPRNG seed).
     #[inline]
     pub const fn as_http_req(&self) -> Option<HttpReqView<'a>> {
         match *self {
@@ -136,6 +153,8 @@ impl<'a> ActorInput<'a> {
                 body,
             } => Some(HttpReqView {
                 req_id,
+                now_unix_ms: None,
+                rand_seed: None,
                 method,
                 path,
                 headers: &[],
@@ -144,12 +163,16 @@ impl<'a> ActorInput<'a> {
             }),
             Self::HttpReqV2 {
                 req_id,
+                now_unix_ms,
+                rand_seed,
                 method,
                 path,
                 headers,
                 body,
             } => Some(HttpReqView {
                 req_id,
+                now_unix_ms: Some(now_unix_ms),
+                rand_seed: Some(rand_seed),
                 method,
                 path,
                 headers,
@@ -549,6 +572,194 @@ pub fn decode_egress_wire(buf: &[u8]) -> Option<DecodedEgress<'_>> {
     })
 }
 
+/// Wire opcodes spoken between `wasm-worker-{0,1}` (client) and `tlsd` (server) over `SHM_TLS_WORKER{0,1}`.
+pub const WORKER_CAP_OP_READ_SECRET: u8 = 1;
+pub const WORKER_CAP_OP_USER_EGRESS: u8 = 2;
+
+/// Decoded capability IPC request sent by `wasm-worker` to `tlsd` after passing `CapGate`.
+/// `tlsd` independently re-verifies `(app, app_version, obj)` against its own Ed25519-verified
+/// manifest policy!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerCapReq<'a> {
+    ReadSecret {
+        app: &'a [u8],
+        app_version: u64,
+        obj: &'a [u8],
+        secret: &'a [u8],
+    },
+    UserEgress {
+        app: &'a [u8],
+        app_version: u64,
+        obj: &'a [u8],
+        host: &'a [u8],
+        method_bit: u8,
+        max_resp_bytes: u32,
+        timeout_ms: u32,
+        path: &'a [u8],
+        body: &'a [u8],
+    },
+}
+
+pub fn encode_worker_cap_read_secret(
+    buf: &mut [u8],
+    app: &[u8],
+    app_version: u64,
+    obj: &[u8],
+    secret: &[u8],
+) -> Option<usize> {
+    if app_version == 0
+        || !is_valid_app_name(app)
+        || !is_valid_app_name(obj)
+        || !is_valid_secret_name(secret)
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_CAP_OP_READ_SECRET)?;
+    w.u64(app_version)?;
+    w.u8(u8::try_from(app.len()).ok()?)?;
+    w.bytes(app)?;
+    w.u8(u8::try_from(obj.len()).ok()?)?;
+    w.bytes(obj)?;
+    w.u8(u8::try_from(secret.len()).ok()?)?;
+    w.bytes(secret)?;
+    Some(w.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_worker_cap_user_egress(
+    buf: &mut [u8],
+    app: &[u8],
+    app_version: u64,
+    obj: &[u8],
+    host: &[u8],
+    method_bit: u8,
+    max_resp_bytes: u32,
+    timeout_ms: u32,
+    path: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if app_version == 0
+        || !is_valid_app_name(app)
+        || !is_valid_app_name(obj)
+        || !is_valid_hostname(host)
+        || method_bit.count_ones() != 1
+        || (method_bit & !EGRESS_METHOD_ALL_MASK) != 0
+        || ((method_bit == EGRESS_METHOD_GET || method_bit == EGRESS_METHOD_HEAD)
+            && !body.is_empty())
+        || !is_valid_egress_request_path(path)
+        || path.len() > MAX_EGRESS_PATH_LEN
+        || body.len() > MAX_USER_CMD_PAYLOAD_LEN
+        || max_resp_bytes == 0
+        || timeout_ms == 0
+        || timeout_ms > OS_MAX_REPLY_TIMEOUT_MS
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(WORKER_CAP_OP_USER_EGRESS)?;
+    w.u64(app_version)?;
+    w.u8(u8::try_from(app.len()).ok()?)?;
+    w.bytes(app)?;
+    w.u8(u8::try_from(obj.len()).ok()?)?;
+    w.bytes(obj)?;
+    w.u8(u8::try_from(host.len()).ok()?)?;
+    w.bytes(host)?;
+    w.u8(method_bit)?;
+    w.u32(max_resp_bytes)?;
+    w.u32(timeout_ms)?;
+    w.u16(u16::try_from(path.len()).ok()?)?;
+    w.bytes(path)?;
+    w.u16(u16::try_from(body.len()).ok()?)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
+pub fn decode_worker_cap_req(buf: &[u8]) -> Option<WorkerCapReq<'_>> {
+    let mut r = WireReader::new(buf);
+    let op = r.u8()?;
+    let app_version = r.u64()?;
+    if app_version == 0 {
+        return None;
+    }
+    let alen = r.u8()? as usize;
+    let app = r.bytes(alen)?;
+    if alen > MAX_DEPLOY_APP_NAME_LEN || !is_valid_app_name(app) {
+        return None;
+    }
+    let olen = r.u8()? as usize;
+    let obj = r.bytes(olen)?;
+    if olen > MAX_DEPLOY_APP_NAME_LEN || !is_valid_app_name(obj) {
+        return None;
+    }
+    let req = match op {
+        WORKER_CAP_OP_READ_SECRET => {
+            let slen = r.u8()? as usize;
+            let secret = r.bytes(slen)?;
+            if !is_valid_secret_name(secret) {
+                return None;
+            }
+            WorkerCapReq::ReadSecret {
+                app,
+                app_version,
+                obj,
+                secret,
+            }
+        }
+        WORKER_CAP_OP_USER_EGRESS => {
+            let hlen = r.u8()? as usize;
+            let host = r.bytes(hlen)?;
+            if !is_valid_hostname(host) {
+                return None;
+            }
+            let method_bit = r.u8()?;
+            if method_bit.count_ones() != 1 || (method_bit & !EGRESS_METHOD_ALL_MASK) != 0 {
+                return None;
+            }
+            let max_resp_bytes = r.u32()?;
+            if max_resp_bytes == 0 {
+                return None;
+            }
+            let timeout_ms = r.u32()?;
+            if timeout_ms == 0 || timeout_ms > OS_MAX_REPLY_TIMEOUT_MS {
+                return None;
+            }
+            let plen = r.u16()? as usize;
+            if plen > MAX_EGRESS_PATH_LEN {
+                return None;
+            }
+            let path = r.bytes(plen)?;
+            if !is_valid_egress_request_path(path) {
+                return None;
+            }
+            let blen = r.u16()? as usize;
+            if blen > MAX_USER_CMD_PAYLOAD_LEN {
+                return None;
+            }
+            let body = r.bytes(blen)?;
+            if (method_bit == EGRESS_METHOD_GET || method_bit == EGRESS_METHOD_HEAD)
+                && !body.is_empty()
+            {
+                return None;
+            }
+            WorkerCapReq::UserEgress {
+                app,
+                app_version,
+                obj,
+                host,
+                method_bit,
+                max_resp_bytes,
+                timeout_ms,
+                path,
+                body,
+            }
+        }
+        _ => return None,
+    };
+    r.finish_exact()?;
+    Some(req)
+}
+
 /// Encode `ActorInput::HttpReq` (`[TAG | req_id:u64 | mlen:u16 | plen:u16 | blen:u16 | method | path | body]`).
 pub fn encode_http_input(
     buf: &mut [u8],
@@ -575,10 +786,14 @@ pub fn encode_http_input(
     Some(w.finish())
 }
 
-/// Encode `ActorInput::HttpReqV2` (`[TAG=10 | req_id:u64 | mlen:u16 | plen:u16 | hlen:u16 | blen:u32 | m | p | h | b]`).
+/// Encode `ActorInput::HttpReqV2`
+/// (`[TAG=10 | req_id:u64 | now_unix_ms:u64 | rand_seed:32B | mlen:u16 | plen:u16 | hlen:u16 | blen:u32 | m | p | h | b]`).
+#[allow(clippy::too_many_arguments)]
 pub fn encode_http_input_v2(
     buf: &mut [u8],
     req_id: u64,
+    now_unix_ms: u64,
+    rand_seed: &[u8; 32],
     method: &[u8],
     path: &[u8],
     headers: &[u8],
@@ -597,6 +812,8 @@ pub fn encode_http_input_v2(
     let mut w = WireWriter::new(buf);
     w.u8(TAG_IN_HTTP_REQ_V2)?;
     w.u64(req_id)?;
+    w.u64(now_unix_ms)?;
+    w.bytes(rand_seed)?;
     w.u16(mlen)?;
     w.u16(plen)?;
     w.u16(hlen)?;
@@ -697,13 +914,33 @@ pub fn encode_peer_msg(buf: &mut [u8], from: u64, payload: &[u8]) -> Option<usiz
 }
 
 pub fn encode_cmd_err_input(buf: &mut [u8], io_id: u64, code: u8) -> Option<usize> {
-    if !matches!(code, CMD_ERR_CAP_DENIED | CMD_ERR_NOT_IMPLEMENTED) {
+    if !is_valid_cmd_err_code(code) {
         return None;
     }
     let mut w = WireWriter::new(buf);
     w.u8(TAG_IN_CMD_ERR)?;
     w.u64(io_id)?;
     w.u8(code)?;
+    Some(w.finish())
+}
+
+/// Encode `ActorInput::UserCapDone` (`[TAG=17 | io_id:u64 | status:u16 | len:u32 | payload]`).
+pub fn encode_user_cap_done(
+    buf: &mut [u8],
+    io_id: u64,
+    status: u16,
+    payload: &[u8],
+) -> Option<usize> {
+    if payload.len() > MAX_USER_EGRESS_RESP_BYTES {
+        return None;
+    }
+    let len = u32::try_from(payload.len()).ok()?;
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_USER_CAP_DONE)?;
+    w.u64(io_id)?;
+    w.u16(status)?;
+    w.u32(len)?;
+    w.bytes(payload)?;
     Some(w.finish())
 }
 
@@ -728,6 +965,10 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
         }
         TAG_IN_HTTP_REQ_V2 => {
             let req_id = r.u64()?;
+            let now_unix_ms = r.u64()?;
+            let seed_slice = r.bytes(32)?;
+            let mut rand_seed = [0u8; 32];
+            rand_seed.copy_from_slice(seed_slice);
             let mlen = r.u16()? as usize;
             let plen = r.u16()? as usize;
             let hlen = r.u16()? as usize;
@@ -744,6 +985,8 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
             }
             ActorInput::HttpReqV2 {
                 req_id,
+                now_unix_ms,
+                rand_seed,
                 method,
                 path,
                 headers,
@@ -815,10 +1058,23 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
         TAG_IN_CMD_ERR => {
             let io_id = r.u64()?;
             let code = r.u8()?;
-            if !matches!(code, CMD_ERR_CAP_DENIED | CMD_ERR_NOT_IMPLEMENTED) {
+            if !is_valid_cmd_err_code(code) {
                 return None;
             }
             ActorInput::CmdErr { io_id, code }
+        }
+        TAG_IN_USER_CAP_DONE => {
+            let io_id = r.u64()?;
+            let status = r.u16()?;
+            let len = r.u32()? as usize;
+            if len > MAX_USER_EGRESS_RESP_BYTES {
+                return None;
+            }
+            ActorInput::UserCapDone {
+                io_id,
+                status,
+                payload: r.bytes(len)?,
+            }
         }
         _ => return None,
     };

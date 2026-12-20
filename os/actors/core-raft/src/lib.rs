@@ -2128,6 +2128,7 @@ impl CoreRaftActor {
             }
             ActorInput::PgQuery { .. }
             | ActorInput::CmdErr { .. }
+            | ActorInput::UserCapDone { .. }
             | ActorInput::HttpReqV2 { .. } => {}
         }
 

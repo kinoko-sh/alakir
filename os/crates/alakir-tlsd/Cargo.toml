@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 alakir-heap = { path = "../alakir-heap" }
 alakir-app-manifest = { path = "../alakir-app-manifest" }
@@ -13,4 +16,4 @@ alakir-syscall = { path = "../alakir-syscall" }
 alakir-tls-crypto = { path = "../alakir-tls-crypto" }
 rustls = { version = "0.23.48", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc"] }
-zeroize = { version = "1.9.2", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
