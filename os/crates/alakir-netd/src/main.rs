@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alakir_os_abi::{
     DNS_MAX_PACKET_LEN, DnsDecode, FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_HEADER_BYTES,
@@ -13,8 +13,8 @@ use alakir_os_abi::{
     MAX_NET_IPC_CHUNKED_LEN, MAX_PG_BRANCH_LEN, decode_cqe_http_v2, decode_dns_a_response_status,
     encode_dns_a_query, encode_http_headers_from_raw, encode_http_wire, encode_http_wire_v2,
     encode_pg_wire, find_http_header_end, is_valid_app_name, is_valid_hostname,
-    is_valid_http_reply, parse_http_request_head_with_max_body, write_http_response_head,
-    write_http_response_head_v2,
+    is_valid_http_reply, parse_dhcp_option_121_default_gw, parse_http_request_head_with_max_body,
+    write_http_response_head, write_http_response_head_v2,
 };
 use alakir_ring::{
     NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer,
@@ -35,6 +35,7 @@ use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
     dmb_sy,
 };
+use xarxa::iface::dhcpv4::DhcpConfig;
 use xarxa::tcp::{State as TcpState, TcpHandle};
 use xarxa::time::{Duration, Instant};
 use xarxa::wire::IpAddr;
@@ -166,6 +167,7 @@ struct VirtioNet {
     tx_used_idx: u16,
     tx_free: [bool; QUEUE_SIZE],
     rx_stash: [Option<DriverBuf>; 4],
+    last_arp_reply_ms: u64,
 }
 
 impl VirtioNet {
@@ -227,6 +229,7 @@ impl VirtioNet {
             tx_used_idx: 0,
             tx_free: [true; QUEUE_SIZE],
             rx_stash: [const { None }; 4],
+            last_arp_reply_ms: 0,
         };
 
         for slot in 0..QUEUE_SIZE {
@@ -291,6 +294,109 @@ impl VirtioNet {
             self.tx_used_idx = self.tx_used_idx.wrapping_add(1);
         }
     }
+
+    /// Transmit a raw Ethernet frame directly on VirtIO TX (used by the `/32` on-link gateway ARP shim).
+    fn transmit_raw_frame(&mut self, frame: &[u8]) -> bool {
+        self.reclaim_tx();
+        let Some(slot) = self.tx_free.iter().position(|&f| f) else {
+            return false;
+        };
+        let frame_len = frame.len();
+        if VIRTIO_NET_HDR_LEN + frame_len > SLOT_BYTES {
+            return false;
+        }
+        self.tx_free[slot] = false;
+        unsafe {
+            let dst = (&raw mut (*self.dma).tx_bufs[slot]) as *mut u8;
+            core::ptr::write_bytes(dst, 0, VIRTIO_NET_HDR_LEN);
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst.add(VIRTIO_NET_HDR_LEN), frame_len);
+
+            let meta = &raw mut (*self.dma).meta;
+            let descs = &raw mut (*meta).tx_descs as *mut VirtqDesc;
+            core::ptr::write_volatile(
+                descs.add(slot),
+                VirtqDesc {
+                    addr: self.tx_buf_pa(slot),
+                    len: (VIRTIO_NET_HDR_LEN + frame_len) as u32,
+                    flags: 0,
+                    next: 0,
+                },
+            );
+            let ring_idx = (self.tx_avail_idx as usize) % QUEUE_SIZE;
+            core::ptr::write_volatile(&raw mut (*meta).tx_avail.ring[ring_idx], slot as u16);
+            dmb_sy();
+            self.tx_avail_idx = self.tx_avail_idx.wrapping_add(1);
+            core::ptr::write_volatile(&raw mut (*meta).tx_avail.idx, self.tx_avail_idx);
+        }
+        let _ = self.pci.notify(1, self.tx_notify_off);
+        true
+    }
+
+    fn inspect_onlink_gw_arp(&mut self, frame: &[u8]) {
+        let gw_be = ONLINK_GW.gw_ip_be.load(Ordering::Acquire);
+        let self_be = ONLINK_GW.self_ip_be.load(Ordering::Relaxed);
+        if gw_be == 0 || self_be == 0 || frame.len() < 42 {
+            return;
+        }
+        if frame[12] != 0x08
+            || frame[13] != 0x06
+            || frame[14..20] != [0x00, 0x01, 0x08, 0x00, 6, 4]
+        {
+            return;
+        }
+        let eth_dst = &frame[0..6];
+        let eth_src = &frame[6..12];
+        let op = u16::from_be_bytes([frame[20], frame[21]]);
+        let sha = [frame[22], frame[23], frame[24], frame[25], frame[26], frame[27]];
+        let spa_be = u32::from_be_bytes([frame[28], frame[29], frame[30], frame[31]]);
+        let tha = &frame[32..38];
+        let tpa_be = u32::from_be_bytes([frame[38], frame[39], frame[40], frame[41]]);
+        // Strict L2/ARP anti-spoofing validation:
+        // - sender IP must match configured on-link gateway, target IP must match our leased IP
+        // - sender MAC must be valid unicast, match Ethernet src MAC, and not equal our own MAC
+        if spa_be != gw_be
+            || tpa_be != self_be
+            || (sha[0] & 1) != 0
+            || sha == [0; 6]
+            || sha == self.mac
+            || eth_src != sha
+        {
+            return;
+        }
+        let now_ms = user::clock_ms();
+        match op {
+            1 => {
+                // ARP Request from on-link gateway asking for our `/32` IP: must target us or broadcast.
+                if eth_dst != self.mac && eth_dst != [0xFF; 6] {
+                    return;
+                }
+                ONLINK_GW.set_mac(sha, now_ms);
+                // Rate-limit ARP replies (<= 1 per 100 ms) so an ARP burst can never starve the 16-slot TX ring.
+                if now_ms.saturating_sub(self.last_arp_reply_ms) >= ARP_REPLY_MIN_INTERVAL_MS {
+                    let reply = build_eth_arp_frame(
+                        sha,
+                        self.mac,
+                        2,
+                        self.mac,
+                        self_be.to_be_bytes(),
+                        sha,
+                        gw_be.to_be_bytes(),
+                    );
+                    if self.transmit_raw_frame(&reply) {
+                        self.last_arp_reply_ms = now_ms;
+                    }
+                }
+            }
+            2 => {
+                // ARP Reply from on-link gateway: require strict unicast targeting our own MAC.
+                if eth_dst != self.mac || tha != self.mac {
+                    return;
+                }
+                ONLINK_GW.set_mac(sha, now_ms);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Driver for VirtioNet {
@@ -330,6 +436,28 @@ impl Driver for VirtioNet {
     }
 
     fn receive(&mut self) -> Option<DriverBuf> {
+        // Send pending on-link `/32` gateway ARP probe if requested.
+        if ONLINK_GW.want_arp_probe.load(Ordering::Acquire) {
+            let gw_be = ONLINK_GW.gw_ip_be.load(Ordering::Acquire);
+            let self_be = ONLINK_GW.self_ip_be.load(Ordering::Relaxed);
+            if gw_be != 0 && self_be != 0 {
+                let req = build_eth_arp_frame(
+                    [0xFF; 6],
+                    self.mac,
+                    1,
+                    self.mac,
+                    self_be.to_be_bytes(),
+                    [0; 6],
+                    gw_be.to_be_bytes(),
+                );
+                if self.transmit_raw_frame(&req) {
+                    ONLINK_GW.want_arp_probe.store(false, Ordering::Release);
+                }
+            } else {
+                ONLINK_GW.want_arp_probe.store(false, Ordering::Release);
+            }
+        }
+
         // Apply backpressure: if we have no stash buffer, leave packets in the VirtIO RX ring.
         let stash_idx = self.rx_stash.iter().position(Option::is_some)?;
 
@@ -363,7 +491,9 @@ impl Driver for VirtioNet {
                         let src = &raw const (*self.dma).rx_bufs[slot][VIRTIO_NET_HDR_LEN];
                         core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), frame_len);
                     }
-                    delivered = Some(buf);
+                    if delivered.is_none() {
+                        delivered = Some(buf);
+                    }
                 }
             }
 
@@ -372,7 +502,8 @@ impl Driver for VirtioNet {
                 let _ = self.pci.notify(0, self.rx_notify_off);
             }
 
-            if delivered.is_some() {
+            if let Some(ref b) = delivered {
+                self.inspect_onlink_gw_arp(b);
                 return delivered;
             }
         }
@@ -420,6 +551,125 @@ impl Driver for VirtioNet {
         let _ = self.pci.notify(1, self.tx_notify_off);
         Ok(())
     }
+}
+
+/// Lock-free state for cloud `/32` on-link gateway ARP resolution (e.g. Hetzner Cloud
+/// `ip/32` via `172.31.1.1` delivered via DHCP Option 121). `xarxa`'s built-in ARP handler
+/// drops ARP frames whose sender IP is outside the interface's `/32` CIDR, so `VirtioNet`
+/// answers ARP Requests from `gw_ip` for `self_ip` and feeds learned `gw_mac` into `xarxa`'s
+/// `NeighborCache`. Inactive (`gw_ip_be == 0`) on standard `/24` LANs.
+const ARP_REPLY_MIN_INTERVAL_MS: u64 = 100;
+const ONLINK_GW_REPROBE_MS: u64 = 30_000;
+const ONLINK_GW_STALE_EVICT_MS: u64 = 90_000;
+
+struct OnlinkGwState {
+    self_ip_be: AtomicU32,
+    gw_ip_be: AtomicU32,
+    /// Non-zero when learned: `(1 << 48) | (m0<<40) | (m1<<32) | (m2<<24) | (m3<<16) | (m4<<8) | m5`.
+    gw_mac_packed: AtomicU64,
+    last_seen_ms: AtomicU64,
+    want_arp_probe: AtomicBool,
+}
+
+impl OnlinkGwState {
+    const fn new() -> Self {
+        Self {
+            self_ip_be: AtomicU32::new(0),
+            gw_ip_be: AtomicU32::new(0),
+            gw_mac_packed: AtomicU64::new(0),
+            last_seen_ms: AtomicU64::new(0),
+            want_arp_probe: AtomicBool::new(false),
+        }
+    }
+
+    fn configure(&self, self_ip: [u8; 4], gw_ip: [u8; 4]) {
+        let s = u32::from_be_bytes(self_ip);
+        let g = u32::from_be_bytes(gw_ip);
+        if self.self_ip_be.load(Ordering::Relaxed) != s || self.gw_ip_be.load(Ordering::Relaxed) != g
+        {
+            self.gw_mac_packed.store(0, Ordering::Release);
+            self.last_seen_ms.store(0, Ordering::Release);
+            self.self_ip_be.store(s, Ordering::Relaxed);
+            self.gw_ip_be.store(g, Ordering::Release);
+            self.want_arp_probe.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear(&self) {
+        self.gw_ip_be.store(0, Ordering::Release);
+        self.self_ip_be.store(0, Ordering::Relaxed);
+        self.gw_mac_packed.store(0, Ordering::Release);
+        self.last_seen_ms.store(0, Ordering::Release);
+        self.want_arp_probe.store(false, Ordering::Release);
+    }
+
+    fn clear_mac(&self) {
+        self.gw_mac_packed.store(0, Ordering::Release);
+        self.want_arp_probe.store(true, Ordering::Release);
+    }
+
+    fn set_mac(&self, mac: [u8; 6], now_ms: u64) {
+        let packed = (1u64 << 48)
+            | ((mac[0] as u64) << 40)
+            | ((mac[1] as u64) << 32)
+            | ((mac[2] as u64) << 24)
+            | ((mac[3] as u64) << 16)
+            | ((mac[4] as u64) << 8)
+            | (mac[5] as u64);
+        self.last_seen_ms.store(now_ms, Ordering::Release);
+        self.gw_mac_packed.store(packed, Ordering::Release);
+    }
+
+    fn last_seen_ms(&self) -> u64 {
+        self.last_seen_ms.load(Ordering::Acquire)
+    }
+
+    fn mac(&self) -> Option<[u8; 6]> {
+        let p = self.gw_mac_packed.load(Ordering::Acquire);
+        if (p & (1u64 << 48)) == 0 {
+            return None;
+        }
+        Some([
+            (p >> 40) as u8,
+            (p >> 32) as u8,
+            (p >> 24) as u8,
+            (p >> 16) as u8,
+            (p >> 8) as u8,
+            p as u8,
+        ])
+    }
+}
+
+static ONLINK_GW: OnlinkGwState = OnlinkGwState::new();
+
+/// DHCPv4 Parameter Request List including Option 121 (RFC 3442 Classless Static Routes)
+/// required by Hetzner Cloud `/32` DHCP leases.
+const DHCP_PARAM_REQ_LIST: &[u8] = &[1, 3, 6, 121];
+const DHCP_OPT_CLASSLESS_STATIC_ROUTES: u8 = 121;
+
+fn build_eth_arp_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    op: u16,
+    sha: [u8; 6],
+    spa: [u8; 4],
+    tha: [u8; 6],
+    tpa: [u8; 4],
+) -> [u8; 42] {
+    let mut f = [0u8; 42];
+    f[0..6].copy_from_slice(&dst_mac);
+    f[6..12].copy_from_slice(&src_mac);
+    f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    f[14..16].copy_from_slice(&1u16.to_be_bytes()); // HTYPE = Ethernet
+    f[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // PTYPE = IPv4
+    f[18] = 6;
+    f[19] = 4;
+    f[20..22].copy_from_slice(&op.to_be_bytes());
+    f[22..28].copy_from_slice(&sha);
+    f[28..32].copy_from_slice(&spa);
+    f[32..38].copy_from_slice(&tha);
+    f[38..42].copy_from_slice(&tpa);
+    f
 }
 
 /// One-shot static cell guaranteeing `StaticPool` can only ever be borrowed once.
@@ -1313,9 +1563,11 @@ fn run() -> Result<(), SysError> {
     let iface = stack
         .add_iface_borrowed(&mut driver)
         .map_err(|_| SysError::Io)?;
+    let mut dhcp_cfg = DhcpConfig::default();
+    dhcp_cfg.parameter_request_list = Some(DHCP_PARAM_REQ_LIST);
     stack
         .iface(iface)
-        .set_dhcpv4(Some(Default::default()))
+        .set_dhcpv4(Some(dhcp_cfg))
         .map_err(|_| SysError::Io)?;
 
     let listener = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
@@ -1528,12 +1780,123 @@ fn run() -> Result<(), SysError> {
 
     let mut next_tls_conn_id = 1u64;
     let mut ip_logged = false;
+    let mut last_iface_gen: u32 = 0;
+    let mut last_gw_mac_inserted: Option<[u8; 6]> = None;
+    let mut next_gw_refresh_ms: u64 = 0;
+    let mut next_gw_probe_ms: u64 = 0;
     let mut last_tick_notify_ms = 0u64;
     let mut shutdown_deadline_ms: Option<u64> = None;
 
     loop {
         let now_ms = user::clock_ms();
         stack.poll(Instant::from_millis(now_ms as u32));
+
+        // Sync DHCPv4 lease changes, including Hetzner `/32` + RFC 3442 Option 121 on-link gateways!
+        let cur_iface_gen = stack.iface(iface).config_generation();
+        if cur_iface_gen != last_iface_gen {
+            last_iface_gen = cur_iface_gen;
+            let lease_info = stack.iface(iface).dhcpv4_lease().map(|lease| {
+                // RFC 3396: concatenate all Option 121 chunks in order (zero alloc, 256B stack buf).
+                let mut opt121_buf = [0u8; 256];
+                let mut opt121_len = 0usize;
+                let mut has_opt121 = false;
+                for opt in lease.options.iter() {
+                    if opt.kind == DHCP_OPT_CLASSLESS_STATIC_ROUTES {
+                        has_opt121 = true;
+                        let take = opt.data.len().min(opt121_buf.len() - opt121_len);
+                        opt121_buf[opt121_len..opt121_len + take]
+                            .copy_from_slice(&opt.data[..take]);
+                        opt121_len += take;
+                    }
+                }
+                let opt121_gw = if has_opt121 {
+                    parse_dhcp_option_121_default_gw(&opt121_buf[..opt121_len]).map(Ipv4Addr::from)
+                } else {
+                    None
+                };
+                (lease.address, lease.router, has_opt121, opt121_gw)
+            });
+
+            // Always drain any prior default routes (both Dhcpv4 and Manual) so expired leases or
+            // Option-121 -> Option-3 renewals can never leak a stale `RouteOrigin::Manual` route.
+            while stack.routes_mut().remove_default_ipv4_route().is_some() {}
+
+            if let Some((addr_cidr, opt3_gw, has_opt121, opt121_gw)) = lease_info {
+                self_ipv4 = Some(addr_cidr.address().octets());
+                // Strict RFC 3442 §"Router Option": if Option 121 is present, ignore Option 3!
+                let raw_gw = if has_opt121 { opt121_gw } else { opt3_gw };
+                let gw = raw_gw.filter(|&g| g != addr_cidr.address());
+                if let Some(gw_ip) = gw {
+                    let _ = stack.routes_mut().add_default_ipv4_route(gw_ip, iface);
+                    if !addr_cidr.contains_addr(&gw_ip) {
+                        ONLINK_GW.configure(addr_cidr.address().octets(), gw_ip.octets());
+                        last_gw_mac_inserted = None;
+                        next_gw_probe_ms = now_ms.saturating_add(1_000);
+                        let g = gw_ip.octets();
+                        uprintln!(
+                            "EL0[netd]: on-link /{} gateway {}.{}.{}.{} configured (Option 121 / ARP shim active)",
+                            addr_cidr.prefix_len(),
+                            g[0], g[1], g[2], g[3]
+                        );
+                    } else {
+                        ONLINK_GW.clear();
+                        last_gw_mac_inserted = None;
+                    }
+                } else {
+                    ONLINK_GW.clear();
+                    last_gw_mac_inserted = None;
+                }
+            } else {
+                self_ipv4 = None;
+                ONLINK_GW.clear();
+                last_gw_mac_inserted = None;
+            }
+        }
+
+        // Feed learned on-link `/32` gateway MAC into `xarxa`'s NeighborCache, periodically
+        // re-probe so cloud router MAC failover / VM live migration recovers automatically,
+        // and evict stale MACs if unconfirmed for 90s.
+        let gw_be = ONLINK_GW.gw_ip_be.load(Ordering::Acquire);
+        if gw_be != 0 {
+            if let Some(gw_mac) = ONLINK_GW.mac() {
+                if now_ms.saturating_sub(ONLINK_GW.last_seen_ms()) >= ONLINK_GW_STALE_EVICT_MS {
+                    ONLINK_GW.clear_mac();
+                    last_gw_mac_inserted = None;
+                    next_gw_probe_ms = now_ms.saturating_add(1_000);
+                } else {
+                    if last_gw_mac_inserted != Some(gw_mac) || now_ms >= next_gw_refresh_ms {
+                        let gw_ip = Ipv4Addr::from(gw_be.to_be_bytes());
+                        let exp = Instant::from_millis(now_ms.wrapping_add(60_000) as u32);
+                        let _ = stack.neighbor_cache_mut().insert(
+                            iface,
+                            IpAddr::V4(gw_ip),
+                            xarxa::wire::HardwareAddress::Ethernet(xarxa::wire::EthernetAddress(
+                                gw_mac,
+                            )),
+                            exp,
+                        );
+                        if last_gw_mac_inserted != Some(gw_mac) {
+                            let g = gw_ip.octets();
+                            uprintln!(
+                                "EL0[netd]: resolved on-link gateway {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                g[0], g[1], g[2], g[3],
+                                gw_mac[0], gw_mac[1], gw_mac[2], gw_mac[3], gw_mac[4], gw_mac[5]
+                            );
+                            last_gw_mac_inserted = Some(gw_mac);
+                            next_gw_probe_ms = now_ms.saturating_add(ONLINK_GW_REPROBE_MS);
+                        }
+                        next_gw_refresh_ms = now_ms.saturating_add(15_000);
+                    }
+                    if now_ms >= next_gw_probe_ms {
+                        ONLINK_GW.want_arp_probe.store(true, Ordering::Release);
+                        next_gw_probe_ms = now_ms.saturating_add(ONLINK_GW_REPROBE_MS);
+                    }
+                }
+            } else if now_ms >= next_gw_probe_ms {
+                ONLINK_GW.want_arp_probe.store(true, Ordering::Release);
+                next_gw_probe_ms = now_ms.saturating_add(1_000);
+            }
+        }
 
         if !ip_logged
             && let Some(entry) = stack.iface(iface).ip_addrs().first().copied()

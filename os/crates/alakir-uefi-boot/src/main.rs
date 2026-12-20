@@ -14,7 +14,7 @@ mod uefi_entry {
     use alakir_os_abi::{AlakirBootInfo, BOOT_FLAG_UEFI};
     use alakir_uefi_boot::loader::{
         EFI_LOADER_DATA, MAX_LOAD_SEGMENTS, PAGE_SIZE, ParsedKernelElf, RAM_BASE,
-        compute_contiguous_ram_size, parse_kernel_elf, ranges_disjoint,
+        compute_contiguous_ram_size, efi_time_to_unix_secs, parse_kernel_elf, ranges_disjoint,
     };
 
     type EfiStatus = usize;
@@ -29,6 +29,7 @@ mod uefi_entry {
 
     const EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249; // "IBI SYST"
     const EFI_BOOT_SERVICES_SIGNATURE: u64 = 0x5652_4553_544F_4F42; // "BOOTSERV"
+    const EFI_RUNTIME_SERVICES_SIGNATURE: u64 = 0x5652_4553_544E_5552; // "RUNTSERV"
     const EFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 
     const ALLOCATE_ANY_PAGES: u32 = 0;
@@ -101,6 +102,28 @@ mod uefi_entry {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EfiTime {
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        pad1: u8,
+        nanosecond: u32,
+        timezone: i16,
+        daylight: u8,
+        pad2: u8,
+    }
+
+    #[repr(C)]
+    struct EfiRuntimeServices {
+        hdr: EfiTableHeader,
+        get_time: Option<extern "efiapi" fn(*mut EfiTime, *mut c_void) -> EfiStatus>,
+    }
+
+    #[repr(C)]
     struct EfiSystemTable {
         hdr: EfiTableHeader,
         firmware_vendor: *const u16,
@@ -111,7 +134,7 @@ mod uefi_entry {
         con_out: *mut EfiSimpleTextOutputProtocol,
         standard_error_handle: EfiHandle,
         std_err: *mut EfiSimpleTextOutputProtocol,
-        runtime_services: *mut c_void,
+        runtime_services: *mut EfiRuntimeServices,
         boot_services: *mut EfiBootServices,
         number_of_table_entries: usize,
         configuration_table: *const EfiConfigurationTable,
@@ -860,6 +883,28 @@ mod uefi_entry {
         con_print_u64(con_out, parsed.count as u64);
         con_print(con_out, " PT_LOAD segs); calling ExitBootServices...\n");
 
+        // Sample UTC wall-clock time from UEFI RuntimeServices->GetTime() BEFORE ExitBootServices
+        // so cloud VMs without a PL031 RTC (e.g. Hetzner CAX21 ACPI) still have exact UTC time.
+        let mut boot_unix_secs: u64 = 0;
+        if !st.runtime_services.is_null()
+            && (st.runtime_services as usize).is_multiple_of(8)
+        {
+            let rt = unsafe { &*st.runtime_services };
+            if rt.hdr.signature == EFI_RUNTIME_SERVICES_SIGNATURE
+                && (rt.hdr.header_size as usize) >= core::mem::size_of::<EfiRuntimeServices>()
+                && let Some(get_time) = rt.get_time
+            {
+                let mut t = EfiTime::default();
+                if get_time(&mut t, core::ptr::null_mut()) == EFI_SUCCESS
+                    && let Some(secs) = efi_time_to_unix_secs(
+                        t.year, t.month, t.day, t.hour, t.minute, t.second, t.timezone,
+                    )
+                {
+                    boot_unix_secs = secs;
+                }
+            }
+        }
+
         // 7. GetMemoryMap + ExitBootServices retry loop.
         //    Per UEFI 2.10 §7.4, once ExitBootServices has been invoked, NO other boot services
         //    (ConOut, FreePages, etc.) may be called even if ExitBootServices returns an error!
@@ -943,12 +988,13 @@ mod uefi_entry {
 
         // Populate static POST_EXIT_PLAN (inside our own image) for the stack-free MMU-off trampoline.
         let dtb_paddr = if dtb_len > 0 { DTB_STAGING_PADDR } else { 0 };
-        let boot_info = AlakirBootInfo::new(
+        let boot_info = AlakirBootInfo::new_with_time(
             RAM_BASE,
             ram_size,
             dtb_paddr,
             dtb_len as u64,
             BOOT_FLAG_UEFI,
+            boot_unix_secs,
         );
         let plan_ptr = core::ptr::addr_of_mut!(POST_EXIT_PLAN);
         unsafe {

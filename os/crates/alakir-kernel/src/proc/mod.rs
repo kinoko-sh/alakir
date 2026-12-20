@@ -39,6 +39,7 @@ pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 1024; // Per-process dynamic MM
 ///   strictly bounded below the ~104 MiB physical 4 KiB PMM zone (enforced globally at `SYS_SPAWN`).
 /// - On >= 256 MiB VPS RAM: scales proportionally (`wasm-sys` & `wasm-worker` up to 128 MiB each,
 ///   `tlsd` up to 64 MiB), still strictly no-overcommit globally.
+///
 /// Heapless services (`supervisor`, `blkd`, `client`, `netd`, `ingressd`) receive zero anonymous quota.
 fn anon_quota_pages_for(elf: ElfId) -> u64 {
     let ram_mib = pmm::ram_size_bytes() / (1024 * 1024);
@@ -292,8 +293,8 @@ impl Scheduler {
 
     fn quiesce_mmio(&self, pid: usize) {
         for cap in self.procs[pid].caps.iter() {
-            if let KernelCap::Mmio { pci_dev, .. } = *cap {
-                pci::disable_bus_master(pci_dev);
+            if let KernelCap::Mmio { pci_bdf, .. } = *cap {
+                pci::disable_bus_master(pci_bdf);
             }
         }
     }
@@ -899,11 +900,12 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 }
                 SYS_MAP_MMIO => {
                     match mem_sys::handle_sys_map_mmio(s, cur, CapSlot(a0), VirtAddr(a1)) {
-                        Ok((va, packed, mult, bar_bytes)) => {
+                        Ok((va, packed, mult, bar_bytes, dev_id)) => {
                             s.procs[cur].frame.x[0] = va;
                             s.procs[cur].frame.x[1] = packed;
                             s.procs[cur].frame.x[2] = mult;
                             s.procs[cur].frame.x[3] = bar_bytes;
+                            s.procs[cur].frame.x[4] = dev_id;
                         }
                         Err(e) => s.procs[cur].frame.x[0] = encode_result(Err(e)),
                     }

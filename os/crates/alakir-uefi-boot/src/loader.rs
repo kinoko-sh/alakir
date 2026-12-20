@@ -358,6 +358,102 @@ pub const fn ranges_disjoint(a_start: u64, a_end: u64, b_start: u64, b_end: u64)
     a_end <= b_start || b_end <= a_start
 }
 
+/// UEFI `EFI_UNSPECIFIED_TIMEZONE` (`0x07FF` = 2047): local time is already UTC / unspecified.
+pub const EFI_UNSPECIFIED_TIMEZONE: i16 = 0x07FF;
+
+#[inline]
+const fn is_gregorian_leap(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+#[inline]
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_gregorian_leap(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert a Gregorian calendar date/time from UEFI `EFI_TIME` into Unix epoch seconds
+/// using Howard Hinnant's branchless civil-from-days inverse algorithm.
+/// Enforces UEFI 2.10 §8.3 bounds (`1970..=9999`, exact Gregorian days-in-month) and rejects
+/// out-of-range calendar fields.
+pub const fn civil_to_unix_secs(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Option<u64> {
+    if year < 1970 || year > 9999 || month < 1 || month > 12 {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let sec = if second == 60 { 59 } else { second } as u64;
+    Some(
+        (days as u64) * 86_400
+            + (hour as u64) * 3_600
+            + (minute as u64) * 60
+            + sec,
+    )
+}
+
+/// Convert a full UEFI `EFI_TIME` (including `timezone: i16`) into UTC Unix epoch seconds.
+///
+/// Per UEFI 2.10 §8.3, `timezone` is either `EFI_UNSPECIFIED_TIMEZONE` (`0x07FF`, treated as UTC)
+/// or a signed offset in minutes (`-1440..=1440`) such that `UTC = LocalTime + timezone * 60`.
+pub const fn efi_time_to_unix_secs(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    timezone: i16,
+) -> Option<u64> {
+    let Some(local_secs) = civil_to_unix_secs(year, month, day, hour, minute, second) else {
+        return None;
+    };
+    if timezone == EFI_UNSPECIFIED_TIMEZONE || timezone == 0 {
+        return Some(local_secs);
+    }
+    if timezone < -1440 || timezone > 1440 {
+        return None;
+    }
+    let delta = (timezone as i64) * 60;
+    let adjusted = (local_secs as i64).checked_add(delta);
+    match adjusted {
+        Some(v) if v >= 0 => Some(v as u64),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +594,36 @@ mod tests {
         let mut low = elf.clone();
         write_ph(&mut low, 1, 6, 1536, 0x4000_0000, 512, 4096);
         assert_eq!(parse_kernel_elf(&low), Err(ElfError::OutOfBounds));
+    }
+
+    #[test]
+    fn uefi_efi_time_civil_to_unix_secs_vectors() {
+        assert_eq!(civil_to_unix_secs(1970, 1, 1, 0, 0, 0), Some(0));
+        assert_eq!(civil_to_unix_secs(2026, 1, 1, 0, 0, 0), Some(1_767_225_600));
+        assert_eq!(civil_to_unix_secs(2024, 2, 29, 12, 30, 45), Some(1_709_209_845));
+        assert_eq!(civil_to_unix_secs(1969, 12, 31, 23, 59, 59), None);
+        assert_eq!(civil_to_unix_secs(2026, 13, 1, 0, 0, 0), None);
+        assert_eq!(civil_to_unix_secs(2026, 1, 1, 24, 0, 0), None);
+        // Impossible Gregorian dates & out-of-spec years must be rejected.
+        assert_eq!(civil_to_unix_secs(2025, 2, 29, 0, 0, 0), None);
+        assert_eq!(civil_to_unix_secs(2100, 2, 29, 0, 0, 0), None);
+        assert_eq!(civil_to_unix_secs(2026, 4, 31, 0, 0, 0), None);
+        assert_eq!(civil_to_unix_secs(10000, 1, 1, 0, 0, 0), None);
+        // UEFI timezone adjustment: UTC = Local + timezone * 60 (e.g. UTC+2 has timezone = -120).
+        assert_eq!(
+            efi_time_to_unix_secs(2026, 1, 1, 0, 0, 0, EFI_UNSPECIFIED_TIMEZONE),
+            Some(1_767_225_600)
+        );
+        assert_eq!(
+            efi_time_to_unix_secs(2026, 1, 1, 2, 0, 0, -120),
+            Some(1_767_225_600)
+        );
+        assert_eq!(
+            efi_time_to_unix_secs(2025, 12, 31, 19, 0, 0, 300),
+            Some(1_767_225_600)
+        );
+        assert_eq!(efi_time_to_unix_secs(2026, 1, 1, 0, 0, 0, 1441), None);
+        assert_eq!(efi_time_to_unix_secs(2026, 1, 1, 0, 0, 0, -1441), None);
+        assert_eq!(efi_time_to_unix_secs(1970, 1, 1, 0, 0, 0, -60), None);
     }
 }

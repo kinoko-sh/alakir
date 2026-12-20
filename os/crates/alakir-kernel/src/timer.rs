@@ -10,26 +10,39 @@ const FALLBACK_EPOCH_SECS: u64 = 1_767_225_600;
 /// Reject RTC values older than `FALLBACK_EPOCH_SECS` (2026-01-01, strictly after Cluster PKI
 /// `not_before = 2025-01-01`) so misconfigured RTC hardware never triggers `CertNotValidYet`.
 const MIN_PLAUSIBLE_EPOCH_SECS: u64 = FALLBACK_EPOCH_SECS;
+/// Reject bus-float (`0xFFFF_FFFF` = Feb 2106) or corrupt future timestamps (`> 2099-12-31Z`)
+/// so bogus RTC values never cause instant `CertExpired` failures across all TLS/SigV4 checks.
+const MAX_PLAUSIBLE_EPOCH_SECS: u64 = 4_102_444_799;
 
 static BOOT_UNIX_MS: AtomicU64 = AtomicU64::new(FALLBACK_EPOCH_SECS * 1000);
 static BOOT_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Sample ARM PrimeCell PL031 `RTCDR` once after `TTBR1_EL1` maps `PL031_PHYS` and anchor
-/// `wall_clock_ms()` so UTC time advances monotonically with millisecond resolution from `CNTVCT_EL0`
-/// even on bare-metal/hypervisor boots where `CNTVCT_EL0` starts non-zero.
-pub fn init_wall_clock() -> (u64, bool) {
-    let raw_secs = unsafe { core::ptr::read_volatile((KERNEL_VMA_BASE + PL031_PHYS) as *const u32) }
-        as u64;
-    let from_rtc = raw_secs >= MIN_PLAUSIBLE_EPOCH_SECS;
-    let unix_secs = if from_rtc {
-        raw_secs
-    } else {
-        FALLBACK_EPOCH_SECS
-    };
+/// Anchor `wall_clock_ms()` using UEFI `RuntimeServices->GetTime()` (if provided via
+/// `AlakirBootInfo.boot_unix_secs`) or ARM PrimeCell PL031 `RTCDR` (ONLY when `allow_pl031` is
+/// true, avoiding an unmapped MMIO external abort on ACPI-only VMs without PL031), advancing
+/// monotonically with millisecond resolution from `CNTVCT_EL0`.
+pub fn init_wall_clock(uefi_unix_secs: u64, allow_pl031: bool) -> (u64, &'static str) {
+    let (unix_secs, source) =
+        if (MIN_PLAUSIBLE_EPOCH_SECS..=MAX_PLAUSIBLE_EPOCH_SECS).contains(&uefi_unix_secs) {
+            (uefi_unix_secs, "uefi-rtc")
+        } else if allow_pl031 {
+            let raw_secs =
+                unsafe { core::ptr::read_volatile((KERNEL_VMA_BASE + PL031_PHYS) as *const u32) }
+                    as u64;
+            if raw_secs != (u32::MAX as u64)
+                && (MIN_PLAUSIBLE_EPOCH_SECS..=MAX_PLAUSIBLE_EPOCH_SECS).contains(&raw_secs)
+            {
+                (raw_secs, "pl031")
+            } else {
+                (FALLBACK_EPOCH_SECS, "fallback")
+            }
+        } else {
+            (FALLBACK_EPOCH_SECS, "fallback")
+        };
     let anchor_uptime = uptime_ms();
     BOOT_UPTIME_MS.store(anchor_uptime, Ordering::Release);
     BOOT_UNIX_MS.store(unix_secs.saturating_mul(1000), Ordering::Release);
-    (unix_secs, from_rtc)
+    (unix_secs, source)
 }
 
 /// Real UTC wall-clock time in milliseconds since Unix epoch (monotonically non-decreasing).

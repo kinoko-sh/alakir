@@ -26,7 +26,9 @@ pub struct AlakirBootInfo {
     pub ram_size: u64,
     pub dtb_paddr: u64,
     pub dtb_size: u64,
-    pub reserved: u64,
+    /// Optional UTC Unix timestamp (seconds) sampled from UEFI `RuntimeServices->GetTime()`
+    /// before `ExitBootServices` (`0` if unavailable; used when PL031 RTC is absent in ACPI).
+    pub boot_unix_secs: u64,
     pub crc32c: u32,
     pub _pad: u32,
 }
@@ -34,8 +36,20 @@ pub struct AlakirBootInfo {
 const _: () = assert!(core::mem::size_of::<AlakirBootInfo>() == 64);
 
 impl AlakirBootInfo {
-    /// Construct and CRC32C-seal a new `AlakirBootInfo`.
+    /// Construct and CRC32C-seal a new `AlakirBootInfo` without a firmware timestamp.
     pub fn new(ram_base: u64, ram_size: u64, dtb_paddr: u64, dtb_size: u64, flags: u32) -> Self {
+        Self::new_with_time(ram_base, ram_size, dtb_paddr, dtb_size, flags, 0)
+    }
+
+    /// Construct and CRC32C-seal a new `AlakirBootInfo` with an optional UTC timestamp (`boot_unix_secs`).
+    pub fn new_with_time(
+        ram_base: u64,
+        ram_size: u64,
+        dtb_paddr: u64,
+        dtb_size: u64,
+        flags: u32,
+        boot_unix_secs: u64,
+    ) -> Self {
         let mut info = Self {
             magic: ALAKIR_BOOT_INFO_MAGIC,
             version: ALAKIR_BOOT_INFO_VERSION,
@@ -44,7 +58,7 @@ impl AlakirBootInfo {
             ram_size,
             dtb_paddr,
             dtb_size,
-            reserved: 0,
+            boot_unix_secs,
             crc32c: 0,
             _pad: 0,
         };
@@ -63,7 +77,7 @@ impl AlakirBootInfo {
         out[24..32].copy_from_slice(&self.ram_size.to_le_bytes());
         out[32..40].copy_from_slice(&self.dtb_paddr.to_le_bytes());
         out[40..48].copy_from_slice(&self.dtb_size.to_le_bytes());
-        out[48..56].copy_from_slice(&self.reserved.to_le_bytes());
+        out[48..56].copy_from_slice(&self.boot_unix_secs.to_le_bytes());
         out[56..60].copy_from_slice(&self.crc32c.to_le_bytes());
         out[60..64].copy_from_slice(&self._pad.to_le_bytes());
         out
@@ -84,10 +98,10 @@ impl AlakirBootInfo {
         let ram_size = u64::from_le_bytes(raw[24..32].try_into().ok()?);
         let dtb_paddr = u64::from_le_bytes(raw[32..40].try_into().ok()?);
         let dtb_size = u64::from_le_bytes(raw[40..48].try_into().ok()?);
-        let reserved = u64::from_le_bytes(raw[48..56].try_into().ok()?);
+        let boot_unix_secs = u64::from_le_bytes(raw[48..56].try_into().ok()?);
         let stored_crc = u32::from_le_bytes(raw[56..60].try_into().ok()?);
         let pad = u32::from_le_bytes(raw[60..64].try_into().ok()?);
-        if reserved != 0 || pad != 0 {
+        if pad != 0 {
             return None;
         }
         if crc32c(&raw[..56]) != stored_crc {
@@ -101,7 +115,7 @@ impl AlakirBootInfo {
             ram_size,
             dtb_paddr,
             dtb_size,
-            reserved,
+            boot_unix_secs,
             crc32c: stored_crc,
             _pad: pad,
         })
@@ -114,18 +128,23 @@ mod tests {
 
     #[test]
     fn boot_info_roundtrip_and_tamper_reject() {
-        let info = AlakirBootInfo::new(
+        let info = AlakirBootInfo::new_with_time(
             0x4000_0000,
             512 * 1024 * 1024,
             0x4000_0000,
             65536,
             BOOT_FLAG_UEFI,
+            1_797_786_239,
         );
         let mut bytes = info.to_bytes();
         assert_eq!(AlakirBootInfo::from_bytes(&bytes), Some(info));
+        assert_eq!(info.boot_unix_secs, 1_797_786_239);
 
-        // 1-bit tamper on ram_size must fail CRC32C check.
+        // 1-bit tamper on ram_size or boot_unix_secs must fail CRC32C check.
         bytes[25] ^= 0x01;
+        assert_eq!(AlakirBootInfo::from_bytes(&bytes), None);
+        bytes[25] ^= 0x01;
+        bytes[50] ^= 0x80;
         assert_eq!(AlakirBootInfo::from_bytes(&bytes), None);
     }
 }

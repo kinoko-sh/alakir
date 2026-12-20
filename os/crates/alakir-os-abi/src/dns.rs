@@ -342,6 +342,44 @@ pub fn decode_dns_a_response(
     }
 }
 
+/// Decode DHCPv4 Option 121 (RFC 3442 Classless Static Routes) and extract the default route
+/// (`0.0.0.0/0`) next-hop IPv4 gateway if present and unicast (used by Hetzner Cloud `/32` DHCP).
+pub fn parse_dhcp_option_121_default_gw(opt_data: &[u8]) -> Option<[u8; 4]> {
+    let mut pos = 0usize;
+    let mut default_gw: Option<[u8; 4]> = None;
+    while pos < opt_data.len() {
+        let width_bits = opt_data[pos];
+        pos += 1;
+        if width_bits > 32 {
+            return None;
+        }
+        let sig_octets = (width_bits as usize).div_ceil(8);
+        let needed = sig_octets.checked_add(4)?;
+        if pos.checked_add(needed)? > opt_data.len() {
+            return None;
+        }
+        let r_off = pos + sig_octets;
+        let router = [
+            opt_data[r_off],
+            opt_data[r_off + 1],
+            opt_data[r_off + 2],
+            opt_data[r_off + 3],
+        ];
+        if width_bits == 0
+            && default_gw.is_none()
+            && router != [0, 0, 0, 0]
+            && router != [255, 255, 255, 255]
+            && router[0] < 224
+            && router[0] != 0
+            && router[0] != 127
+        {
+            default_gw = Some(router);
+        }
+        pos += needed;
+    }
+    default_gw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +533,25 @@ mod tests {
             end -= 1;
         }
         end
+    }
+
+    #[test]
+    fn dhcp_option_121_hetzner_default_gw_decode_and_reject_malformed() {
+        let hetzner_opt121 = [
+            32, 172, 31, 1, 1, 0, 0, 0, 0, // 172.31.1.1/32 via 0.0.0.0
+            0, 172, 31, 1, 1, // 0.0.0.0/0 via 172.31.1.1
+        ];
+        assert_eq!(
+            parse_dhcp_option_121_default_gw(&hetzner_opt121),
+            Some([172, 31, 1, 1])
+        );
+        assert_eq!(parse_dhcp_option_121_default_gw(&[33, 0, 0, 0, 0]), None);
+        assert_eq!(parse_dhcp_option_121_default_gw(&[0, 172, 31, 1]), None);
+        assert_eq!(parse_dhcp_option_121_default_gw(&[0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            parse_dhcp_option_121_default_gw(&[0, 255, 255, 255, 255]),
+            None
+        );
+        assert_eq!(parse_dhcp_option_121_default_gw(&[0, 224, 0, 0, 1]), None);
     }
 }

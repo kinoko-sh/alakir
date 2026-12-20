@@ -19,7 +19,8 @@ pub enum KernelCap {
     Mmio {
         paddr: PhysAddr,
         pages: u32,
-        pci_dev: u8,
+        pci_bdf: u16,
+        device_id: u16,
         layout: VirtioPciLayout,
     },
     /// Shared RAM page(s) for zero-copy IPC buffers.

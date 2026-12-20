@@ -200,10 +200,11 @@ pub(super) fn handle_sys_map_mmio(
     cur: usize,
     cap_slot: CapSlot,
     target_va: VirtAddr,
-) -> Result<(u64, u64, u64, u64), SysError> {
+) -> Result<(u64, u64, u64, u64, u64), SysError> {
     let Some(KernelCap::Mmio {
         paddr,
         pages,
+        device_id,
         layout,
         ..
     }) = s.procs[cur].caps.get(cap_slot)
@@ -219,6 +220,7 @@ pub(super) fn handle_sys_map_mmio(
         layout.pack_offsets(),
         layout.notify_mult as u64,
         (pages as u64) * PAGE_SIZE,
+        device_id as u64,
     ))
 }
 

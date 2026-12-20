@@ -267,6 +267,12 @@ impl VirtioPciLayout {
     }
 }
 
+/// Modern VirtIO 1.0 PCI Device IDs exposed via `MappedMmio::device_id()`.
+pub const VIRTIO_PCI_DEV_NET: u16 = 0x1041;
+pub const VIRTIO_PCI_DEV_BLK: u16 = 0x1042;
+pub const VIRTIO_PCI_DEV_RNG: u16 = 0x1044;
+pub const VIRTIO_PCI_DEV_SCSI: u16 = 0x1048;
+
 /// Mapped hardware MMIO BAR returned exclusively by `user::map_mmio`.
 /// Fields are private so safe EL0 code cannot forge arbitrary MMIO addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +280,7 @@ pub struct MappedMmio {
     base: VirtAddr,
     bar_bytes: u64,
     layout: VirtioPciLayout,
+    device_id: u16,
 }
 
 impl MappedMmio {
@@ -290,6 +297,11 @@ impl MappedMmio {
     #[inline]
     pub const fn layout(&self) -> VirtioPciLayout {
         self.layout
+    }
+
+    #[inline]
+    pub const fn device_id(&self) -> u16 {
+        self.device_id
     }
 }
 
@@ -733,6 +745,7 @@ pub mod user {
         let packed_offsets: u64;
         let notify_mult: u64;
         let bar_bytes: u64;
+        let device_id: u64;
         unsafe {
             asm!(
                 "svc #0",
@@ -741,6 +754,7 @@ pub mod user {
                 inlateout("x1") target_va.0 => packed_offsets,
                 lateout("x2") notify_mult,
                 lateout("x3") bar_bytes,
+                lateout("x4") device_id,
                 options(nostack),
             );
         }
@@ -749,6 +763,7 @@ pub mod user {
             base,
             bar_bytes,
             layout: VirtioPciLayout::unpack(packed_offsets, notify_mult as u32),
+            device_id: device_id as u16,
         })
     }
 

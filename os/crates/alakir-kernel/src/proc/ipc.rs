@@ -51,14 +51,16 @@ pub(super) fn handle_sys_grant(
         KernelCap::Mmio {
             paddr,
             pages,
-            pci_dev,
+            pci_bdf,
+            device_id,
             layout,
         } => {
             move_src = true;
             KernelCap::Mmio {
                 paddr,
                 pages,
-                pci_dev,
+                pci_bdf,
+                device_id,
                 layout,
             }
         }

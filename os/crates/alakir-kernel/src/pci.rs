@@ -1,19 +1,30 @@
-//! Minimal PCIe ECAM Bus 0 discovery for modern VirtIO-PCI 1.0+ devices on QEMU `virt`.
+//! Multi-bus PCIe ECAM discovery (`Bus 0..15`, including `pcie-root-port` bridges) for modern
+//! VirtIO-PCI 1.0+ devices on QEMU `virt` and KVM ARM64 cloud VMs (e.g. Hetzner CAX21).
 //!
-//! Each discovered device is assigned a unique, 64 KiB-aligned MMIO BAR in `0x1000_0000+`
-//! so EL0 drivers (`blkd`, `netd`) receive strictly page-isolated hardware MMIO BARs.
-//! Note: full DMA isolation against a compromised Bus-Master driver requires an SMMU/IOMMU.
+//! Each discovered VirtIO device receives a unique, 64 KiB-isolated MMIO BAR inside EL1's
+//! 16 MiB PCI MMIO window (`0x1000_0000 .. 0x1100_0000`):
+//! - Bus `0` endpoints use `[0x1000_0000 .. 0x1010_0000)` (1 MiB, zero overlap with secondary buses)
+//! - Secondary bus `b in 1..16` endpoints behind a `pcie-root-port` bridge use dedicated 1 MiB
+//!   bridge window `[0x1000_0000 + b * 0x10_0000 .. +0x10_0000)`
+//!
+//! Security & firmware hygiene:
+//! - Pass 1 unconditionally quiesces EVERY device/function on Buses `0..15` (clearing IO/MEM/BM,
+//!   disabling INTx/MSI/MSI-X, clearing Expansion ROM BARs, and closing unused Type-1 bridges).
+//! - Pass 2 opens ONLY the exact parent `pcie-root-port` bridge for each claimed VirtIO device,
+//!   parks sibling MMIO BARs off `0x0000_0000`, performs a full VirtIO 1.0 hardware reset
+//!   (`common_cfg.device_status = 0`) BEFORE enabling `Bus Master`, and accepts both
+//!   `virtio-blk-pci` (`0x1042`) and `virtio-scsi-pci` (`0x1048`) as the storage controller.
 
-use alakir_syscall::{PhysAddr, VirtioPciLayout};
+use alakir_syscall::{
+    PhysAddr, VIRTIO_PCI_DEV_BLK, VIRTIO_PCI_DEV_NET, VIRTIO_PCI_DEV_RNG, VIRTIO_PCI_DEV_SCSI,
+    VirtioPciLayout,
+};
 
 use crate::cap::KernelCap;
-use crate::mmu::PCIE_ECAM_BASE;
+use crate::mmu::{PCIE_ECAM_BASE, PCIE_ECAM_BUSES};
 use crate::pmm::{PAGE_SIZE, checked_align_up, phys_to_virt};
 
 const PCI_VENDOR_VIRTIO: u16 = 0x1AF4;
-const PCI_DEV_VIRTIO_NET_MODERN: u16 = 0x1041;
-const PCI_DEV_VIRTIO_BLK_MODERN: u16 = 0x1042;
-const PCI_DEV_VIRTIO_RNG_MODERN: u16 = 0x1044;
 
 const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_CAP_ID_VENDOR: u8 = 0x09;
@@ -23,13 +34,13 @@ const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
-/// QEMU `virt` 32-bit PCI MMIO window mapped by EL1 (`mmu::PCI_MMIO_EL1_BASE .. +2 MiB`).
+/// QEMU `virt` / KVM 32-bit PCI MMIO window mapped by EL1 (`0x1000_0000 .. 0x1100_0000`, 16 MiB).
+/// Partitioned into sixteen 1 MiB slots: slot `b` belongs exclusively to PCI Bus `b` (`0..15`).
 const PCI_MMIO_WINDOW_BASE: u64 = 0x1000_0000;
-const PCI_MMIO_WINDOW_LIMIT: u64 = 0x1020_0000;
-/// Non-overlapping parking range inside QEMU `virt`'s 32-bit PCI MMIO window (`0x1020_0000..0x3EF0_0000`)
-/// for sibling VirtIO BARs (e.g. MSI-X BAR1) so enabled `MSE=1` devices never collide at `0x0000_0000`.
-const PCI_PARK_WINDOW_BASE: u64 = 0x1020_0000;
-const PCI_PARK_WINDOW_LIMIT: u64 = 0x3EF0_0000;
+const PCI_BUS_WINDOW_STRIDE: u64 = 0x10_0000; // 1 MiB (matches PCI-to-PCI bridge 1 MiB granularity)
+/// Upper parking range inside QEMU `virt`'s 32-bit PCI MMIO space for Bus-0 sibling BARs.
+const PCI_BUS0_PARK_BASE: u64 = 0x1100_0000;
+const PCI_BUS0_PARK_LIMIT: u64 = 0x3EF0_0000;
 const BAR_ISOLATION_STRIDE: u64 = 0x1_0000; // 64 KiB isolation between device BARs
 const MAX_MMIO_BAR_BYTES: u64 = 32 * PAGE_SIZE; // Matches proc::MAX_ALLOC_PAGES (128 KiB)
 const VIRTIO_COMMON_DEVICE_STATUS_OFF: u64 = 0x14;
@@ -40,20 +51,47 @@ pub struct DiscoveredDevices {
     pub rng: Option<KernelCap>,
 }
 
+#[inline]
+const fn pack_bdf(bus: u8, dev: u8, func: u8) -> u16 {
+    ((bus as u16) << 8) | (((dev & 0x1F) as u16) << 3) | ((func & 0x07) as u16)
+}
+
+#[inline]
+const fn unpack_bdf(bdf: u16) -> (u8, u8, u8) {
+    ((bdf >> 8) as u8, ((bdf >> 3) & 0x1F) as u8, (bdf & 0x07) as u8)
+}
+
 struct PciFunc {
     base: usize,
 }
 
 impl PciFunc {
-    fn bus0_dev_func(dev: u8, func: u8) -> Self {
-        let pa = PCIE_ECAM_BASE.add(((dev as u64) << 15) | ((func as u64) << 12));
+    fn ecam(bus: u8, dev: u8, func: u8) -> Self {
+        let off = ((bus as u64) << 20) | ((dev as u64) << 15) | ((func as u64) << 12);
+        let pa = PCIE_ECAM_BASE.add(off);
         Self {
             base: phys_to_virt(pa) as usize,
         }
     }
 
-    fn bus0_dev(dev: u8) -> Self {
-        Self::bus0_dev_func(dev, 0)
+    fn r8(&self, off: usize) -> u8 {
+        unsafe { core::ptr::read_volatile((self.base + off) as *const u8) }
+    }
+
+    fn r16(&self, off: usize) -> u16 {
+        unsafe { core::ptr::read_volatile((self.base + off) as *const u16) }
+    }
+
+    fn w16(&self, off: usize, v: u16) {
+        unsafe { core::ptr::write_volatile((self.base + off) as *mut u16, v) }
+    }
+
+    fn r32(&self, off: usize) -> u32 {
+        unsafe { core::ptr::read_volatile((self.base + off) as *const u32) }
+    }
+
+    fn w32(&self, off: usize, v: u32) {
+        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, v) }
     }
 
     /// Clear PCI MSI (Cap `0x05`) and MSI-X (Cap `0x11`) enable bits so firmware-configured
@@ -84,9 +122,14 @@ impl PciFunc {
     }
 
     /// Park any non-selected MMIO BARs (such as VirtIO's BAR1 MSI-X table) at unique addresses in
-    /// `[PCI_PARK_WINDOW_BASE .. PCI_PARK_WINDOW_LIMIT)` so enabling `MSE=1` never causes BAR
-    /// collisions at PA `0x0000_0000`.
-    fn park_sibling_bars(&self, skip_bar: u8, skip_64bit: bool, park_pa: &mut u64) {
+    /// `[park_pa .. park_limit)` so enabling `MSE=1` never causes BAR collisions at PA `0x0000_0000`.
+    fn park_sibling_bars(
+        &self,
+        skip_bar: u8,
+        skip_64bit: bool,
+        park_pa: &mut u64,
+        park_limit: u64,
+    ) {
         let mut b: u8 = 0;
         while b < 6 {
             if b == skip_bar {
@@ -96,7 +139,6 @@ impl PciFunc {
             let reg = 0x10 + (b as usize) * 4;
             let orig_lo = self.r32(reg);
             if (orig_lo & 0x1) != 0 {
-                // I/O BAR (unused, I/O space stays disabled).
                 b += 1;
                 continue;
             }
@@ -114,14 +156,13 @@ impl PciFunc {
                     let align = sz.max(BAR_ISOLATION_STRIDE);
                     if let Some(pa) = checked_align_up(*park_pa, align)
                         && let Some(end) = pa.checked_add(sz)
-                        && end <= PCI_PARK_WINDOW_LIMIT
+                        && end <= park_limit
                     {
                         self.w32(reg, pa as u32);
                         if is_64 {
                             self.w32(reg + 4, (pa >> 32) as u32);
                         }
-                        *park_pa = checked_align_up(end, BAR_ISOLATION_STRIDE)
-                            .unwrap_or(PCI_PARK_WINDOW_LIMIT);
+                        *park_pa = checked_align_up(end, BAR_ISOLATION_STRIDE).unwrap_or(park_limit);
                         b += if is_64 { 2 } else { 1 };
                         continue;
                     }
@@ -135,32 +176,63 @@ impl PciFunc {
         }
     }
 
-    fn r8(&self, off: usize) -> u8 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u8) }
+    /// Close a Type-1 `pcie-root-port` bridge completely (IO/MEM/BM off, all windows closed).
+    fn close_bridge(&self) {
+        let cmd = self.r16(0x04);
+        self.w16(0x04, (cmd & !0x0007) | (1 << 10));
+        self.disable_msi_msix();
+        // Close 16-bit + 32-bit I/O window (`limit < base`).
+        self.w16(0x1C, 0x00F0);
+        self.w32(0x30, 0);
+        // Close 32-bit non-prefetchable and 64-bit prefetchable memory windows (`limit < base`).
+        self.w32(0x20, 0x0000_FFF0);
+        self.w32(0x24, 0x0000_FFF0);
+        self.w32(0x28, 0);
+        self.w32(0x2C, 0);
+        // Clear Option ROM BAR and Bridge Control (VGA/ISA forwarding bits).
+        self.w32(0x38, 0);
+        self.w16(0x3E, 0);
     }
 
-    fn r16(&self, off: usize) -> u16 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u16) }
-    }
-
-    fn w16(&self, off: usize, v: u16) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u16, v) }
-    }
-
-    fn r32(&self, off: usize) -> u32 {
-        unsafe { core::ptr::read_volatile((self.base + off) as *const u32) }
-    }
-
-    fn w32(&self, off: usize, v: u32) {
-        unsafe { core::ptr::write_volatile((self.base + off) as *mut u32, v) }
+    /// Open a Type-1 `pcie-root-port` bridge's 32-bit non-prefetchable Memory Window (`0x20`)
+    /// over `[win_base .. win_base + 1 MiB)` and enable Memory Space + Bus Master + INTx Disable.
+    /// Returns `true` if the bridge was newly opened (was not already forwarding Memory Space).
+    fn open_bridge_window(&self, win_base: u64) -> bool {
+        let was_open = (self.r16(0x04) & (1 << 1)) != 0;
+        let win_limit = win_base + PCI_BUS_WINDOW_STRIDE - 1;
+        // Close I/O window and Bridge Control VGA/ISA forwarding.
+        self.w16(0x1C, 0x00F0);
+        self.w32(0x30, 0);
+        self.w16(0x3E, 0);
+        // PCI-to-PCI bridge 0x20: bits [15:4] = base[31:20], bits [31:20] = limit[31:20].
+        let mem_base_limit = (((win_limit >> 16) as u32) & 0xFFF0) << 16
+            | (((win_base >> 16) as u32) & 0xFFF0);
+        self.w32(0x20, mem_base_limit);
+        // Keep Prefetchable Memory Window closed (`limit < base`) so all BARs stay in 32-bit EL1 space.
+        self.w32(0x24, 0x0000_FFF0);
+        self.w32(0x28, 0);
+        self.w32(0x2C, 0);
+        // Clear any bridge BAR0/BAR1 (unused by AlakirOS) so it cannot alias downstream BARs.
+        self.w32(0x10, 0);
+        self.w32(0x14, 0);
+        let cmd = self.r16(0x04);
+        self.w16(0x04, (cmd & !0x0007) | (1 << 1) | (1 << 2) | (1 << 10));
+        !was_open
     }
 
     /// Walk PCI capability list for modern VirtIO-PCI caps and assign a page-isolated BAR.
+    #[allow(clippy::too_many_arguments)]
     fn configure_virtio_bar(
         &self,
+        bus: u8,
         dev: u8,
+        func: u8,
+        device_id: u16,
         next_mmio_pa: &mut u64,
+        mmio_limit: u64,
         park_mmio_pa: &mut u64,
+        park_limit: u64,
+        parent_bridge: Option<(u8, u8)>,
         require_device_cfg: bool,
     ) -> Option<KernelCap> {
         // Only handle standard Type-0 PCI endpoints.
@@ -172,7 +244,6 @@ impl PciFunc {
             return None; // No capabilities list
         }
 
-        // Track `(bar, offset, length)` for the first usable instance of each VirtIO cap.
         let mut common: Option<(u8, u16, u32)> = None;
         let mut notify: Option<(u8, u16, u32, u32)> = None;
         let mut isr: Option<(u8, u16, u32)> = None;
@@ -232,13 +303,12 @@ impl PciFunc {
             None => return None,
         };
 
-        // All present VirtIO capability windows must reside on the same BAR.
         if notify_bar != bar_idx || isr_bar != bar_idx || device_bar != bar_idx {
             return None;
         }
 
         let orig_cmd = self.r16(0x04);
-        self.w16(0x04, orig_cmd & !0x3);
+        self.w16(0x04, orig_cmd & !0x7);
 
         let bar_reg = 0x10 + (bar_idx as usize) * 4;
         let orig_lo = self.r32(bar_reg);
@@ -248,7 +318,6 @@ impl PciFunc {
         }
         let is_64bit = (orig_lo & 0x6) == 0x4;
         if is_64bit && bar_idx > 4 {
-            // BAR5 cannot be 64-bit without overwriting CardBus CIS at 0x28.
             self.w16(0x04, orig_cmd);
             return None;
         }
@@ -262,7 +331,6 @@ impl PciFunc {
             self.w16(0x04, orig_cmd);
         };
 
-        // Size full 32-bit or 64-bit BAR mask.
         self.w32(bar_reg, 0xFFFF_FFFF);
         if is_64bit {
             self.w32(bar_reg + 4, 0xFFFF_FFFF);
@@ -284,7 +352,6 @@ impl PciFunc {
             return None;
         }
 
-        // Validate every VirtIO cap window + minimum struct size fits inside `bar_size`.
         let cap_fits = |off: u16, len: u32, min_bytes: u64| -> bool {
             let need = (len as u64).max(min_bytes);
             (off as u64).checked_add(need).is_some_and(|e| e <= bar_size)
@@ -307,7 +374,7 @@ impl PciFunc {
             restore_and_fail();
             return None;
         };
-        if bar_end > PCI_MMIO_WINDOW_LIMIT {
+        if bar_end > mmio_limit {
             restore_and_fail();
             return None;
         }
@@ -317,8 +384,17 @@ impl PciFunc {
         };
         *next_mmio_pa = next_cursor;
 
+        // If behind a Bus-0 `pcie-root-port` bridge, open that bridge's dedicated 1 MiB MMIO window
+        // BEFORE accessing the endpoint's `common_cfg` for hardware reset!
+        let opened_parent_bridge = if let Some((b_dev, b_func)) = parent_bridge {
+            let win_base = PCI_MMIO_WINDOW_BASE + (bus as u64) * PCI_BUS_WINDOW_STRIDE;
+            PciFunc::ecam(0, b_dev, b_func).open_bridge_window(win_base)
+        } else {
+            false
+        };
+
         self.disable_msi_msix();
-        self.park_sibling_bars(bar_idx, is_64bit, park_mmio_pa);
+        self.park_sibling_bars(bar_idx, is_64bit, park_mmio_pa, park_limit);
 
         self.w32(bar_reg, bar_pa as u32);
         if is_64bit {
@@ -327,13 +403,13 @@ impl PciFunc {
 
         // Enable Memory Space (bit 1) + INTx Disable (bit 10) WITHOUT Bus Master first,
         // then perform a full VirtIO 1.0 hardware reset (`device_status = 0`) so no firmware
-        // (e.g. EDK2 VirtioBlkDxe/VirtioNetDxe) VirtQueues can DMA into reclaimed EL1/EL0 RAM!
+        // (e.g. EDK2 VirtioScsiDxe/VirtioBlkDxe/VirtioNetDxe) VirtQueues can DMA into EL1/EL0 RAM!
         let cmd_mem_only = (orig_cmd & !0x0007) | (1 << 1) | (1 << 10);
         self.w16(0x04, cmd_mem_only);
 
-        let status_ptr = phys_to_virt(
-            PhysAddr(bar_pa + u64::from(common_off) + VIRTIO_COMMON_DEVICE_STATUS_OFF),
-        );
+        let status_ptr = phys_to_virt(PhysAddr(
+            bar_pa + u64::from(common_off) + VIRTIO_COMMON_DEVICE_STATUS_OFF,
+        ));
         unsafe { core::ptr::write_volatile(status_ptr, 0u8) };
         let mut reset_ok = false;
         for _ in 0..100_000u32 {
@@ -345,6 +421,9 @@ impl PciFunc {
         }
         if !reset_ok {
             restore_and_fail();
+            if opened_parent_bridge && let Some((b_dev, b_func)) = parent_bridge {
+                PciFunc::ecam(0, b_dev, b_func).close_bridge();
+            }
             return None;
         }
         unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
@@ -355,7 +434,8 @@ impl PciFunc {
         Some(KernelCap::Mmio {
             paddr: PhysAddr(bar_pa),
             pages: (bar_size / PAGE_SIZE) as u32,
-            pci_dev: dev,
+            pci_bdf: pack_bdf(bus, dev, func),
+            device_id,
             layout: VirtioPciLayout {
                 common_off,
                 notify_off,
@@ -368,9 +448,10 @@ impl PciFunc {
 }
 
 /// Disable Memory Space and Bus Master on a PCI device when its owning driver exits or faults.
-pub fn disable_bus_master(pci_dev: u8) {
-    if pci_dev < 32 {
-        let f = PciFunc::bus0_dev(pci_dev);
+pub fn disable_bus_master(pci_bdf: u16) {
+    let (bus, dev, func) = unpack_bdf(pci_bdf);
+    if (bus as usize) < PCIE_ECAM_BUSES && dev < 32 && func < 8 {
+        let f = PciFunc::ecam(bus, dev, func);
         let cmd = f.r16(0x04);
         f.w16(0x04, cmd & !0x0006);
     }
@@ -392,71 +473,205 @@ pub fn read_trusted_cluster_cfg(net_cap: &KernelCap) -> (u64, u8) {
     (1u64, 1u8)
 }
 
-/// Scan PCIe Bus 0 for modern VirtIO-PCI Block, Net, and RNG devices, assigning isolated BARs.
-/// Quiesces EVERY Bus-0 function (including multi-function `func 1..7`, Type-1 bridges, MSI/MSI-X,
-/// and Expansion ROM BARs) before reassigning BARs inside `0x1000_0000..0x1020_0000`.
+/// Scan PCIe Buses `0..15` (including devices behind Bus-0 `pcie-root-port` bridges) for modern
+/// VirtIO-PCI Block/SCSI, Net, and RNG devices, assigning 64 KiB-isolated BARs.
 pub fn probe_virtio_pci() -> DiscoveredDevices {
-    // Pass 1: unconditionally quiesce all Bus-0 devices/functions & bridges so no firmware-enabled
-    // DMA, MSI/MSI-X, Option ROM, or bridge memory window can fire or alias our 2 MiB MMIO window.
+    let mut bridge_for_bus: [Option<(u8, u8)>; PCIE_ECAM_BUSES] = [None; PCIE_ECAM_BUSES];
+
+    // Pass 1a: deterministically enumerate all Bus-0 Type-1 bridges (assigning clean non-overlapping
+    // secondary/subordinate bus numbers `1..15` so both firmware-padded hotplug bridges and
+    // unconfigured `-kernel` root ports work identically) and quiesce every function on Bus 0
+    // (skipping the PCIe Host Bridge `class=0x06, subclass=0x00`).
+    let mut next_sec_bus: u8 = 1;
     for dev in 0..32u8 {
-        let f0 = PciFunc::bus0_dev_func(dev, 0);
+        let f0 = PciFunc::ecam(0, dev, 0);
         if f0.r16(0x00) == 0xFFFF {
             continue;
         }
-        let multi_fn = (f0.r8(0x0E) & 0x80) != 0;
-        let max_func = if multi_fn { 8u8 } else { 1u8 };
+        let max_func = if (f0.r8(0x0E) & 0x80) != 0 { 8u8 } else { 1u8 };
         for func in 0..max_func {
-            let f = PciFunc::bus0_dev_func(dev, func);
+            let f = PciFunc::ecam(0, dev, func);
             if f.r16(0x00) == 0xFFFF {
                 continue;
             }
-            let cmd = f.r16(0x04);
-            f.w16(0x04, (cmd & !0x0007) | (1 << 10));
-            f.disable_msi_msix();
+            let base_class = f.r8(0x0B);
+            let sub_class = f.r8(0x0A);
             let hdr_type = f.r8(0x0E) & 0x7F;
-            if hdr_type == 0 {
-                // Clear Expansion ROM BAR (e.g. QEMU virtio-net PXE Option ROM).
-                f.w32(0x30, 0);
-            } else if hdr_type == 1 {
-                // Disable Type-1 PCI-to-PCI bridge Memory & Prefetchable windows (limit < base)
-                // and Expansion ROM BAR.
-                f.w32(0x20, 0x0000_FFF0);
-                f.w32(0x24, 0x0000_FFF0);
-                f.w32(0x28, 0);
-                f.w32(0x2C, 0);
-                f.w32(0x38, 0);
+            if hdr_type == 1 {
+                f.close_bridge();
+                if (next_sec_bus as usize) < PCIE_ECAM_BUSES {
+                    let b = next_sec_bus;
+                    next_sec_bus += 1;
+                    // Program Primary=0, Secondary=b, Subordinate=b (keeping latency timer 0).
+                    f.w32(0x18, (u32::from(b) << 16) | (u32::from(b) << 8));
+                    bridge_for_bus[b as usize] = Some((dev, func));
+                } else {
+                    // Beyond our 16-bus ECAM map: keep secondary/subordinate buses unrouted.
+                    f.w32(0x18, 0);
+                }
+            } else if !(base_class == 0x06 && sub_class == 0x00) {
+                let cmd = f.r16(0x04);
+                f.w16(0x04, (cmd & !0x0007) | (1 << 10));
+                f.disable_msi_msix();
+                if hdr_type == 0 {
+                    f.w32(0x30, 0);
+                }
             }
         }
     }
 
-    let mut next_mmio_pa = PCI_MMIO_WINDOW_BASE;
-    let mut park_mmio_pa = PCI_PARK_WINDOW_BASE;
+    // Pass 1b: quiesce every downstream function behind discovered Bus-0 root ports (Buses 1..15).
+    for bus in 1..(PCIE_ECAM_BUSES as u8) {
+        if bridge_for_bus[bus as usize].is_none() {
+            continue;
+        }
+        for dev in 0..32u8 {
+            let f0 = PciFunc::ecam(bus, dev, 0);
+            if f0.r16(0x00) == 0xFFFF {
+                continue;
+            }
+            let max_func = if (f0.r8(0x0E) & 0x80) != 0 { 8u8 } else { 1u8 };
+            for func in 0..max_func {
+                let f = PciFunc::ecam(bus, dev, func);
+                if f.r16(0x00) == 0xFFFF {
+                    continue;
+                }
+                let hdr_type = f.r8(0x0E) & 0x7F;
+                if hdr_type == 1 {
+                    f.close_bridge();
+                } else {
+                    let cmd = f.r16(0x04);
+                    f.w16(0x04, (cmd & !0x0007) | (1 << 10));
+                    f.disable_msi_msix();
+                    if hdr_type == 0 {
+                        f.w32(0x30, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: claim modern VirtIO-Blk (or VirtIO-SCSI fallback), VirtIO-Net, and VirtIO-RNG
+    // across Bus 0 and all discovered root-port secondary buses (1..15).
+    // Track per-bus active & sibling-park cursors persistently across Pass 2 and `scsi_candidate`
+    // so two VirtIO devices sharing one bus can NEVER collide.
+    let mut bus_next_pa = [0u64; PCIE_ECAM_BUSES];
+    let mut bus_active_limit = [0u64; PCIE_ECAM_BUSES];
+    let mut bus_park_pa = [0u64; PCIE_ECAM_BUSES];
+    let mut bus_park_limit = [0u64; PCIE_ECAM_BUSES];
+    for b in 0..PCIE_ECAM_BUSES {
+        let win_base = PCI_MMIO_WINDOW_BASE + (b as u64) * PCI_BUS_WINDOW_STRIDE;
+        bus_next_pa[b] = win_base;
+        if b == 0 {
+            bus_active_limit[b] = win_base + PCI_BUS_WINDOW_STRIDE;
+            bus_park_pa[b] = PCI_BUS0_PARK_BASE;
+            bus_park_limit[b] = PCI_BUS0_PARK_LIMIT;
+        } else {
+            // Secondary buses split their 1 MiB window cleanly: lower 512 KiB active, upper 512 KiB parked.
+            bus_active_limit[b] = win_base + (PCI_BUS_WINDOW_STRIDE / 2);
+            bus_park_pa[b] = win_base + (PCI_BUS_WINDOW_STRIDE / 2);
+            bus_park_limit[b] = win_base + PCI_BUS_WINDOW_STRIDE;
+        }
+    }
+
     let mut found = DiscoveredDevices {
         blk: None,
         net: None,
         rng: None,
     };
+    let mut scsi_candidate: Option<(u8, u8, u8)> = None;
 
-    for dev in 0..32u8 {
-        let f = PciFunc::bus0_dev(dev);
-        let vendor = f.r16(0x00);
-        if vendor != PCI_VENDOR_VIRTIO {
+    for bus in 0..(PCIE_ECAM_BUSES as u8) {
+        let b = bus as usize;
+        if bus > 0 && bridge_for_bus[b].is_none() {
             continue;
         }
-        let device = f.r16(0x02);
-        match device {
-            PCI_DEV_VIRTIO_BLK_MODERN if found.blk.is_none() => {
-                found.blk = f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, true);
+        let parent_bridge = if bus > 0 { bridge_for_bus[b] } else { None };
+
+        for dev in 0..32u8 {
+            let f0 = PciFunc::ecam(bus, dev, 0);
+            if f0.r16(0x00) == 0xFFFF {
+                continue;
             }
-            PCI_DEV_VIRTIO_NET_MODERN if found.net.is_none() => {
-                found.net = f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, true);
+            let max_func = if (f0.r8(0x0E) & 0x80) != 0 { 8u8 } else { 1u8 };
+            for func in 0..max_func {
+                let f = PciFunc::ecam(bus, dev, func);
+                if f.r16(0x00) != PCI_VENDOR_VIRTIO {
+                    continue;
+                }
+                let device = f.r16(0x02);
+                match device {
+                    VIRTIO_PCI_DEV_BLK if found.blk.is_none() => {
+                        found.blk = f.configure_virtio_bar(
+                            bus,
+                            dev,
+                            func,
+                            device,
+                            &mut bus_next_pa[b],
+                            bus_active_limit[b],
+                            &mut bus_park_pa[b],
+                            bus_park_limit[b],
+                            parent_bridge,
+                            true,
+                        );
+                    }
+                    VIRTIO_PCI_DEV_SCSI if scsi_candidate.is_none() => {
+                        scsi_candidate = Some((bus, dev, func));
+                    }
+                    VIRTIO_PCI_DEV_NET if found.net.is_none() => {
+                        found.net = f.configure_virtio_bar(
+                            bus,
+                            dev,
+                            func,
+                            device,
+                            &mut bus_next_pa[b],
+                            bus_active_limit[b],
+                            &mut bus_park_pa[b],
+                            bus_park_limit[b],
+                            parent_bridge,
+                            true,
+                        );
+                    }
+                    VIRTIO_PCI_DEV_RNG if found.rng.is_none() => {
+                        found.rng = f.configure_virtio_bar(
+                            bus,
+                            dev,
+                            func,
+                            device,
+                            &mut bus_next_pa[b],
+                            bus_active_limit[b],
+                            &mut bus_park_pa[b],
+                            bus_park_limit[b],
+                            parent_bridge,
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
             }
-            PCI_DEV_VIRTIO_RNG_MODERN if found.rng.is_none() => {
-                found.rng =
-                    f.configure_virtio_bar(dev, &mut next_mmio_pa, &mut park_mmio_pa, false);
-            }
-            _ => {}
         }
+    }
+
+    // If no `virtio-blk-pci` (`0x1042`) was found, attach `virtio-scsi-pci` (`0x1048`) as the block
+    // controller using that bus's persistent cursor so it never collides with sibling devices!
+    if found.blk.is_none()
+        && let Some((bus, dev, func)) = scsi_candidate
+    {
+        let b = bus as usize;
+        let parent_bridge = if bus > 0 { bridge_for_bus[b] } else { None };
+        let f = PciFunc::ecam(bus, dev, func);
+        found.blk = f.configure_virtio_bar(
+            bus,
+            dev,
+            func,
+            VIRTIO_PCI_DEV_SCSI,
+            &mut bus_next_pa[b],
+            bus_active_limit[b],
+            &mut bus_park_pa[b],
+            bus_park_limit[b],
+            parent_bridge,
+            true,
+        );
     }
 
     found

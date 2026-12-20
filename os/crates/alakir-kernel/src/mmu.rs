@@ -40,10 +40,12 @@ const PTE_SW_ANON: u64 = 1 << 56;
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const BLOCK_2M: u64 = 2 * 1024 * 1024;
 
-/// QEMU `virt` PCIe ECAM Bus 0 base (2 MiB covers all 32 devices on Bus 0).
+/// QEMU `virt` / KVM PCIe ECAM base (16 MiB mapped in EL1 covers Buses `0..15`).
 pub const PCIE_ECAM_BASE: PhysAddr = PhysAddr(0x0040_1000_0000);
-/// QEMU `virt` 32-bit PCI MMIO BAR window mapped in EL1 (2 MiB covers 32 isolated 64 KiB BARs).
+pub const PCIE_ECAM_BUSES: usize = 16;
+/// QEMU `virt` / KVM 32-bit PCI MMIO BAR window mapped in EL1 (16 MiB covers Bus 0 + root-port Buses 1..15).
 pub const PCI_MMIO_EL1_BASE: PhysAddr = PhysAddr(0x1000_0000);
+pub const PCI_MMIO_EL1_BLOCKS_2M: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PagePerm {
@@ -528,9 +530,11 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
         .expect("map GICD");
     }
 
-    // QEMU `virt` GICv3 Redistributors (0x080A_0000, 128 KiB per CPU).
+    // QEMU `virt` / Ampere Altra GICv3/v4 Redistributors (0x080A_0000).
+    // Map `2 * GICR_STRIDE` (256 KiB) per CPU (clamped to the GICR aperture below UART 0x0900_0000)
+    // so both GICv3 (128 KiB/CPU) and GICv4 (`GICR_TYPER.VLPIS == 1`, 256 KiB/CPU) fit safely.
     let cpus = num_cpus.clamp(1, MAX_CPUS);
-    let gicr_bytes = (cpus as u64) * GICR_STRIDE;
+    let gicr_bytes = ((cpus as u64) * 2 * GICR_STRIDE).min(0x00F6_0000);
     let gicr_pages = gicr_bytes / PAGE_SIZE;
     for i in 0..gicr_pages {
         pt.map_page(
@@ -558,21 +562,27 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
         *top_slot = stack_base + CPU_STACK_BYTES;
     }
 
-    // QEMU `virt` PCIe ECAM Bus 0 (2 MiB Device-nGnRnE) for EL1 PCI discovery only.
-    pt.map_2m_block(
-        VirtAddr(KERNEL_VMA_BASE + PCIE_ECAM_BASE.as_u64()),
-        PCIE_ECAM_BASE,
-        PagePerm::KernelDevice,
-    )
-    .expect("map PCIe ECAM");
+    // QEMU `virt` / KVM PCIe ECAM Buses 0..15 (16 MiB = 8 x 2 MiB Device-nGnRnE) for EL1 PCI discovery.
+    for i in 0..(PCIE_ECAM_BUSES / 2) {
+        let pa = PCIE_ECAM_BASE.add((i as u64) * BLOCK_2M);
+        pt.map_2m_block(
+            VirtAddr(KERNEL_VMA_BASE + pa.as_u64()),
+            pa,
+            PagePerm::KernelDevice,
+        )
+        .expect("map PCIe ECAM");
+    }
 
-    // QEMU `virt` PCI MMIO BAR window (2 MiB Device-nGnRnE) for EL1 VirtIO-RNG & MAC readback.
-    pt.map_2m_block(
-        VirtAddr(KERNEL_VMA_BASE + PCI_MMIO_EL1_BASE.as_u64()),
-        PCI_MMIO_EL1_BASE,
-        PagePerm::KernelDevice,
-    )
-    .expect("map PCI MMIO window");
+    // QEMU `virt` / KVM 32-bit PCI MMIO BAR window (16 MiB = 8 x 2 MiB Device-nGnRnE) for EL1 VirtIO reset/RNG/MAC.
+    for i in 0..PCI_MMIO_EL1_BLOCKS_2M {
+        let pa = PCI_MMIO_EL1_BASE.add((i as u64) * BLOCK_2M);
+        pt.map_2m_block(
+            VirtAddr(KERNEL_VMA_BASE + pa.as_u64()),
+            pa,
+            PagePerm::KernelDevice,
+        )
+        .expect("map PCI MMIO window");
+    }
 
     let text_start = VirtAddr((&raw const __text_start) as u64);
     let text_end = VirtAddr((&raw const __text_end) as u64);

@@ -101,7 +101,12 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
     pmm::init(kernel_end_phys, topo.ram_size);
     let (gicr_bytes, stack_tops) = mmu::install_kernel_wx_tables(topo.cpu_count);
     MAPPED_GICR_BYTES.store(gicr_bytes, Ordering::Release);
-    let (boot_unix_secs, from_rtc) = timer::init_wall_clock();
+    // Quiesce ALL firmware-enabled PCIe devices (Buses 0..15) and reset VirtIO controllers
+    // IMMEDIATELY after TTBR1_EL1 maps ECAM/MMIO, BEFORE reclaiming UEFI BootServicesData
+    // frames in PMM self-tests or EL0 runs so lingering UEFI DMA rings can never corrupt RAM!
+    let devs = pci::probe_virtio_pci();
+    let allow_pl031 = !topo.from_uefi || topo.from_dtb;
+    let (boot_unix_secs, rtc_src) = timer::init_wall_clock(topo.boot_unix_secs, allow_pl031);
     gic::init_distributor();
     gic::init_cpu(gicr_bytes);
     kprintln!(
@@ -111,7 +116,7 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
         pmm::total_4k_frames(),
         pmm::free_contig_frames(),
         boot_unix_secs,
-        if from_rtc { "pl031" } else { "fallback" }
+        rtc_src
     );
 
     pmm::run_self_tests();
@@ -207,15 +212,27 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
         after_zero_leak
     );
 
-    // Discover page-isolated VirtIO-PCI devices (blk, net, rng) over PCIe ECAM Bus 0.
-    let devs = pci::probe_virtio_pci();
+    // Report page-isolated VirtIO-PCI devices (already quiesced & reset at boot).
     match devs.blk {
-        Some(KernelCap::Mmio { paddr, pages, .. }) => kprintln!(
-            "EL1: discovered virtio-blk-pci BAR at {:#x} ({} pages)",
-            paddr.as_u64(),
-            pages
-        ),
-        _ => panic!("no modern virtio-blk-pci device found on PCIe bus 0"),
+        Some(KernelCap::Mmio {
+            paddr,
+            pages,
+            device_id,
+            ..
+        }) => {
+            let name = if device_id == alakir_syscall::VIRTIO_PCI_DEV_SCSI {
+                "virtio-scsi-pci"
+            } else {
+                "virtio-blk-pci"
+            };
+            kprintln!(
+                "EL1: discovered {} BAR at {:#x} ({} pages)",
+                name,
+                paddr.as_u64(),
+                pages
+            );
+        }
+        _ => panic!("no modern virtio-blk-pci or virtio-scsi-pci device found on PCIe buses 0..15"),
     }
     let net_cap = match devs.net {
         Some(cap @ KernelCap::Mmio { paddr, pages, .. }) => {
@@ -226,7 +243,7 @@ extern "C" fn kernel_main(dtb_paddr: u64, booted_from_el2: u64) -> ! {
             );
             cap
         }
-        _ => panic!("no modern virtio-net-pci device found on PCIe bus 0"),
+        _ => panic!("no modern virtio-net-pci device found on PCIe buses 0..15"),
     };
     rng::init(devs.rng).expect("modern virtio-rng-pci required for hardware CSPRNG (fail-closed)");
     let mut probe_entropy = [0u8; 8];

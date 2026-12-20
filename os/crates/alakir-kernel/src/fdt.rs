@@ -6,6 +6,7 @@
 //!   `/memory` `reg` (clamped below any upper FDT `/memreserve/` firmware regions)
 //! - Hardware CPU MPIDRs from `/cpus/*/reg`
 //! - PSCI conduit (`hvc` vs `smc`) from `/psci/method`
+//!
 //! with strict bounds checking and fail-closed rejection of under-minimum physical RAM.
 
 use alakir_os_abi::{ALAKIR_BOOT_INFO_MAGIC, AlakirBootInfo, BOOT_FLAG_UEFI};
@@ -55,6 +56,7 @@ pub struct BootTopology {
     pub from_uefi: bool,
     pub ram_size: u64,
     pub ram_source: RamSource,
+    pub boot_unix_secs: u64,
 }
 
 impl BootTopology {
@@ -69,6 +71,7 @@ impl BootTopology {
             from_uefi: false,
             ram_size: DEFAULT_RAM_SIZE,
             ram_source: RamSource::Default,
+            boot_unix_secs: 0,
         }
     }
 }
@@ -164,6 +167,7 @@ pub fn parse(boot_arg: u64, boot_mpidr: u64, booted_from_el2: bool) -> BootTopol
         );
         topo.ram_size = align_down(info.ram_size.min(MAX_RAM_SIZE), PAGE_SIZE);
         topo.ram_source = RamSource::BootInfo;
+        topo.boot_unix_secs = info.boot_unix_secs;
         if info.dtb_size != 0 {
             boot_dtb_size_cap = Some((info.dtb_size.min(2 * 1024 * 1024)) as usize);
         }
