@@ -7,7 +7,7 @@ use crate::percpu::{
     CPU_STACK_BYTES, CPU_STACK_PAGES, CPU_STACK_SLOT_STRIDE, CPU_STACK_VA_BASE, MAX_CPUS,
 };
 use crate::pmm::{
-    self, PAGE_SIZE, RAM_BASE, RAM_SIZE, align_down, align_up, phys_to_virt, virt_to_phys,
+    self, PAGE_SIZE, RAM_BASE, align_down, align_up, phys_to_virt, virt_to_phys,
 };
 use crate::timer::PL031_PHYS;
 use crate::uart::UART0_PHYS;
@@ -586,7 +586,7 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
     map_range_4k(&mut pt, data_start, kernel_end, PagePerm::KernelRw);
 
     let free_phys_start = align_up(virt_to_phys(kernel_end).as_u64(), PAGE_SIZE);
-    let ram_phys_end = RAM_BASE + RAM_SIZE;
+    let ram_phys_end = RAM_BASE + pmm::ram_size_bytes();
     let first_2m = align_up(free_phys_start, BLOCK_2M).min(ram_phys_end);
 
     map_range_4k(
@@ -605,6 +605,14 @@ pub fn install_kernel_wx_tables(num_cpus: usize) -> (usize, [u64; MAX_CPUS]) {
         )
         .expect("map 2M kernel RAM");
         pa += BLOCK_2M;
+    }
+    if pa < ram_phys_end {
+        map_range_4k(
+            &mut pt,
+            VirtAddr(KERNEL_VMA_BASE + pa),
+            VirtAddr(KERNEL_VMA_BASE + ram_phys_end),
+            PagePerm::KernelRw,
+        );
     }
 
     let root_pa = pt.root_paddr().as_u64();

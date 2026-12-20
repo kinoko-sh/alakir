@@ -1064,7 +1064,8 @@ fn validate_cert_chain_for_host<'a>(
     let (not_before, not_after) =
         extract_cert_validity_secs(certs[0].as_ref()).ok_or("invalid cert validity")?;
     let now = current_unix_secs();
-    if now < not_before || now > not_after {
+    // Allow up to 5 s of `notBefore` skew (PL031 RTC is 1 s-granular at boot) while keeping `notAfter` strict.
+    if now.saturating_add(5) < not_before || now > not_after {
         return Err("certificate expired or not yet valid");
     }
     if ee.verify_is_valid_for_subject_name(&server_name).is_err() {

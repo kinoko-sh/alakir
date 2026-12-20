@@ -23,12 +23,30 @@ pub const META_LBA_A: u64 = 0;
 pub const META_LBA_B: u64 = 1;
 pub const WAL_LBA_START: u64 = 2;
 pub const WAL_SLOTS: u64 = 62;
+/// Maximum dynamic WAL ring slots (`254` = ~1 MiB WAL ring = 4x default `62` slots).
+/// Bounded strictly so full-ring cold-reboot recovery + `EphemeralLayer` fits comfortably inside
+/// `MINI_NEON_MAX_MEM_BYTES` (`8 MiB`) with zero OOM crash-loop risk and fast recovery.
+pub const MAX_WAL_SLOTS: u64 = 254;
 pub const TOTAL_LBAS: u64 = WAL_LBA_START + WAL_SLOTS;
 /// Maximum number of 4 KiB WAL ring blocks spanned by one atomic multi-block transaction.
 pub const MAX_WAL_BLOCKS_PER_ENTRY: usize = 5;
 
+/// Compute the deterministic dynamic WAL ring slot count (`62` or `254`) for a freshly formatted
+/// disk of `total_blocks` 4 KiB blocks. Once persisted in `NEONMT04` (stamped atomically on the
+/// first WAL write), reboots always honor the persisted `wal_slots`.
+pub fn recommended_wal_slots(total_blocks: u64) -> u64 {
+    let avail = total_blocks.saturating_sub(WAL_LBA_START);
+    let target = if total_blocks >= 8_192 {
+        MAX_WAL_SLOTS // >= 32 MiB disk -> 1 MiB WAL ring (254 slots)
+    } else {
+        WAL_SLOTS // 62 slots (default 248 KiB WAL ring on 16 MiB disks)
+    };
+    target.min(avail).clamp(WAL_SLOTS, MAX_WAL_SLOTS)
+}
+
 const META_MAGIC_V2: &[u8; 8] = b"NEONMT02";
-const META_MAGIC: &[u8; 8] = b"NEONMT03";
+const META_MAGIC_V3: &[u8; 8] = b"NEONMT03";
+const META_MAGIC: &[u8; 8] = b"NEONMT04";
 const MAX_DECODED_DELTA_BYTES: usize = 512 * 1024;
 const WAL_MAGIC_V2: &[u8; 8] = b"NEONWL02";
 const DELTA_MAGIC: &[u8; 8] = b"NEONDL01";
@@ -51,6 +69,7 @@ pub struct MetaSnapshot {
     pub seq: u64,
     pub active_fence: u64,
     pub wal_seq: u64,
+    pub wal_slots: u64,
     pub timelines: Vec<Timeline>,
 }
 
@@ -189,6 +208,10 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
     payload.extend_from_slice(&snap.seq.to_le_bytes());
     payload.extend_from_slice(&snap.active_fence.to_le_bytes());
     payload.extend_from_slice(&snap.wal_seq.to_le_bytes());
+    let Ok(wal_slots_u32) = u32::try_from(snap.wal_slots.clamp(WAL_SLOTS, MAX_WAL_SLOTS)) else {
+        return false;
+    };
+    payload.extend_from_slice(&wal_slots_u32.to_le_bytes());
     let Ok(tl_count) = u16::try_from(snap.timelines.len()) else {
         return false;
     };
@@ -264,10 +287,12 @@ pub fn encode_meta_block(snap: &MetaSnapshot, block: &mut [u8; BLOCK_SIZE]) -> b
 }
 
 pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
-    let (has_gc_cutoff, raw) = if let Some(b) = open_crc_block(META_MAGIC, block) {
-        (true, b)
+    let (has_gc_cutoff, has_wal_slots, raw) = if let Some(b) = open_crc_block(META_MAGIC, block) {
+        (true, true, b)
+    } else if let Some(b) = open_crc_block(META_MAGIC_V3, block) {
+        (true, false, b)
     } else {
-        (false, open_crc_block(META_MAGIC_V2, block)?)
+        (false, false, open_crc_block(META_MAGIC_V2, block)?)
     };
     let mut cur = Cursor::new(raw);
     let seq = cur.u64()?;
@@ -276,6 +301,15 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
     }
     let active_fence = cur.u64()?;
     let wal_seq = cur.u64()?;
+    let wal_slots = if has_wal_slots {
+        let ws = u64::from(cur.u32()?);
+        if !(WAL_SLOTS..=MAX_WAL_SLOTS).contains(&ws) {
+            return None;
+        }
+        ws
+    } else {
+        WAL_SLOTS
+    };
     let tl_count = cur.u16()? as usize;
     let mut timelines = Vec::with_capacity(tl_count.min(cur.remaining() / 32).min(64));
     for _ in 0..tl_count {
@@ -353,6 +387,7 @@ pub fn decode_meta_block(block: &[u8; BLOCK_SIZE]) -> Option<MetaSnapshot> {
         seq,
         active_fence,
         wal_seq,
+        wal_slots,
         timelines,
     })
 }
@@ -567,6 +602,14 @@ fn decode_wal_payload(payload: &[u8], expected_wal_seq: u64, block_count: u16) -
 /// and keying by `(base_block_seq, chunk_count, total_len, entry_crc)` ensures a stale torn chunk
 /// from an aborted write can never poison a distinct complete entry.
 pub fn reassemble_wal_chunks(chunks: Vec<(u64, WalChunk)>) -> Vec<WalBlockRecord> {
+    reassemble_wal_chunks_with_slots(chunks, WAL_SLOTS)
+}
+
+pub fn reassemble_wal_chunks_with_slots(
+    chunks: Vec<(u64, WalChunk)>,
+    wal_slots: u64,
+) -> Vec<WalBlockRecord> {
+    let slots = wal_slots.clamp(WAL_SLOTS, MAX_WAL_SLOTS);
     let mut groups: BTreeMap<(u64, u16, u32, u32), Vec<WalChunk>> = BTreeMap::new();
     for (lba, ch) in chunks {
         // Verify each chunk sits at the exact physical ring LBA for `(base_block_seq + chunk_idx)`.
@@ -576,7 +619,7 @@ pub fn reassemble_wal_chunks(chunks: Vec<(u64, WalChunk)>) -> Vec<WalBlockRecord
         let Some(zero_based) = expected_seq.checked_sub(1) else {
             continue;
         };
-        let expected_lba = WAL_LBA_START + (zero_based % WAL_SLOTS);
+        let expected_lba = WAL_LBA_START + (zero_based % slots);
         if lba != expected_lba {
             continue;
         }
@@ -781,6 +824,9 @@ pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
                     out.push(OP_TRUNCATE);
                 }
             }
+            if out.len().saturating_add(4) > MAX_DELTA_LAYER_BYTES {
+                return None;
+            }
         }
     }
     let tcount = u16::try_from(delta.rel_truncations.len()).ok()?;
@@ -792,6 +838,9 @@ pub fn encode_s3_delta_layer(delta: &DeltaLayer) -> Option<Vec<u8>> {
         for &(lsn, new_nblocks) in truncs {
             out.extend_from_slice(&lsn.to_le_bytes());
             out.extend_from_slice(&new_nblocks.to_le_bytes());
+        }
+        if out.len().saturating_add(4) > MAX_DELTA_LAYER_BYTES {
+            return None;
         }
     }
     if out.len().saturating_add(4) > MAX_DELTA_LAYER_BYTES {

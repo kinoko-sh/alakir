@@ -38,7 +38,7 @@ use codec::{
     META_LBA_A, META_LBA_B, MetaSnapshot, TOTAL_LBAS, WAL_LBA_START, WAL_SLOTS, WalBlockRecord,
     WalChunk, check_s3_flushable, decode_meta_block, decode_s3_delta_layer, decode_wal_chunk,
     encode_meta_block, encode_s3_delta_layer, encode_wal_blocks, pick_latest_meta,
-    reassemble_wal_chunks, wal_blocks_needed,
+    reassemble_wal_chunks_with_slots, recommended_wal_slots, wal_blocks_needed,
 };
 use page_store::{
     CATALOG_PAGE, FLAG_CATALOG_PAGE, FLAG_DATA_PAGE, MAX_PAGES_PER_TABLE, MAX_TABLES, SlottedPage,
@@ -231,6 +231,7 @@ enum BootPhase {
     Recovering {
         meta_a: Option<MetaSnapshot>,
         meta_b: Option<MetaSnapshot>,
+        wal_slot_count: u64,
         next_wal_lba: u64,
         wal_chunks: Vec<(u64, WalChunk)>,
     },
@@ -283,6 +284,7 @@ enum ActiveTask {
         tag: String,
         base_wal_seq: u64,
         block_count: u16,
+        stamped_meta_seq: Option<u64>,
         remaining_blocks: VecDeque<(u64, [u8; BLOCK_SIZE])>,
     },
     /// Writing updated A/B Meta Superblock (after `BRANCH` or `FLUSH S3`).
@@ -335,6 +337,8 @@ struct MiniNeonActor {
     layer_cache: BTreeMap<String, (LayerObject, usize)>,
     layer_cache_order: VecDeque<String>,
     layer_cache_bytes: usize,
+    disk_total_blocks: u64,
+    wal_slot_count: u64,
     wal_slots: Vec<Option<WalSlotOccupancy>>,
     meta_seq: u64,
     wal_seq: u64,
@@ -398,6 +402,8 @@ impl MiniNeonActor {
             layer_cache: BTreeMap::new(),
             layer_cache_order: VecDeque::new(),
             layer_cache_bytes: 0,
+            disk_total_blocks: TOTAL_LBAS,
+            wal_slot_count: WAL_SLOTS,
             wal_slots: vec![None; WAL_SLOTS as usize],
             meta_seq: 0,
             wal_seq: 0,
@@ -545,6 +551,7 @@ impl MiniNeonActor {
         self.phase = BootPhase::Recovering {
             meta_a: None,
             meta_b: None,
+            wal_slot_count: WAL_SLOTS,
             next_wal_lba: WAL_LBA_START,
             wal_chunks: Vec::new(),
         };
@@ -572,6 +579,7 @@ impl MiniNeonActor {
         &mut self,
         meta_a: Option<MetaSnapshot>,
         meta_b: Option<MetaSnapshot>,
+        wal_slot_count: u64,
         mut wal_records: Vec<WalBlockRecord>,
         batch: &mut CmdBatchWriter<'_>,
     ) {
@@ -581,7 +589,8 @@ impl MiniNeonActor {
         });
         self.safekeepers.clear();
         self.clear_cache();
-        self.wal_slots = vec![None; WAL_SLOTS as usize];
+        self.wal_slot_count = wal_slot_count;
+        self.wal_slots = vec![None; wal_slot_count as usize];
         self.meta_seq = 0;
         self.wal_seq = 0;
         self.active_fence = 1;
@@ -616,7 +625,7 @@ impl MiniNeonActor {
                 if let Some(seq) = rec.wal_seq.checked_add(i)
                     && let Some(zb) = seq.checked_sub(1)
                 {
-                    let slot_idx = (zb % WAL_SLOTS) as usize;
+                    let slot_idx = (zb % self.wal_slot_count) as usize;
                     self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
                         timeline_id: rec.timeline_id.clone(),
                         lsn: rec.entry.lsn,
@@ -675,6 +684,7 @@ impl MiniNeonActor {
             seq: next_seq,
             active_fence: self.active_fence,
             wal_seq: self.wal_seq,
+            wal_slots: self.wal_slot_count,
             timelines: self
                 .pageserver
                 .timelines
@@ -1483,15 +1493,15 @@ impl MiniNeonActor {
         let lsns: Vec<Lsn> = candidate_lsns.into_iter().collect();
 
         // Pick the largest LSN prefix whose encoded DeltaLayer fits in `MAX_EGRESS_BODY_LEN`.
-        let mut chosen: Option<(Lsn, LayerObject, Vec<u8>, bool)> = None;
-        for &split_lsn in lsns.iter().rev() {
-            // Restore clean `prev_timeline` before each candidate trial.
-            self.pageserver
+        // Fast-path probes the full flush (`lsns.last()`) first; if too large, binary-searches
+        // `lsns[..lsns.len() - 1]` in O(log N) probes instead of O(N) linear scan!
+        let try_split = |this: &mut Self, split_lsn: Lsn| -> Option<(LayerObject, Vec<u8>, bool)> {
+            this.pageserver
                 .timelines
                 .insert(timeline.clone(), prev_timeline.clone());
             let mut tail_opt: Option<EphemeralLayer> = None;
             if split_lsn < end_lsn {
-                let tl = self.pageserver.timelines.get_mut(&timeline).unwrap();
+                let tl = this.pageserver.timelines.get_mut(&timeline).unwrap();
                 let orig = core::mem::take(&mut tl.ephemeral);
                 let mut head = EphemeralLayer {
                     start_lsn,
@@ -1545,19 +1555,43 @@ impl MiniNeonActor {
                 tail_opt = Some(tail);
             }
 
-            let Ok(Some(flushed)) = self.pageserver.flush_ephemeral(&timeline) else {
-                continue;
-            };
+            let flushed = this.pageserver.flush_ephemeral(&timeline).ok().flatten()?;
             if let Some(tail) = tail_opt
-                && let Some(tl) = self.pageserver.timelines.get_mut(&timeline)
+                && let Some(tl) = this.pageserver.timelines.get_mut(&timeline)
             {
                 tl.ephemeral = tail;
             }
             if let LayerObject::Delta(ref delta) = flushed
                 && let Some(encoded) = encode_s3_delta_layer(delta)
             {
-                chosen = Some((split_lsn, flushed, encoded, split_lsn < end_lsn));
-                break;
+                return Some((flushed, encoded, split_lsn < end_lsn));
+            }
+            None
+        };
+
+        let mut chosen: Option<(Lsn, LayerObject, Vec<u8>, bool)> = None;
+        if let Some(&full_lsn) = lsns.last() {
+            if let Some((flushed, encoded, cont)) = try_split(self, full_lsn) {
+                chosen = Some((full_lsn, flushed, encoded, cont));
+            } else if lsns.len() > 1 {
+                // Binary search for the largest index in `0..lsns.len() - 1` that fits.
+                let mut lo = 0usize;
+                let mut hi = lsns.len() - 1; // exclusive upper bound (full_lsn already failed)
+                let mut best_idx: Option<usize> = None;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if try_split(self, lsns[mid]).is_some() {
+                        best_idx = Some(mid);
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if let Some(idx) = best_idx
+                    && let Some((flushed, encoded, cont)) = try_split(self, lsns[idx])
+                {
+                    chosen = Some((lsns[idx], flushed, encoded, cont));
+                }
             }
         }
 
@@ -1686,7 +1720,7 @@ impl MiniNeonActor {
         // For `_do` and `u/...` timelines (and internal cap writes), automatically trigger an S3
         // `DeltaLayer` flush on the blocking timeline and transparently replay this write once durable!
         for i in 0..u64::from(block_count) {
-            let slot_idx = ((base_wal_seq + i - 1) % WAL_SLOTS) as usize;
+            let slot_idx = ((base_wal_seq + i - 1) % self.wal_slot_count) as usize;
             let blocking_tl = self.wal_slots[slot_idx].as_ref().and_then(|occ| {
                 let occ_tl = self.pageserver.timelines.get(&occ.timeline_id)?;
                 if occ.lsn > occ_tl.disk_consistent_lsn {
@@ -1787,10 +1821,22 @@ impl MiniNeonActor {
             .into_iter()
             .enumerate()
             .map(|(i, blk)| {
-                let slot = (base_wal_seq + i as u64 - 1) % WAL_SLOTS;
+                let slot = (base_wal_seq + i as u64 - 1) % self.wal_slot_count;
                 (WAL_LBA_START + slot, blk)
             })
             .collect();
+        // Stamp an initial `NEONMT04` superblock (`seq = 1`, `wal_slots = self.wal_slot_count`)
+        // BEFORE the very first WAL write on dynamic (> 62-slot) disks so any subsequent disk
+        // shrink fails closed even if `FLUSH S3` has never been run yet!
+        let mut stamped_meta_seq = None;
+        if self.meta_seq == 0 && self.wal_slot_count > WAL_SLOTS {
+            let init_snap = self.build_meta_snapshot(1);
+            let mut meta_blk = [0u8; BLOCK_SIZE];
+            if encode_meta_block(&init_snap, &mut meta_blk) {
+                remaining_blocks.push_front((MetaSnapshot::target_lba_for_seq(1), meta_blk));
+                stamped_meta_seq = Some(1);
+            }
+        }
         let Some((first_lba, first_blk)) = remaining_blocks.pop_front() else {
             self.safekeepers.insert(timeline.clone(), prev_sk);
             rollback_tl(self);
@@ -1816,6 +1862,7 @@ impl MiniNeonActor {
             tag,
             base_wal_seq,
             block_count: actual_count,
+            stamped_meta_seq,
             remaining_blocks,
         });
     }
@@ -2284,6 +2331,16 @@ impl MiniNeonActor {
             {
                 self.reply_error(&waiter, "54000", "meta superblock layer cap reached", batch);
             }
+            return;
+        }
+        if req.privileged && !req.is_internal_cap && req.sql == "SHOW STORAGE" {
+            let mut out = FmtBuf::<128>::new();
+            let _ = writeln!(
+                out,
+                "disk_blocks={} wal_slots={} wal_seq={}",
+                self.disk_total_blocks, self.wal_slot_count, self.wal_seq
+            );
+            let _ = batch.push_reply_http(req.req_id, 200, out.as_str().as_bytes());
             return;
         }
         let parsed = match parse_sql(&req.sql) {
@@ -3410,6 +3467,24 @@ impl MiniNeonActor {
             lower
         };
 
+        if method == b"GET" && route == "/admin/pg/storage" {
+            self.enqueue_req(
+                IncomingReq {
+                    req_id,
+                    kind: ReplyKind::HttpText,
+                    privileged: true,
+                    is_internal_cap: false,
+                    branch,
+                    sql: "SHOW STORAGE".to_string(),
+                    max_rows: None,
+                    row_scope: None,
+                    do_req: None,
+                    auto_flush_retries: 0,
+                },
+                batch,
+            );
+            return;
+        }
         if method == b"GET" && route == "/admin/pg/status" {
             self.enqueue_req(
                 IncomingReq {
@@ -3457,6 +3532,18 @@ impl MiniNeonActor {
         let mut batch = CmdBatchWriter::new(out);
 
         match input {
+            ActorInput::DiskCfg { total_blocks } => {
+                if matches!(self.phase, BootPhase::Uninitialized) {
+                    if total_blocks < TOTAL_LBAS {
+                        self.fail_boot_recovery("disk smaller than minimum WAL layout", &mut batch);
+                    } else {
+                        self.disk_total_blocks = total_blocks;
+                        self.wal_slot_count = recommended_wal_slots(total_blocks);
+                        self.wal_slots = vec![None; self.wal_slot_count as usize];
+                        self.start_boot_recovery(&mut batch);
+                    }
+                }
+            }
             ActorInput::PgQuery {
                 req_id,
                 branch,
@@ -3623,9 +3710,12 @@ impl MiniNeonActor {
                     return batch.finish().unwrap_or(0);
                 }
                 let mut finished = None;
+                let mut fail_reason: Option<&'static str> = None;
+                let disk_total = self.disk_total_blocks;
                 if let BootPhase::Recovering {
                     meta_a,
                     meta_b,
+                    wal_slot_count,
                     next_wal_lba,
                     wal_chunks,
                 } = &mut self.phase
@@ -3638,18 +3728,28 @@ impl MiniNeonActor {
                                 self.io_inflight = Some((next_id, IoOp::ReadMetaB));
                                 self.task_started_ms = self.now_ms;
                             } else {
-                                self.fail_boot_recovery("recovery cmd batch overflow", &mut batch);
+                                fail_reason = Some("recovery cmd batch overflow");
                             }
                         }
                         IoOp::ReadMetaB => {
                             *meta_b = decode_meta_block(data);
-                            let lba = *next_wal_lba;
-                            let next_id = self.alloc_io_id();
-                            if batch.push_blk_read(next_id, lba) {
-                                self.io_inflight = Some((next_id, IoOp::ScanWal(lba)));
-                                self.task_started_ms = self.now_ms;
+                            let chosen_slots = match pick_latest_meta(meta_a.clone(), meta_b.clone())
+                            {
+                                Some(m) => m.wal_slots,
+                                None => recommended_wal_slots(disk_total),
+                            };
+                            if WAL_LBA_START.saturating_add(chosen_slots) > disk_total {
+                                fail_reason = Some("disk smaller than persisted WAL ring");
                             } else {
-                                self.fail_boot_recovery("recovery cmd batch overflow", &mut batch);
+                                *wal_slot_count = chosen_slots;
+                                let lba = *next_wal_lba;
+                                let next_id = self.alloc_io_id();
+                                if batch.push_blk_read(next_id, lba) {
+                                    self.io_inflight = Some((next_id, IoOp::ScanWal(lba)));
+                                    self.task_started_ms = self.now_ms;
+                                } else {
+                                    fail_reason = Some("recovery cmd batch overflow");
+                                }
                             }
                         }
                         IoOp::ScanWal(cur_lba) => {
@@ -3657,28 +3757,46 @@ impl MiniNeonActor {
                                 wal_chunks.push((cur_lba, chunk));
                             }
                             let next = cur_lba + 1;
-                            if next < TOTAL_LBAS {
+                            let scan_end = WAL_LBA_START + *wal_slot_count;
+                            if next < scan_end {
                                 *next_wal_lba = next;
                                 let next_id = self.alloc_io_id();
                                 if batch.push_blk_read(next_id, next) {
                                     self.io_inflight = Some((next_id, IoOp::ScanWal(next)));
                                     self.task_started_ms = self.now_ms;
                                 } else {
-                                    self.fail_boot_recovery(
-                                        "recovery cmd batch overflow",
-                                        &mut batch,
-                                    );
+                                    fail_reason = Some("recovery cmd batch overflow");
                                 }
                             } else {
-                                let wals = reassemble_wal_chunks(core::mem::take(wal_chunks));
-                                finished = Some((meta_a.take(), meta_b.take(), wals));
+                                let raw_chunks = core::mem::take(wal_chunks);
+                                let mut ws = *wal_slot_count;
+                                // Backward-compatibility for pre-Slice-23 superblock-less disks (>= 32 MiB)
+                                // that wrapped WAL entries modulo 62 without writing a NEONMT04 superblock.
+                                if meta_a.is_none()
+                                    && meta_b.is_none()
+                                    && ws > WAL_SLOTS
+                                    && !raw_chunks.iter().any(|(lba, _)| *lba >= TOTAL_LBAS)
+                                    && raw_chunks.iter().any(|(lba, ch)| {
+                                        ch.base_block_seq > WAL_SLOTS
+                                            && ch.base_block_seq
+                                                .checked_add(u64::from(ch.chunk_idx))
+                                                .and_then(|s| s.checked_sub(1))
+                                                .is_some_and(|zb| WAL_LBA_START + (zb % WAL_SLOTS) == *lba)
+                                    })
+                                {
+                                    ws = WAL_SLOTS;
+                                }
+                                let wals = reassemble_wal_chunks_with_slots(raw_chunks, ws);
+                                finished = Some((meta_a.take(), meta_b.take(), ws, wals));
                             }
                         }
                         _ => {}
                     }
                 }
-                if let Some((a, b, wals)) = finished {
-                    self.finish_boot_recovery(a, b, wals, &mut batch);
+                if let Some(reason) = fail_reason {
+                    self.fail_boot_recovery(reason, &mut batch);
+                } else if let Some((a, b, ws, wals)) = finished {
+                    self.finish_boot_recovery(a, b, ws, wals, &mut batch);
                     self.pump(&mut batch);
                 }
             }
@@ -3797,6 +3915,7 @@ impl MiniNeonActor {
                             tag,
                             base_wal_seq,
                             block_count,
+                            stamped_meta_seq,
                             ..
                         }),
                     ) => {
@@ -3809,10 +3928,13 @@ impl MiniNeonActor {
                             self.start_boot_recovery(&mut batch);
                             return batch.finish().unwrap_or(0);
                         }
+                        if let Some(mseq) = stamped_meta_seq {
+                            self.meta_seq = self.meta_seq.max(mseq);
+                        }
                         self.active_fence = self.active_fence.max(committed.fence_token);
                         self.sync_fence_to_safekeepers();
                         for i in 0..u64::from(block_count) {
-                            let slot_idx = ((base_wal_seq + i - 1) % WAL_SLOTS) as usize;
+                            let slot_idx = ((base_wal_seq + i - 1) % self.wal_slot_count) as usize;
                             self.wal_slots[slot_idx] = Some(WalSlotOccupancy {
                                 timeline_id: timeline.clone(),
                                 lsn: committed.lsn,
@@ -3874,6 +3996,35 @@ impl MiniNeonActor {
                                     let _ = sk.compact_flushed();
                                 }
                                 if continue_flush {
+                                    if !self.meta_has_headroom_for_flush(&timeline)
+                                        && !self.timeline_has_children(&timeline)
+                                        && self.auto_flush_waiter.is_none()
+                                    {
+                                        self.auto_flush_waiter = Some(req);
+                                        let synth = IncomingReq {
+                                            req_id: 0,
+                                            kind: ReplyKind::HttpText,
+                                            privileged: true,
+                                            is_internal_cap: true,
+                                            branch: timeline,
+                                            sql: "COMPACT S3".to_string(),
+                                            max_rows: None,
+                                            row_scope: None,
+                                            do_req: None,
+                                            auto_flush_retries: 0,
+                                        };
+                                        if self.try_start_delta_compaction(synth, 0, &mut batch) {
+                                            return batch.finish().unwrap_or(0);
+                                        }
+                                        let waiter = self.auto_flush_waiter.take().unwrap();
+                                        self.reply_error(
+                                            &waiter,
+                                            "54000",
+                                            "meta superblock layer cap reached",
+                                            &mut batch,
+                                        );
+                                        return batch.finish().unwrap_or(0);
+                                    }
                                     self.start_s3_flush_chunk(
                                         req,
                                         timeline,
@@ -4144,6 +4295,60 @@ mod tests {
 
         fn reboot(&mut self) {
             self.actor = MiniNeonActor::new();
+        }
+
+        fn deliver_disk_cfg(&mut self, total_blocks: u64) {
+            let mut out = vec![0u8; MAX_ACTOR_IO_LEN];
+            let mut n = self
+                .actor
+                .step(ActorInput::DiskCfg { total_blocks }, &mut out);
+            for _ in 0..800 {
+                let mut cmds: Vec<(u8, u64, u64, Vec<u8>)> = Vec::new();
+                for cmd in CmdBatchIter::new(&out[..n]).unwrap() {
+                    match cmd {
+                        ActorCmd::BlockRead { io_id, lba } => cmds.push((1, io_id, lba, Vec::new())),
+                        ActorCmd::BlockWrite { io_id, lba, data } => {
+                            cmds.push((2, io_id, lba, data.to_vec()))
+                        }
+                        ActorCmd::BlockFlush { io_id } => cmds.push((3, io_id, 0, Vec::new())),
+                        other => panic!("unexpected cmd during DiskCfg recovery: {other:?}"),
+                    }
+                }
+                if cmds.is_empty() {
+                    return;
+                }
+                for (kind, io_id, lba, data) in cmds {
+                    n = match kind {
+                        1 => {
+                            let ok = !core::mem::take(&mut self.fail_next_read);
+                            let blk = self.disk[lba as usize];
+                            self.actor.step(
+                                ActorInput::BlockReadDone {
+                                    io_id,
+                                    ok,
+                                    data: &blk,
+                                },
+                                &mut out,
+                            )
+                        }
+                        2 => {
+                            let ok = !core::mem::take(&mut self.fail_next_write);
+                            if ok {
+                                self.disk[lba as usize].copy_from_slice(&data);
+                            }
+                            self.actor
+                                .step(ActorInput::BlockWriteDone { io_id, ok }, &mut out)
+                        }
+                        3 => {
+                            let ok = !core::mem::take(&mut self.fail_next_flush);
+                            self.actor
+                                .step(ActorInput::BlockFlushDone { io_id, ok }, &mut out)
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+            }
+            panic!("DiskCfg recovery exceeded max steps");
         }
 
         fn drive_until_reply(&mut self, req_id: u64, initial_n: usize, out: &mut [u8]) -> (u16, Vec<u8>) {
@@ -5621,5 +5826,51 @@ FROM pg_catalog.pg_attribute a WHERE a.attrelid = '{notes_oid}' AND a.attnum > 0
             decode_s3_delta_layer("delta/main/bomb.json", &bomb).is_none(),
             "RLE amplification bomb must fail closed"
         );
+    }
+
+    #[test]
+    fn dynamic_wal_sizing_and_reboot_persistence() {
+        let mut h = Harness::new();
+        // Simulate a 64 MiB VirtIO-Blk disk (16,384 4 KiB blocks) -> recommends 254 WAL slots (1 MiB ring).
+        let big_blocks = 16_384u64;
+        h.disk.resize(big_blocks as usize, [0u8; BLOCK_SIZE]);
+        h.deliver_disk_cfg(big_blocks);
+
+        assert_eq!(
+            h.sql("main", "CREATE TABLE bigwal (id INT PRIMARY KEY, body TEXT)").0,
+            200
+        );
+        assert_eq!(h.actor.wal_slot_count, 254);
+        assert!(h.actor.meta_seq >= 1, "initial NEONMT04 must be stamped on first WAL write");
+
+        // Write 110 rows WITHOUT flushing to S3 (> old 62-slot WAL limit!) — must succeed cleanly!
+        for i in 1..=110u32 {
+            let (st, b) = h.sql("main", &format!("INSERT INTO bigwal VALUES ({i}, 'wal-{i}')"));
+            assert_eq!(st, 200, "dynamic WAL insert #{i} failed: {b}");
+        }
+
+        // Shrinking disk even BEFORE the first FLUSH S3 MUST fail closed (initial NEONMT04 stamped wal_slots=254)!
+        h.actor = MiniNeonActor::new();
+        h.deliver_disk_cfg(TOTAL_LBAS);
+        let (st_pre_flush_shrunk, err_pre_flush_shrunk) = h.sql("main", "SELECT id FROM bigwal");
+        assert_ne!(
+            st_pre_flush_shrunk, 200,
+            "shrunk disk before first FLUSH S3 must fail closed, got: {err_pre_flush_shrunk}"
+        );
+
+        // Reboot against the full 64 MiB disk -> all 110 rows survive!
+        h.actor = MiniNeonActor::new();
+        h.deliver_disk_cfg(big_blocks);
+        let (st, rows) = h.sql("main", "SELECT id, body FROM bigwal ORDER BY id ASC");
+        assert_eq!(st, 200, "post-reboot select failed: {rows}");
+        assert_eq!(h.actor.wal_slot_count, 254);
+        assert_eq!(rows.lines().count(), 111); // header + 110 rows
+
+        // Persist a NEONMT04 superblock via FLUSH S3, then shrink disk to 64 blocks -> must fail closed!
+        assert_eq!(h.sql("main", "FLUSH S3").0, 200);
+        h.actor = MiniNeonActor::new();
+        h.deliver_disk_cfg(TOTAL_LBAS);
+        let (st_shrunk, err_shrunk) = h.sql("main", "SELECT id FROM bigwal");
+        assert_ne!(st_shrunk, 200, "shrunk disk must fail closed, got: {err_shrunk}");
     }
 }

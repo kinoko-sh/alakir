@@ -120,6 +120,8 @@ pub const TLS_WASM_CQE_EGRESS: u16 = 1;
 pub const BLK_OP_READ: u32 = 1;
 pub const BLK_OP_WRITE: u32 = 2;
 pub const BLK_OP_FLUSH: u32 = 3;
+/// Query usable 4 KiB block count granted to `wasm-sys` (`BlkCqe::data[0..8]` = LE `u64`).
+pub const BLK_OP_CAPACITY: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RingErr {

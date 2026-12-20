@@ -2937,7 +2937,7 @@ def run_boot(
     assert blk_m.group(1) != net_m.group(1), f"BARs must be distinct: {blk_m.group(1)}"
 
     assert re.search(r"^U\| EL0: hello from ring 3 \(uptime_ms=\d+, bad_ptr_rejected=true\)", out, re.M)
-    assert re.search(r"^U\| EL0\[blkd\]: virtio-blk-pci ready in ring 3 \(async queue_depth=8\)", out, re.M)
+    assert re.search(r"^U\| EL0\[blkd\]: virtio-blk-pci ready in ring 3 \(async queue_depth=8, mode=(raw|gpt),", out, re.M)
     assert re.search(
         rf"^U\| EL0\[client\]: persisted counter={client_next} \(prev={client_prev}, cap_checks=ok\)",
         out,
@@ -2948,7 +2948,7 @@ def run_boot(
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
     assert re.search(r"^U\| EL0\[ingressd\]: heapless public HTTP/HTTPS router ready in ring 3 \(zero alloc, zero MMIO, zero keys, zero #blk\)$", out, re.M)
-    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft\+mini-neon, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
+    assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, disk_blocks=\d+, neon_blocks=\d+, actors=counter\+core-raft\+mini-neon, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)
     if run_dos_checks:

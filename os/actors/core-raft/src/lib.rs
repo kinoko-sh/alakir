@@ -2132,7 +2132,8 @@ impl CoreRaftActor {
             | ActorInput::DoCall { .. }
             | ActorInput::UserDbQuery { .. }
             | ActorInput::DoStateOp { .. }
-            | ActorInput::HttpReqV2 { .. } => {}
+            | ActorInput::HttpReqV2 { .. }
+            | ActorInput::DiskCfg { .. } => {}
         }
 
         batch.finish().unwrap_or(0)

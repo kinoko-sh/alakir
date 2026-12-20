@@ -31,6 +31,7 @@ pub const TAG_IN_USER_CAP_DONE: u8 = 17;
 pub const TAG_IN_DO_CALL: u8 = 18;
 pub const TAG_IN_USER_DB_QUERY: u8 = 19;
 pub const TAG_IN_DO_STATE_OP: u8 = 20;
+pub const TAG_IN_DISK_CFG: u8 = 21;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
 pub const TAG_CMD_BLK_READ: u8 = 1;
@@ -155,6 +156,10 @@ pub enum ActorInput<'a> {
         key: &'a [u8],
         expected_ver: u64,
         state: &'a [u8],
+    },
+    /// Host-probed 4 KiB block region capacity delivered by `wasm-sys` before boot recovery.
+    DiskCfg {
+        total_blocks: u64,
     },
 }
 
@@ -1330,6 +1335,17 @@ pub fn encode_do_state_op_input(
     Some(w.finish())
 }
 
+/// Encode `ActorInput::DiskCfg` (`TAG_IN_DISK_CFG = 21`).
+pub fn encode_disk_cfg(buf: &mut [u8], total_blocks: u64) -> Option<usize> {
+    if total_blocks == 0 {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_DISK_CFG)?;
+    w.u64(total_blocks)?;
+    Some(w.finish())
+}
+
 pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
     let mut r = WireReader::new(buf);
     let tag = r.u8()?;
@@ -1403,6 +1419,13 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
                 node_id,
                 cluster_size,
             }
+        }
+        TAG_IN_DISK_CFG => {
+            let total_blocks = r.u64()?;
+            if total_blocks == 0 {
+                return None;
+            }
+            ActorInput::DiskCfg { total_blocks }
         }
         TAG_IN_PEER_MSG => {
             let from = r.u64()?;

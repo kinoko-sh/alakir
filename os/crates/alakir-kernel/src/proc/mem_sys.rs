@@ -19,10 +19,16 @@ use super::{
     MAX_ALLOC_PAGES, MAX_DYNAMIC_MAPPED_PAGES, MAX_SHARED_PAGES, MAX_WRITE_LEN, Scheduler,
 };
 
-/// Upper bound of the `va_hint == 0` auto-allocation wrap window (`128 MiB`, 64 L3 tables max =
-/// 256 KiB worst-case page-table overhead per process, >5x the max 24 MiB anon quota).
-const ANON_AUTO_WINDOW_END: u64 = USER_ANON_LARGE_BASE + 128 * 1024 * 1024;
-const _: () = assert!(ANON_AUTO_WINDOW_END <= USER_ANON_HEAP_END);
+/// Dynamic upper bound of the `va_hint == 0` auto-allocation wrap window:
+/// - `< 256 MiB` RAM (`pt_quota = 128`): `128 MiB` (64 L3 tables max, never exhausts PT quota!).
+/// - `>= 256 MiB` RAM (`pt_quota = 384`): `256 MiB` (128 L3 tables max, >= 2x 128 MiB anon quota).
+fn anon_auto_window_end() -> u64 {
+    if pmm::ram_size_bytes() >= 256 * 1024 * 1024 {
+        USER_ANON_LARGE_BASE + 256 * 1024 * 1024
+    } else {
+        USER_ANON_LARGE_BASE + 128 * 1024 * 1024
+    }
+}
 
 pub(super) fn validate_free_user_va_range(
     pt: &PageTable,
@@ -277,8 +283,9 @@ fn scan_unmapped_anon_run(pt: &PageTable, from_idx: u64, to_idx: u64, pages: u64
 
 fn advance_anon_cursor(cursor: u64, mapped_start: u64, mapped_end: u64) -> u64 {
     let guard_end = mapped_end.saturating_add(PAGE_SIZE);
+    let win_end = anon_auto_window_end();
     if cursor >= mapped_start && cursor < guard_end {
-        if guard_end >= ANON_AUTO_WINDOW_END {
+        if guard_end >= win_end {
             USER_ANON_LARGE_BASE
         } else {
             guard_end
@@ -309,16 +316,17 @@ pub(super) fn handle_sys_map_anon(
         return Err(SysError::NoMem);
     }
 
+    let win_end = anon_auto_window_end();
     let target_va = {
         let pt = s.procs[cur].page_table.as_ref().unwrap();
         if va_hint.as_u64() == 0 {
-            let window_pages = (ANON_AUTO_WINDOW_END - USER_ANON_LARGE_BASE) / PAGE_SIZE;
+            let window_pages = (win_end - USER_ANON_LARGE_BASE) / PAGE_SIZE;
             if pages > window_pages {
                 return Err(SysError::NoMem);
             }
             let cur_va = s.procs[cur]
                 .anon_next_va
-                .clamp(USER_ANON_LARGE_BASE, ANON_AUTO_WINDOW_END);
+                .clamp(USER_ANON_LARGE_BASE, win_end);
             let start_idx = ((cur_va - USER_ANON_LARGE_BASE) / PAGE_SIZE) % window_pages;
             let wrap_end = start_idx
                 .saturating_add(pages.saturating_sub(1))
@@ -376,12 +384,12 @@ pub(super) fn handle_sys_map_anon(
     let mapped_end = mapped_start + pages * PAGE_SIZE;
     if va_hint.as_u64() == 0 {
         let next = mapped_end.saturating_add(PAGE_SIZE);
-        s.procs[cur].anon_next_va = if next >= ANON_AUTO_WINDOW_END {
+        s.procs[cur].anon_next_va = if next >= win_end {
             USER_ANON_LARGE_BASE
         } else {
             next
         };
-    } else if (USER_ANON_LARGE_BASE..ANON_AUTO_WINDOW_END).contains(&mapped_start) {
+    } else if (USER_ANON_LARGE_BASE..win_end).contains(&mapped_start) {
         s.procs[cur].anon_next_va =
             advance_anon_cursor(s.procs[cur].anon_next_va, mapped_start, mapped_end);
     }

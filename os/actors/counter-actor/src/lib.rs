@@ -374,6 +374,7 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8]) -
         | ActorInput::PgQuery { .. }
         | ActorInput::CmdErr { .. }
         | ActorInput::HttpReqV2 { .. }
+        | ActorInput::DiskCfg { .. }
         | ActorInput::UserCapDone { .. }
         | ActorInput::DoCall { .. }
         | ActorInput::UserDbQuery { .. }

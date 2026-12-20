@@ -17,13 +17,13 @@ use alakir_os_abi::{
     SUPERBLOCK_LBA_B, TAG_IN_BLK_FLUSH_DONE, TAG_IN_BLK_WRITE_DONE, TAG_IN_CLUSTER_CFG,
     TAG_IN_EGRESS_DONE, TAG_IN_PEER_MSG, TAG_IN_PG_QUERY, WorkerSysReq, decode_http_wire,
     decode_input, decode_pg_wire, decode_worker_sys_req, encode_blk_read_done,
-    encode_blk_status_done, encode_cluster_cfg, encode_do_state_op_input, encode_egress_done,
-    encode_egress_wire, encode_http_input, encode_pg_input, encode_tick_input,
+    encode_blk_status_done, encode_cluster_cfg, encode_disk_cfg, encode_do_state_op_input,
+    encode_egress_done, encode_egress_wire, encode_http_input, encode_pg_input, encode_tick_input,
     encode_user_db_query_input,
 };
 use alakir_ring::{
-    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, BlkSqe, Consumer,
-    INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetSqConsumer,
+    BLK_OP_CAPACITY, BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, BlkSqe,
+    Consumer, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetSqConsumer,
     NetWasmChannel, Producer, RingErr, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, WasmBlkChannel,
 };
 use alakir_syscall::{
@@ -514,12 +514,29 @@ struct Dispatcher {
     last_raft_tick_ms: u64,
     last_neon_tick_ms: u64,
     superblock_seq: u64,
+    mini_neon_blocks: u64,
     cluster_cfg: Option<(u64, u8)>,
     expired_raft_reqs: [u64; EXPIRED_RAFT_RING_CAP],
     expired_raft_cursor: usize,
 }
 
 impl Dispatcher {
+    fn actor_lba_len(&self, id: ActorId) -> u64 {
+        match id {
+            ActorId::MiniNeon => self.mini_neon_blocks,
+            _ => id.lba_len(),
+        }
+    }
+
+    fn actor_max_blk_steps(&self, id: ActorId) -> u32 {
+        match id {
+            ActorId::MiniNeon => (self.mini_neon_blocks.min(2048) as u32)
+                .saturating_add(64)
+                .max(512),
+            _ => id.max_consecutive_blk_steps(),
+        }
+    }
+
     fn actor_slot(&self, id: ActorId) -> &ActorSlot {
         match id {
             ActorId::Counter => &self.counter,
@@ -1106,6 +1123,11 @@ impl Dispatcher {
                     encode_cluster_cfg(&mut self.scratch.in_buf, node_id, cluster_size)
             {
                 self.step_and_dispatch(ActorId::CoreRaft, in_len);
+            } else if actor == ActorId::MiniNeon
+                && let Some(in_len) =
+                    encode_disk_cfg(&mut self.scratch.in_buf, self.mini_neon_blocks)
+            {
+                self.step_and_dispatch(ActorId::MiniNeon, in_len);
             }
         }
     }
@@ -1130,7 +1152,9 @@ impl Dispatcher {
         rel_lba: u64,
         use_blk_tmp: bool,
     ) -> bool {
-        if (kind != BlkIoKind::Flush && rel_lba >= actor.lba_len()) || self.free_blk_slots() == 0 {
+        if (kind != BlkIoKind::Flush && rel_lba >= self.actor_lba_len(actor))
+            || self.free_blk_slots() == 0
+        {
             return false;
         }
         let blkd_lba = if kind == BlkIoKind::Flush {
@@ -1382,7 +1406,7 @@ impl Dispatcher {
             let free_tls_egress = self
                 .free_egress_slots()
                 .min(NET_RING_CAP.saturating_sub(used_tls_cq.saturating_add(2)));
-            let max_lba = actor.lba_len();
+            let max_lba = self.actor_lba_len(actor);
             let mut blk_cmds = 0usize;
             let mut seen_replies = [0u64; NET_RING_CAP];
             let mut seen_reply_len = 0usize;
@@ -1689,7 +1713,7 @@ impl Dispatcher {
             a.consecutive_blk_steps = a.consecutive_blk_steps.saturating_add(1);
             a.consecutive_blk_steps
         };
-        if steps > actor.max_consecutive_blk_steps() {
+        if steps > self.actor_max_blk_steps(actor) {
             self.abort_and_begin_reset(actor, "TooManyTurns", b"too many turns\n");
             return;
         }
@@ -2137,13 +2161,13 @@ impl Dispatcher {
     }
 }
 
-/// Startup negative self-check: verify `blkd` rejects sync IPC from `WASM_BLK_BADGE` (`Perm`)
-/// and out-of-bounds Read/Write (`WASM_TOTAL_BLOCKS` & `u64::MAX`) over `WasmBlkChannel`,
-/// then recover latest committed release from A/B superblocks.
+/// Startup negative self-check: verify `blkd` rejects sync IPC from `WASM_BLK_BADGE` (`Perm`),
+/// query probed dynamic VirtIO-Blk capacity (`BLK_OP_CAPACITY`), verify out-of-bounds Read/Write
+/// (`wasm_blocks` & `u64::MAX`) over `WasmBlkChannel`, then recover latest committed release.
 fn init_storage_and_recover_release(
     blk_sq: &mut Producer<BlkSqe, BLK_RING_CAP>,
     blk_cq: &mut Consumer<BlkCqe, BLK_RING_CAP>,
-) -> Result<(Release, u64, u32), SysError> {
+) -> Result<(Release, u64, u32, u64), SysError> {
     let sync_reply = user::ipc_call(WASM_CAP_BLK_EP, [1, 0, 0, 0])?;
     if SysError::from_raw(sync_reply[0] as i64) != Err(SysError::Perm) {
         uprintln!("{TAG}: FAIL blkd accepted sync ipc_call from wasm-sys badge");
@@ -2151,7 +2175,19 @@ fn init_storage_and_recover_release(
     }
 
     let mut id = 1u64;
-    for lba in [WASM_TOTAL_BLOCKS, u64::MAX] {
+    let cap_cqe = sync_blk_op(blk_sq, blk_cq, id, BLK_OP_CAPACITY, 0, None)?;
+    id += 1;
+    if cap_cqe.status != 0 {
+        uprintln!("{TAG}: FAIL blkd capacity query failed");
+        return Err(SysError::Io);
+    }
+    let wasm_blocks = u64::from_le_bytes(cap_cqe.data[0..8].try_into().unwrap());
+    if wasm_blocks < WASM_TOTAL_BLOCKS {
+        uprintln!("{TAG}: FAIL probed disk capacity too small ({wasm_blocks} < {WASM_TOTAL_BLOCKS})");
+        return Err(SysError::Io);
+    }
+
+    for lba in [wasm_blocks, u64::MAX] {
         for op in [BLK_OP_READ, BLK_OP_WRITE] {
             let cqe = sync_blk_op(blk_sq, blk_cq, id, op, lba, None)?;
             id += 1;
@@ -2176,9 +2212,9 @@ fn init_storage_and_recover_release(
             uprintln!("{TAG}: FAIL unknown committed release_id={} in superblock", sb.release_id);
             return Err(SysError::Io);
         };
-        return Ok((rel, sb.seq, sb.hot_swaps));
+        return Ok((rel, sb.seq, sb.hot_swaps, wasm_blocks));
     }
-    Ok((Release::V1, 0, 0))
+    Ok((Release::V1, 0, 0, wasm_blocks))
 }
 
 fn run() -> Result<(), SysError> {
@@ -2207,8 +2243,11 @@ fn run() -> Result<(), SysError> {
     let (w1_sq, w1_cq) = unsafe { NetWasmChannel::split_server(w1_chan) };
     let mut worker_sq: [NetSqConsumer; WORKER_COUNT] = [w0_sq, w1_sq];
 
-    let (boot_release, boot_seq, boot_swaps) =
+    let (boot_release, boot_seq, boot_swaps, wasm_blocks) =
         init_storage_and_recover_release(&mut blk_sq, &mut blk_cq)?;
+    let mini_neon_blocks = wasm_blocks
+        .saturating_sub(WASM_MINI_NEON_LBA_BASE)
+        .max(WASM_MINI_NEON_BLOCKS);
 
     let engine = build_engine()?;
     let counter = ActorSlot::new(
@@ -2262,16 +2301,24 @@ fn run() -> Result<(), SysError> {
         last_raft_tick_ms: 0,
         last_neon_tick_ms: 0,
         superblock_seq: boot_seq,
+        mini_neon_blocks,
         cluster_cfg: None,
         expired_raft_reqs: [0; EXPIRED_RAFT_RING_CAP],
         expired_raft_cursor: 0,
     };
 
+    // Inform `mini-neon` of the host-probed block region size BEFORE boot recovery starts.
+    if let Some(in_len) = encode_disk_cfg(&mut disp.scratch.in_buf, disp.mini_neon_blocks) {
+        disp.step_and_dispatch(ActorId::MiniNeon, in_len);
+    }
+
     uprintln!(
-        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, actors=counter+core-raft+mini-neon, zero MMIO, cap_checks=ok, async-rings+mtls)",
+        "{TAG}: wasmtime pulley64 ready in ring 3 (release={}, seq={}, swaps={}, disk_blocks={}, neon_blocks={}, actors=counter+core-raft+mini-neon, zero MMIO, cap_checks=ok, async-rings+mtls)",
         boot_release.name(),
         boot_seq,
-        boot_swaps
+        boot_swaps,
+        wasm_blocks,
+        mini_neon_blocks
     );
 
     loop {

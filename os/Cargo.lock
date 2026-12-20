@@ -14,6 +14,7 @@ dependencies = [
 name = "alakir-blkd"
 version = "0.1.0"
 dependencies = [
+ "alakir-os-abi",
  "alakir-ring",
  "alakir-syscall",
  "alakir-virtio",
@@ -53,6 +54,7 @@ dependencies = [
 name = "alakir-kernel"
 version = "0.1.0"
 dependencies = [
+ "alakir-os-abi",
  "alakir-syscall",
 ]
 

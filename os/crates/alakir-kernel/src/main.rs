@@ -67,7 +67,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     let boot_mpidr = percpu::read_mpidr_affinity();
     percpu::init_bsp(boot_mpidr, (&raw const __stack_top) as u64);
 
-    // Parse DTB while the boot 1 GiB RAM mapping covers `0x4000_0000..0x7FFF_FFFF`.
+    // Parse BootInfo/DTB while the boot 4 GiB RAM mapping covers `0x4000_0000..0x1_3FFF_FFFF`.
     // When booted as a bare ELF (`x0 == 0`, no DTB in RAM), discover hardware CPU MPIDRs
     // directly from the GICv3 Redistributor `GICR_TYPER` table (`0x080A_0000`).
     let mut topo = fdt::parse(dtb_paddr, boot_mpidr);
@@ -81,16 +81,24 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
     };
 
     kprintln!(
-        "EL1: AlakirOS microkernel booted (dtb={:#x}, timer_hz={}, cpus={}, src={}, psci={})",
+        "EL1: AlakirOS microkernel booted (arg={:#x}, timer_hz={}, cpus={}, src={}, ram_mib={} ({}), psci={})",
         dtb_paddr,
         timer::freq_hz(),
         topo.cpu_count,
-        if topo.from_dtb { "dtb" } else { "gicr" },
+        if topo.from_uefi {
+            "uefi"
+        } else if topo.from_dtb {
+            "dtb"
+        } else {
+            "gicr"
+        },
+        topo.ram_size / (1024 * 1024),
+        topo.ram_source.as_str(),
         conduit_str
     );
 
     let kernel_end_phys = virt_to_phys(VirtAddr((&raw const __kernel_end) as u64));
-    pmm::init(kernel_end_phys);
+    pmm::init(kernel_end_phys, topo.ram_size);
     let (gicr_bytes, stack_tops) = mmu::install_kernel_wx_tables(topo.cpu_count);
     MAPPED_GICR_BYTES.store(gicr_bytes, Ordering::Release);
     let (boot_unix_secs, from_rtc) = timer::init_wall_clock();

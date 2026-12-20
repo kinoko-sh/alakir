@@ -4,9 +4,10 @@
 use core::mem::offset_of;
 use core::panic::PanicInfo;
 
+use alakir_os_abi::{GptProbe, find_alakir_data_partition, probe_gpt_header};
 use alakir_ring::{
-    BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, Producer, RingErr,
-    WasmBlkChannel,
+    BLK_OP_CAPACITY, BLK_OP_FLUSH, BLK_OP_READ, BLK_OP_WRITE, BLK_RING_CAP, BlkCqe, Producer,
+    RingErr, WasmBlkChannel,
 };
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP, Badge,
@@ -33,7 +34,9 @@ const SYNC_SPIN_LIMIT: usize = 1_000_000;
 const CLIENT_START_LBA: u64 = 0;
 const CLIENT_BLOCKS: u64 = 4;
 const WASM_START_LBA: u64 = 4;
-const WASM_BLOCKS: u64 = WASM_TOTAL_BLOCKS;
+const MIN_WASM_BLOCKS: u64 = WASM_TOTAL_BLOCKS;
+const MAX_WASM_DISK_BLOCKS: u64 = 16 * 1024 * 1024; // 64 GiB max 4 KiB blocks
+const MAX_GPT_TABLE_BYTES: usize = 16 * 1024; // Standard 128 x 128B GPT partition array
 
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -88,6 +91,7 @@ struct VirtioBlk {
     avail_idx: u16,
     used_idx: u16,
     has_flush: bool,
+    capacity_sectors: u64,
     capacity_blocks: u64,
     slots: [DmaSlot; MAX_IN_FLIGHT],
     in_flight: usize,
@@ -130,6 +134,7 @@ impl VirtioBlk {
             avail_idx: 0,
             used_idx: 0,
             has_flush,
+            capacity_sectors,
             capacity_blocks: capacity_sectors / SECTORS_PER_BLOCK,
             slots: [DmaSlot::Free; MAX_IN_FLIGHT],
             in_flight: 0,
@@ -352,6 +357,118 @@ impl VirtioBlk {
         }
         Err(SysError::Io)
     }
+
+    /// Blocking single-block read into a private stack buffer (used only during boot GPT probe).
+    fn read_block_sync_buf(
+        &mut self,
+        abs_lba: u64,
+        dst: &mut [u8; BLOCK_SIZE],
+    ) -> Result<(), SysError> {
+        if abs_lba >= self.capacity_blocks {
+            return Err(SysError::OutOfBounds);
+        }
+        let dma_idx = self.alloc_slot().ok_or(SysError::NoMem)?;
+        self.enqueue_slot(
+            dma_idx,
+            DmaSlot::Sync {
+                req_type: VIRTIO_BLK_T_IN,
+            },
+            VIRTIO_BLK_T_IN,
+            abs_lba,
+        )?;
+        self.ring_doorbell()?;
+
+        for _ in 0..SYNC_SPIN_LIMIT {
+            if let Some(c) = self.poll_one_completion()
+                && c.dma_idx == dma_idx
+            {
+                if !c.ok {
+                    return Err(SysError::Io);
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.dma_data_ptr(dma_idx),
+                        dst.as_mut_ptr(),
+                        BLOCK_SIZE,
+                    );
+                }
+                return Ok(());
+            }
+            user::yield_now();
+        }
+
+        self.slots[dma_idx] = DmaSlot::TimedOut;
+        self.in_flight = self.in_flight.saturating_sub(1);
+        Err(SysError::Io)
+    }
+}
+
+/// Inspect block 0 (sectors 0 & 1) for MBR/GPT partitioning:
+/// - `NotPartitioned`: raw unpartitioned disk (`(0, capacity_blocks, false)`).
+/// - `Valid(hdr)`: locate unique, non-overlapping `ALAKIR_DATA_PART_GUID` partition (fail-closed
+///   if missing or corrupt, so MBR/GPT/ESP can NEVER be clobbered!).
+/// - `InvalidOrUnsupported`: fail closed immediately (`Err(SysError::Io)`).
+fn probe_disk_region(blk: &mut VirtioBlk) -> Result<(u64, u64, bool), SysError> {
+    if blk.capacity_blocks == 0 {
+        return Err(SysError::Io);
+    }
+    let total_sectors = blk.capacity_sectors;
+    let mut blk0 = [0u8; BLOCK_SIZE];
+    blk.read_block_sync_buf(0, &mut blk0)?;
+
+    let mut sector0 = [0u8; 512];
+    sector0.copy_from_slice(&blk0[0..512]);
+    let mut sector1 = [0u8; 512];
+    sector1.copy_from_slice(&blk0[512..1024]);
+    let hdr = match probe_gpt_header(&sector0, &sector1, total_sectors) {
+        GptProbe::NotPartitioned => return Ok((0, blk.capacity_blocks, false)),
+        GptProbe::InvalidOrUnsupported => {
+            uprintln!("EL0[blkd]: FAIL corrupt or unsupported MBR/GPT partition table (fail-closed)");
+            return Err(SysError::Io);
+        }
+        GptProbe::Valid(h) => h,
+    };
+
+    let Some(table_bytes) = (hdr.num_part_entries as usize).checked_mul(hdr.part_entry_size as usize)
+    else {
+        return Err(SysError::Io);
+    };
+    if table_bytes == 0 || table_bytes > MAX_GPT_TABLE_BYTES {
+        uprintln!("EL0[blkd]: FAIL unsupported GPT entry table size ({table_bytes}B)");
+        return Err(SysError::Io);
+    }
+
+    let mut entries = [0u8; MAX_GPT_TABLE_BYTES];
+    let Some(start_byte) = hdr.part_entries_lba.checked_mul(512) else {
+        return Err(SysError::Io);
+    };
+    let mut copied = 0usize;
+    let mut cur_blk = [0u8; BLOCK_SIZE];
+    while copied < table_bytes {
+        let abs_byte = start_byte
+            .checked_add(copied as u64)
+            .ok_or(SysError::OutOfBounds)?;
+        let blk_idx = abs_byte / (BLOCK_SIZE as u64);
+        let blk_off = (abs_byte % (BLOCK_SIZE as u64)) as usize;
+        let take = (table_bytes - copied).min(BLOCK_SIZE - blk_off);
+        if blk_idx == 0 {
+            entries[copied..copied + take].copy_from_slice(&blk0[blk_off..blk_off + take]);
+        } else {
+            blk.read_block_sync_buf(blk_idx, &mut cur_blk)?;
+            entries[copied..copied + take].copy_from_slice(&cur_blk[blk_off..blk_off + take]);
+        }
+        copied += take;
+    }
+
+    let Some((part_base_block, part_blocks)) =
+        find_alakir_data_partition(&hdr, &entries[..table_bytes], total_sectors)
+    else {
+        uprintln!(
+            "EL0[blkd]: FAIL GPT disk detected without AlakirOS data partition (fail-closed)"
+        );
+        return Err(SysError::Io);
+    };
+    Ok((part_base_block, part_blocks, true))
 }
 
 fn resolve_lba(start: u64, blocks: u64, rel_lba: u64, capacity_blocks: u64) -> Result<u64, SysError> {
@@ -367,6 +484,7 @@ fn resolve_lba(start: u64, blocks: u64, rel_lba: u64, capacity_blocks: u64) -> R
 
 fn handle_sync_client(
     blk: &mut VirtioBlk,
+    disk_base_block: u64,
     badge: Badge,
     shm_client: SharedPage,
     words: [u64; 4],
@@ -376,11 +494,21 @@ fn handle_sync_client(
     }
     match BlkReq::from_words(words)? {
         BlkReq::Read { lba } => {
-            let abs = resolve_lba(CLIENT_START_LBA, CLIENT_BLOCKS, lba, blk.capacity_blocks)?;
+            let abs = resolve_lba(
+                disk_base_block.saturating_add(CLIENT_START_LBA),
+                CLIENT_BLOCKS,
+                lba,
+                blk.capacity_blocks,
+            )?;
             blk.submit_sync(VIRTIO_BLK_T_IN, abs, shm_client)
         }
         BlkReq::Write { lba } => {
-            let abs = resolve_lba(CLIENT_START_LBA, CLIENT_BLOCKS, lba, blk.capacity_blocks)?;
+            let abs = resolve_lba(
+                disk_base_block.saturating_add(CLIENT_START_LBA),
+                CLIENT_BLOCKS,
+                lba,
+                blk.capacity_blocks,
+            )?;
             blk.submit_sync(VIRTIO_BLK_T_OUT, abs, shm_client)
         }
         BlkReq::Flush => {
@@ -423,11 +551,24 @@ fn run() -> Result<(), SysError> {
 
     let dma_pa = user::alloc_dma(DMA_PAGES, DMA_VA)?;
     let mut blk = VirtioBlk::init(mmio, DMA_VA, dma_pa)?;
-    if blk.capacity_blocks < WASM_START_LBA + WASM_BLOCKS {
+    let (disk_base_block, usable_blocks, is_gpt) = probe_disk_region(&mut blk)?;
+    let wasm_blocks = usable_blocks
+        .saturating_sub(CLIENT_BLOCKS)
+        .min(MAX_WASM_DISK_BLOCKS);
+    if wasm_blocks < MIN_WASM_BLOCKS
+        || disk_base_block
+            .checked_add(WASM_START_LBA)
+            .and_then(|s| s.checked_add(wasm_blocks))
+            .is_none_or(|e| e > blk.capacity_blocks)
+    {
         return Err(SysError::Io);
     }
 
-    uprintln!("EL0[blkd]: virtio-blk-pci ready in ring 3 (async queue_depth={MAX_IN_FLIGHT})");
+    uprintln!(
+        "EL0[blkd]: virtio-blk-pci ready in ring 3 (async queue_depth={MAX_IN_FLIGHT}, mode={}, base_block={disk_base_block}, wasm_blocks={wasm_blocks} ({} MiB))",
+        if is_gpt { "gpt" } else { "raw" },
+        (wasm_blocks * (BLOCK_SIZE as u64)) / (1024 * 1024)
+    );
 
     // Flush drain barrier state: VirtIO FLUSH only flushes writes already completed before it
     // is submitted, so we hold a queued flush until `blk.in_flight_writes == 0`, then issue ONE
@@ -496,6 +637,14 @@ fn run() -> Result<(), SysError> {
                         break;
                     }
                 };
+                if sqe.op == BLK_OP_CAPACITY {
+                    let mut cqe = BlkCqe::new(sqe.io_id, 0);
+                    cqe.data[0..8].copy_from_slice(&wasm_blocks.to_le_bytes());
+                    if push_cqe_or_quarantine(&mut wasm_cq, cqe, &mut wasm_quarantined) {
+                        completed_async = true;
+                    }
+                    continue;
+                }
                 let Some(dma_idx) = free_slot else {
                     if push_cqe_or_quarantine(
                         &mut wasm_cq,
@@ -514,8 +663,12 @@ fn run() -> Result<(), SysError> {
                         } else {
                             VIRTIO_BLK_T_OUT
                         };
-                        match resolve_lba(WASM_START_LBA, WASM_BLOCKS, sqe.lba, blk.capacity_blocks)
-                        {
+                        match resolve_lba(
+                            disk_base_block.saturating_add(WASM_START_LBA),
+                            wasm_blocks,
+                            sqe.lba,
+                            blk.capacity_blocks,
+                        ) {
                             Ok(abs_lba) => {
                                 if req_type == VIRTIO_BLK_T_OUT {
                                     unsafe {
@@ -634,7 +787,8 @@ fn run() -> Result<(), SysError> {
                     continue;
                 }
             } else {
-                let status = match handle_sync_client(&mut blk, badge, shm_client, words) {
+                let status =
+                    match handle_sync_client(&mut blk, disk_base_block, badge, shm_client, words) {
                     Ok(()) => 0u64,
                     Err(e) => e.to_raw() as u64,
                 };

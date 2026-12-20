@@ -53,6 +53,9 @@ _start:
     // Written with MMU off so secondary CPUs read coherent tables straight from RAM.
     // Entry 0: 0x0000_0000 .. 0x3FFF_FFFF -> Device-nGnRnE, UXN=1, PXN=1, AF=1
     // Entry 1: 0x4000_0000 .. 0x7FFF_FFFF -> Normal WBWA, IS, UXN=1, AF=1
+    // Entries 2..4 (TTBR1 only): 0x8000_0000 .. 0x1_3FFF_FFFF -> temporary 4 GiB RAM window
+    // so early boot can read DTB/BootInfo anywhere in up to 4 GiB RAM before `install_kernel_wx_tables`
+    // replaces TTBR1_EL1 with exact `[RAM_BASE .. RAM_BASE + ram_size]` mappings.
     ldr x2, =0x0060000000000401
     ldr x3, =0x0040000040000705
 
@@ -65,6 +68,12 @@ _start:
     add  x1, x1, :lo12:__boot_l1_high
     str  x2, [x1, #0]
     str  x3, [x1, #8]
+    ldr  x3, =0x0060000080000705
+    str  x3, [x1, #16]
+    ldr  x3, =0x00600000C0000705
+    str  x3, [x1, #24]
+    ldr  x3, =0x0060000100000705
+    str  x3, [x1, #32]
 
     // Ensure page table stores are visible to table walker before enabling MMU.
     dsb ishst

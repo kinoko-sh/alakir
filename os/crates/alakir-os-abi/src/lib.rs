@@ -8,16 +8,20 @@
 //! no MMIO, no ambient I/O). Every frame decoder enforces exact byte length (no trailing bytes)
 //! and every encoder uses checked arithmetic.
 
+pub mod boot;
 pub mod bundle;
 pub mod dns;
+pub mod gpt;
 pub mod guest;
 pub mod http;
 pub mod superblock;
 pub mod validate;
 pub mod wire;
 
+pub use boot::*;
 pub use bundle::*;
 pub use dns::*;
+pub use gpt::*;
 pub use http::*;
 pub use superblock::*;
 pub use validate::*;
@@ -158,6 +162,15 @@ mod tests {
         let t = encode_tick_input(&mut buf, 12345).unwrap();
         assert_eq!(decode_input(&buf[..t]), Some(ActorInput::Tick { now_ms: 12345 }));
         assert_eq!(decode_input(&buf[..t + 1]), None);
+
+        assert_eq!(encode_disk_cfg(&mut buf, 0), None);
+        let d = encode_disk_cfg(&mut buf, 16_384).unwrap();
+        assert_eq!(
+            decode_input(&buf[..d]),
+            Some(ActorInput::DiskCfg { total_blocks: 16_384 })
+        );
+        assert_eq!(decode_input(&buf[..d + 1]), None);
+        assert_eq!(decode_input(&buf[..d - 1]), None);
         assert_eq!(decode_input(&buf[..t - 1]), None);
 
         let c = encode_cluster_cfg(&mut buf, 2, 3).unwrap();
@@ -436,6 +449,17 @@ mod tests {
             if slice.len() >= 32 && slice.len() <= 256 {
                 let sha: [u8; 32] = slice[..32].try_into().unwrap();
                 let _ = format_s3_app_bundle_path(&slice[32..], i, &sha);
+            }
+            if slice.len() >= 64 {
+                let bi: [u8; 64] = slice[..64].try_into().unwrap();
+                let _ = AlakirBootInfo::from_bytes(&bi);
+            }
+            if slice.len() >= 1024 {
+                let s0: [u8; 512] = slice[..512].try_into().unwrap();
+                let s1: [u8; 512] = slice[512..1024].try_into().unwrap();
+                if let GptProbe::Valid(hdr) = probe_gpt_header(&s0, &s1, 131_072) {
+                    let _ = find_alakir_data_partition(&hdr, &slice[1024..], 131_072);
+                }
             }
         }
 

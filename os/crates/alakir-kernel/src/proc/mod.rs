@@ -35,23 +35,45 @@ const MAX_ELF_IMAGE_PAGES: u64 = 5120; // Per-process static ELF image quota (20
 pub(super) const MAX_DYNAMIC_MAPPED_PAGES: u64 = 1024; // Per-process dynamic MMIO/SHM/DMA quota (4 MiB)
 
 /// Committed no-overcommit anonymous memory quota per EL0 binary:
-/// production sum = `wasm-sys` (24 MiB) + 2x `wasm-worker` (48 MiB) + `tlsd` (16 MiB) = 88 MiB,
-/// strictly bounded below the ~113 MiB physical 4 KiB PMM zone (enforced globally at `SYS_SPAWN`).
-/// Heapless services (`supervisor`, `blkd`, `client`, `netd`) receive zero anonymous quota.
-const fn anon_quota_pages_for(elf: ElfId) -> u64 {
+/// - On 128 MiB (`ram_mib < 256`): `wasm-sys` (24 MiB) + 2x `wasm-worker` (48 MiB) + `tlsd` (16 MiB) = 88 MiB,
+///   strictly bounded below the ~104 MiB physical 4 KiB PMM zone (enforced globally at `SYS_SPAWN`).
+/// - On >= 256 MiB VPS RAM: scales proportionally (`wasm-sys` & `wasm-worker` up to 128 MiB each,
+///   `tlsd` up to 64 MiB), still strictly no-overcommit globally.
+/// Heapless services (`supervisor`, `blkd`, `client`, `netd`, `ingressd`) receive zero anonymous quota.
+fn anon_quota_pages_for(elf: ElfId) -> u64 {
+    let ram_mib = pmm::ram_size_bytes() / (1024 * 1024);
+    let large = ram_mib >= 256;
     match elf {
-        ElfId::WasmSys => 6144,    // 24 MiB
-        ElfId::WasmWorker => 6144, // 24 MiB
-        ElfId::Tlsd => 4096,       // 16 MiB
-        ElfId::Init => 512,        // 2 MiB (EL1/EL0 self-tests)
+        ElfId::WasmSys | ElfId::WasmWorker => {
+            if large {
+                (ram_mib / 5).clamp(24, 128) * 256
+            } else {
+                6144 // 24 MiB
+            }
+        }
+        ElfId::Tlsd => {
+            if large {
+                (ram_mib / 8).clamp(16, 64) * 256
+            } else {
+                4096 // 16 MiB
+            }
+        }
+        ElfId::Init => 512, // 2 MiB (EL1/EL0 self-tests)
         ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd | ElfId::Ingressd => 0,
     }
 }
 
 /// Hard per-process page-table frame ceiling (L1 + L2 + L3) preventing VA-spray PMM exhaustion.
-const fn pt_quota_pages_for(elf: ElfId) -> u64 {
+fn pt_quota_pages_for(elf: ElfId) -> u64 {
+    let ram_mib = pmm::ram_size_bytes() / (1024 * 1024);
     match elf {
-        ElfId::WasmSys | ElfId::WasmWorker | ElfId::Tlsd => 128, // <= 512 KiB PT frames each
+        ElfId::WasmSys | ElfId::WasmWorker | ElfId::Tlsd => {
+            if ram_mib >= 256 {
+                384 // <= 1.5 MiB PT frames (covers 128 MiB small arena + 256 MiB rotating large VA window)
+            } else {
+                128 // <= 512 KiB PT frames each
+            }
+        }
         ElfId::Init
         | ElfId::Supervisor
         | ElfId::Blkd
