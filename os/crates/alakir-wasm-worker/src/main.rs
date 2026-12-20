@@ -32,14 +32,17 @@ use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
 use alakir_app_manifest::{
-    ObjectCaps, ObjectKind, ObjectLimits, parse_app_bundle, validate_manifest,
+    APP_MANIFEST_FORMAT_V2, AuthorizedCap, AuthorizedCapKind, CallerContext, CapGate, ObjectCaps,
+    ObjectKind, ObjectLimits, RawUserCap, extract_do_target_obj, parse_app_bundle,
+    validate_manifest,
 };
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_WM01, ActorCmd, CMD_ERR_CAP_DENIED,
-    CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES, OS_DEFAULT_TURNS,
-    OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire, encode_cmd_err_input,
-    encode_http_input, is_valid_app_name, is_valid_http_reply, parse_deploy_bundle,
+    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd,
+    CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES,
+    OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire,
+    encode_cmd_err_input, encode_http_input, is_valid_app_name, is_valid_http_reply,
+    parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
@@ -446,10 +449,10 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                             match st.action {
                                 StagedAction::Swap(slot) => {
                                     let objs = slot.objects.len();
-                                    let fmt = if slot.format == APP_FORMAT_AP01 {
-                                        "ALKRAP01"
-                                    } else {
-                                        "ALKRWM01"
+                                    let fmt = match slot.format {
+                                        APP_FORMAT_AP02 => "ALKRAP01-v2",
+                                        APP_FORMAT_AP01 => "ALKRAP01",
+                                        _ => "ALKRWM01",
                                     };
                                     apps.insert(name.clone(), slot);
                                     publish_app_summaries(ack_ptr, &apps);
@@ -702,9 +705,21 @@ fn prepare_alkrap01(
     }
 
     let body_sha256 = sha256_bytes(parsed.manifest_bytes);
+    let new_format = if parsed.manifest.format_version == APP_MANIFEST_FORMAT_V2 {
+        APP_FORMAT_AP02
+    } else {
+        APP_FORMAT_AP01
+    };
     if let Some(existing) = apps.get(app_name) {
+        if new_format < existing.format {
+            uprintln!(
+                "EL0[wasm-worker-{worker_id}]: rejected format downgrade for '{app_name}' ({new_format} < {})",
+                existing.format
+            );
+            return Err(ACK_ERR_DOWNGRADE);
+        }
         if parsed.manifest.version == existing.version
-            && existing.format == APP_FORMAT_AP01
+            && existing.format == new_format
             && existing.body_sha256 == body_sha256
         {
             return Ok(StagedDeploy {
@@ -796,7 +811,7 @@ fn prepare_alkrap01(
         version: parsed.manifest.version,
         action: StagedAction::Swap(AppSlot {
             version: parsed.manifest.version,
-            format: APP_FORMAT_AP01,
+            format: new_format,
             body_sha256,
             modules,
             objects,
@@ -829,9 +844,9 @@ fn prepare_alkrwm01(
     let body_sha256 = sha256_bytes(parsed.cwasm);
 
     if let Some(existing) = apps.get(app_name) {
-        if existing.format == APP_FORMAT_AP01 {
+        if existing.format > APP_FORMAT_WM01 {
             uprintln!(
-                "EL0[wasm-worker-{worker_id}]: rejected ALKRAP01->ALKRWM01 downgrade for '{app_name}'"
+                "EL0[wasm-worker-{worker_id}]: rejected format downgrade to ALKRWM01 for '{app_name}'"
             );
             return Err(ACK_ERR_DOWNGRADE);
         }
@@ -940,8 +955,8 @@ fn dispatch_request(
 
         // Resolve target object and subpath:
         // - Legacy ALKRWM01: `/w/<app>[/<subpath>]` -> object 0
-        // - Manifest ALKRAP01: strictly `/w/<app>/<object>[/<subpath>]` (`Worker` kind only)
-        let (obj_idx, subpath) = if slot.format == APP_FORMAT_AP01 {
+        // - Manifest ALKRAP01 (v1 & v2): strictly `/w/<app>/<object>[/<subpath>]` (`Worker` kind only)
+        let (obj_idx, subpath) = if slot.format >= APP_FORMAT_AP01 {
             let Some((obj_bytes, sub)) = split_object_subroute(rest_after_app) else {
                 return make_cqe(req_id, 404, b"object not found\n");
             };
@@ -1011,6 +1026,20 @@ fn dispatch_request(
     cqe
 }
 
+/// Single compile-time-sealed backend capability dispatcher for all user compute objects.
+/// Only reachable with an `AuthorizedCap` proof token produced by `CapGate::authorize`.
+fn dispatch_authorized_cap(auth: AuthorizedCap<'_>) -> u8 {
+    match auth.kind() {
+        AuthorizedCapKind::QueryDb { .. }
+        | AuthorizedCapKind::CallDo { .. }
+        | AuthorizedCapKind::UserEgress { .. }
+        | AuthorizedCapKind::ReadSecret { .. }
+        | AuthorizedCapKind::CasOp { .. }
+        | AuthorizedCapKind::StreamAppend { .. }
+        | AuthorizedCapKind::LeaseOp { .. } => CMD_ERR_NOT_IMPLEMENTED,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_multi_turn(
     worker_id: u64,
@@ -1027,6 +1056,7 @@ fn run_multi_turn(
 ) -> WorkerReply {
     let mut cmd_errs: VecDeque<(u64, u8)> = VecDeque::new();
     let mut cur_in_len = first_in_len;
+    let mut do_calls_by_target: BTreeMap<String, u16> = BTreeMap::new();
     let req_start_ms = user::clock_ms();
     let reply_timeout_ms = u64::from(slot.objects[obj_idx].limits.reply_timeout_ms);
 
@@ -1093,8 +1123,10 @@ fn run_multi_turn(
             return make_cqe(req_id, 500, b"worker bad cmd\n");
         };
 
+        // Pass 1: Validate the ENTIRE command batch atomically before authorizing or dispatching
+        // any `UserCap` (prevents partial side-effects if a later command in the batch is fatal).
         let mut reply: Option<WorkerReply> = None;
-        let mut user_caps_in_batch = 0usize;
+        let mut pending_caps: Vec<RawUserCap<'_>> = Vec::with_capacity(MAX_USER_CAPS_PER_BATCH);
         let mut batch_fatal: Option<(&'static str, bool)> = None;
 
         for cmd in iter {
@@ -1105,7 +1137,7 @@ fn run_multi_turn(
                     body: r_body,
                 } => {
                     if reply.is_some()
-                        || user_caps_in_batch > 0
+                        || !pending_caps.is_empty()
                         || r_id != req_id
                         || !is_valid_http_reply(status, r_body.len())
                     {
@@ -1119,24 +1151,22 @@ fn run_multi_turn(
                     io_id,
                     op,
                     target,
-                    payload: _,
+                    payload,
                 } => {
                     if reply.is_some()
-                        || user_caps_in_batch >= MAX_USER_CAPS_PER_BATCH
-                        || cmd_errs.len() >= MAX_QUEUED_CMD_ERRS
+                        || pending_caps.len() >= MAX_USER_CAPS_PER_BATCH
+                        || cmd_errs.len() + pending_caps.len() >= MAX_QUEUED_CMD_ERRS
                     {
                         batch_fatal = Some(("BadUserCapBatch", false));
                         break;
                     }
-                    user_caps_in_batch += 1;
-                    if slot.objects[obj_idx].caps.authorize(tag, op, target) {
-                        cmd_errs.push_back((io_id, CMD_ERR_NOT_IMPLEMENTED));
-                    } else {
-                        unsafe {
-                            (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
-                        }
-                        cmd_errs.push_back((io_id, CMD_ERR_CAP_DENIED));
-                    }
+                    pending_caps.push(RawUserCap {
+                        tag,
+                        io_id,
+                        op,
+                        target,
+                        payload,
+                    });
                 }
                 ActorCmd::BlockRead { .. }
                 | ActorCmd::BlockWrite { .. }
@@ -1163,6 +1193,43 @@ fn run_multi_turn(
         if let Some(cqe) = reply {
             return cqe;
         }
+
+        // Pass 2: Authorize and dispatch buffered `UserCap`s through the single sealed `CapGate`.
+        let obj = &slot.objects[obj_idx];
+        for raw_cap in pending_caps {
+            let io_id = raw_cap.io_id;
+            let per_target_calls = extract_do_target_obj(raw_cap.target)
+                .and_then(|t| do_calls_by_target.get(t).copied())
+                .unwrap_or(0);
+            let caller = CallerContext {
+                app_name,
+                object_name: obj.name.as_str(),
+                object_kind: obj.kind,
+                caps: &obj.caps,
+                instance_key: None,
+                auth_sub: None,
+                do_calls_used: per_target_calls,
+            };
+            match CapGate::authorize(&caller, raw_cap) {
+                Ok(auth) => {
+                    if let AuthorizedCapKind::CallDo { target_object, .. } = auth.kind() {
+                        let entry = do_calls_by_target
+                            .entry(String::from(*target_object))
+                            .or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    let code = dispatch_authorized_cap(auth);
+                    cmd_errs.push_back((io_id, code));
+                }
+                Err(_) => {
+                    unsafe {
+                        (*ack_ptr).caps_denied_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    cmd_errs.push_back((io_id, CMD_ERR_CAP_DENIED));
+                }
+            }
+        }
+
         if cmd_errs.is_empty() {
             reset_object(worker_id, engine, app_name, slot, obj_idx, ack_ptr, "EmptyBatch");
             return make_cqe(req_id, 500, b"worker bad cmd\n");

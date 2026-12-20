@@ -35,8 +35,9 @@ pub const TAG_CMD_STREAM_APPEND: u8 = 19;
 pub const TAG_CMD_CAS_OP: u8 = 20;
 pub const TAG_CMD_LEASE_OP: u8 = 21;
 pub const TAG_CMD_USER_EGRESS: u8 = 22;
+pub const TAG_CMD_READ_SECRET: u8 = 23;
 
-/// Returns `true` if `tag` is one of the 7 user-capability command tags (`16..=22`).
+/// Returns `true` if `tag` is one of the user-capability command tags (`16..=23`).
 pub const fn is_user_cap_cmd_tag(tag: u8) -> bool {
     matches!(
         tag,
@@ -47,6 +48,7 @@ pub const fn is_user_cap_cmd_tag(tag: u8) -> bool {
             | TAG_CMD_CAS_OP
             | TAG_CMD_LEASE_OP
             | TAG_CMD_USER_EGRESS
+            | TAG_CMD_READ_SECRET
     )
 }
 

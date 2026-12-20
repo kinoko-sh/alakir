@@ -449,6 +449,18 @@ mod tests {
             body_sha256: [0xAB; 32],
         };
         assert_eq!(AppFloorWire::decode(&floor.encode()), Some(floor));
+        let floor_v2 = AppFloorWire {
+            version: 4,
+            format: APP_FORMAT_AP02,
+            body_sha256: [0xCD; 32],
+        };
+        assert_eq!(AppFloorWire::decode(&floor_v2.encode()), Some(floor_v2));
+        let bad_fmt = AppFloorWire {
+            version: 4,
+            format: 4,
+            body_sha256: [0; 32],
+        };
+        assert_eq!(AppFloorWire::decode(&bad_fmt.encode()), None);
         let bad_ver = AppFloorWire {
             version: u64::from(u32::MAX) + 1,
             format: APP_FORMAT_AP01,
@@ -585,6 +597,125 @@ mod tests {
         assert!(!is_valid_route_path_prefix(b"/__alakir"));
         assert!(!is_valid_route_path_prefix(b"/a/../b"));
         assert!(!is_valid_route_path_prefix(b"/a%2fb"));
+        assert!(!is_valid_route_path_prefix(b"/./admin"));
+        assert!(!is_valid_route_path_prefix(b"/./_internal"));
+        assert!(!is_valid_route_path_prefix(b"/api/."));
+        assert!(!is_valid_route_path_prefix(b"/api;v=1"));
+    }
+
+    #[test]
+    fn v2_granular_validators_and_matchers() {
+        // SQL & DO method identifiers
+        assert!(is_valid_sql_ident(b"users"));
+        assert!(is_valid_sql_ident(b"cost_events_2"));
+        assert!(!is_valid_sql_ident(b""));
+        assert!(!is_valid_sql_ident(b"Users"));
+        assert!(!is_valid_sql_ident(b"0users"));
+        assert!(!is_valid_sql_ident(b"_sys"));
+        assert!(!is_valid_sql_ident(b"pg_class"));
+        assert!(!is_valid_sql_ident(b"a-b"));
+        assert!(is_valid_method_name(b"get_entitlement"));
+        assert!(is_valid_method_name(b"pg_compat"));
+        assert!(!is_valid_method_name(b"Get"));
+        assert!(!is_valid_method_name(b"_priv"));
+
+        // Branch patterns & matching
+        assert!(is_valid_branch_pattern(b"main"));
+        assert!(is_valid_branch_pattern(b"pr/*"));
+        assert!(!is_valid_branch_pattern(b"*"));
+        assert!(!is_valid_branch_pattern(b"_sys/*"));
+        assert!(branch_pattern_matches(b"main", b"main"));
+        assert!(!branch_pattern_matches(b"main", b"main/sub"));
+        assert!(branch_pattern_matches(b"pr/*", b"pr/42"));
+        assert!(!branch_pattern_matches(b"pr/*", b"pr"));
+        assert!(!branch_pattern_matches(b"pr/*", b"pr2/42"));
+
+        // DO key patterns & principal bindings
+        assert!(is_valid_do_key_pattern(b"$self"));
+        assert!(is_valid_do_key_pattern(b"$auth.sub"));
+        assert!(is_valid_do_key_pattern(b"acct/*"));
+        assert!(!is_valid_do_key_pattern(b"*"));
+        assert!(!is_valid_do_key_pattern(b"$other"));
+        assert!(do_key_matches(b"$self", b"u42", Some(b"u42"), None));
+        assert!(!do_key_matches(b"$self", b"u42", Some(b"u99"), None));
+        assert!(!do_key_matches(b"$self", b"u42", None, Some(b"u42")));
+        assert!(do_key_matches(b"$auth.sub", b"u42", None, Some(b"u42")));
+        assert!(!do_key_matches(b"$auth.sub", b"u42", Some(b"u42"), None));
+        assert!(do_key_matches(b"acct/*", b"acct/u42", None, None));
+        assert!(!do_key_matches(b"acct/*", b"acct", None, None));
+
+        // Egress paths & patterns (rejecting `.`, `..`, `;`, `%`, `#`)
+        assert!(is_valid_egress_path_pattern(b"/auth/keys"));
+        assert!(is_valid_egress_path_pattern(b"/v1beta/models/*"));
+        assert!(is_valid_egress_path_pattern(b"/*"));
+        assert!(!is_valid_egress_path_pattern(b""));
+        assert!(!is_valid_egress_path_pattern(b"auth/keys"));
+        assert!(!is_valid_egress_path_pattern(b"/v1beta/./*"));
+        assert!(!is_valid_egress_path_pattern(b"/v1beta/."));
+        assert!(!is_valid_egress_path_pattern(b"/v1beta;v=1"));
+        assert!(!is_valid_egress_path_pattern(b"/v1beta?a=1"));
+        assert!(is_valid_egress_request_path(b"/v1beta/models/gemini?alt=json"));
+        assert!(!is_valid_egress_request_path(b"/v1beta/models/."));
+        assert!(!is_valid_egress_request_path(b"/v1beta/./models/g"));
+        assert!(!is_valid_egress_request_path(b"/v1beta/models;x=1"));
+        assert!(!is_valid_egress_request_path(b"/v1beta/models/.."));
+        assert!(egress_path_matches(
+            b"/v1beta/models/*",
+            b"/v1beta/models/gemini:generateContent?alt=sse"
+        ));
+        assert!(!egress_path_matches(b"/v1beta/models/*", b"/v1beta/models/."));
+        assert!(!egress_path_matches(b"/v1beta/models/*", b"/v1beta/models"));
+        assert!(egress_path_matches(b"/auth/keys", b"/auth/keys?k=1"));
+        assert!(!egress_path_matches(b"/auth/keys", b"/auth/keys/extra"));
+
+        // Inject header denylist
+        assert!(is_valid_inject_header_name(b"x-goog-api-key"));
+        assert!(is_valid_inject_header_name(b"authorization"));
+        assert!(!is_valid_inject_header_name(b"Authorization"));
+        assert!(!is_valid_inject_header_name(b"host"));
+        assert!(!is_valid_inject_header_name(b"content-length"));
+        assert!(!is_valid_inject_header_name(b"transfer-encoding"));
+        assert!(!is_valid_inject_header_name(b"proxy-connection"));
+        assert!(!is_valid_inject_header_name(b"expect"));
+        assert!(!is_valid_inject_header_name(b"forwarded"));
+        assert!(!is_valid_inject_header_name(b"x-forwarded-for"));
+        assert!(!is_valid_inject_header_name(b"x-forwarded-host"));
+        assert!(!is_valid_inject_header_name(b"x-forwarded-proto"));
+        assert!(!is_valid_inject_header_name(b"x-alakir-internal"));
+        assert!(!is_valid_inject_header_name(b"x-amz-security-token"));
+        assert!(!is_valid_inject_header_name(b"cookie"));
+
+        // CAS keys, prefixes & single-segment `$self` isolation
+        assert!(is_valid_cas_key(b"avatars/u42/photo.png"));
+        assert!(!is_valid_cas_key(b"avatars/u42/."));
+        assert!(!is_valid_cas_key(b"avatars/u42/./photo.png"));
+        assert!(!is_valid_cas_key(b"avatars/../u42/photo.png"));
+        assert!(!is_valid_cas_key(b".hidden"));
+        assert!(is_valid_cas_prefix_pattern(b"avatars/$self/*"));
+        assert!(!is_valid_cas_prefix_pattern(b"*"));
+        assert!(cas_key_matches(
+            b"avatars/$self/*",
+            b"avatars/u42/photo.png",
+            Some(b"u42")
+        ));
+        assert!(!cas_key_matches(
+            b"avatars/$self/*",
+            b"avatars/u42/photo.png",
+            Some(b"u99")
+        ));
+        assert!(!cas_key_matches(
+            b"avatars/$self/*",
+            b"avatars/team/sub/photo.png",
+            Some(b"team/sub")
+        ));
+
+        // Stream event types
+        assert!(is_valid_event_type(b"usage.recorded"));
+        assert!(is_valid_event_type(b"v1_order-created"));
+        assert!(!is_valid_event_type(b""));
+        assert!(!is_valid_event_type(b"Usage.Recorded"));
+        assert!(!is_valid_event_type(b"usage..recorded"));
+        assert!(!is_valid_event_type(b"_internal.ev"));
     }
 
     #[test]

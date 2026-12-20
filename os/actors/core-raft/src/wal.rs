@@ -14,8 +14,9 @@ use alakir_core::state::{ClusterState, Command};
 use alakir_core::types::{KvEntry, Lease, NodeId};
 pub use alakir_os_abi::APP_FLOOR_WIRE_LEN;
 use alakir_os_abi::{
-    APP_FORMAT_AP01, APP_FORMAT_WM01, AppFloorWire, BLOCK_SIZE, MAX_DEPLOY_APP_NAME_LEN,
-    ab_lba_for_seq, crc32c, crc32c_update, is_valid_app_name, pick_latest_ab,
+    APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, AppFloorWire, BLOCK_SIZE,
+    MAX_DEPLOY_APP_NAME_LEN, ab_lba_for_seq, crc32c, crc32c_update, is_valid_app_name,
+    pick_latest_ab,
 };
 
 pub const HARD_STATE_LBA_A: u64 = 0;
@@ -59,7 +60,7 @@ pub enum RaftCmd {
 }
 
 /// Atomic CAS at Raft `apply` time:
-/// - Rejects `ALKRAP01 -> ALKRWM01` downgrade.
+/// - Rejects any format downgrade (`new.format < existing.format`: e.g. `AP02 -> AP01` or `AP01 -> WM01`).
 /// - Accepts iff `new.version > existing.version` OR `(same version && same format && same body_sha256)`.
 pub fn apply_app_floor(
     floors: &mut BTreeMap<String, AppFloorEntry>,
@@ -68,13 +69,13 @@ pub fn apply_app_floor(
 ) -> bool {
     if new.version == 0
         || new.version > u64::from(u32::MAX)
-        || !matches!(new.format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+        || !matches!(new.format, APP_FORMAT_WM01 | APP_FORMAT_AP01 | APP_FORMAT_AP02)
         || !is_valid_app_name(app.as_bytes())
     {
         return false;
     }
     if let Some(existing) = floors.get(app) {
-        if existing.format == APP_FORMAT_AP01 && new.format == APP_FORMAT_WM01 {
+        if new.format < existing.format {
             return false;
         }
         if new.version > existing.version {
@@ -322,7 +323,8 @@ pub fn validate_raft_cmd(cmd: &RaftCmd) -> bool {
         RaftCmd::SetAppFloor { app, entry } => {
             is_valid_app_name(app.as_bytes())
                 && entry.version > 0
-                && matches!(entry.format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+                && entry.version <= u64::from(u32::MAX)
+                && matches!(entry.format, APP_FORMAT_WM01 | APP_FORMAT_AP01 | APP_FORMAT_AP02)
         }
     }
 }
@@ -510,7 +512,8 @@ pub fn decode_payload(buf: &[u8]) -> Option<LogPayload<RaftCmd>> {
             }
             if !is_valid_app_name(app.as_bytes())
                 || version == 0
-                || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+                || version > u64::from(u32::MAX)
+                || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01 | APP_FORMAT_AP02)
             {
                 return None;
             }
@@ -1037,6 +1040,25 @@ mod tests {
                 version: 1,
                 format: APP_FORMAT_AP01,
                 body_sha256: [0x99; 32],
+            }
+        ));
+        // Upgrade AP01 -> AP02 succeeds, and subsequent AP02 -> AP01 downgrade is rejected!
+        assert!(apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 2,
+                format: APP_FORMAT_AP02,
+                body_sha256: [0x33; 32],
+            }
+        ));
+        assert!(!apply_app_floor(
+            &mut floors,
+            "multi",
+            AppFloorEntry {
+                version: 3,
+                format: APP_FORMAT_AP01,
+                body_sha256: [0x44; 32],
             }
         ));
         let data_v2 = encode_cluster_state(&st, &floors, 9876).unwrap();

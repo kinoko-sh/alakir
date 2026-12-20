@@ -8,8 +8,10 @@ use core::fmt::Write as _;
 
 use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
-    ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, FmtBuf,
-    TAG_CMD_QUERY_DB, TAG_CMD_USER_EGRESS, export_guest_alloc, wasm_trap_panic_handler,
+    ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, DB_OP_DELETE,
+    DB_OP_INSERT, DB_OP_SELECT, DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_GET, EGRESS_METHOD_POST,
+    FmtBuf, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB, TAG_CMD_READ_SECRET,
+    TAG_CMD_USER_EGRESS, export_guest_alloc, wasm_trap_panic_handler,
 };
 
 wasm_trap_panic_handler!();
@@ -118,6 +120,112 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                             b"evil.example.com".as_slice(),
                             b"GET /".as_slice(),
                             "egress evil",
+                        )),
+                        // Slice 17a: granular `schema = 2` CapGate probes!
+                        b"/v2-rev-insert" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_INSERT,
+                            b"main/main/revenue_events".as_slice(),
+                            b"INSERT INTO revenue_events VALUES (1)".as_slice(),
+                            "v2 rev insert",
+                        )),
+                        b"/v2-rev-delete" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_DELETE,
+                            b"main/main/revenue_events".as_slice(),
+                            b"DELETE FROM revenue_events".as_slice(),
+                            "v2 rev delete",
+                        )),
+                        b"/v2-rev-spoof" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/revenue_events".as_slice(),
+                            b"DELETE FROM revenue_events".as_slice(),
+                            "v2 rev spoof",
+                        )),
+                        b"/v2-egress-get" => Some((
+                            TAG_CMD_USER_EGRESS,
+                            EGRESS_METHOD_GET,
+                            b"appleid.apple.com".as_slice(),
+                            b"/auth/keys".as_slice(),
+                            "v2 egress get",
+                        )),
+                        b"/v2-egress-post" => Some((
+                            TAG_CMD_USER_EGRESS,
+                            EGRESS_METHOD_POST,
+                            b"appleid.apple.com".as_slice(),
+                            b"/auth/keys".as_slice(),
+                            "v2 egress post",
+                        )),
+                        b"/v2-egress-badpath" => Some((
+                            TAG_CMD_USER_EGRESS,
+                            EGRESS_METHOD_GET,
+                            b"appleid.apple.com".as_slice(),
+                            b"/evil".as_slice(),
+                            "v2 egress badpath",
+                        )),
+                        b"/v2-egress-gemini" => Some((
+                            TAG_CMD_USER_EGRESS,
+                            EGRESS_METHOD_POST,
+                            b"generativelanguage.googleapis.com".as_slice(),
+                            b"/v1beta/models/flash:generateContent\0{}".as_slice(),
+                            "v2 egress gemini",
+                        )),
+                        b"/v2-secret-jwt" => Some((
+                            TAG_CMD_READ_SECRET,
+                            SECRET_OP_READ,
+                            b"JWT_SECRET".as_slice(),
+                            b"".as_slice(),
+                            "v2 secret jwt",
+                        )),
+                        b"/v2-secret-gemini" => Some((
+                            TAG_CMD_READ_SECRET,
+                            SECRET_OP_READ,
+                            b"GEMINI_API_KEY".as_slice(),
+                            b"".as_slice(),
+                            "v2 secret gemini",
+                        )),
+                        b"/v2-sess-ok" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/sessions".as_slice(),
+                            b"SELECT id, rev FROM sessions".as_slice(),
+                            "v2 sess ok",
+                        )),
+                        b"/v2-sess-star-spoof" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/sessions".as_slice(),
+                            b"cols=id\0SELECT * FROM sessions".as_slice(),
+                            "v2 sess star spoof",
+                        )),
+                        b"/v2-sess-col-spoof" => Some((
+                            TAG_CMD_QUERY_DB,
+                            DB_OP_SELECT,
+                            b"main/main/sessions".as_slice(),
+                            b"cols=id\0SELECT email FROM sessions".as_slice(),
+                            "v2 sess col spoof",
+                        )),
+                        b"/v2-do-ro-ok" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/get_entitlement@acct/1".as_slice(),
+                            b"{}".as_slice(),
+                            "v2 do ro ok",
+                        )),
+                        b"/v2-do-rw-denied" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RW,
+                            b"billing/refund@acct/1".as_slice(),
+                            b"{}".as_slice(),
+                            "v2 do rw denied",
+                        )),
+                        b"/v2-do-key-denied" => Some((
+                            TAG_CMD_CALL_DO,
+                            DO_MODE_RO,
+                            b"billing/get_entitlement@other/1".as_slice(),
+                            b"{}".as_slice(),
+                            "v2 do key denied",
                         )),
                         _ => None,
                     } {

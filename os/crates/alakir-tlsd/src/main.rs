@@ -27,7 +27,7 @@ use core::sync::atomic::Ordering;
 
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    APP_FORMAT_AP01, APP_FORMAT_WM01, AppFloorWire, EGRESS_TARGET_S3, MAX_APP_BUNDLE_BYTES,
+    APP_FORMAT_AP01, APP_FORMAT_AP02, AppFloorWire, EGRESS_TARGET_S3, MAX_APP_BUNDLE_BYTES,
     MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN,
     decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
     find_http_header_end, is_valid_app_name, parse_http_request_head_with_max_body,
@@ -877,10 +877,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             } else if cqe_status == 200
                                 && let Some(floor) = AppFloorWire::decode(resp_body)
                             {
-                                if floor.format == APP_FORMAT_AP01
-                                    && dep.format == APP_FORMAT_WM01
-                                {
-                                    Err((409, b"downgrade from ALKRAP01 rejected\n"))
+                                if dep.format < floor.format {
+                                    Err((409, b"bundle format downgrade rejected\n"))
                                 } else if dep.version < floor.version {
                                     Err((409, b"stale app version\n"))
                                 } else if dep.version == floor.version
@@ -1515,12 +1513,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                         &mut sess.rx_plain,
                                                                     );
                                                                     bundle.drain(..hdr_end);
-                                                                    let fmt_lbl = if valid.format
-                                                                        == APP_FORMAT_AP01
-                                                                    {
-                                                                        "ALKRAP01"
-                                                                    } else {
-                                                                        "ALKRWM01"
+                                                                    let fmt_lbl = match valid.format {
+                                                                        APP_FORMAT_AP02 => {
+                                                                            "ALKRAP01-v2"
+                                                                        }
+                                                                        APP_FORMAT_AP01 => {
+                                                                            "ALKRAP01"
+                                                                        }
+                                                                        _ => "ALKRWM01",
                                                                     };
                                                                     uprintln!(
                                                                         "{TAG}: verified Ed25519 {fmt_lbl} deploy '{app_str}' v{} ({}B cwasm, objs={}) seq={deploy_num}",

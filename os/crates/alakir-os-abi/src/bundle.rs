@@ -51,10 +51,12 @@ pub const OS_DEFAULT_REPLY_TIMEOUT_MS: u32 = 2_000;
 pub const OS_MAX_REPLY_TIMEOUT_MS: u32 = 3_500;
 
 /// Deployed app bundle format discriminators stored in `AppFloor` and `WorkerAckShm`.
+/// Strictly monotonic across upgrades: `WM01 (1) -> AP01 (2) -> AP02 (3)` (downgrades rejected).
 pub const APP_FORMAT_WM01: u8 = 1;
 pub const APP_FORMAT_AP01: u8 = 2;
+pub const APP_FORMAT_AP02: u8 = 3;
 
-/// Capability operation bitmasks (`ObjectCaps`).
+/// Capability operation bitmasks (`ObjectCaps` v1 legacy).
 pub const CAP_DO_CALL: u8 = 0x01;
 pub const CAP_DO_CAST: u8 = 0x02;
 pub const CAP_DB_RO: u8 = 0x01;
@@ -64,6 +66,67 @@ pub const CAP_STREAM_PRODUCE: u8 = 0x01;
 pub const CAP_STREAM_CONSUME: u8 = 0x02;
 pub const CAP_CAS_READ: u8 = 0x01;
 pub const CAP_CAS_WRITE: u8 = 0x02;
+
+/// Granular `ALKRAP01` v2 capability operation bitmasks (fail-closed: `0` = zero access).
+pub const DB_OP_SELECT: u8 = 0x01;
+pub const DB_OP_INSERT: u8 = 0x02;
+pub const DB_OP_UPDATE: u8 = 0x04;
+pub const DB_OP_DELETE: u8 = 0x08;
+pub const DB_OP_DDL: u8 = 0x10;
+pub const DB_OP_BRANCH: u8 = 0x20;
+pub const DB_OP_TIME_TRAVEL: u8 = 0x40;
+pub const DB_OP_ALL_MASK: u8 =
+    DB_OP_SELECT | DB_OP_INSERT | DB_OP_UPDATE | DB_OP_DELETE | DB_OP_DDL | DB_OP_BRANCH | DB_OP_TIME_TRAVEL;
+
+pub const DO_MODE_RO: u8 = 0x01;
+pub const DO_MODE_RW: u8 = 0x02;
+pub const DO_MODE_CAST: u8 = 0x04;
+pub const DO_MODE_ALL_MASK: u8 = DO_MODE_RO | DO_MODE_RW | DO_MODE_CAST;
+/// Optional request flag bit in `ActorCmd::UserCap.op` for `TAG_CMD_CALL_DO`/`CAST_DO` indicating
+/// the caller may instantiate a new DO instance if it does not yet exist.
+pub const DO_REQ_FLAG_CREATE: u8 = 0x08;
+
+pub const EGRESS_METHOD_GET: u8 = 0x01;
+pub const EGRESS_METHOD_POST: u8 = 0x02;
+pub const EGRESS_METHOD_PUT: u8 = 0x04;
+pub const EGRESS_METHOD_DELETE: u8 = 0x08;
+pub const EGRESS_METHOD_PATCH: u8 = 0x10;
+pub const EGRESS_METHOD_HEAD: u8 = 0x20;
+pub const EGRESS_METHOD_ALL_MASK: u8 =
+    EGRESS_METHOD_GET | EGRESS_METHOD_POST | EGRESS_METHOD_PUT | EGRESS_METHOD_DELETE | EGRESS_METHOD_PATCH | EGRESS_METHOD_HEAD;
+
+pub const CAS_OP_READ: u8 = 0x01;
+pub const CAS_OP_WRITE: u8 = 0x02;
+pub const CAS_OP_DELETE: u8 = 0x04;
+pub const CAS_OP_ALL_MASK: u8 = CAS_OP_READ | CAS_OP_WRITE | CAS_OP_DELETE;
+
+pub const STREAM_OP_PRODUCE: u8 = 0x01;
+pub const STREAM_OP_CONSUME: u8 = 0x02;
+pub const STREAM_OP_ALL_MASK: u8 = STREAM_OP_PRODUCE | STREAM_OP_CONSUME;
+
+pub const LEASE_OP_ACQUIRE: u8 = 0x01;
+pub const LEASE_OP_READ: u8 = 0x02;
+pub const LEASE_OP_RELEASE: u8 = 0x04;
+pub const LEASE_OP_ALL_MASK: u8 = LEASE_OP_ACQUIRE | LEASE_OP_READ | LEASE_OP_RELEASE;
+
+pub const SECRET_OP_READ: u8 = 0x01;
+
+/// Granular `ALKRAP01` v2 hard limits (bounds memory & validation cost inside EL0).
+pub const MAX_SUB_CAP_ITEMS: usize = 16;
+pub const OS_DEFAULT_DB_MAX_ROWS: u32 = 1_000;
+pub const OS_MAX_DB_MAX_ROWS: u32 = 100_000;
+pub const OS_DEFAULT_DO_MAX_PAYLOAD_BYTES: u32 = 16 * 1024;
+pub const OS_MAX_DO_MAX_PAYLOAD_BYTES: u32 = 256 * 1024;
+pub const OS_DEFAULT_DO_MAX_CALLS_PER_REQ: u16 = 16;
+pub const OS_MAX_DO_MAX_CALLS_PER_REQ: u16 = 64;
+pub const OS_DEFAULT_EGRESS_MAX_BYTES: u32 = 64 * 1024;
+pub const OS_MAX_EGRESS_MAX_BYTES: u32 = 256 * 1024;
+pub const OS_DEFAULT_CAS_MAX_OBJECT_BYTES: u32 = 256 * 1024;
+pub const OS_MAX_CAS_MAX_OBJECT_BYTES: u32 = 4 * 1024 * 1024;
+pub const OS_DEFAULT_STREAM_MAX_EVENT_BYTES: u32 = 16 * 1024;
+pub const OS_MAX_STREAM_MAX_EVENT_BYTES: u32 = 64 * 1024;
+pub const OS_DEFAULT_LEASE_MAX_TTL_MS: u32 = 60_000;
+pub const OS_MAX_LEASE_MAX_TTL_MS: u32 = 300_000;
 
 /// User-capability command target & payload limits (`TAG_CMD_CALL_DO..=TAG_CMD_USER_EGRESS`).
 pub const MAX_USER_CMD_TARGET_LEN: usize = 128;
@@ -101,7 +164,7 @@ impl AppFloorWire {
         let format = buf[8];
         if version == 0
             || version > u64::from(u32::MAX)
-            || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01)
+            || !matches!(format, APP_FORMAT_WM01 | APP_FORMAT_AP01 | APP_FORMAT_AP02)
         {
             return None;
         }

@@ -179,6 +179,49 @@ TOML
     cp "$BASE_TARGET_DIR/multi-v2/alakir.toml" "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml"
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml" \
         --key "$PKI_DIR/deploy.key" --version 3 --out "$BASE_TARGET_DIR/multi_v3_broken.alkrap"
+
+    # Slice 17a: `schema = 2` granular fail-closed CapGate bundle (`multi` v3, rolling upgrade from v2 format_version=1!)
+    mkdir -p "$BASE_TARGET_DIR/multi-v3-capv2"
+    cp "$BASE_TARGET_DIR/multi-v2/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-capv2/multi_app.wasm"
+    cat > "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" <<'TOML'
+schema = 2
+app = "multi"
+secrets = ["JWT_SECRET", "GEMINI_API_KEY"]
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[worker.edge]
+wasm = "multi_app.wasm"
+export = "edge"
+limits = { max_fuel = 2_000_000, max_memory_kib = 192, max_turns = 4, reply_timeout_ms = 2_000 }
+caps.secrets = ["JWT_SECRET"]
+caps.db = [
+  { db = "main", table = "revenue_events", ops = ["select", "insert"] },
+  { db = "main", table = "sessions", ops = ["select"], columns = ["id", "rev"] },
+]
+caps.dos = ["billing/get_entitlement:ro@acct/*"]
+caps.egress = [
+  { host = "appleid.apple.com", methods = ["GET"], paths = ["/auth/keys"] },
+  { host = "generativelanguage.googleapis.com", methods = ["POST"], paths = ["/v1beta/models/*"], inject_secret = { header = "x-goog-api-key", secret = "GEMINI_API_KEY" } },
+]
+
+[worker.restricted]
+wasm = "multi_app.wasm"
+export = "restricted"
+limits = { max_fuel = 2_000_000, max_memory_kib = 192, max_turns = 4, reply_timeout_ms = 2_000 }
+
+[do.billing]
+wasm = "multi_app.wasm"
+export = "restricted"
+limits = { max_fuel = 2_000_000, max_memory_kib = 128, max_turns = 4, reply_timeout_ms = 2_000 }
+TOML
+    "$ALAKIR_DEPLOY_BIN" check --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml"
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 3 --out "$BASE_TARGET_DIR/multi_v3_capv2.alkrap"
+    # Signed v4 schema=1 bundle to verify `AP02 -> AP01` format downgrade is rejected with 409!
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v2/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 4 --out "$BASE_TARGET_DIR/multi_v4_schema1_downgrade.alkrap"
 fi
 
 KERNEL_ELF="$BIN_DIR/alakir-kernel"
@@ -1384,6 +1427,45 @@ def run_boot(
             assert int(am["w0_ver"]) == 2 and int(am["w1_ver"]) == 2, f"both workers must stay on v2: {am}"
             assert int(am["w0_objs"]) == 2 and int(am["w1_objs"]) == 2, f"both workers must report 2 objects: {am}"
             assert int(am["caps_denied"]) >= 6, f"expected >=6 caps_denied telemetry: {am}"
+
+            # Proof (9) — Slice 17a: Live rolling upgrade `schema=1 (v2)` -> `schema=2 (v3)` granular CapGate!
+            with open(f"{bundle_dir}/multi_v3_capv2.alkrap", "rb") as f:
+                multi_v3_capv2 = f.read()
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v3_capv2)
+            print(f"    mTLS :8443 multi v3 (schema=2 granular CapGate) -> {st} {b.strip()!r}", flush=True)
+            assert st == 200 and "deployed multi v3" in b, f"multi v3 capv2 deploy failed: {st} {b!r}"
+            v2_cap_checks = [
+                ("/w/multi/edge/v2-rev-insert", 200, "v2 rev insert: NotImplemented\n"),
+                ("/w/multi/edge/v2-rev-delete", 200, "v2 rev delete: CapDenied\n"),
+                ("/w/multi/edge/v2-rev-spoof", 200, "v2 rev spoof: CapDenied\n"),
+                ("/w/multi/edge/v2-sess-ok", 200, "v2 sess ok: NotImplemented\n"),
+                ("/w/multi/edge/v2-sess-star-spoof", 200, "v2 sess star spoof: CapDenied\n"),
+                ("/w/multi/edge/v2-sess-col-spoof", 200, "v2 sess col spoof: CapDenied\n"),
+                ("/w/multi/edge/v2-do-ro-ok", 200, "v2 do ro ok: NotImplemented\n"),
+                ("/w/multi/edge/v2-do-rw-denied", 200, "v2 do rw denied: CapDenied\n"),
+                ("/w/multi/edge/v2-do-key-denied", 200, "v2 do key denied: CapDenied\n"),
+                ("/w/multi/edge/v2-egress-get", 200, "v2 egress get: NotImplemented\n"),
+                ("/w/multi/edge/v2-egress-post", 200, "v2 egress post: CapDenied\n"),
+                ("/w/multi/edge/v2-egress-badpath", 200, "v2 egress badpath: CapDenied\n"),
+                ("/w/multi/edge/v2-egress-gemini", 200, "v2 egress gemini: NotImplemented\n"),
+                ("/w/multi/edge/v2-secret-jwt", 200, "v2 secret jwt: NotImplemented\n"),
+                ("/w/multi/edge/v2-secret-gemini", 200, "v2 secret gemini: CapDenied\n"),
+                ("/w/multi/restricted/v2-rev-insert", 200, "v2 rev insert: CapDenied\n"),
+                ("/w/multi/restricted/v2-secret-jwt", 200, "v2 secret jwt: CapDenied\n"),
+            ]
+            for cpath, exp_st, exp_b in v2_cap_checks:
+                st, b = http_req(port, "GET", cpath)
+                print(f"    HTTP GET {cpath} -> {st} {b.strip()!r}", flush=True)
+                assert st == exp_st and b == exp_b, f"{cpath}: expected ({exp_st}, {exp_b!r}), got ({st}, {b!r})"
+            # Dual-review H1: `schema = 2 (v3, AP02)` -> `schema = 1 (v4, AP01)` format downgrade MUST return 409!
+            with open(f"{bundle_dir}/multi_v4_schema1_downgrade.alkrap", "rb") as f:
+                multi_v4_schema1 = f.read()
+            st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v4_schema1)
+            print(f"    mTLS :8443 AP02 (v3) -> AP01 (v4) downgrade -> {st} {b.strip()!r}", flush=True)
+            assert st == 409 and "downgrade" in b, f"AP02->AP01 downgrade must 409, got {st} {b!r}"
+            st, app_info_v3 = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
+            am3 = dict(tok.split("=", 1) for tok in app_info_v3.strip().split())
+            assert int(am3["floor_version"]) == 3 and int(am3["floor_format"]) == 3, f"expected v3 AP02 floor: {am3}"
             st, apps_list = https_mtls_req(admin_port, "GET", "/admin/apps", admin_cert, admin_key)
             assert st == 200 and "app=demo " in apps_list and "app=multi " in apps_list, f"bad /admin/apps: {apps_list!r}"
         else:
@@ -1467,10 +1549,10 @@ def run_boot(
             finally:
                 pg_dev.close()
 
-            # Boot 2: Verify `core-raft` AppFloor survived cold reboot (ALKRCS02) and STILL blocks v1 replay!
+            # Boot 2: Verify `core-raft` AppFloor survived cold reboot (ALKRCS02) at v3 and STILL blocks v1 replay!
             st, app_info = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
             print(f"    mTLS :8443 GET /admin/apps/multi (after reboot) -> {st} {app_info.strip()!r}", flush=True)
-            assert st == 200 and "floor_version=2 " in app_info, f"AppFloor lost after reboot: {st} {app_info!r}"
+            assert st == 200 and "floor_version=3 " in app_info, f"AppFloor lost after reboot: {st} {app_info!r}"
             with open(f"{bundle_dir}/multi_v1.alkrap", "rb") as f:
                 multi_v1 = f.read()
             st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v1)

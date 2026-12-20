@@ -7,11 +7,11 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
-use alakir_app_manifest::{parse_app_bundle, validate_manifest};
+use alakir_app_manifest::{APP_MANIFEST_FORMAT_V2, parse_app_bundle, validate_manifest};
 use alakir_os_abi::{
-    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_WM01, AppFloorWire, MAX_APP_BUNDLE_BYTES,
-    MAX_DEPLOY_APP_NAME_LEN, PULLEY_ABI_HASH, encode_http_wire, is_valid_app_name,
-    parse_deploy_bundle,
+    APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, AppFloorWire,
+    MAX_APP_BUNDLE_BYTES, MAX_DEPLOY_APP_NAME_LEN, PULLEY_ABI_HASH, encode_http_wire,
+    is_valid_app_name, parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
@@ -131,9 +131,14 @@ pub(crate) fn validate_incoming_bundle(
         if validate_manifest(&parsed.manifest).is_err() {
             return Err((400, b"invalid app manifest\n"));
         }
+        let format = if parsed.manifest.format_version == APP_MANIFEST_FORMAT_V2 {
+            APP_FORMAT_AP02
+        } else {
+            APP_FORMAT_AP01
+        };
         Ok(ValidatedBundle {
             version: parsed.manifest.version,
-            format: APP_FORMAT_AP01,
+            format,
             body_sha256: sha256_bytes(parsed.manifest_bytes),
             object_count: parsed.manifest.objects.len(),
             cwasm_len: total_cwasm,

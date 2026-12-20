@@ -16,14 +16,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alakir_app_manifest::{
-    APP_MANIFEST_FORMAT_V1, DbSpec, ManifestBody, ModuleMeta, ObjectCaps, ObjectKind,
-    ObjectLimits, ObjectSpec, RouteSpec, StreamSpec, TargetOps, assemble_app_bundle,
+    APP_MANIFEST_FORMAT_V1, APP_MANIFEST_FORMAT_V2, CasCapRule, DbCapRule, DbSpec, DoCapRule,
+    EgressCapRule, LeaseCapRule, ManifestBody, ModuleMeta, ObjectCaps, ObjectCapsV1, ObjectCapsV2,
+    ObjectKind, ObjectLimits, ObjectSpec, PrincipalBind, RouteSpec, RowScope,
+    SecretHeaderInjection, StreamCapRule, StreamSpec, TargetOps, assemble_app_bundle,
     encode_manifest_body, parse_app_bundle, validate_manifest,
 };
 use alakir_os_abi::{
     CAP_CAS_READ, CAP_CAS_WRITE, CAP_DB_BRANCH, CAP_DB_RO, CAP_DB_RW, CAP_DO_CALL, CAP_DO_CAST,
-    CAP_STREAM_CONSUME, CAP_STREAM_PRODUCE, MAX_APP_BUNDLE_BYTES, MAX_APP_TOTAL_CWASM_BYTES,
-    PULLEY_ABI_HASH,
+    CAP_STREAM_CONSUME, CAP_STREAM_PRODUCE, CAS_OP_DELETE, CAS_OP_READ, CAS_OP_WRITE, DB_OP_BRANCH,
+    DB_OP_DDL, DB_OP_DELETE, DB_OP_INSERT, DB_OP_SELECT, DB_OP_TIME_TRAVEL, DB_OP_UPDATE,
+    DO_MODE_CAST, DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_DELETE, EGRESS_METHOD_GET,
+    EGRESS_METHOD_HEAD, EGRESS_METHOD_PATCH, EGRESS_METHOD_POST, EGRESS_METHOD_PUT,
+    LEASE_OP_ACQUIRE, LEASE_OP_READ, LEASE_OP_RELEASE, MAX_APP_BUNDLE_BYTES,
+    MAX_APP_TOTAL_CWASM_BYTES, OS_DEFAULT_CAS_MAX_OBJECT_BYTES, OS_DEFAULT_DB_MAX_ROWS,
+    OS_DEFAULT_DO_MAX_CALLS_PER_REQ, OS_DEFAULT_DO_MAX_PAYLOAD_BYTES, OS_DEFAULT_EGRESS_MAX_BYTES,
+    OS_DEFAULT_LEASE_MAX_TTL_MS, OS_DEFAULT_STREAM_MAX_EVENT_BYTES, PULLEY_ABI_HASH,
+    STREAM_OP_CONSUME, STREAM_OP_PRODUCE,
 };
 use alakir_pulley_cfg::build_pulley_config;
 use alakir_tls_crypto::{
@@ -263,10 +272,10 @@ fn parse_routes(tbl: &dyn TableLike, ctx: &str) -> Result<Vec<RouteSpec>, String
     Ok(routes)
 }
 
-fn parse_caps(tbl: &dyn TableLike, ctx: &str) -> Result<ObjectCaps, String> {
-    let mut caps = ObjectCaps::default();
+fn parse_caps_v1(tbl: &dyn TableLike, ctx: &str) -> Result<ObjectCaps, String> {
+    let mut caps = ObjectCapsV1::default();
     let Some(item) = tbl.get("caps") else {
-        return Ok(caps);
+        return Ok(ObjectCaps::V1(caps));
     };
     let ctbl = item
         .as_table_like()
@@ -347,7 +356,564 @@ fn parse_caps(tbl: &dyn TableLike, ctx: &str) -> Result<ObjectCaps, String> {
         &format!("{ctx}.caps.egress"),
     )?;
 
-    Ok(caps)
+    Ok(ObjectCaps::V1(caps))
+}
+
+fn for_each_table_elem(
+    item: &Item,
+    ctx: &str,
+    mut f: impl FnMut(&dyn TableLike) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(arr) = item.as_array() {
+        for elem in arr.iter() {
+            let Value::InlineTable(it) = elem else {
+                return Err(format!("{ctx}: entries must be inline tables"));
+            };
+            f(it)?;
+        }
+    } else if let Some(aot) = item.as_array_of_tables() {
+        for t in aot.iter() {
+            f(t)?;
+        }
+    } else {
+        return Err(format!("{ctx}: must be an array of tables"));
+    }
+    Ok(())
+}
+
+fn parse_u32_field(
+    tbl: &dyn TableLike,
+    key: &str,
+    default: u32,
+    ctx: &str,
+) -> Result<u32, String> {
+    match opt_u64(tbl, key, ctx)? {
+        None => Ok(default),
+        Some(v) => u32::try_from(v).map_err(|_| format!("{ctx}: `{key}` overflow")),
+    }
+}
+
+fn set_unique_bit(mask: &mut u8, bit: u8, tok: &str, ctx: &str) -> Result<(), String> {
+    if (*mask & bit) != 0 {
+        return Err(format!("{ctx}: duplicate token `{tok}`"));
+    }
+    *mask |= bit;
+    Ok(())
+}
+
+fn ensure_strictly_sorted_unique<'a, T, K: Ord>(
+    items: &'a [T],
+    key: impl Fn(&'a T) -> K,
+    ctx: &str,
+) -> Result<(), String> {
+    for w in items.windows(2) {
+        if key(&w[0]) >= key(&w[1]) {
+            return Err(format!("{ctx}: duplicate capability rule"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_do_mode_token(tok: &str, ctx: &str) -> Result<u8, String> {
+    match tok {
+        "ro" => Ok(DO_MODE_RO),
+        "rw" => Ok(DO_MODE_RW),
+        "cast" => Ok(DO_MODE_CAST),
+        other => Err(format!("{ctx}: unknown DO mode `{other}` (expected ro|rw|cast)")),
+    }
+}
+
+/// Parse compact DO shorthand `"<target>/<method>:<mode[,mode]>@<key>"`.
+/// Defaults `allow_create = false` (fail-closed: use an explicit table rule with `create = true`).
+fn parse_do_shorthand(raw: &str, ctx: &str) -> Result<DoCapRule, String> {
+    let (lhs, key) = raw.split_once('@').ok_or_else(|| {
+        format!("{ctx}: shorthand `{raw}` must match `<target>/<method>:<mode>@<key>`")
+    })?;
+    let (target_method, mode_str) = lhs.split_once(':').ok_or_else(|| {
+        format!("{ctx}: shorthand `{raw}` missing `:<mode>`")
+    })?;
+    let (target, method) = target_method.split_once('/').ok_or_else(|| {
+        format!("{ctx}: shorthand `{raw}` missing `/<method>`")
+    })?;
+    let mut mode = 0u8;
+    for tok in mode_str.split(',') {
+        let trimmed = tok.trim();
+        let bit = parse_do_mode_token(trimmed, ctx)?;
+        set_unique_bit(&mut mode, bit, trimmed, ctx)?;
+    }
+    Ok(DoCapRule {
+        target: String::from(target),
+        methods: vec![String::from(method)],
+        mode,
+        key_pat: String::from(key),
+        allow_create: false,
+        max_payload_bytes: OS_DEFAULT_DO_MAX_PAYLOAD_BYTES,
+        max_calls_per_req: OS_DEFAULT_DO_MAX_CALLS_PER_REQ,
+    })
+}
+
+fn parse_caps_v2(tbl: &dyn TableLike, ctx: &str) -> Result<ObjectCaps, String> {
+    let mut caps = ObjectCapsV2::default();
+    let Some(item) = tbl.get("caps") else {
+        return Ok(ObjectCaps::V2(caps));
+    };
+    let ctbl = item
+        .as_table_like()
+        .ok_or_else(|| format!("{ctx}: `caps` must be a table"))?;
+    for (k, _) in ctbl.iter() {
+        if !matches!(
+            k,
+            "dos" | "db" | "streams" | "cas" | "leases" | "secrets" | "egress"
+        ) {
+            return Err(format!("{ctx}.caps: unknown capability primitive `{k}`"));
+        }
+    }
+
+    // 1. `caps.db`
+    if let Some(db_item) = ctbl.get("db") {
+        let db_ctx = format!("{ctx}.caps.db");
+        for_each_table_elem(db_item, &db_ctx, |rt| {
+            for (k, _) in rt.iter() {
+                if !matches!(
+                    k,
+                    "db" | "table" | "branches" | "ops" | "columns" | "row_scope" | "max_rows"
+                ) {
+                    return Err(format!("{db_ctx}: unknown key `{k}`"));
+                }
+            }
+            let db = require_str(rt, "db", &db_ctx)?;
+            let table = require_str(rt, "table", &db_ctx)?;
+            let branches = match rt.get("branches") {
+                None => vec![String::from("main")],
+                Some(_) => sort_unique_strings(opt_str_array(rt, "branches", &db_ctx)?, &db_ctx)?,
+            };
+            let ops_strs = opt_str_array(rt, "ops", &db_ctx)?;
+            let mut ops = 0u8;
+            for op in ops_strs {
+                let bit = match op.as_str() {
+                    "select" => DB_OP_SELECT,
+                    "insert" => DB_OP_INSERT,
+                    "update" => DB_OP_UPDATE,
+                    "delete" => DB_OP_DELETE,
+                    "ddl" => DB_OP_DDL,
+                    "branch" => DB_OP_BRANCH,
+                    "time_travel" => DB_OP_TIME_TRAVEL,
+                    other => {
+                        return Err(format!(
+                            "{db_ctx}: unknown db op `{other}` (expected select|insert|update|delete|ddl|branch|time_travel)"
+                        ));
+                    }
+                };
+                set_unique_bit(&mut ops, bit, &op, &db_ctx)?;
+            }
+            let columns = match rt.get("columns") {
+                None => None,
+                Some(_) => Some(sort_unique_strings(
+                    opt_str_array(rt, "columns", &db_ctx)?,
+                    &db_ctx,
+                )?),
+            };
+            let row_scope = match rt.get("row_scope") {
+                None => None,
+                Some(rs_item) => {
+                    let rst = rs_item
+                        .as_table_like()
+                        .ok_or_else(|| format!("{db_ctx}.row_scope must be a table"))?;
+                    for (k, _) in rst.iter() {
+                        if !matches!(k, "col" | "column" | "bind") {
+                            return Err(format!("{db_ctx}.row_scope: unknown key `{k}`"));
+                        }
+                    }
+                    let col_opt = opt_str(rst, "col", &db_ctx)?;
+                    let column_opt = opt_str(rst, "column", &db_ctx)?;
+                    let column = match (col_opt, column_opt) {
+                        (Some(_), Some(_)) => {
+                            return Err(format!(
+                                "{db_ctx}.row_scope: specify only one of `col` or `column`"
+                            ));
+                        }
+                        (Some(c), None) | (None, Some(c)) => c,
+                        (None, None) => {
+                            return Err(format!(
+                                "{db_ctx}.row_scope: missing required string `col` (or `column`)"
+                            ));
+                        }
+                    };
+                    let bind_str = require_str(rst, "bind", &format!("{db_ctx}.row_scope"))?;
+                    let bind = match bind_str.as_str() {
+                        "$self" => PrincipalBind::SelfKey,
+                        "$auth.sub" => PrincipalBind::AuthSub,
+                        other => {
+                            return Err(format!(
+                                "{db_ctx}.row_scope: unknown bind `{other}` (expected `$self` or `$auth.sub`)"
+                            ));
+                        }
+                    };
+                    Some(RowScope { column, bind })
+                }
+            };
+            let max_rows = parse_u32_field(rt, "max_rows", OS_DEFAULT_DB_MAX_ROWS, &db_ctx)?;
+            caps.dbs.push(DbCapRule {
+                db,
+                table,
+                branches,
+                ops,
+                columns,
+                row_scope,
+                max_rows,
+            });
+            Ok(())
+        })?;
+        caps.dbs.sort_by(|a, b| {
+            (a.db.as_bytes(), a.table.as_bytes(), a.branches.as_slice(), a.ops).cmp(&(
+                b.db.as_bytes(),
+                b.table.as_bytes(),
+                b.branches.as_slice(),
+                b.ops,
+            ))
+        });
+        ensure_strictly_sorted_unique(
+            &caps.dbs,
+            |r| (r.db.as_bytes(), r.table.as_bytes(), r.branches.as_slice(), r.ops),
+            &db_ctx,
+        )?;
+    }
+
+    // 2. `caps.dos` (supports inline tables OR compact string shorthands)
+    if let Some(do_item) = ctbl.get("dos") {
+        let do_ctx = format!("{ctx}.caps.dos");
+        let parse_do_tbl = |rt: &dyn TableLike| -> Result<DoCapRule, String> {
+            for (k, _) in rt.iter() {
+                if !matches!(
+                    k,
+                    "target"
+                        | "methods"
+                        | "mode"
+                        | "key"
+                        | "create"
+                        | "max_payload_bytes"
+                        | "max_calls_per_req"
+                ) {
+                    return Err(format!("{do_ctx}: unknown key `{k}`"));
+                }
+            }
+            let target = require_str(rt, "target", &do_ctx)?;
+            let methods = sort_unique_strings(opt_str_array(rt, "methods", &do_ctx)?, &do_ctx)?;
+            let mode = match rt.get("mode") {
+                None => 0u8,
+                Some(mi) if mi.is_str() => {
+                    let mut m = 0u8;
+                    for tok in mi.as_str().unwrap().split(',') {
+                        let trimmed = tok.trim();
+                        let bit = parse_do_mode_token(trimmed, &do_ctx)?;
+                        set_unique_bit(&mut m, bit, trimmed, &do_ctx)?;
+                    }
+                    m
+                }
+                Some(mi) if mi.is_array() => {
+                    let mut m = 0u8;
+                    for v in mi.as_array().unwrap().iter() {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| format!("{do_ctx}: mode entries must be strings"))?;
+                        let trimmed = s.trim();
+                        let bit = parse_do_mode_token(trimmed, &do_ctx)?;
+                        set_unique_bit(&mut m, bit, trimmed, &do_ctx)?;
+                    }
+                    m
+                }
+                _ => return Err(format!("{do_ctx}: `mode` must be string or string array")),
+            };
+            let key_pat = require_str(rt, "key", &do_ctx)?;
+            let allow_create = match rt.get("create") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("{do_ctx}: `create` must be a boolean"))?,
+            };
+            let max_payload_bytes =
+                parse_u32_field(rt, "max_payload_bytes", OS_DEFAULT_DO_MAX_PAYLOAD_BYTES, &do_ctx)?;
+            let max_calls_per_req = match opt_u64(rt, "max_calls_per_req", &do_ctx)? {
+                None => OS_DEFAULT_DO_MAX_CALLS_PER_REQ,
+                Some(v) => u16::try_from(v)
+                    .map_err(|_| format!("{do_ctx}: `max_calls_per_req` overflow"))?,
+            };
+            Ok(DoCapRule {
+                target,
+                methods,
+                mode,
+                key_pat,
+                allow_create,
+                max_payload_bytes,
+                max_calls_per_req,
+            })
+        };
+        if let Some(arr) = do_item.as_array() {
+            for elem in arr.iter() {
+                match elem {
+                    Value::String(s) => caps.dos.push(parse_do_shorthand(s.value(), &do_ctx)?),
+                    Value::InlineTable(it) => caps.dos.push(parse_do_tbl(it)?),
+                    _ => return Err(format!("{do_ctx}: entries must be strings or inline tables")),
+                }
+            }
+        } else if let Some(aot) = do_item.as_array_of_tables() {
+            for t in aot.iter() {
+                caps.dos.push(parse_do_tbl(t)?);
+            }
+        } else {
+            return Err(format!("{do_ctx}: must be an array"));
+        }
+        caps.dos.sort_by(|a, b| {
+            (
+                a.target.as_bytes(),
+                a.key_pat.as_bytes(),
+                a.mode,
+                a.methods.as_slice(),
+            )
+                .cmp(&(
+                    b.target.as_bytes(),
+                    b.key_pat.as_bytes(),
+                    b.mode,
+                    b.methods.as_slice(),
+                ))
+        });
+        ensure_strictly_sorted_unique(
+            &caps.dos,
+            |r| {
+                (
+                    r.target.as_bytes(),
+                    r.key_pat.as_bytes(),
+                    r.mode,
+                    r.methods.as_slice(),
+                )
+            },
+            &do_ctx,
+        )?;
+    }
+
+    // 3. `caps.egress`
+    if let Some(eg_item) = ctbl.get("egress") {
+        let eg_ctx = format!("{ctx}.caps.egress");
+        for_each_table_elem(eg_item, &eg_ctx, |rt| {
+            for (k, _) in rt.iter() {
+                if !matches!(
+                    k,
+                    "host" | "methods" | "paths" | "inject_secret" | "max_req_bytes" | "max_resp_bytes"
+                ) {
+                    return Err(format!("{eg_ctx}: unknown key `{k}`"));
+                }
+            }
+            let host = require_str(rt, "host", &eg_ctx)?;
+            let mut methods = 0u8;
+            for m in opt_str_array(rt, "methods", &eg_ctx)? {
+                let bit = match m.as_str() {
+                    "GET" => EGRESS_METHOD_GET,
+                    "POST" => EGRESS_METHOD_POST,
+                    "PUT" => EGRESS_METHOD_PUT,
+                    "DELETE" => EGRESS_METHOD_DELETE,
+                    "PATCH" => EGRESS_METHOD_PATCH,
+                    "HEAD" => EGRESS_METHOD_HEAD,
+                    other => {
+                        return Err(format!(
+                            "{eg_ctx}: unknown HTTP method `{other}` (expected uppercase GET|POST|PUT|DELETE|PATCH|HEAD)"
+                        ));
+                    }
+                };
+                set_unique_bit(&mut methods, bit, &m, &eg_ctx)?;
+            }
+            let paths = sort_unique_strings(opt_str_array(rt, "paths", &eg_ctx)?, &eg_ctx)?;
+            let inject_secret = match rt.get("inject_secret") {
+                None => None,
+                Some(inj_item) => {
+                    let it = inj_item
+                        .as_table_like()
+                        .ok_or_else(|| format!("{eg_ctx}.inject_secret must be a table"))?;
+                    for (k, _) in it.iter() {
+                        if !matches!(k, "header" | "secret") {
+                            return Err(format!("{eg_ctx}.inject_secret: unknown key `{k}`"));
+                        }
+                    }
+                    let header = require_str(it, "header", &format!("{eg_ctx}.inject_secret"))?
+                        .to_ascii_lowercase();
+                    let secret = require_str(it, "secret", &format!("{eg_ctx}.inject_secret"))?;
+                    Some(SecretHeaderInjection { header, secret })
+                }
+            };
+            let max_req_bytes =
+                parse_u32_field(rt, "max_req_bytes", OS_DEFAULT_EGRESS_MAX_BYTES, &eg_ctx)?;
+            let max_resp_bytes =
+                parse_u32_field(rt, "max_resp_bytes", OS_DEFAULT_EGRESS_MAX_BYTES, &eg_ctx)?;
+            caps.egress.push(EgressCapRule {
+                host,
+                methods,
+                paths,
+                inject_secret,
+                max_req_bytes,
+                max_resp_bytes,
+            });
+            Ok(())
+        })?;
+        caps.egress.sort_by(|a, b| {
+            (a.host.as_bytes(), a.methods, a.paths.as_slice()).cmp(&(
+                b.host.as_bytes(),
+                b.methods,
+                b.paths.as_slice(),
+            ))
+        });
+        ensure_strictly_sorted_unique(
+            &caps.egress,
+            |r| (r.host.as_bytes(), r.methods, r.paths.as_slice()),
+            &eg_ctx,
+        )?;
+    }
+
+    // 4. `caps.secrets`
+    caps.secrets = sort_unique_strings(
+        opt_str_array(ctbl, "secrets", &format!("{ctx}.caps"))?,
+        &format!("{ctx}.caps.secrets"),
+    )?;
+
+    // 5. `caps.cas`
+    if let Some(cas_item) = ctbl.get("cas") {
+        let cas_ctx = format!("{ctx}.caps.cas");
+        for_each_table_elem(cas_item, &cas_ctx, |rt| {
+            for (k, _) in rt.iter() {
+                if !matches!(k, "prefixes" | "ops" | "immutable" | "max_object_bytes") {
+                    return Err(format!("{cas_ctx}: unknown key `{k}`"));
+                }
+            }
+            let prefixes = sort_unique_strings(opt_str_array(rt, "prefixes", &cas_ctx)?, &cas_ctx)?;
+            let mut ops = 0u8;
+            for op in opt_str_array(rt, "ops", &cas_ctx)? {
+                let bit = match op.as_str() {
+                    "read" => CAS_OP_READ,
+                    "write" => CAS_OP_WRITE,
+                    "delete" => CAS_OP_DELETE,
+                    other => {
+                        return Err(format!(
+                            "{cas_ctx}: unknown cas op `{other}` (expected read|write|delete)"
+                        ));
+                    }
+                };
+                set_unique_bit(&mut ops, bit, &op, &cas_ctx)?;
+            }
+            let immutable = opt_bool(rt, "immutable", &cas_ctx)?;
+            let max_object_bytes =
+                parse_u32_field(rt, "max_object_bytes", OS_DEFAULT_CAS_MAX_OBJECT_BYTES, &cas_ctx)?;
+            caps.cas.push(CasCapRule {
+                prefixes,
+                ops,
+                immutable,
+                max_object_bytes,
+            });
+            Ok(())
+        })?;
+        caps.cas.sort_by(|a, b| {
+            (a.prefixes.as_slice(), a.ops, a.immutable).cmp(&(
+                b.prefixes.as_slice(),
+                b.ops,
+                b.immutable,
+            ))
+        });
+        ensure_strictly_sorted_unique(
+            &caps.cas,
+            |r| (r.prefixes.as_slice(), r.ops, r.immutable),
+            &cas_ctx,
+        )?;
+    }
+
+    // 6. `caps.streams`
+    if let Some(st_item) = ctbl.get("streams") {
+        let st_ctx = format!("{ctx}.caps.streams");
+        for_each_table_elem(st_item, &st_ctx, |rt| {
+            for (k, _) in rt.iter() {
+                if !matches!(k, "stream" | "ops" | "event_types" | "max_event_bytes") {
+                    return Err(format!("{st_ctx}: unknown key `{k}`"));
+                }
+            }
+            let stream = require_str(rt, "stream", &st_ctx)?;
+            let mut ops = 0u8;
+            for op in opt_str_array(rt, "ops", &st_ctx)? {
+                let bit = match op.as_str() {
+                    "produce" => STREAM_OP_PRODUCE,
+                    "consume" => STREAM_OP_CONSUME,
+                    other => {
+                        return Err(format!(
+                            "{st_ctx}: unknown stream op `{other}` (expected produce|consume)"
+                        ));
+                    }
+                };
+                set_unique_bit(&mut ops, bit, &op, &st_ctx)?;
+            }
+            let event_types = match rt.get("event_types") {
+                None => None,
+                Some(_) => Some(sort_unique_strings(
+                    opt_str_array(rt, "event_types", &st_ctx)?,
+                    &st_ctx,
+                )?),
+            };
+            let max_event_bytes =
+                parse_u32_field(rt, "max_event_bytes", OS_DEFAULT_STREAM_MAX_EVENT_BYTES, &st_ctx)?;
+            caps.streams.push(StreamCapRule {
+                stream,
+                ops,
+                event_types,
+                max_event_bytes,
+            });
+            Ok(())
+        })?;
+        caps.streams
+            .sort_by(|a, b| (a.stream.as_bytes(), a.ops).cmp(&(b.stream.as_bytes(), b.ops)));
+        ensure_strictly_sorted_unique(
+            &caps.streams,
+            |r| (r.stream.as_bytes(), r.ops),
+            &st_ctx,
+        )?;
+    }
+
+    // 7. `caps.leases`
+    if let Some(l_item) = ctbl.get("leases") {
+        let l_ctx = format!("{ctx}.caps.leases");
+        for_each_table_elem(l_item, &l_ctx, |rt| {
+            for (k, _) in rt.iter() {
+                if !matches!(k, "keys" | "ops" | "max_ttl_ms") {
+                    return Err(format!("{l_ctx}: unknown key `{k}`"));
+                }
+            }
+            let keys = sort_unique_strings(opt_str_array(rt, "keys", &l_ctx)?, &l_ctx)?;
+            let mut ops = 0u8;
+            for op in opt_str_array(rt, "ops", &l_ctx)? {
+                let bit = match op.as_str() {
+                    "acquire" => LEASE_OP_ACQUIRE,
+                    "read" => LEASE_OP_READ,
+                    "release" => LEASE_OP_RELEASE,
+                    other => {
+                        return Err(format!(
+                            "{l_ctx}: unknown lease op `{other}` (expected acquire|read|release)"
+                        ));
+                    }
+                };
+                set_unique_bit(&mut ops, bit, &op, &l_ctx)?;
+            }
+            let max_ttl_ms =
+                parse_u32_field(rt, "max_ttl_ms", OS_DEFAULT_LEASE_MAX_TTL_MS, &l_ctx)?;
+            caps.leases.push(LeaseCapRule {
+                keys,
+                ops,
+                max_ttl_ms,
+            });
+            Ok(())
+        })?;
+        caps.leases
+            .sort_by(|a, b| (a.keys.as_slice(), a.ops).cmp(&(b.keys.as_slice(), b.ops)));
+        ensure_strictly_sorted_unique(
+            &caps.leases,
+            |r| (r.keys.as_slice(), r.ops),
+            &l_ctx,
+        )?;
+    }
+
+    Ok(ObjectCaps::V2(caps))
 }
 
 /// Parse an `alakir.toml` string into a canonical `ParsedConfig` (with placeholder module digests
@@ -384,22 +950,30 @@ pub fn parse_alakir_toml(
     }
 
     let schema = opt_u64(root, "schema", "alakir.toml")?
-        .ok_or_else(|| String::from("alakir.toml: missing `schema = 1`"))?;
-    if schema != 1 {
-        return Err(format!("alakir.toml: unsupported schema={schema} (expected 1)"));
-    }
+        .ok_or_else(|| String::from("alakir.toml: missing `schema` (expected 1 or 2)"))?;
+    let format_version = match schema {
+        1 => APP_MANIFEST_FORMAT_V1,
+        2 => APP_MANIFEST_FORMAT_V2,
+        other => {
+            return Err(format!(
+                "alakir.toml: unsupported schema={other} (expected 1 or 2)"
+            ));
+        }
+    };
 
     let app_name = require_str(root, "app", "alakir.toml")?;
     let secrets = sort_unique_strings(opt_str_array(root, "secrets", "alakir.toml")?, "secrets")?;
 
-    if let Some(assets) = root.get("assets") {
-        let non_empty = assets.as_array().is_some_and(|a| !a.is_empty())
-            || assets.as_table_like().is_some_and(|t| !t.is_empty())
-            || assets.as_str().is_some_and(|s| !s.is_empty());
-        if non_empty {
-            return Err(String::from(
-                "NotImplemented: `assets` is reserved for a future CAS static-assets slice",
-            ));
+    for reserved_key in ["assets", "verify", "fuzz"] {
+        if let Some(item) = root.get(reserved_key) {
+            let non_empty = item.as_array().is_some_and(|a| !a.is_empty())
+                || item.as_table_like().is_some_and(|t| !t.is_empty())
+                || item.as_str().is_some_and(|s| !s.is_empty());
+            if non_empty {
+                return Err(format!(
+                    "NotImplemented: `{reserved_key}` is reserved for a future slice"
+                ));
+            }
         }
     }
 
@@ -543,7 +1117,11 @@ pub fn parse_alakir_toml(
                     "NotImplemented: {ctx}.crons is reserved for a future user scheduler slice"
                 ));
             }
-            let caps = parse_caps(t, &ctx)?;
+            let caps = if format_version == APP_MANIFEST_FORMAT_V1 {
+                parse_caps_v1(t, &ctx)?
+            } else {
+                parse_caps_v2(t, &ctx)?
+            };
 
             raw_objects.push((
                 ObjectSpec {
@@ -596,7 +1174,7 @@ pub fn parse_alakir_toml(
     }
 
     let manifest = ManifestBody {
-        format_version: APP_MANIFEST_FORMAT_V1,
+        format_version,
         flags: 0,
         app_name,
         version,
@@ -1402,6 +1980,91 @@ crate = "x"
 limits = { max_memory_kib = 256 }
 "#;
         assert!(parse_alakir_toml(over_mem, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn schema_v2_parses_katari_api_granular_caps_and_rejects_empty_rules() {
+        let katari_toml = r#"
+schema = 2
+app = "katari"
+secrets = ["JWT_SECRET", "GEMINI_API_KEY", "ADMIN_API_KEY"]
+
+[db.main]
+idle_suspend_ms = 60_000
+
+[stream.events]
+retention_ms = 604_800_000
+
+[worker.api]
+crate = "katari-api"
+limits = { max_memory_kib = 256 }
+caps.secrets = ["JWT_SECRET", "ADMIN_API_KEY"]
+caps.egress = [
+  { host = "appleid.apple.com", methods = ["GET"], paths = ["/auth/keys"] },
+  { host = "generativelanguage.googleapis.com", methods = ["POST"], paths = ["/v1beta/auth_tokens", "/v1beta/models/*"], inject_secret = { header = "x-goog-api-key", secret = "GEMINI_API_KEY" }, max_req_bytes = 65536, max_resp_bytes = 65536 },
+]
+caps.db = [
+  { db = "main", table = "users",          ops = ["select", "insert", "update", "delete"] },
+  { db = "main", table = "revenue_events", ops = ["select", "insert"] },
+  { db = "main", table = "sessions",       ops = ["select", "insert", "update"], columns = ["id", "rev"], max_rows = 200 },
+]
+caps.dos = ["backend/handle:rw@katari", "backend/status:ro@katari"]
+
+[do.backend]
+crate = "katari-api"
+export = "backend"
+limits = { max_memory_kib = 256 }
+caps.db = [
+  { db = "main", table = "sessions", ops = ["select", "insert", "update"], row_scope = { col = "user_id", bind = "$self" } },
+]
+caps.cas = [
+  { prefixes = ["avatars/$self/*"], ops = ["read", "write"], immutable = true, max_object_bytes = 65536 },
+]
+caps.streams = [
+  { stream = "events", ops = ["produce"], event_types = ["billing.charged"] },
+]
+caps.leases = [
+  { keys = ["$self"], ops = ["acquire", "read"], max_ttl_ms = 30000 },
+]
+"#;
+        let parsed = parse_alakir_toml(katari_toml, 1, &[]).expect("katari schema=2 valid");
+        assert_eq!(parsed.manifest.format_version, APP_MANIFEST_FORMAT_V2);
+        let encoded = encode_manifest_body(&parsed.manifest).expect("encode v2");
+        let decoded = alakir_app_manifest::decode_manifest_body(&encoded).expect("decode v2");
+        assert_eq!(decoded, parsed.manifest);
+
+        // Fail-closed rejections: empty rules, zero limits, forbidden headers, wildcard+inject_secret,
+        // `create=true` on RO, `ALAKIR_*` secrets, `col`+`column` conflict, duplicate tokens & rules,
+        // empty CAS/streams/leases rules, and reserved unimplemented sections!
+        for bad_toml in [
+            "schema = 2\napp = \"bad\"\n[db.main]\n[worker.a]\ncrate = \"x\"\ncaps.db = [{ db = \"main\", table = \"users\", ops = [] }]\n",
+            "schema = 2\napp = \"bad\"\n[db.main]\n[worker.a]\ncrate = \"x\"\ncaps.db = [{ db = \"main\", table = \"users\", ops = [\"select\", \"select\"] }]\n",
+            "schema = 2\napp = \"bad\"\n[db.main]\n[worker.a]\ncrate = \"x\"\ncaps.db = [{ db = \"main\", table = \"users\", ops = [\"select\"], columns = [] }]\n",
+            "schema = 2\napp = \"bad\"\n[db.main]\n[worker.a]\ncrate = \"x\"\ncaps.db = [{ db = \"main\", table = \"users\", ops = [\"select\"], max_rows = 0 }]\n",
+            "schema = 2\napp = \"bad\"\n[db.main]\n[worker.a]\ncrate = \"x\"\ncaps.db = [{ db = \"main\", table = \"users\", ops = [\"select\"], row_scope = { col = \"u\", column = \"u\", bind = \"$auth.sub\" } }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.egress = [{ host = \"api.example.com\", methods = [\"GET\"], paths = [] }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.egress = [{ host = \"api.example.com\", methods = [], paths = [\"/v1\"] }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.egress = [{ host = \"api.example.com\", methods = [\"GET\", \"GET\"], paths = [\"/v1\"] }]\n",
+            "schema = 2\napp = \"bad\"\nsecrets = [\"K\"]\n[worker.a]\ncrate = \"x\"\ncaps.egress = [{ host = \"api.example.com\", methods = [\"GET\"], paths = [\"/v1\"], inject_secret = { header = \"host\", secret = \"K\" } }]\n",
+            "schema = 2\napp = \"bad\"\nsecrets = [\"K\"]\n[worker.a]\ncrate = \"x\"\ncaps.egress = [{ host = \"*.example.com\", methods = [\"GET\"], paths = [\"/v1\"], inject_secret = { header = \"x-api-key\", secret = \"K\" } }]\n",
+            "schema = 2\napp = \"bad\"\nsecrets = [\"ALAKIR_MASTER\"]\n[worker.a]\ncrate = \"x\"\ncaps.secrets = [\"ALAKIR_MASTER\"]\n",
+            "schema = 2\napp = \"bad\"\n[do.d]\ncrate = \"x\"\n[worker.a]\ncrate = \"x\"\ncaps.dos = [{ target = \"d\", methods = [], mode = \"ro\", key = \"k1\" }]\n",
+            "schema = 2\napp = \"bad\"\n[do.d]\ncrate = \"x\"\n[worker.a]\ncrate = \"x\"\ncaps.dos = [{ target = \"d\", methods = [\"ping\"], mode = \"ro\", key = \"$self\" }]\n",
+            "schema = 2\napp = \"bad\"\n[do.d]\ncrate = \"x\"\n[worker.a]\ncrate = \"x\"\ncaps.dos = [{ target = \"d\", methods = [\"ping\"], mode = \"ro\", key = \"k1\", create = true }]\n",
+            "schema = 2\napp = \"bad\"\n[do.d]\ncrate = \"x\"\n[worker.a]\ncrate = \"x\"\ncaps.dos = [{ target = \"d\", methods = [\"ping\"], mode = \"ro,ro\", key = \"k1\" }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.cas = [{ prefixes = [], ops = [\"read\"] }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.cas = [{ prefixes = [\"a/*\"], ops = [\"read\"], max_object_bytes = 100 }, { prefixes = [\"a/*\"], ops = [\"read\"], max_object_bytes = 200 }]\n",
+            "schema = 2\napp = \"bad\"\n[stream.ev]\n[worker.a]\ncrate = \"x\"\ncaps.streams = [{ stream = \"ev\", ops = [\"produce\"], event_types = [] }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.leases = [{ keys = [], ops = [\"read\"] }]\n",
+            "schema = 2\napp = \"bad\"\n[worker.a]\ncrate = \"x\"\ncaps.leases = [{ keys = [\"k1\"], ops = [\"read\"], max_ttl_ms = 1000 }, { keys = [\"k1\"], ops = [\"read\"], max_ttl_ms = 2000 }]\n",
+            "schema = 2\napp = \"bad\"\n[verify]\nenabled = true\n[worker.a]\ncrate = \"x\"\n",
+            "schema = 2\napp = \"bad\"\n[fuzz]\nruns = 10\n[worker.a]\ncrate = \"x\"\n",
+        ] {
+            assert!(
+                parse_alakir_toml(bad_toml, 1, &[]).is_err(),
+                "fail-closed v2 parser must reject:\n{bad_toml}"
+            );
+        }
     }
 
     #[test]
