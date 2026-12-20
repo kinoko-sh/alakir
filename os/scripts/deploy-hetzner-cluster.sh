@@ -293,7 +293,7 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
             rescue_guard='[ "$(hostname)" = "rescue" ] || [ -f /etc/hetzner-build ] || grep -qi rescue /proc/cmdline || { echo "REFUSING TO WIPE: remote host $(hostname) does not appear to be in Rescue System (pass --force to override)" >&2; exit 42; }'
         fi
 
-        remote_cmd="set -euo pipefail; ${rescue_guard}; test -b ${DISK} || { echo 'error: block device ${DISK} not found' >&2; exit 43; }; gunzip | dd of=${DISK} bs=4M conv=fsync status=progress && sync && sgdisk -e ${DISK} && sync && echo 'FLASH_OK_REBOOTING' && nohup sh -c 'sleep 1 && reboot' >/dev/null 2>&1 </dev/null &"
+        remote_cmd="set -euo pipefail; ${rescue_guard}; test -b ${DISK} || { echo 'error: block device ${DISK} not found' >&2; exit 43; }; gunzip | dd of=${DISK} bs=4M conv=fsync status=progress && sync && sgdisk -e ${DISK} && sync && echo 'FLASH_OK_REBOOTING' && { nohup sh -c 'sleep 1 && reboot' >/dev/null 2>&1 </dev/null & }"
 
         echo ""
         echo "==> [${idx}/${NODE_COUNT}] Flashing node ${idx} (${ip}) <- $(basename "$img")..."
