@@ -31,6 +31,10 @@ pub const SYS_GETRANDOM: u64 = 18;
 pub const SYS_MAP_ANON: u64 = 19;
 pub const SYS_UNMAP_ANON: u64 = 20;
 pub const SYS_WALL_CLOCK_MS: u64 = 21;
+pub const SYS_IPC_RECV_TIMEOUT: u64 = 22;
+
+/// Maximum timeout accepted by `SYS_IPC_RECV_TIMEOUT` (60 seconds).
+pub const MAX_IPC_RECV_TIMEOUT_MS: u64 = 60_000;
 
 /// Strict W^X protection flags for `SYS_MAP_ANON` (never executable, never device).
 pub const ANON_PROT_RO: u64 = 1;
@@ -102,6 +106,7 @@ pub enum SysError {
     NotFound = -6,
     OutOfBounds = -7,
     Io = -8,
+    TimedOut = -9,
 }
 
 impl SysError {
@@ -124,6 +129,7 @@ impl SysError {
             -6 => Self::NotFound,
             -7 => Self::OutOfBounds,
             -8 => Self::Io,
+            -9 => Self::TimedOut,
             _ => Self::InvalidArg,
         })
     }
@@ -364,6 +370,7 @@ pub const NETD_CAP_WORKER1_EP: CapSlot = CapSlot(7);
 pub const NETD_CAP_SHM_WORKER1: CapSlot = CapSlot(8);
 pub const NETD_CAP_INGRESS_EP: CapSlot = CapSlot(9);
 pub const NETD_CAP_SHM_INGRESS: CapSlot = CapSlot(10);
+pub const NETD_CAP_EP: CapSlot = CapSlot(11);
 
 /// Well-known capability slots granted by `supervisor` to `wasm-sys` (ZERO MMIO/DMA/private-key caps!).
 pub const WASM_CAP_EP: CapSlot = CapSlot(0);
@@ -376,6 +383,7 @@ pub const WASM_CAP_SHM_W0: CapSlot = CapSlot(6);
 pub const WASM_CAP_SHM_W1: CapSlot = CapSlot(7);
 pub const WASM_CAP_WORKER0_EP: CapSlot = CapSlot(8);
 pub const WASM_CAP_WORKER1_EP: CapSlot = CapSlot(9);
+pub const WASM_CAP_NET_EP: CapSlot = CapSlot(10);
 
 /// Well-known capability slots granted by `supervisor` to `tlsd` (ZERO MMIO/DMA/disk/Wasm caps!).
 pub const TLSD_CAP_EP: CapSlot = CapSlot(0);
@@ -391,6 +399,7 @@ pub const TLSD_CAP_SHM_WCAP0: CapSlot = CapSlot(9);
 pub const TLSD_CAP_SHM_WCAP1: CapSlot = CapSlot(10);
 pub const TLSD_CAP_INGRESS_EP: CapSlot = CapSlot(11);
 pub const TLSD_CAP_SHM_INGRESS: CapSlot = CapSlot(12);
+pub const TLSD_CAP_NET_EP: CapSlot = CapSlot(13);
 
 /// Well-known capability slots granted by `supervisor` to each isolated `alakir-wasm-worker` EL0 process
 /// (ZERO MMIO, ZERO DMA, ZERO `#blk`, ZERO private keys; deploy SHM is strictly ReadOnly!).
@@ -404,6 +413,7 @@ pub const WORKER_CAP_SHM_SYS: CapSlot = CapSlot(6);
 pub const WORKER_CAP_SYS_EP: CapSlot = CapSlot(7);
 pub const WORKER_CAP_SHM_INGRESS: CapSlot = CapSlot(8);
 pub const WORKER_CAP_INGRESS_EP: CapSlot = CapSlot(9);
+pub const WORKER_CAP_NET_EP: CapSlot = CapSlot(10);
 
 /// Well-known capability slots granted by `supervisor` to heapless `alakir-ingressd`
 /// (ZERO MMIO, ZERO DMA, ZERO `#blk`, ZERO `DeployShm`, ZERO private keys, ZERO `wasm-sys`!).
@@ -415,6 +425,7 @@ pub const INGRESS_CAP_WORKER0_EP: CapSlot = CapSlot(4);
 pub const INGRESS_CAP_SHM_WORKER0: CapSlot = CapSlot(5);
 pub const INGRESS_CAP_WORKER1_EP: CapSlot = CapSlot(6);
 pub const INGRESS_CAP_SHM_WORKER1: CapSlot = CapSlot(7);
+pub const INGRESS_CAP_NET_EP: CapSlot = CapSlot(8);
 
 /// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
 /// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
@@ -437,6 +448,11 @@ pub const NETD_INGRESS_BADGE: Badge = Badge(1 << 0);
 pub const TLSD_INGRESS_BADGE: Badge = Badge(1 << 1);
 pub const WORKER0_INGRESS_BADGE: Badge = Badge(1 << 2);
 pub const WORKER1_INGRESS_BADGE: Badge = Badge(1 << 3);
+pub const WASM_NETD_BADGE: Badge = Badge(1 << 0);
+pub const TLSD_NETD_BADGE: Badge = Badge(1 << 1);
+pub const INGRESS_NETD_BADGE: Badge = Badge(1 << 2);
+pub const WORKER0_NETD_BADGE: Badge = Badge(1 << 3);
+pub const WORKER1_NETD_BADGE: Badge = Badge(1 << 4);
 
 /// Block layout granted to `wasm-sys` by `blkd` (relative to `wasm-sys`'s region start):
 /// - `0..4`: `counter-actor` app data
@@ -906,6 +922,29 @@ pub mod user {
         Ok((Badge(badge), [m0, m1, m2, m3]))
     }
 
+    /// Block waiting for an IPC message or async notification on `cap`, waking with
+    /// `Err(SysError::TimedOut)` after `timeout_ms` (`1..=MAX_IPC_RECV_TIMEOUT_MS`) if nothing arrives.
+    /// Allows the owning EL0 process to park in EL1 hardware `wfi` with near-zero idle CPU.
+    #[inline(always)]
+    pub fn ipc_recv_timeout(cap: CapSlot, timeout_ms: u64) -> Result<(Badge, [u64; 4]), SysError> {
+        let badge_or_err: i64;
+        let (m0, m1, m2, m3): (u64, u64, u64, u64);
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_IPC_RECV_TIMEOUT,
+                inlateout("x0") cap.0 => badge_or_err,
+                inlateout("x1") timeout_ms => m0,
+                lateout("x2") m1,
+                lateout("x3") m2,
+                lateout("x4") m3,
+                options(nostack),
+            );
+        }
+        let badge = SysError::from_raw(badge_or_err)?;
+        Ok((Badge(badge), [m0, m1, m2, m3]))
+    }
+
     #[inline(always)]
     pub fn ipc_reply(reply: [u64; 4]) -> Result<(), SysError> {
         let ret: i64;
@@ -1101,6 +1140,7 @@ impl fmt::Display for SysError {
             Self::NotFound => "NotFound",
             Self::OutOfBounds => "OutOfBounds",
             Self::Io => "Io",
+            Self::TimedOut => "TimedOut",
         };
         f.write_str(name)
     }

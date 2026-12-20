@@ -82,16 +82,25 @@ pub fn uptime_ms() -> u64 {
     ((ticks() as u128 * 1000) / f) as u64
 }
 
-/// Arm the ARM Generic EL1 Virtual Timer (PPI INTID 27) to fire after `ms` milliseconds.
-/// Uses `CNTV_*_EL0` so preemption works identically on QEMU TCG, Apple Silicon HVF, KVM, and bare metal.
-pub fn arm_quantum_ms(ms: u64) {
-    let f = freq_hz();
+/// Convert milliseconds to hardware `CNTVCT_EL0` ticks (minimum 1 tick when `freq_hz > 0`).
+#[inline]
+pub fn ms_to_ticks(ms: u64) -> u64 {
+    let f = freq_hz() as u128;
     if f == 0 {
+        return 0;
+    }
+    ((f * ms as u128) / 1000).max(1) as u64
+}
+
+/// Arm the ARM Generic EL1 Virtual Timer (PPI INTID 27) to fire after `delta_ticks` counter ticks.
+/// Uses `CNTV_*_EL0` so preemption and timed idle wakeups work identically on QEMU TCG, HVF, KVM, and bare metal.
+pub fn arm_ticks(delta_ticks: u64) {
+    if freq_hz() == 0 {
         disarm();
         return;
     }
-    // `CNTV_TVAL_EL0` is signed 32-bit (sign-extended); clamp to `i32::MAX` so values never go negative.
-    let delta = ((f as u128 * ms as u128) / 1000).clamp(1, i32::MAX as u128) as u64;
+    // `CNTV_TVAL_EL0` is signed 32-bit (sign-extended); clamp to `1..=i32::MAX` so values never go negative.
+    let delta = delta_ticks.clamp(1, i32::MAX as u64);
     unsafe {
         asm!(
             "msr cntv_tval_el0, {delta}",
@@ -102,6 +111,16 @@ pub fn arm_quantum_ms(ms: u64) {
             options(nostack),
         );
     }
+}
+
+/// Arm the ARM Generic EL1 Virtual Timer (PPI INTID 27) to fire after `ms` milliseconds.
+pub fn arm_quantum_ms(ms: u64) {
+    let delta = ms_to_ticks(ms);
+    if delta == 0 {
+        disarm();
+        return;
+    }
+    arm_ticks(delta);
 }
 
 /// Disarm the EL1 Virtual Timer so no timer IRQs fire outside EL0 execution.

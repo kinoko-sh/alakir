@@ -52,10 +52,10 @@ use alakir_ring::{
 };
 use alakir_syscall::{
     INGRESS_TLSD_BADGE, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP,
-    TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_INGRESS, TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0,
-    TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0, TLSD_CAP_SHM_WCAP1,
-    TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr, WASM_TLSD_BADGE,
-    WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
+    TLSD_CAP_NET_EP, TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_INGRESS, TLSD_CAP_SHM_NET,
+    TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0,
+    TLSD_CAP_SHM_WCAP1, TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr,
+    WASM_TLSD_BADGE, WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::{
     AcmeP256Key, MAX_PUBLIC_CERT_PEM_BYTES, MAX_PUBLIC_TLS_CERTS, S3EndpointConfig,
@@ -590,10 +590,10 @@ fn start_user_egress_session(
 }
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 13..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 14..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
         TAG,
-        13,
+        14,
         true,
         VirtAddr(0x0050_0000),
         VirtAddr(0x0370_0000),
@@ -2253,10 +2253,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         }
 
         // 0a. Flush any deferred control/close records to `net_cq` and `ingress_sq`.
+        let mut notify_netd = false;
         while let Some(front) = pending_net_cq.front().copied() {
             match net_cq.try_push(front) {
                 Ok(()) => {
                     let _ = pending_net_cq.pop_front();
+                    notify_netd = true;
                     did_work = true;
                 }
                 Err(RingErr::Full | RingErr::TooLarge) => break,
@@ -5454,6 +5456,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             for _ in 0..take {
                                 let _ = sess.tx_cipher.pop_front();
                             }
+                            notify_netd = true;
                             did_work = true;
                         }
                         Err(RingErr::Full | RingErr::TooLarge) => break,
@@ -5487,6 +5490,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             push_ingress_closed(&mut pending_ingress_stream, sess.conn_id);
                         }
                         *slot = None;
+                        notify_netd = true;
                         did_work = true;
                     }
                     Err(RingErr::Full | RingErr::TooLarge) => {}
@@ -5589,6 +5593,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
         }
 
+        if notify_netd {
+            let _ = user::notify(TLSD_CAP_NET_EP);
+        }
         if notify_wasm && let Err(e) = user::notify(TLSD_CAP_WASM_EP) {
             uprintln!("{TAG}: FAIL wasm-sys notify error {e} -- exiting loudly");
             return Err(e);

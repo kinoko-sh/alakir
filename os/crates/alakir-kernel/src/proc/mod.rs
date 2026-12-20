@@ -9,10 +9,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alakir_syscall::{
     Badge, CapSlot, ELF_COUNT, ElfId, PhysAddr, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SUP_CAP_ROOT,
     SYS_ALLOC_DMA, SYS_CLOCK_MS, SYS_EXIT, SYS_GETRANDOM, SYS_GRANT, SYS_IPC_CALL, SYS_IPC_RECV,
-    SYS_IPC_REPLY, SYS_MAP_ANON, SYS_MAP_MMIO, SYS_MAP_SHARED, SYS_NEW_ENDPOINT, SYS_NEW_SHARED,
-    SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_UNMAP_ANON, SYS_WAIT_EXIT, SYS_WALL_CLOCK_MS, SYS_WRITE,
-    SYS_YIELD, SysError, USER_ANON_LARGE_BASE, USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA,
-    USER_STACK_PAGES, USER_VA_MAX, USER_VA_MIN, VirtAddr,
+    SYS_IPC_RECV_TIMEOUT, SYS_IPC_REPLY, SYS_MAP_ANON, SYS_MAP_MMIO, SYS_MAP_SHARED,
+    SYS_NEW_ENDPOINT, SYS_NEW_SHARED, SYS_NOTIFY, SYS_SPAWN, SYS_START, SYS_UNMAP_ANON,
+    SYS_WAIT_EXIT, SYS_WALL_CLOCK_MS, SYS_WRITE, SYS_YIELD, SysError, USER_ANON_LARGE_BASE,
+    USER_STACK_BASE, USER_STACK_END, USER_STACK_GUARD_VA, USER_STACK_PAGES, USER_VA_MAX,
+    USER_VA_MIN, VirtAddr,
 };
 
 use crate::cap::{CapTable, KernelCap, RIGHT_SEND};
@@ -203,7 +204,7 @@ pub(super) enum ProcState {
     Suspended,
     Ready,
     Running { _cpu: usize },
-    BlockedRecv,
+    BlockedRecv { deadline_ticks: Option<u64> },
     BlockedCall { target_pid: usize, badge: Badge, msg: [u64; 4] },
     BlockedReply { target_pid: usize },
     BlockedWaitExit { target_pid: usize },
@@ -256,6 +257,8 @@ pub(super) struct Scheduler {
     committed_4k_pages: u64,
     root_outcome: Option<ProcessOutcome>,
     shutdown: bool,
+    idle_timer_cpu: Option<usize>,
+    idle_timer_deadline_ticks: u64,
     elfs: [&'static [u8]; ELF_COUNT],
 }
 
@@ -268,6 +271,8 @@ impl Scheduler {
             committed_4k_pages: 0,
             root_outcome: None,
             shutdown: false,
+            idle_timer_cpu: None,
+            idle_timer_deadline_ticks: 0,
             elfs: [&[]; ELF_COUNT],
         }
     }
@@ -285,6 +290,8 @@ impl Scheduler {
         self.committed_4k_pages = 0;
         self.root_outcome = None;
         self.shutdown = false;
+        self.idle_timer_cpu = None;
+        self.idle_timer_deadline_ticks = 0;
         self.elfs = elfs;
     }
 
@@ -305,7 +312,11 @@ impl Scheduler {
             i != exclude
                 && matches!(
                     self.procs[i].state,
-                    ProcState::Ready | ProcState::Running { .. }
+                    ProcState::Ready
+                        | ProcState::Running { .. }
+                        | ProcState::BlockedRecv {
+                            deadline_ticks: Some(_)
+                        }
                 )
         })
     }
@@ -314,9 +325,71 @@ impl Scheduler {
         (1..MAX_PROCS).any(|i| {
             matches!(
                 self.procs[i].state,
-                ProcState::Ready | ProcState::Running { .. }
+                ProcState::Ready
+                    | ProcState::Running { .. }
+                    | ProcState::BlockedRecv {
+                        deadline_ticks: Some(_)
+                    }
             )
         })
+    }
+
+    fn wake_expired_timers(&mut self, now_ticks: u64) -> bool {
+        let mut woke_any = false;
+        for i in 1..MAX_PROCS {
+            if let ProcState::BlockedRecv {
+                deadline_ticks: Some(deadline),
+            } = self.procs[i].state
+                && now_ticks >= deadline
+            {
+                self.procs[i].frame.x[0] = encode_result(Err(SysError::TimedOut));
+                self.procs[i].frame.x[1] = 0;
+                self.procs[i].frame.x[2] = 0;
+                self.procs[i].frame.x[3] = 0;
+                self.procs[i].frame.x[4] = 0;
+                self.procs[i].state = ProcState::Ready;
+                woke_any = true;
+            }
+        }
+        woke_any
+    }
+
+    fn next_timer_deadline_ticks(&self) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for i in 1..MAX_PROCS {
+            if let ProcState::BlockedRecv {
+                deadline_ticks: Some(deadline),
+            } = self.procs[i].state
+            {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+        earliest
+    }
+
+    /// Wake an idle CPU if a newly-armed timed waiter needs a shorter hardware timer deadline
+    /// than the currently armed idle timer owner (or if no idle CPU currently owns the timer).
+    fn wake_idle_for_timer(&self, cpu: usize, deadline_ticks: u64, now_ticks: u64) -> WakeAction {
+        if let Some(owner_cpu) = self.idle_timer_cpu {
+            if owner_cpu != cpu
+                && (deadline_ticks < self.idle_timer_deadline_ticks
+                    || self.idle_timer_deadline_ticks <= now_ticks)
+            {
+                let s = percpu::slot(owner_cpu);
+                if s.online.load(Ordering::Acquire) && s.idle.load(Ordering::Acquire) {
+                    return WakeAction::One(s.mpidr.load(Ordering::Relaxed));
+                }
+                if self.idle_timer_deadline_ticks <= now_ticks {
+                    return find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One);
+                }
+            }
+            WakeAction::None
+        } else {
+            find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One)
+        }
     }
 
     fn any_ready(&self) -> bool {
@@ -646,12 +719,20 @@ fn run_cpu_loop() {
             break;
         }
 
-        let (picked, shutting_down, wake) = with_sched(|s| {
+        let (picked, shutting_down, wake, arm_idle_ticks) = with_sched(|s| {
+            let now_ticks = timer::ticks();
             if s.shutdown {
+                if s.idle_timer_cpu == Some(cpu) {
+                    s.idle_timer_cpu = None;
+                }
                 me.idle.store(false, Ordering::Release);
-                return (None, true, WakeAction::None);
+                return (None, true, WakeAction::None, None);
             }
+            let _ = s.wake_expired_timers(now_ticks);
             if let Some(pid) = s.pick_next_ready(cpu, None) {
+                if s.idle_timer_cpu == Some(cpu) {
+                    s.idle_timer_cpu = None;
+                }
                 s.procs[pid].state = ProcState::Running { _cpu: cpu };
                 let root_paddr = s.procs[pid].page_table.as_ref().unwrap().root_paddr();
                 let frame = s.procs[pid].frame;
@@ -660,22 +741,55 @@ fn run_cpu_loop() {
                     .store(root_paddr.as_u64(), Ordering::Relaxed);
                 me.idle.store(false, Ordering::Release);
                 me.in_el0.store(true, Ordering::Release);
-                let wake = s.wake_idle_if_ready(cpu, true);
-                (Some((root_paddr, frame)), false, wake)
+                let need_idle_timer =
+                    s.idle_timer_cpu.is_none() && s.next_timer_deadline_ticks().is_some();
+                let wake = if s.any_ready() || need_idle_timer {
+                    find_idle_cpu_mpidr(cpu).map_or(WakeAction::None, WakeAction::One)
+                } else {
+                    WakeAction::None
+                };
+                (Some((root_paddr, frame)), false, wake, None)
             } else {
                 me.current_pid.store(0, Ordering::Relaxed);
                 me.current_pt_root.store(0, Ordering::Relaxed);
                 if !s.any_active() {
+                    if s.idle_timer_cpu == Some(cpu) {
+                        s.idle_timer_cpu = None;
+                    }
                     if s.root_outcome.is_none() {
                         s.root_outcome = Some(ProcessOutcome::Exited(255));
                     }
                     s.shutdown = true;
                     SHUTDOWN_FLAG.store(true, Ordering::Release);
                     me.idle.store(false, Ordering::Release);
-                    return (None, true, WakeAction::Broadcast);
+                    return (None, true, WakeAction::Broadcast, None);
                 }
+                // Single-CPU timer ownership: at most one idle CPU arms its EL1 Virtual Timer
+                // (PPI 27) for the earliest timed `BlockedRecv` deadline while sibling cores stay
+                // in deep uninterrupted `wfi`.
+                let max_idle_ticks = timer::ms_to_ticks(50).max(1);
+                let arm_ticks = if let Some(min_d) = s.next_timer_deadline_ticks() {
+                    let delta = min_d.saturating_sub(now_ticks).clamp(1, max_idle_ticks);
+                    let armed_until = now_ticks.saturating_add(delta);
+                    if s.idle_timer_cpu.is_none()
+                        || s.idle_timer_cpu == Some(cpu)
+                        || armed_until < s.idle_timer_deadline_ticks
+                        || s.idle_timer_deadline_ticks <= now_ticks
+                    {
+                        s.idle_timer_cpu = Some(cpu);
+                        s.idle_timer_deadline_ticks = armed_until;
+                        Some(delta)
+                    } else {
+                        None
+                    }
+                } else {
+                    if s.idle_timer_cpu == Some(cpu) {
+                        s.idle_timer_cpu = None;
+                    }
+                    None
+                };
                 me.idle.store(true, Ordering::Release);
-                (None, false, WakeAction::None)
+                (None, false, WakeAction::None, arm_ticks)
             }
         });
         wake.fire();
@@ -706,10 +820,18 @@ fn run_cpu_loop() {
             {
                 break;
             }
-            timer::disarm();
             mmu::switch_user_ttbr0(None);
-            unsafe { asm!("wfi", options(nomem, nostack)) };
+            if let Some(delta) = arm_idle_ticks {
+                timer::arm_ticks(delta);
+                unsafe { asm!("wfi", options(nomem, nostack)) };
+                // Disarm level-triggered PPI 27 BEFORE `gic::drain_pending()` so EOI clears it cleanly.
+                timer::disarm();
+            } else {
+                timer::disarm();
+                unsafe { asm!("wfi", options(nomem, nostack)) };
+            }
             gic::drain_pending();
+            me.idle.store(false, Ordering::Release);
             if PANIC_HALT.load(Ordering::Acquire) {
                 park_this_cpu_for_panic(me);
             }
@@ -916,10 +1038,10 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         }
     }
 
-    let (ret_code, wake) = with_sched(|s| {
+    let (ret_code, wake_ready, wake_timer) = with_sched(|s| {
         if s.shutdown {
             s.park_on_shutdown(me, frame);
-            return (1u64, WakeAction::None);
+            return (1u64, WakeAction::None, WakeAction::None);
         }
         let cur = me.current_pid.load(Ordering::Relaxed) as usize;
         s.procs[cur].frame = *frame;
@@ -942,7 +1064,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 s.root_outcome = Some(outcome);
                 s.shutdown = true;
                 SHUTDOWN_FLAG.store(true, Ordering::Release);
-                return (1u64, WakeAction::Broadcast);
+                return (1u64, WakeAction::Broadcast, WakeAction::None);
             }
             crate::kprintln!(
                 "EL1: EL0 process faulted (cpu={}, pid={}, ec={:#x}, esr={:#x}, far={:#x}, elr={:#x})",
@@ -967,7 +1089,7 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                         s.root_outcome = Some(ProcessOutcome::Exited(code));
                         s.shutdown = true;
                         SHUTDOWN_FLAG.store(true, Ordering::Release);
-                        return (1u64, WakeAction::Broadcast);
+                        return (1u64, WakeAction::Broadcast, WakeAction::None);
                     }
                     prefer_next = None;
                 }
@@ -975,7 +1097,8 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                     prefer_next = ipc::handle_sys_ipc_call(s, cur);
                     woke_another = prefer_next.is_some_and(|p| p != cur);
                 }
-                SYS_IPC_RECV => prefer_next = ipc::handle_sys_ipc_recv(s, cur),
+                SYS_IPC_RECV => prefer_next = ipc::handle_sys_ipc_recv(s, cur, None),
+                SYS_IPC_RECV_TIMEOUT => prefer_next = ipc::handle_sys_ipc_recv(s, cur, Some(a1)),
                 SYS_WAIT_EXIT => prefer_next = ipc::handle_sys_wait_exit(s, cur, a0),
                 SYS_YIELD => {
                     s.procs[cur].frame.x[0] = 0;
@@ -1079,9 +1202,17 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
         if prefer_next == Some(cur) && matches!(s.procs[cur].state, ProcState::Running { .. }) {
             *frame = s.procs[cur].frame;
             let wake = s.wake_idle_if_ready(cpu, woke_another);
-            return (0u64, wake);
+            return (0u64, wake, WakeAction::None);
         }
 
+        let now_ticks = timer::ticks();
+        woke_another |= s.wake_expired_timers(now_ticks);
+        let new_timer_deadline = match s.procs[cur].state {
+            ProcState::BlockedRecv {
+                deadline_ticks: Some(d),
+            } => Some(d),
+            _ => None,
+        };
         let Some(next) = s.pick_next_ready(cpu, prefer_next) else {
             // CRITICAL SMP invariant: disable TTBR0_EL1 BEFORE releasing `SCHED_LOCK` so another
             // core cannot wake, exit, and reclaim `cur`'s page tables while our speculative walker
@@ -1097,9 +1228,9 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
                 }
                 s.shutdown = true;
                 SHUTDOWN_FLAG.store(true, Ordering::Release);
-                return (1u64, WakeAction::Broadcast);
+                return (1u64, WakeAction::Broadcast, WakeAction::None);
             }
-            return (1u64, WakeAction::None);
+            return (1u64, WakeAction::None, WakeAction::None);
         };
 
         s.procs[next].state = ProcState::Running { _cpu: cpu };
@@ -1112,11 +1243,20 @@ extern "C" fn el0_sync_handler(frame: &mut TrapFrame) -> u64 {
             timer::arm_quantum_ms(PREEMPT_QUANTUM_MS);
         }
         *frame = s.procs[next].frame;
-        let wake = s.wake_idle_if_ready(cpu, woke_another);
-        (0u64, wake)
+        let wake_ready = s.wake_idle_if_ready(cpu, woke_another);
+        let wake_timer = match new_timer_deadline {
+            Some(d) => s.wake_idle_for_timer(cpu, d, now_ticks),
+            None => WakeAction::None,
+        };
+        (0u64, wake_ready, wake_timer)
     });
 
-    wake.fire();
+    wake_ready.fire();
+    let skip_timer_wake = matches!(wake_ready, WakeAction::Broadcast)
+        || matches!((wake_ready, wake_timer), (WakeAction::One(a), WakeAction::One(b)) if a == b);
+    if !skip_timer_wake {
+        wake_timer.fire();
+    }
     ret_code
 }
 
@@ -1154,11 +1294,12 @@ extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
         return 0;
     }
 
-    with_sched(|s| {
+    let (ret_code, wake) = with_sched(|s| {
         if s.shutdown {
             s.park_on_shutdown(me, frame);
-            return 1u64;
+            return (1u64, WakeAction::None);
         }
+        let woke_timer = s.wake_expired_timers(timer::ticks());
         let cur = me.current_pid.load(Ordering::Relaxed) as usize;
         s.procs[cur].frame = *frame;
         s.procs[cur].state = ProcState::Ready;
@@ -1174,6 +1315,9 @@ extern "C" fn el0_irq_handler(frame: &mut TrapFrame) -> u64 {
                 .store(next_root.as_u64(), Ordering::Relaxed);
             *frame = s.procs[next].frame;
         }
-        0u64
-    })
+        let wake = s.wake_idle_if_ready(cpu, woke_timer);
+        (0u64, wake)
+    });
+    wake.fire();
+    ret_code
 }

@@ -26,10 +26,11 @@ use alakir_ring::{
     TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
-    ANON_PROT_RW, MappedMmio, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO, NETD_CAP_SHM_INGRESS,
-    NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1,
-    NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr,
-    SysError, VirtAddr, WORKER_COUNT, unpack_boot_cluster_cfg, uprintln, user,
+    ANON_PROT_RW, MappedMmio, NETD_CAP_EP, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO,
+    NETD_CAP_SHM_INGRESS, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0,
+    NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP,
+    NETD_CAP_WORKER1_EP, NOTIFY_BADGE, PhysAddr, SysError, VirtAddr, WORKER_COUNT,
+    unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -329,6 +330,7 @@ impl VirtioNet {
             core::ptr::write_volatile(&raw mut (*meta).tx_avail.idx, self.tx_avail_idx);
         }
         let _ = self.pci.notify(1, self.tx_notify_off);
+        NET_IO_EVENTS.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -503,6 +505,7 @@ impl Driver for VirtioNet {
             }
 
             if let Some(ref b) = delivered {
+                NET_IO_EVENTS.fetch_add(1, Ordering::Relaxed);
                 self.inspect_onlink_gw_arp(b);
                 return delivered;
             }
@@ -549,9 +552,23 @@ impl Driver for VirtioNet {
             core::ptr::write_volatile(&raw mut (*meta).tx_avail.idx, self.tx_avail_idx);
         }
         let _ = self.pci.notify(1, self.tx_notify_off);
+        NET_IO_EVENTS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
+
+/// Monotonic count of VirtIO-Net RX/TX frames processed by `netd` (drives adaptive NAPI idle sleep).
+static NET_IO_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Stay in zero-latency `yield_now()` spin mode for 10 ms while client sockets/DNS are active
+/// (zero latency hit on bursts, TLS handshakes, and benchmarks), and 2 ms for idle peer-only
+/// Raft heartbeats (keeps idle 3-node cluster CPU < 1% across all cores).
+const CLIENT_SPIN_WINDOW_MS: u64 = 10;
+const PEER_IDLE_SPIN_WINDOW_MS: u64 = 2;
+/// Idle hardware-timer poll interval when no client sockets/DNS queries/stashes are open (<= 5 ms
+/// cold-SYN latency, near-zero idle CPU across all cores via EL1 `wfi`).
+const IDLE_SLEEP_MS: u64 = 5;
+/// Shorter idle poll interval while non-peer client sockets, DNS queries, or stalled TX stashes are open.
+const ACTIVE_CLIENT_SLEEP_MS: u64 = 2;
 
 /// Lock-free state for cloud `/32` on-link gateway ARP resolution (e.g. Hetzner Cloud
 /// `ip/32` via `172.31.1.1` delivered via DHCP Option 121). `xarxa`'s built-in ARP handler
@@ -1514,11 +1531,11 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut worker_dead = [false; WORKER_COUNT];
     let mut worker_rr = 0usize;
 
-    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 11..32 empty),
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 12..32 empty),
     // and ZERO anonymous heap quota (strictly heapless). Probe VAs stay well outside ELF+`.bss` & MMIO!
     user::verify_cap_hygiene(
         TAG,
-        11,
+        12,
         false,
         VirtAddr(0x0120_0000),
         VirtAddr(0x0350_0000),
@@ -1842,10 +1859,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut next_gw_refresh_ms: u64 = 0;
     let mut next_gw_probe_ms: u64 = 0;
     let mut last_tick_notify_ms = 0u64;
+    let mut last_active_ms = user::clock_ms();
     let mut shutdown_deadline_ms: Option<u64> = None;
 
     loop {
         let now_ms = user::clock_ms();
+        let io_before = NET_IO_EVENTS.load(Ordering::Relaxed);
         stack.poll(Instant::from_millis(now_ms as u32));
 
         // Sync DHCPv4 lease changes, including Hetzner `/32` + RFC 3442 Option 121 on-link gateways!
@@ -4297,7 +4316,68 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             return Ok(());
         }
 
-        user::yield_now();
+        let end_ms = user::clock_ms();
+        let io_after = NET_IO_EVENTS.load(Ordering::Relaxed);
+        // Only treat real forward progress (VirtIO RX/TX frames or peer notifications sent) as
+        // activity — never spin 100% CPU on a remote TCP ZeroWindow stalled TX stash!
+        let did_activity = io_after != io_before || notify_tlsd || notify_ingressd;
+        if did_activity {
+            last_active_ms = end_ms;
+        }
+        let has_stalled_tx = tls_socks
+            .iter()
+            .any(|s| s.tx_stash_off < s.tx_stash_len || s.pending_closed_cid != 0)
+            || pub80_socks
+                .iter()
+                .any(|s| s.tx_stash_off < s.tx_stash_len || s.pending_closed_cid != 0);
+        let has_client_io = has_stalled_tx
+            || conns.iter().any(|c| c.active)
+            || pg_conns.iter().any(|p| p.active)
+            || pub80_socks.iter().any(|s| s.busy)
+            || dns_slots.iter().any(|d| d.active)
+            || tls_socks.iter().any(|s| {
+                s.busy
+                    && !matches!(
+                        s.kind,
+                        TlsSockKind::PeerIn | TlsSockKind::PeerOut { .. }
+                    )
+            });
+        let spin_window_ms = if has_client_io {
+            CLIENT_SPIN_WINDOW_MS
+        } else {
+            PEER_IDLE_SPIN_WINDOW_MS
+        };
+
+        if did_activity
+            || !ip_logged
+            || shutdown_deadline_ms.is_some()
+            || end_ms.saturating_sub(last_active_ms) < spin_window_ms
+        {
+            user::yield_now();
+        } else {
+            let mut sleep_ms = if has_client_io {
+                ACTIVE_CLIENT_SLEEP_MS
+            } else {
+                IDLE_SLEEP_MS
+            };
+            if cluster_size > 1 {
+                let next_tick = last_tick_notify_ms.saturating_add(PEER_TICK_NOTIFY_MS);
+                let until_tick = next_tick.saturating_sub(end_ms).max(1);
+                sleep_ms = sleep_ms.min(until_tick);
+            }
+            match user::ipc_recv_timeout(NETD_CAP_EP, sleep_ms) {
+                Ok((badge, _)) if badge == NOTIFY_BADGE => {
+                    // Do NOT bump `last_active_ms` here: if a stale `notify_word` from the prior
+                    // spin window returned immediately with no new ring work, the next iteration
+                    // sees `did_activity == false` and sleeps cleanly instead of double-spinning.
+                }
+                Ok(_) => {
+                    let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
+                }
+                Err(SysError::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 

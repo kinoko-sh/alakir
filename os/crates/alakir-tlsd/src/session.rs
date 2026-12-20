@@ -1088,7 +1088,10 @@ pub(crate) fn push_net_cq_or_queue(
 ) -> Result<bool, SysError> {
     if pending.is_empty() {
         match net_cq.try_push(rec) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let _ = alakir_syscall::user::notify(alakir_syscall::TLSD_CAP_NET_EP);
+                Ok(true)
+            }
             Err(RingErr::Full | RingErr::TooLarge) => {
                 if pending.len() < 32 && pending.try_reserve(1).is_ok() {
                     pending.push_back(rec);

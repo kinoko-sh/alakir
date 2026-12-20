@@ -468,7 +468,12 @@ for nid in (1, 2, 3):
     )
     nodes[nid] = (vm, hp, pp)
 
-def wait_leader(live_ids: list[int], min_term: int = 1, timeout_s: float = 15.0) -> tuple[int, dict[int, dict[str, str]]]:
+def wait_leader(
+    live_ids: list[int],
+    min_term: int = 1,
+    min_commit: int = 1,
+    timeout_s: float = 15.0,
+) -> tuple[int, dict[int, dict[str, str]]]:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         statuses = {}
@@ -484,9 +489,26 @@ def wait_leader(live_ids: list[int], min_term: int = 1, timeout_s: float = 15.0)
             except Exception:
                 pass
         if len(leaders) == 1 and len(statuses) == len(live_ids):
-            return leaders[0], statuses
+            lid = leaders[0]
+            t = int(statuses[lid]["term"])
+            c = int(statuses[lid]["commit"])
+            a = int(statuses[lid]["applied"])
+            # Wait for Ongaro §8 readiness: all live nodes agree on (term, leader) AND the new
+            # Leader has committed & applied its current-term no-op entry (`commit >= min_commit`)
+            # so linearizable `ReadIndex` queries (`can_serve_linearizable_read`) are live.
+            if (
+                c >= min_commit
+                and a >= c
+                and all(
+                    int(s["term"]) == t and int(s["leader"]) == lid
+                    for s in statuses.values()
+                )
+            ):
+                return lid, statuses
         time.sleep(0.15)
-    raise RuntimeError(f"no leader elected among {live_ids} (min_term={min_term})")
+    raise RuntimeError(
+        f"no leader elected among {live_ids} (min_term={min_term}, min_commit={min_commit})"
+    )
 
 try:
     for nid in (1, 2, 3):
@@ -561,11 +583,19 @@ try:
         # SIGKILL the current Leader!
         victim = leader
         survivors = [n for n in (1, 2, 3) if n != victim]
-        print(f"    Round {rnd}: SIGKILL Leader node-{victim} (committed {len(oracle_kv)} keys, max_fence={max_fence})...")
+        st_pre, b_pre = http_req(nodes[victim][1], "GET", "/raft/status", timeout=5.0)
+        assert st_pre == 200, f"pre-kill status failed on node-{victim}: {st_pre} {b_pre!r}"
+        pre_kill_commit = int(parse_status(b_pre)["commit"])
+        print(f"    Round {rnd}: SIGKILL Leader node-{victim} (committed {len(oracle_kv)} keys, commit={pre_kill_commit}, max_fence={max_fence})...")
         nodes[victim][0].kill()
 
-        # Remaining 2 nodes MUST elect a new Leader at a higher term!
-        new_leader, st_map = wait_leader(survivors, min_term=cur_term + 1, timeout_s=15.0)
+        # Remaining 2 nodes MUST elect a new Leader at a higher term & commit its term no-op!
+        new_leader, st_map = wait_leader(
+            survivors,
+            min_term=cur_term + 1,
+            min_commit=pre_kill_commit + 1,
+            timeout_s=15.0,
+        )
         cur_term = int(st_map[new_leader]["term"])
         leader = new_leader
 

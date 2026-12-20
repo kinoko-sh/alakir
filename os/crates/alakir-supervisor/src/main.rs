@@ -9,23 +9,26 @@ use alakir_ring::{
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP,
     BLKD_WASM_BADGE, CLIENT_BLK_BADGE, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId,
-    GrantMode, INGRESS_CAP_EP, INGRESS_CAP_SHM_NET, INGRESS_CAP_SHM_TLS, INGRESS_CAP_SHM_WORKER0,
-    INGRESS_CAP_SHM_WORKER1, INGRESS_CAP_TLS_EP, INGRESS_CAP_WORKER0_EP, INGRESS_CAP_WORKER1_EP,
-    INGRESS_TLSD_BADGE, INGRESS_WORKER_BADGE, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO,
-    NETD_CAP_SHM_INGRESS, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0,
-    NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP,
-    NETD_CAP_WORKER1_EP, NETD_INGRESS_BADGE, NETD_TLSD_BADGE, NETD_WASM_BADGE, NETD_WORKER_BADGE,
-    NOTIFY_BADGE, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP,
+    GrantMode, INGRESS_CAP_EP, INGRESS_CAP_NET_EP, INGRESS_CAP_SHM_NET, INGRESS_CAP_SHM_TLS,
+    INGRESS_CAP_SHM_WORKER0, INGRESS_CAP_SHM_WORKER1, INGRESS_CAP_TLS_EP, INGRESS_CAP_WORKER0_EP,
+    INGRESS_CAP_WORKER1_EP, INGRESS_NETD_BADGE, INGRESS_TLSD_BADGE, INGRESS_WORKER_BADGE,
+    NETD_CAP_EP, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO, NETD_CAP_SHM_INGRESS, NETD_CAP_SHM_TLS,
+    NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP,
+    NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, NETD_INGRESS_BADGE,
+    NETD_TLSD_BADGE, NETD_WASM_BADGE, NETD_WORKER_BADGE, NOTIFY_BADGE, SUP_CAP_BLK_MMIO,
+    SUP_CAP_NET_MMIO, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP, TLSD_CAP_NET_EP,
     TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_INGRESS, TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0,
     TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0, TLSD_CAP_SHM_WCAP1,
     TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, TLSD_INGRESS_BADGE,
-    TLSD_WASM_BADGE, TLSD_WORKER_BADGE, WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP,
-    WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS, WASM_CAP_SHM_W0, WASM_CAP_SHM_W1,
-    WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP, WASM_TLSD_BADGE, WASM_WORKER_BADGE,
-    WORKER0_INGRESS_BADGE, WORKER0_WASM_BADGE, WORKER1_INGRESS_BADGE, WORKER1_WASM_BADGE,
-    WORKER_CAP_EP, WORKER_CAP_INGRESS_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
-    WORKER_CAP_SHM_INGRESS, WORKER_CAP_SHM_NET, WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS,
-    WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, WORKER_TLSD_BADGE, uprintln, user,
+    TLSD_NETD_BADGE, TLSD_WASM_BADGE, TLSD_WORKER_BADGE, WASM_BLK_BADGE, WASM_CAP_BLK_EP,
+    WASM_CAP_EP, WASM_CAP_NET_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS,
+    WASM_CAP_SHM_W0, WASM_CAP_SHM_W1, WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP,
+    WASM_NETD_BADGE, WASM_TLSD_BADGE, WASM_WORKER_BADGE, WORKER0_INGRESS_BADGE,
+    WORKER0_NETD_BADGE, WORKER0_WASM_BADGE, WORKER1_INGRESS_BADGE, WORKER1_NETD_BADGE,
+    WORKER1_WASM_BADGE, WORKER_CAP_EP, WORKER_CAP_INGRESS_EP, WORKER_CAP_NET_EP,
+    WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_INGRESS, WORKER_CAP_SHM_NET,
+    WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS, WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP,
+    WORKER_TLSD_BADGE, uprintln, user,
 };
 
 const SUP_CAP_BLK_EP: CapSlot = CapSlot(3);
@@ -52,6 +55,7 @@ const SUP_CAP_SHM_NET_INGRESS: CapSlot = CapSlot(23);
 const SUP_CAP_SHM_TLS_INGRESS: CapSlot = CapSlot(24);
 const SUP_CAP_SHM_INGRESS_WORKER0: CapSlot = CapSlot(25);
 const SUP_CAP_SHM_INGRESS_WORKER1: CapSlot = CapSlot(26);
+const SUP_CAP_NET_EP: CapSlot = CapSlot(27);
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
     uprintln!("EL0[supervisor]: booting isolated EL0 services");
@@ -108,12 +112,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let ingressd = user::spawn(ElfId::Ingressd, 0)?;
     let worker0 = user::spawn(ElfId::WasmWorker, 0)?;
     let worker1 = user::spawn(ElfId::WasmWorker, 1)?;
+    let netd = user::spawn(ElfId::Netd, boot_cfg)?;
 
     user::new_endpoint(wasm_sys, SUP_CAP_WASM_EP, WASM_CAP_EP)?;
     user::new_endpoint(tlsd, SUP_CAP_TLS_EP, TLSD_CAP_EP)?;
     user::new_endpoint(ingressd, SUP_CAP_INGRESS_EP, INGRESS_CAP_EP)?;
     user::new_endpoint(worker0, SUP_CAP_WORKER0_EP, WORKER_CAP_EP)?;
     user::new_endpoint(worker1, SUP_CAP_WORKER1_EP, WORKER_CAP_EP)?;
+    user::new_endpoint(netd, SUP_CAP_NET_EP, NETD_CAP_EP)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_NET_WASM)?;
     user::new_shared(NET_TLS_PAGES, SUP_CAP_SHM_NET_TLS)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_TLS_WASM)?;
@@ -193,6 +199,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         WASM_CAP_WORKER1_EP,
         GrantMode::Badge(WASM_WORKER_BADGE),
     )?;
+    user::grant(
+        wasm_sys,
+        SUP_CAP_NET_EP,
+        WASM_CAP_NET_EP,
+        GrantMode::Badge(WASM_NETD_BADGE),
+    )?;
     // Grant tlsd: ZERO MMIO/DMA/#blk/Wasm caps (exclusively holds mTLS private keys & DeployShm RW).
     user::grant(
         tlsd,
@@ -266,6 +278,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         TLSD_CAP_SHM_INGRESS,
         GrantMode::ReadWrite,
     )?;
+    user::grant(
+        tlsd,
+        SUP_CAP_NET_EP,
+        TLSD_CAP_NET_EP,
+        GrantMode::Badge(TLSD_NETD_BADGE),
+    )?;
 
     // Grant heapless ingressd: ZERO MMIO/DMA/#blk/DeployShm/private-keys/wasm-sys!
     user::grant(
@@ -310,10 +328,16 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         INGRESS_CAP_SHM_WORKER1,
         GrantMode::ReadWrite,
     )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_NET_EP,
+        INGRESS_CAP_NET_EP,
+        GrantMode::Badge(INGRESS_NETD_BADGE),
+    )?;
 
     // Grant wasm-worker-{0,1}: ZERO MMIO, ZERO DMA, ZERO #blk, ZERO private keys;
     // `DeployShm` is mapped strictly `GrantMode::ReadOnly` (`PagePerm::UserRo`)!
-    for (worker, shm_net, shm_ack, shm_tls, shm_sys, sys_badge, shm_ingress, ingress_badge) in [
+    for (worker, shm_net, shm_ack, shm_tls, shm_sys, sys_badge, shm_ingress, ingress_badge, net_badge) in [
         (
             worker0,
             SUP_CAP_SHM_NET_WORKER0,
@@ -323,6 +347,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             WORKER0_WASM_BADGE,
             SUP_CAP_SHM_INGRESS_WORKER0,
             WORKER0_INGRESS_BADGE,
+            WORKER0_NETD_BADGE,
         ),
         (
             worker1,
@@ -333,6 +358,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             WORKER1_WASM_BADGE,
             SUP_CAP_SHM_INGRESS_WORKER1,
             WORKER1_INGRESS_BADGE,
+            WORKER1_NETD_BADGE,
         ),
     ] {
         user::grant(worker, shm_net, WORKER_CAP_SHM_NET, GrantMode::ReadWrite)?;
@@ -369,6 +395,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             WORKER_CAP_INGRESS_EP,
             GrantMode::Badge(ingress_badge),
         )?;
+        user::grant(
+            worker,
+            SUP_CAP_NET_EP,
+            WORKER_CAP_NET_EP,
+            GrantMode::Badge(net_badge),
+        )?;
     }
 
     user::start(wasm_sys)?;
@@ -396,10 +428,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             return Err(SysError::Fault);
         }
     }
+    if user::notify(SUP_CAP_NET_EP) != Err(SysError::InvalidArg) {
+        uprintln!("EL0[supervisor]: FAIL kernel allowed notify with badge=0 on netd");
+        return Err(SysError::Fault);
+    }
     if user::grant(
         wasm_sys,
         SUP_CAP_WASM_EP,
-        CapSlot(10),
+        CapSlot(11),
         GrantMode::Badge(NOTIFY_BADGE),
     ) != Err(SysError::InvalidArg)
     {
@@ -407,10 +443,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         return Err(SysError::Fault);
     }
 
-    // 4. Spawn netd with ONLY virtio-net-pci BAR, #wasm + SHM_NET_WASM, #tls + SHM_NET_TLS,
+    // 4. Grant netd ONLY virtio-net-pci BAR, #wasm + SHM_NET_WASM, #tls + SHM_NET_TLS,
     //    and per-worker #worker{0,1} + SHM_NET_WORKER{0,1}. ZERO #blk, ZERO SHM_TLS_WASM, ZERO DeployShm!
-    //    Pass authoritative EL1 `boot_cfg` via `arg0` so `netd` and `tlsd` always agree on `(node_id, cluster_size)`.
-    let netd = user::spawn(ElfId::Netd, boot_cfg)?;
     user::grant(netd, SUP_CAP_NET_MMIO, NETD_CAP_MMIO, GrantMode::PassThrough)?;
     user::grant(
         netd,

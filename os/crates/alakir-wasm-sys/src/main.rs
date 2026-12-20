@@ -28,11 +28,11 @@ use alakir_ring::{
 };
 use alakir_syscall::{
     BLKD_WASM_BADGE, NETD_WASM_BADGE, NOTIFY_BADGE, SysError, TLSD_WASM_BADGE, VirtAddr,
-    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS,
-    WASM_CAP_SHM_W0, WASM_CAP_SHM_W1, WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP,
-    WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS, WASM_MINI_NEON_BLOCKS,
-    WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS, WORKER0_WASM_BADGE, WORKER1_WASM_BADGE,
-    WORKER_COUNT, uprintln, user,
+    WASM_CAP_BLK_EP, WASM_CAP_EP, WASM_CAP_NET_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET,
+    WASM_CAP_SHM_TLS, WASM_CAP_SHM_W0, WASM_CAP_SHM_W1, WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP,
+    WASM_CAP_WORKER1_EP, WASM_CORE_RAFT_BLOCKS, WASM_CORE_RAFT_LBA_BASE, WASM_COUNTER_BLOCKS,
+    WASM_MINI_NEON_BLOCKS, WASM_MINI_NEON_LBA_BASE, WASM_TOTAL_BLOCKS, WORKER0_WASM_BADGE,
+    WORKER1_WASM_BADGE, WORKER_COUNT, uprintln, user,
 };
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
 use wasmtime::{Engine, Module, Trap};
@@ -511,6 +511,7 @@ struct Dispatcher {
     next_host_io_id: u64,
     blk_pushed: bool,
     tls_pushed: bool,
+    net_pushed: bool,
     last_raft_tick_ms: u64,
     last_neon_tick_ms: u64,
     superblock_seq: u64,
@@ -561,7 +562,10 @@ impl Dispatcher {
         let mut did = false;
         while let Some(cqe) = self.pending_net_cqes.pop_front() {
             match self.net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
-                Ok(()) => did = true,
+                Ok(()) => {
+                    self.net_pushed = true;
+                    did = true;
+                }
                 Err(RingErr::Full) => {
                     self.pending_net_cqes.push_front(cqe);
                     break;
@@ -569,7 +573,10 @@ impl Dispatcher {
                 Err(RingErr::TooLarge) => {
                     let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
                     match self.net_cq.try_send(fb.req_id, fb.status, &fb.body) {
-                        Ok(()) => did = true,
+                        Ok(()) => {
+                            self.net_pushed = true;
+                            did = true;
+                        }
                         Err(RingErr::Full) => {
                             self.pending_net_cqes.push_front(fb);
                             break;
@@ -715,12 +722,18 @@ impl Dispatcher {
     fn push_net_cqe(&mut self, cqe: SysReply) {
         if self.pending_net_cqes.is_empty() {
             match self.net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.net_pushed = true;
+                    return;
+                }
                 Err(RingErr::Full) => {}
                 Err(RingErr::TooLarge) => {
                     let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
                     match self.net_cq.try_send(fb.req_id, fb.status, &fb.body) {
-                        Ok(()) => return,
+                        Ok(()) => {
+                            self.net_pushed = true;
+                            return;
+                        }
                         Err(RingErr::Full) => {
                             self.pending_net_cqes.push_back(fb);
                             return;
@@ -2218,10 +2231,10 @@ fn init_storage_and_recover_release(
 }
 
 fn run() -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 10..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 11..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
         TAG,
-        10,
+        11,
         true,
         VirtAddr(0x0050_0000),
         VirtAddr(0x0350_0000),
@@ -2298,6 +2311,7 @@ fn run() -> Result<(), SysError> {
         next_host_io_id: 100,
         blk_pushed: false,
         tls_pushed: false,
+        net_pushed: false,
         last_raft_tick_ms: 0,
         last_neon_tick_ms: 0,
         superblock_seq: boot_seq,
@@ -2475,6 +2489,10 @@ fn run() -> Result<(), SysError> {
                 uprintln!("{TAG}: FAIL tlsd notify error {e} -- exiting loudly");
                 return Err(e);
             }
+        }
+        if disp.net_pushed {
+            disp.net_pushed = false;
+            let _ = user::notify(WASM_CAP_NET_EP);
         }
         for (w, ep) in [WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP].into_iter().enumerate() {
             if disp.worker_pushed[w] {

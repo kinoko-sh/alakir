@@ -4,10 +4,10 @@
 use core::panic::PanicInfo;
 
 use alakir_syscall::{
-    ANON_PROT_RO, ANON_PROT_RW, INIT_MODE_ANON_MEM_TEST, INIT_MODE_EXIT_SILENT,
+    ANON_PROT_RO, ANON_PROT_RW, CapSlot, INIT_MODE_ANON_MEM_TEST, INIT_MODE_EXIT_SILENT,
     INIT_MODE_FAULT_KERNEL_READ, INIT_MODE_FAULT_WX_WRITE, INIT_MODE_HELLO, INIT_MODE_PREEMPT_SPIN,
-    KERNEL_VMA_BASE, SysError, USER_ANON_HEAP_BASE, USER_ANON_HEAP_END, USER_ANON_LARGE_BASE,
-    USER_STACK_BASE, VirtAddr, uprintln, user,
+    KERNEL_VMA_BASE, MAX_IPC_RECV_TIMEOUT_MS, Pid, SysError, USER_ANON_HEAP_BASE,
+    USER_ANON_HEAP_END, USER_ANON_LARGE_BASE, USER_STACK_BASE, VirtAddr, uprintln, user,
 };
 
 fn run(mode: u64) -> Result<(), SysError> {
@@ -20,6 +20,26 @@ fn run(mode: u64) -> Result<(), SysError> {
             if user::write_raw(VirtAddr(KERNEL_VMA_BASE + 0x4008_0000), 16) != Err(SysError::Fault)
             {
                 uprintln!("EL0: FAIL kernel pointer was not rejected!");
+                return Err(SysError::Fault);
+            }
+
+            // Slice 29: verify `SYS_IPC_RECV_TIMEOUT` bounds checks & hardware `wfi` timer wakeup.
+            user::new_endpoint(Pid(0), CapSlot(0), CapSlot(0))?;
+            if user::ipc_recv_timeout(CapSlot(0), 0) != Err(SysError::InvalidArg)
+                || user::ipc_recv_timeout(CapSlot(0), MAX_IPC_RECV_TIMEOUT_MS + 1)
+                    != Err(SysError::InvalidArg)
+            {
+                uprintln!("EL0: FAIL ipc_recv_timeout invalid bounds not rejected!");
+                return Err(SysError::Fault);
+            }
+            let t0 = user::clock_ms();
+            if user::ipc_recv_timeout(CapSlot(0), 10) != Err(SysError::TimedOut) {
+                uprintln!("EL0: FAIL ipc_recv_timeout did not return TimedOut!");
+                return Err(SysError::Fault);
+            }
+            let elapsed = user::clock_ms().saturating_sub(t0);
+            if elapsed < 8 {
+                uprintln!("EL0: FAIL ipc_recv_timeout woke early ({elapsed}ms < 8ms)!");
                 return Err(SysError::Fault);
             }
 

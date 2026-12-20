@@ -166,7 +166,7 @@ fn find_redistributor(mpidr: u64, mapped_bytes: usize) -> usize {
 }
 
 /// Initialize this CPU's GICv3 Redistributor (`RD_base` + `SGI_base`) and `ICC_*_EL1` CPU interface.
-/// Unmasks PPI 30 (EL1 physical timer) and SGI 0 (cross-core reschedule IPI).
+/// Unmasks PPI 27 (EL1 virtual timer) and SGI 0 (cross-core reschedule IPI).
 pub fn init_cpu(mapped_gicr_bytes: usize) {
     let mpidr = percpu::read_mpidr_affinity();
     let rd_base = find_redistributor(mpidr, mapped_gicr_bytes);

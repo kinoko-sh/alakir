@@ -41,7 +41,7 @@ use alakir_ring::{
     TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
-    ANON_PROT_RW, INGRESS_CAP_EP, INGRESS_CAP_SHM_NET, INGRESS_CAP_SHM_TLS,
+    ANON_PROT_RW, INGRESS_CAP_EP, INGRESS_CAP_NET_EP, INGRESS_CAP_SHM_NET, INGRESS_CAP_SHM_TLS,
     INGRESS_CAP_SHM_WORKER0, INGRESS_CAP_SHM_WORKER1, INGRESS_CAP_TLS_EP, INGRESS_CAP_WORKER0_EP,
     INGRESS_CAP_WORKER1_EP, NETD_INGRESS_BADGE, NOTIFY_BADGE, SysError, TLSD_INGRESS_BADGE,
     VirtAddr, WORKER_COUNT, WORKER0_INGRESS_BADGE, WORKER1_INGRESS_BADGE, uprintln, user,
@@ -1153,12 +1153,12 @@ fn drain_net_http80_sq(
     net_sq: &mut Consumer<TlsNetRec, TLS_RING_CAP>,
     net_cq: &mut Producer<TlsNetRec, TLS_RING_CAP>,
     net_pending_close: &mut [u64; PENDING_CLOSE_CAP],
+    notify_netd: &mut bool,
     scratch: &mut IngressScratch,
     http80_conns: &mut [Http80Conn; MAX_HTTP80_CONNS],
     now_ms: u64,
 ) -> Result<bool, SysError> {
     let mut did_work = false;
-    let mut dummy_notify = false;
     for _ in 0..(TLS_RING_CAP * 2) {
         let rec = match net_sq.try_pop() {
             Ok(Some(r)) => r,
@@ -1189,7 +1189,7 @@ fn drain_net_http80_sq(
                     slot.need_close = false;
                     slot.deadline_ms = now_ms.saturating_add(HTTP80_TIMEOUT_MS);
                 } else {
-                    push_pending_close(net_cq, net_pending_close, cid, &mut dummy_notify)?;
+                    push_pending_close(net_cq, net_pending_close, cid, notify_netd)?;
                 }
             }
             TLS_NET_RX_DATA => {
@@ -1259,7 +1259,7 @@ fn drain_net_http80_sq(
                 if let Some(conn) = http80_conns.iter_mut().find(|c| c.active && c.conn_id == cid)
                     && !conn.replied
                 {
-                    push_pending_close(net_cq, net_pending_close, cid, &mut dummy_notify)?;
+                    push_pending_close(net_cq, net_pending_close, cid, notify_netd)?;
                     *conn = Http80Conn::empty();
                 }
             }
@@ -1533,11 +1533,11 @@ fn run() -> Result<(), SysError> {
     let mut worker_cq = [w0_cq, w1_cq];
     let worker_eps = [INGRESS_CAP_WORKER0_EP, INGRESS_CAP_WORKER1_EP];
 
-    // Verify strict least-privilege isolation: zero MMIO across all 32 slots, slots 8..32 empty,
+    // Verify strict least-privilege isolation: zero MMIO across all 32 slots, slots 9..32 empty,
     // zero DMA, zero Root, and zero anonymous heap quota (100% heapless!).
     user::verify_cap_hygiene(
         TAG,
-        8,
+        9,
         true,
         VirtAddr(0x0120_0000),
         VirtAddr(0x0340_0000),
@@ -1566,14 +1566,14 @@ fn run() -> Result<(), SysError> {
     loop {
         let mut did_work = false;
         let mut notify_tlsd = false;
-        let mut dummy_net_notify = false;
+        let mut notify_netd = false;
         let now_ms = user::clock_ms();
 
         // 0. Flush any deferred `TLS_NET_CLOSE` frames first so rejected/EOF slots never strand.
         if flush_pending_closes(&mut tls_cq, &mut tls_pending_close, &mut notify_tlsd)? {
             did_work = true;
         }
-        if flush_pending_closes(&mut net_cq, &mut net_pending_close, &mut dummy_net_notify)? {
+        if flush_pending_closes(&mut net_cq, &mut net_pending_close, &mut notify_netd)? {
             did_work = true;
         }
 
@@ -1600,6 +1600,7 @@ fn run() -> Result<(), SysError> {
             &mut net_sq,
             &mut net_cq,
             &mut net_pending_close,
+            &mut notify_netd,
             scratch,
             &mut http80_conns,
             now_ms,
@@ -1745,6 +1746,7 @@ fn run() -> Result<(), SysError> {
                 match net_cq.try_push(TlsNetRec::ctrl(conn.conn_id, TLS_NET_CLOSE, 0)) {
                     Ok(()) => {
                         *conn = Http80Conn::empty();
+                        notify_netd = true;
                         did_work = true;
                     }
                     Err(RingErr::Full | RingErr::TooLarge) => {}
@@ -1761,6 +1763,7 @@ fn run() -> Result<(), SysError> {
                     Ok(()) => {
                         conn.tx_off += take;
                         conn.tx_credit = conn.tx_credit.saturating_sub(take);
+                        notify_netd = true;
                         did_work = true;
                     }
                     Err(RingErr::Full) => break,
@@ -1772,6 +1775,7 @@ fn run() -> Result<(), SysError> {
                 match net_cq.try_push(TlsNetRec::ctrl(conn.conn_id, TLS_NET_CLOSE, 0)) {
                     Ok(()) => {
                         *conn = Http80Conn::empty();
+                        notify_netd = true;
                         did_work = true;
                     }
                     Err(RingErr::Full) => {}
@@ -1782,6 +1786,9 @@ fn run() -> Result<(), SysError> {
 
         if notify_tlsd {
             let _ = user::notify(INGRESS_CAP_TLS_EP);
+        }
+        if notify_netd {
+            let _ = user::notify(INGRESS_CAP_NET_EP);
         }
 
         let has_active = https_conns.iter().any(|c| c.active)

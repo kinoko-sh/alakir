@@ -63,6 +63,7 @@ use alakir_ring::{
 };
 use alakir_syscall::{
     CapSlot, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_INGRESS_EP,
+    WORKER_CAP_NET_EP,
     WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_INGRESS, WORKER_CAP_SHM_NET,
     WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS, WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, uprintln, user,
 };
@@ -511,10 +512,10 @@ fn update_app_counters(
 }
 
 fn run(worker_id: u64) -> Result<(), SysError> {
-    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 10..32 empty.
+    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 11..32 empty.
     user::verify_cap_hygiene(
         "EL0[wasm-worker]",
-        10,
+        11,
         true,
         VirtAddr(0x0400_0000),
         VirtAddr(0x0360_0000),
@@ -554,7 +555,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             label: "netd",
             sq: net_sq,
             cq: net_cq,
-            notify_ep: None,
+            notify_ep: Some(WORKER_CAP_NET_EP),
             fatal_on_corrupt: true,
             dead: false,
             pending_cqes: VecDeque::new(),

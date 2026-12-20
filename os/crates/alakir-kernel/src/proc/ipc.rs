@@ -1,10 +1,13 @@
 //! EL1 capability transfer, shared-memory creation, synchronous IPC, async notifications,
 //! and child-exit reaping syscalls.
 
-use alakir_syscall::{Badge, CapSlot, MAX_GRANT_BADGE, NOTIFY_BADGE, SysError};
+use alakir_syscall::{
+    Badge, CapSlot, MAX_GRANT_BADGE, MAX_IPC_RECV_TIMEOUT_MS, NOTIFY_BADGE, SysError,
+};
 
 use crate::cap::{KernelCap, RIGHT_RECV, RIGHT_SEND};
 use crate::pmm;
+use crate::timer;
 
 use super::{MAX_PROCS, MAX_SHARED_PAGES, ProcSlot, ProcState, Scheduler, encode_result};
 
@@ -168,7 +171,7 @@ pub(super) fn handle_sys_ipc_call(s: &mut Scheduler, cur: usize) -> Option<usize
     }
 
     match s.procs[owner].state {
-        ProcState::BlockedRecv => {
+        ProcState::BlockedRecv { .. } => {
             s.procs[owner].frame.x[0] = badge.0;
             s.procs[owner].frame.x[1..5].copy_from_slice(&msg);
             s.procs[owner].reply_to = Some(cur);
@@ -225,7 +228,7 @@ pub(super) fn handle_sys_notify(
     }
 
     s.procs[owner].notify_word |= badge.0;
-    if matches!(s.procs[owner].state, ProcState::BlockedRecv) {
+    if matches!(s.procs[owner].state, ProcState::BlockedRecv { .. }) {
         let word = s.procs[owner].notify_word;
         s.procs[owner].notify_word = 0;
         s.procs[owner].frame.x[0] = NOTIFY_BADGE.0;
@@ -238,8 +241,18 @@ pub(super) fn handle_sys_notify(
     Ok(0)
 }
 
-pub(super) fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize> {
+pub(super) fn handle_sys_ipc_recv(
+    s: &mut Scheduler,
+    cur: usize,
+    timeout_ms: Option<u64>,
+) -> Option<usize> {
     if s.procs[cur].reply_to.is_some() {
+        s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
+        return Some(cur);
+    }
+    if let Some(ms) = timeout_ms
+        && (ms == 0 || ms > MAX_IPC_RECV_TIMEOUT_MS)
+    {
         s.procs[cur].frame.x[0] = encode_result(Err(SysError::InvalidArg));
         return Some(cur);
     }
@@ -267,13 +280,26 @@ pub(super) fn handle_sys_ipc_recv(s: &mut Scheduler, cur: usize) -> Option<usize
         return Some(cur);
     }
 
-    // Never deadlock the last runnable/running slot or block forever on an unshared self-endpoint.
-    if !s.has_other_active(cur) || !s.has_external_sender(cur, owner_gen) {
-        s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
-        return Some(cur);
-    }
+    let deadline_ticks = match timeout_ms {
+        Some(ms) => {
+            let delta = timer::ms_to_ticks(ms);
+            if delta == 0 {
+                s.procs[cur].frame.x[0] = encode_result(Err(SysError::TimedOut));
+                return Some(cur);
+            }
+            Some(timer::ticks().saturating_add(delta))
+        }
+        None => {
+            // Never deadlock the last runnable/running slot or block forever on an unshared self-endpoint.
+            if !s.has_other_active(cur) || !s.has_external_sender(cur, owner_gen) {
+                s.procs[cur].frame.x[0] = encode_result(Err(SysError::Fault));
+                return Some(cur);
+            }
+            None
+        }
+    };
 
-    s.procs[cur].state = ProcState::BlockedRecv;
+    s.procs[cur].state = ProcState::BlockedRecv { deadline_ticks };
     None
 }
 
