@@ -44,7 +44,7 @@ const fn anon_quota_pages_for(elf: ElfId) -> u64 {
         ElfId::WasmWorker => 6144, // 24 MiB
         ElfId::Tlsd => 4096,       // 16 MiB
         ElfId::Init => 512,        // 2 MiB (EL1/EL0 self-tests)
-        ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd => 0,
+        ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd | ElfId::Ingressd => 0,
     }
 }
 
@@ -52,7 +52,12 @@ const fn anon_quota_pages_for(elf: ElfId) -> u64 {
 const fn pt_quota_pages_for(elf: ElfId) -> u64 {
     match elf {
         ElfId::WasmSys | ElfId::WasmWorker | ElfId::Tlsd => 128, // <= 512 KiB PT frames each
-        ElfId::Init | ElfId::Supervisor | ElfId::Blkd | ElfId::Client | ElfId::Netd => 32,
+        ElfId::Init
+        | ElfId::Supervisor
+        | ElfId::Blkd
+        | ElfId::Client
+        | ElfId::Netd
+        | ElfId::Ingressd => 32,
     }
 }
 

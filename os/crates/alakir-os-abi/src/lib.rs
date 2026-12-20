@@ -1375,4 +1375,75 @@ mod tests {
         }
         dyn_io_test::run();
     }
+
+    #[test]
+    fn ingress_host_forwarded_proto_and_ctl_codecs() {
+        // 1. Host extraction (unique Host) + normalization (port-strip, lowercase, reject IP/bad DNS).
+        let req = b"GET /v1/health HTTP/1.1\r\nHost: API.Katari.App:443\r\nX-Forwarded-Proto: http\r\nX_Forwarded_Proto: evil\r\nAuthorization: Bearer abc\r\n\r\n";
+        assert_eq!(extract_http_host_from_raw(req), Some(&b"API.Katari.App:443"[..]));
+        let mut norm = [0u8; 253];
+        let n = normalize_dns_host(b"API.Katari.App:443", &mut norm).unwrap();
+        assert_eq!(&norm[..n], b"api.katari.app");
+        // Reject duplicate Host, IP literals, userinfo, invalid port, trailing dot.
+        let dup_host = b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n";
+        assert_eq!(extract_http_host_from_raw(dup_host), None);
+        assert_eq!(normalize_dns_host(b"127.0.0.1:443", &mut norm), None);
+        assert_eq!(normalize_dns_host(b"[::1]:443", &mut norm), None);
+        assert_eq!(normalize_dns_host(b"api.katari.app:0", &mut norm), None);
+        assert_eq!(normalize_dns_host(b"api.katari.app.", &mut norm), None);
+        assert_eq!(normalize_dns_host(b"bad@api.katari.app", &mut norm), None);
+
+        // 2. Authoritative x-forwarded-proto strips ALL untrusted client proxy headers (including
+        //    mixed `-`/`_` variants, X-Forwarded-For, X-Real-IP, Forwarded) and injects https!
+        let proxy_req = b"GET /v1/health HTTP/1.1\r\nHost: API.Katari.App:443\r\nX-Forwarded-Proto: http\r\nX_Forwarded_Proto: evil\r\nX-Forwarded_Proto: mixed\r\nX-Forwarded-For: 1.2.3.4\r\nX-Real-IP: 5.6.7.8\r\nForwarded: for=1.2.3.4\r\nAuthorization: Bearer abc\r\n\r\n";
+        let mut hbuf = [0u8; MAX_HTTP_HEADER_BYTES];
+        let hlen = encode_http_headers_from_raw_ex(proxy_req, &mut hbuf, Some(b"https")).unwrap();
+        let hwire = &hbuf[..hlen];
+        assert!(validate_http_headers_wire(hwire, false));
+        assert_eq!(find_http_header(hwire, b"x-forwarded-proto"), Some(&b"https"[..]));
+        assert_eq!(find_http_header(hwire, b"x_forwarded_proto"), None);
+        assert_eq!(find_http_header(hwire, b"x-forwarded_proto"), None);
+        assert_eq!(find_http_header(hwire, b"x-forwarded-for"), None);
+        assert_eq!(find_http_header(hwire, b"x-real-ip"), None);
+        assert_eq!(find_http_header(hwire, b"forwarded"), None);
+        assert_eq!(find_http_header(hwire, b"authorization"), Some(&b"Bearer abc"[..]));
+        assert_eq!(http_reason_phrase(421), "Misdirected Request");
+
+        // 3. Ingress route & ACME control wire codecs (unified with `is_valid_route_path_prefix`).
+        let mut cbuf = [0u8; 512];
+        let rlen =
+            encode_ingress_route_ctl(&mut cbuf, b"katari", b"api", b"api.katari.app", b"/v1/users:search")
+                .unwrap();
+        assert_eq!(
+            decode_ingress_route_ctl(&cbuf[..rlen]),
+            Some(DecodedIngressRoute {
+                app: b"katari",
+                object: b"api",
+                host: b"api.katari.app",
+                path_prefix: b"/v1/users:search",
+            })
+        );
+        assert_eq!(decode_ingress_route_ctl(&cbuf[..rlen + 1]), None);
+        assert_eq!(
+            encode_ingress_route_ctl(&mut cbuf, b"katari", b"api", b"api.katari.app", b"/admin"),
+            None
+        );
+        assert_eq!(
+            encode_ingress_route_ctl(&mut cbuf, b"katari", b"api", b"node.alakir.internal", b"/v1"),
+            None
+        );
+
+        let alen = encode_ingress_acme_ctl(&mut cbuf, b"tok-123_ABC", b"tok-123_ABC.thumb_99")
+            .unwrap();
+        assert_eq!(
+            decode_ingress_acme_ctl(&cbuf[..alen]),
+            Some((&b"tok-123_ABC"[..], &b"tok-123_ABC.thumb_99"[..]))
+        );
+        let dlen = encode_ingress_acme_ctl(&mut cbuf, b"tok-123_ABC", b"").unwrap();
+        assert_eq!(
+            decode_ingress_acme_ctl(&cbuf[..dlen]),
+            Some((&b"tok-123_ABC"[..], &b""[..]))
+        );
+        assert_eq!(encode_ingress_acme_ctl(&mut cbuf, b"../bad", b"x"), None);
+    }
 }

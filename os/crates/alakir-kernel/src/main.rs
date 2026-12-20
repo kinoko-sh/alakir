@@ -43,6 +43,7 @@ static NETD_ELF: &[u8] = include_bytes!(env!("ALAKIR_NETD_ELF"));
 static WASM_SYS_ELF: &[u8] = include_bytes!(env!("ALAKIR_WASM_SYS_ELF"));
 static TLSD_ELF: &[u8] = include_bytes!(env!("ALAKIR_TLSD_ELF"));
 static WASM_WORKER_ELF: &[u8] = include_bytes!(env!("ALAKIR_WASM_WORKER_ELF"));
+static INGRESSD_ELF: &[u8] = include_bytes!(env!("ALAKIR_INGRESSD_ELF"));
 
 static MAPPED_GICR_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -286,6 +287,7 @@ extern "C" fn kernel_main(dtb_paddr: u64) -> ! {
         WASM_SYS_ELF,
         TLSD_ELF,
         WASM_WORKER_ELF,
+        INGRESSD_ELF,
     ];
     match proc::run_system(elfs, devs.blk, Some(net_cap), boot_cfg) {
         ProcessOutcome::Exited(0) => kprintln!("EL1: supervisor exited cleanly (code=0)"),

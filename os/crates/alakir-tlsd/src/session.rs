@@ -17,8 +17,12 @@ use alakir_ring::{
 };
 use alakir_syscall::{SysError, uprintln};
 use alakir_tls_crypto::sigv4::{SigV4Params, format_amz_datetime, sign_request};
-use alakir_tls_crypto::{cert_matches_dns_name, current_unix_secs};
+use alakir_tls_crypto::{
+    CapturedSni, SniCertResolver, build_public_https_server_config, cert_matches_dns_name,
+    current_unix_secs,
+};
 use rustls::client::UnbufferedClientConnection;
+use rustls::crypto::CryptoProvider;
 use rustls::server::UnbufferedServerConnection;
 use rustls::unbuffered::{ConnectionState, EncryptError, UnbufferedStatus};
 use rustls::{ClientConfig, ServerConfig};
@@ -27,8 +31,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::TAG;
 
-pub(crate) const MAX_TLS_SESSIONS: usize = 16;
+pub(crate) const MAX_TLS_SESSIONS: usize = 24;
 pub(crate) const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
+pub(crate) const MAX_PUBLIC_HTTPS_SESSIONS: usize = 6; // Cap public :443 slots so public traffic can never starve Admin/Raft/S3
 pub(crate) const MAX_USER_EGRESS_SESSIONS: usize = 2; // At most 1 per worker; reserves >=4 netd egress sockets for S3/CAS!
 pub(crate) const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
 /// Initial per-connection TCP TX credit (`< 28 KiB` `netd` `tls_tx` socket buffer), replenished
@@ -46,6 +51,7 @@ pub(crate) const MAX_TX_PLAIN_QUEUE: usize = 8;
 pub(crate) const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 75_000;
+pub(crate) const PUBLIC_HTTPS_TIMEOUT_MS: u64 = 25_000;
 pub(crate) const EGRESS_TIMEOUT_MS: u64 = 3_500;
 /// Strictly `<= OS_MAX_REPLY_TIMEOUT_MS` (3.5 s < `netd`'s 6 s socket timeout) so `tlsd` times out
 /// cleanly before `netd` aborts and returns `CMD_ERR_TIMEOUT`.
@@ -96,6 +102,7 @@ pub(crate) enum TlsRole {
     ServerPeer,
     ClientPeer { remote_node: u64 },
     ServerAdmin,
+    ServerPublicHttps,
     ClientEgress { host_io_id: u64 },
     ClientS3Bundle { op: S3BundleOp },
     ClientUserEgress {
@@ -111,6 +118,7 @@ pub(crate) enum TlsRole {
 pub(crate) enum AuthedPeer {
     Node(u64),
     Admin,
+    PublicHttps,
     Egress,
 }
 
@@ -142,6 +150,13 @@ pub(crate) struct TlsSession {
     pub(crate) close_notify_sent: bool,
     pub(crate) closing: bool,
     pub(crate) close_after_tx: bool,
+    /// Per-session negotiated SNI slot for `TlsRole::ServerPublicHttps` (1-to-1 bound).
+    pub(crate) captured_sni: Option<Arc<CapturedSni>>,
+    pub(crate) ingress_opened: bool,
+    pub(crate) peer_rx_eof: bool,
+    pub(crate) ingress_eof_sent: bool,
+    pub(crate) ingress_tx_received: u64,
+    pub(crate) ingress_tx_acked: u64,
 }
 
 impl Drop for TlsSession {
@@ -186,7 +201,36 @@ impl TlsSession {
             close_notify_sent: false,
             closing: false,
             close_after_tx: false,
+            captured_sni: None,
+            ingress_opened: false,
+            peer_rx_eof: false,
+            ingress_eof_sent: false,
+            ingress_tx_received: 0,
+            ingress_tx_acked: 0,
         }
+    }
+
+    pub(crate) fn new_server_public_https(
+        conn_id: u64,
+        provider: Arc<CryptoProvider>,
+        sni_store: Arc<SniCertResolver>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let (cfg, captured) = build_public_https_server_config(provider, sni_store).ok()?;
+        let conn = UnbufferedServerConnection::new(cfg).ok()?;
+        // 20 KiB fits 1 full 16 KiB TLS 1.3 record; `drive()` pauses whenever `rx_plain` is
+        // non-empty so decrypted plaintext streams directly into `SHM_TLS_INGRESS` with backpressure.
+        let mut sess = Self::new_base(
+            conn_id,
+            TlsRole::ServerPublicHttps,
+            TlsConn::Server(conn),
+            false,
+            20 * 1024,
+            VecDeque::new(),
+            now_ms,
+        );
+        sess.captured_sni = Some(captured);
+        Some(sess)
     }
 
     pub(crate) fn new_server(
@@ -436,6 +480,16 @@ impl TlsSession {
                     false
                 }
             }
+            TlsRole::ServerPublicHttps => {
+                // Public HTTPS (`:443`) requires a validated SNI hostname resolved by `SniCertResolver`
+                // during `ClientHello` (fail-closed if SNI missing or unmatched).
+                if self.captured_sni.as_ref().and_then(|c| c.get()).is_some() {
+                    self.authed = Some(AuthedPeer::PublicHttps);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -588,6 +642,11 @@ impl TlsSession {
                 && !self.admin_headers_checked
                 && find_http_header_end(&self.rx_plain).is_some()
             {
+                break;
+            }
+            // Pause `ServerPublicHttps` decryption whenever `rx_plain` holds plaintext so `main.rs`
+            // flushes decrypted chunks to `ingressd` before decrypting the next 16 KiB TLS record.
+            if self.role == TlsRole::ServerPublicHttps && !self.rx_plain.is_empty() {
                 break;
             }
         }

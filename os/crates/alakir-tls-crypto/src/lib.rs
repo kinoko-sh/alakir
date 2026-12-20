@@ -14,7 +14,9 @@ pub mod chacha20poly1305;
 pub mod sigv4;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -37,8 +39,8 @@ use rustls::crypto::{
     ActiveKeyExchange, CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SharedSecret,
     SupportedKxGroup, WebPkiSupportedAlgorithms,
 };
-use rustls::server::WebPkiClientVerifier;
-use rustls::sign::{Signer, SigningKey};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::time_provider::TimeProvider;
 use rustls::{
     CipherSuite, CipherSuiteCommon, ClientConfig, ContentType, Error, NamedGroup, ProtocolVersion,
@@ -51,7 +53,7 @@ use rustls_pki_types::{
 };
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Baseline UNIX timestamp (2026-01-01T00:00:00Z) used before EL1 wall-clock is reported.
 pub const BUILD_EPOCH_SECS: u64 = 1_767_225_600;
@@ -465,23 +467,39 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
     mapping: &[(SignatureScheme::ED25519, &[&ED25519_VERIFY])],
 };
 
-/// Parse standard RFC 8410 Ed25519 PKCS#8 DER private key (extracting the 32-byte seed).
+/// Parse standard RFC 8410 Ed25519 PKCS#8 DER private key (anchored strictly at offset 0).
 fn parse_ed25519_pkcs8_seed(der: &[u8]) -> Option<[u8; 32]> {
-    // Standard RFC 8410 Ed25519 PKCS#8 v1 (48 bytes):
+    // RFC 8410 Ed25519 PKCS#8 v1 (48 bytes exact):
     //   30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed>
-    // Also supports v2 (which appends optional [1] public key after the 32-byte seed).
-    const OID_AND_OCTET_HDR: &[u8] = &[
-        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // AlgorithmIdentifier(OID 1.3.101.112)
-        0x04, 0x22, // OCTET STRING (34 bytes)
-        0x04, 0x20, // inner OCTET STRING (32 bytes = seed)
+    const V1_PREFIX: &[u8] = &[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
     ];
-    let pos = der
-        .windows(OID_AND_OCTET_HDR.len())
-        .position(|w| w == OID_AND_OCTET_HDR)?;
-    let seed_start = pos + OID_AND_OCTET_HDR.len();
-    let seed_end = seed_start + 32;
-    let slice = der.get(seed_start..seed_end)?;
-    slice.try_into().ok()
+    if der.len() == 48 && der.starts_with(V1_PREFIX) {
+        return der[16..48].try_into().ok();
+    }
+    // RFC 8410 Ed25519 PKCS#8 v2 (83 bytes exact, with [1] publicKey BIT STRING):
+    //   30 51 02 01 01 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed> 81 21 00 <32-byte pub>
+    // or explicit-tag 85 bytes:
+    //   30 53 02 01 01 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed> a1 23 03 21 00 <32-byte pub>
+    const V2_PREFIX_83: &[u8] = &[
+        0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    const V2_PREFIX_85: &[u8] = &[
+        0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    if der.len() == 83 && der.starts_with(V2_PREFIX_83) && der[48..51] == [0x81, 0x21, 0x00] {
+        return der[16..48].try_into().ok();
+    }
+    if der.len() == 85
+        && der.starts_with(V2_PREFIX_85)
+        && der[48..53] == [0xa1, 0x23, 0x03, 0x21, 0x00]
+    {
+        return der[16..48].try_into().ok();
+    }
+    None
 }
 
 struct Ed25519TlsKey {
@@ -639,6 +657,502 @@ pub fn build_tls_client_config(ca_der: &[u8]) -> Result<Arc<ClientConfig>, Error
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
+}
+
+/// Maximum public SNI certificates cached in Ring-3 `tlsd` (bounds heap usage).
+pub const MAX_PUBLIC_TLS_CERTS: usize = 16;
+/// Maximum PEM bundle size accepted by `PUT /admin/certs/<host>` (32 KiB).
+pub const MAX_PUBLIC_CERT_PEM_BYTES: usize = 32 * 1024;
+/// Maximum certificates allowed in a single public TLS chain (leaf + up to 3 intermediates).
+pub const MAX_PUBLIC_CERT_CHAIN_LEN: usize = 4;
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_pem_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut cleaned = Zeroizing::new(Vec::new());
+    cleaned.try_reserve(input.len()).ok()?;
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        cleaned.push(b);
+    }
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve((cleaned.len() / 4) * 3).ok()?;
+    let (chunks, rem) = cleaned.as_chunks::<4>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let total = chunks.len();
+    for (idx, ch) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let a = b64_val(ch[0])?;
+        let b = b64_val(ch[1])?;
+        if ch[2] == b'=' {
+            if !is_last || ch[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if ch[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = b64_val(ch[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = b64_val(ch[2])?;
+            let d = b64_val(ch[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Read one DER TLV `(tag, value, remaining)` with strict canonical length checks.
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_b = input.get(1)?;
+    let (val_len, hdr_len) = if len_b < 0x80 {
+        (usize::from(len_b), 2usize)
+    } else {
+        let nbytes = usize::from(len_b & 0x7F);
+        if nbytes == 0 || nbytes > 3 || input.len() < 2 + nbytes {
+            return None;
+        }
+        let mut acc = 0usize;
+        for &b in &input[2..2 + nbytes] {
+            acc = (acc << 8) | usize::from(b);
+        }
+        if acc < 0x80 {
+            return None;
+        }
+        (acc, 2 + nbytes)
+    };
+    let end = hdr_len.checked_add(val_len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+fn parse_ascii_digits(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &c in b {
+        acc = acc.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn ymd_hms_to_unix_secs(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<u64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+        || year < 1970
+    {
+        return None;
+    }
+    // Howard Hinnant's civil_from_days inverse (exact Gregorian days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec))
+}
+
+fn parse_x509_time(tag: u8, val: &[u8]) -> Option<u64> {
+    match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.1: 00..=49 -> 2000..=2049, 50..=99 -> 1950..=1999)
+        0x17 if val.len() == 13 && val[12] == b'Z' => {
+            let yy = parse_ascii_digits(&val[0..2])? as i64;
+            let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
+            ymd_hms_to_unix_secs(
+                year,
+                parse_ascii_digits(&val[2..4])?,
+                parse_ascii_digits(&val[4..6])?,
+                parse_ascii_digits(&val[6..8])?,
+                parse_ascii_digits(&val[8..10])?,
+                parse_ascii_digits(&val[10..12])?,
+            )
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 if val.len() == 15 && val[14] == b'Z' => ymd_hms_to_unix_secs(
+            parse_ascii_digits(&val[0..4])? as i64,
+            parse_ascii_digits(&val[4..6])?,
+            parse_ascii_digits(&val[6..8])?,
+            parse_ascii_digits(&val[8..10])?,
+            parse_ascii_digits(&val[10..12])?,
+            parse_ascii_digits(&val[12..14])?,
+        ),
+        _ => None,
+    }
+}
+
+/// Extract `(not_before_unix_secs, not_after_unix_secs)` from a DER-encoded X.509 certificate.
+fn extract_cert_validity_secs(cert_der: &[u8]) -> Option<(u64, u64)> {
+    let (tag, cert_seq, tail) = read_der_tlv(cert_der)?;
+    if tag != 0x30 || !tail.is_empty() {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional `[0] EXPLICIT Version`
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE)
+    let (s_tag, _, rest) = read_der_tlv(tbs)?;
+    if s_tag != 0x02 {
+        return None;
+    }
+    let (alg_tag, _, rest) = read_der_tlv(rest)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (iss_tag, _, rest) = read_der_tlv(rest)?;
+    if iss_tag != 0x30 {
+        return None;
+    }
+    // validity (SEQUENCE { notBefore, notAfter })
+    let (val_tag, val_seq, _) = read_der_tlv(rest)?;
+    if val_tag != 0x30 {
+        return None;
+    }
+    let (nb_tag, nb_bytes, rest) = read_der_tlv(val_seq)?;
+    let (na_tag, na_bytes, rem) = read_der_tlv(rest)?;
+    if !rem.is_empty() {
+        return None;
+    }
+    let nb = parse_x509_time(nb_tag, nb_bytes)?;
+    let na = parse_x509_time(na_tag, na_bytes)?;
+    (nb <= na).then_some((nb, na))
+}
+
+/// Strictly parse a PEM bundle containing 1..=4 `CERTIFICATE` blocks and exactly 1
+/// `PRIVATE KEY` (PKCS#8) block. Rejects unknown PEM labels, trailing non-whitespace bytes,
+/// oversized inputs, and duplicate private keys. Always zeroizes key material on any error.
+pub fn parse_cert_key_pem_bundle(
+    pem: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, Zeroizing<Vec<u8>>), &'static str> {
+    if pem.is_empty() || pem.len() > MAX_PUBLIC_CERT_PEM_BYTES {
+        return Err("invalid pem length");
+    }
+    const CERT_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const CERT_END: &[u8] = b"-----END CERTIFICATE-----";
+    const KEY_BEGIN: &[u8] = b"-----BEGIN PRIVATE KEY-----";
+    const KEY_END: &[u8] = b"-----END PRIVATE KEY-----";
+
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    let mut key_der: Option<Zeroizing<Vec<u8>>> = None;
+    let mut rest = pem;
+
+    loop {
+        while let Some(&b) = rest.first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix(CERT_BEGIN) {
+            if certs.len() >= MAX_PUBLIC_CERT_CHAIN_LEN {
+                return Err("certificate chain too long");
+            }
+            let end_pos = after
+                .windows(CERT_END.len())
+                .position(|w| w == CERT_END)
+                .ok_or("unterminated certificate pem")?;
+            let der = decode_pem_base64(&after[..end_pos]).ok_or("bad certificate base64")?;
+            certs.push(CertificateDer::from(der.to_vec()));
+            rest = &after[end_pos + CERT_END.len()..];
+        } else if let Some(after) = rest.strip_prefix(KEY_BEGIN) {
+            if key_der.is_some() {
+                return Err("duplicate private key");
+            }
+            let end_pos = after
+                .windows(KEY_END.len())
+                .position(|w| w == KEY_END)
+                .ok_or("unterminated private key pem")?;
+            let der = decode_pem_base64(&after[..end_pos]).ok_or("bad private key base64")?;
+            key_der = Some(der);
+            rest = &after[end_pos + KEY_END.len()..];
+        } else {
+            return Err("unexpected pem block");
+        }
+    }
+
+    if certs.is_empty() {
+        return Err("missing certificate");
+    }
+    let Some(key) = key_der else {
+        return Err("missing private key");
+    };
+    Ok((certs, key))
+}
+
+/// Validate an Ed25519 leaf certificate chain + PKCS#8 private key for exact DNS hostname `host`:
+/// - `host` must be a valid lowercase DNS name (`rustls_pki_types::ServerName::DnsName`)
+/// - Leaf cert must parse as a valid X.509 end-entity cert, be currently valid (`notBefore <= now <= notAfter`),
+///   and have a DNS SAN matching `host`
+/// - Every intermediate cert in `certs[1..]` must parse as a valid X.509 certificate
+/// - PKCS#8 key must be a strictly anchored RFC 8410 Ed25519 private key whose public key
+///   cryptographically verifies a signature against the leaf cert (`verify_signature` + `keys_match`)
+pub fn build_validated_ed25519_certified_key(
+    host: &str,
+    certs: Vec<CertificateDer<'static>>,
+    key_pkcs8_der: Zeroizing<Vec<u8>>,
+) -> Result<Arc<CertifiedKey>, &'static str> {
+    if certs.is_empty() || certs.len() > MAX_PUBLIC_CERT_CHAIN_LEN {
+        return Err("invalid cert chain");
+    }
+    let server_name =
+        rustls_pki_types::ServerName::try_from(host).map_err(|_| "invalid dns host")?;
+    if !matches!(server_name, rustls_pki_types::ServerName::DnsName(_)) {
+        return Err("host must be dns name");
+    }
+
+    let mut seed = parse_ed25519_pkcs8_seed(&key_pkcs8_der).ok_or("invalid ed25519 pkcs8 key")?;
+    drop(key_pkcs8_der);
+    let sk = EdSigningKey::from_bytes(&seed);
+    seed.zeroize();
+
+    let ee = webpki::EndEntityCert::try_from(&certs[0]).map_err(|_| "invalid x509 leaf cert")?;
+    let (not_before, not_after) =
+        extract_cert_validity_secs(certs[0].as_ref()).ok_or("invalid cert validity")?;
+    let now = current_unix_secs();
+    if now < not_before || now > not_after {
+        return Err("certificate expired or not yet valid");
+    }
+    if ee.verify_is_valid_for_subject_name(&server_name).is_err() {
+        return Err("certificate san mismatch");
+    }
+    for inter in &certs[1..] {
+        if webpki::anchor_from_trusted_cert(inter).is_err() {
+            return Err("invalid intermediate certificate");
+        }
+    }
+
+    // Cryptographically prove the private key matches the leaf certificate's public key.
+    const KEY_MATCH_PROBE: &[u8] = b"ALAKIR-OS-SNI-CERT-KEY-MATCH-V1";
+    let probe_sig = sk.sign(KEY_MATCH_PROBE).to_bytes();
+    if ee
+        .verify_signature(&ED25519_VERIFY, KEY_MATCH_PROBE, &probe_sig)
+        .is_err()
+    {
+        return Err("private key does not match certificate");
+    }
+
+    let signing_key: Arc<dyn SigningKey> = Arc::new(Ed25519TlsKey { key: Arc::new(sk) });
+    let ck = CertifiedKey::new(certs, signing_key);
+    if ck.keys_match().is_err() {
+        return Err("certified key mismatch");
+    }
+    Ok(Arc::new(ck))
+}
+
+/// Dynamic thread-safe SNI certificate store for public TLS 1.3 `:443` termination in `tlsd`.
+/// Stores only validated `Arc<CertifiedKey>` entries keyed by lowercase DNS hostname.
+pub struct SniCertResolver {
+    lock: AtomicBool,
+    certs: core::cell::UnsafeCell<BTreeMap<String, Arc<CertifiedKey>>>,
+}
+
+// Safety: all access to `certs` is serialized by `lock` atomic spinlock.
+unsafe impl Sync for SniCertResolver {}
+unsafe impl Send for SniCertResolver {}
+
+impl fmt::Debug for SniCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SniCertResolver")
+    }
+}
+
+impl Default for SniCertResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SniCertResolver {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            certs: core::cell::UnsafeCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn with_map<R>(&self, f: impl FnOnce(&mut BTreeMap<String, Arc<CertifiedKey>>) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let out = unsafe { f(&mut *self.certs.get()) };
+        self.lock.store(false, Ordering::Release);
+        out
+    }
+
+    /// Insert or replace a validated certificate for lowercase DNS `host`.
+    /// Enforces `MAX_PUBLIC_TLS_CERTS` (replacing an existing host always succeeds).
+    pub fn insert_pem(&self, host: &str, pem_bundle: &[u8]) -> Result<(), &'static str> {
+        let host_lower = host.to_ascii_lowercase();
+        let (certs, key_der) = parse_cert_key_pem_bundle(pem_bundle)?;
+        let ck = build_validated_ed25519_certified_key(&host_lower, certs, key_der)?;
+        self.with_map(|map| {
+            if !map.contains_key(&host_lower) && map.len() >= MAX_PUBLIC_TLS_CERTS {
+                return Err("cert store full");
+            }
+            map.insert(host_lower, ck);
+            Ok(())
+        })
+    }
+
+    pub fn remove(&self, host: &str) -> bool {
+        let host_lower = host.to_ascii_lowercase();
+        self.with_map(|map| map.remove(&host_lower).is_some())
+    }
+
+    pub fn contains_host(&self, host: &str) -> bool {
+        let host_lower = host.to_ascii_lowercase();
+        self.with_map(|map| map.contains_key(&host_lower))
+    }
+
+    /// Return sorted installed hostnames ONLY (never private keys).
+    pub fn list_hosts(&self) -> Vec<String> {
+        self.with_map(|map| map.keys().cloned().collect())
+    }
+}
+
+/// Per-session captured SNI slot bound 1-to-1 to a single `UnbufferedServerConnection`.
+/// Guarantees negotiated SNI can never interleave or mix across concurrent TLS handshakes.
+pub struct CapturedSni {
+    lock: AtomicBool,
+    host: core::cell::UnsafeCell<Option<String>>,
+}
+
+// Safety: all access to `host` is serialized by `lock` atomic spinlock.
+unsafe impl Sync for CapturedSni {}
+unsafe impl Send for CapturedSni {}
+
+impl Default for CapturedSni {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CapturedSni {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            host: core::cell::UnsafeCell::new(None),
+        }
+    }
+
+    fn set(&self, host: String) {
+        while self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        unsafe {
+            *self.host.get() = Some(host);
+        }
+        self.lock.store(false, Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<String> {
+        while self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let out = unsafe { (*self.host.get()).clone() };
+        self.lock.store(false, Ordering::Release);
+        out
+    }
+}
+
+struct SessionSniResolver {
+    store: Arc<SniCertResolver>,
+    captured: Arc<CapturedSni>,
+}
+
+impl fmt::Debug for SessionSniResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionSniResolver")
+    }
+}
+
+impl ResolvesServerCert for SessionSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?;
+        let lower = sni.to_ascii_lowercase();
+        let ck = self.store.with_map(|map| map.get(&lower).cloned())?;
+        self.captured.set(lower);
+        Some(ck)
+    }
+}
+
+/// Build a public HTTPS TLS 1.3 `ServerConfig` (`with_no_client_auth`) backed by `store`
+/// and bound 1-to-1 to a per-session `CapturedSni` slot (exact negotiated SNI extraction).
+/// Rejects connections with missing or unknown SNI hostnames (fail-closed).
+pub fn build_public_https_server_config(
+    provider: Arc<CryptoProvider>,
+    store: Arc<SniCertResolver>,
+) -> Result<(Arc<ServerConfig>, Arc<CapturedSni>), Error> {
+    let captured = Arc::new(CapturedSni::new());
+    let resolver = Arc::new(SessionSniResolver {
+        store,
+        captured: captured.clone(),
+    });
+    let cfg = ServerConfig::builder_with_details(provider, Arc::new(AlakirClock))
+        .with_protocol_versions(&[&TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    Ok((Arc::new(cfg), captured))
 }
 
 /// Extract ASCII DNS SAN names from an X.509 DER certificate using `rustls-webpki`
@@ -1167,5 +1681,182 @@ mod tests {
         assert_eq!(current_unix_secs(), future);
         let t = AlakirClock.current_time().expect("time provider");
         assert_eq!(t.as_secs(), future);
+    }
+
+    fn encode_b64(raw: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for ch in raw.chunks(3) {
+            let b0 = ch[0] as u32;
+            let b1 = if ch.len() > 1 { ch[1] as u32 } else { 0 };
+            let b2 = if ch.len() > 2 { ch[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if ch.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if ch.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    fn make_pem_bundle(cert_der: &[u8], key_der: &[u8]) -> Vec<u8> {
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encode_b64(cert_der),
+            encode_b64(key_der)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn public_https_sni_resolver_validation_and_handshake() {
+        seed_rng([0x77u8; 32]);
+        let (ca_der, api_der, api_key, ca_cert, ca_key) =
+            gen_ca_and_leaf("api.katari.app", "api.katari.app");
+        let (other_der, other_key) = sign_leaf(&ca_cert, &ca_key, "other.app", "other.app");
+
+        let resolver = Arc::new(SniCertResolver::new());
+        // Reject SAN mismatch.
+        assert!(
+            resolver
+                .insert_pem("wrong.katari.app", &make_pem_bundle(&api_der, &api_key))
+                .is_err()
+        );
+        // Reject mismatched private key.
+        assert!(
+            resolver
+                .insert_pem("api.katari.app", &make_pem_bundle(&api_der, &other_key))
+                .is_err()
+        );
+        // Reject trailing garbage or duplicate key.
+        let mut bad_pem = make_pem_bundle(&api_der, &api_key);
+        bad_pem.extend_from_slice(b"GARBAGE");
+        assert!(resolver.insert_pem("api.katari.app", &bad_pem).is_err());
+
+        // Valid upload succeeds (case-insensitive normalization).
+        resolver
+            .insert_pem("API.KATARI.APP", &make_pem_bundle(&api_der, &api_key))
+            .expect("valid cert+key");
+        assert_eq!(resolver.list_hosts(), vec![String::from("api.katari.app")]);
+        assert!(resolver.contains_host("api.katari.app"));
+
+        let provider = crypto_provider();
+        let (srv_cfg, captured_sni) =
+            build_public_https_server_config(provider.clone(), resolver.clone()).unwrap();
+        let cli_cfg = build_tls_client_config(&ca_der).unwrap();
+
+        // 1. Handshake for registered SNI succeeds and reports negotiated SNI!
+        let mut server = UnbufferedServerConnection::new(srv_cfg).unwrap();
+        let mut client =
+            UnbufferedClientConnection::new(cli_cfg.clone(), "api.katari.app".try_into().unwrap())
+                .unwrap();
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        let mut srv_rx = Vec::new();
+        let mut cli_sent = false;
+        let mut out_buf = [0u8; 4096];
+        for _ in 0..64 {
+            let UnbufferedStatus { discard, state } = client.process_tls_records(&mut s2c);
+            match state.unwrap() {
+                ConnectionState::EncodeTlsData(mut enc) => {
+                    let n = enc.encode(&mut out_buf).unwrap();
+                    c2s.extend_from_slice(&out_buf[..n]);
+                }
+                ConnectionState::TransmitTlsData(mut tx) => {
+                    if let Some(mut app) = tx.may_encrypt_app_data()
+                        && !cli_sent
+                    {
+                        let n = app.encrypt(b"GET /health HTTP/1.1\r\n\r\n", &mut out_buf).unwrap();
+                        c2s.extend_from_slice(&out_buf[..n]);
+                        cli_sent = true;
+                    }
+                    tx.done();
+                }
+                ConnectionState::WriteTraffic(mut wt) if !cli_sent => {
+                    let n = wt.encrypt(b"GET /health HTTP/1.1\r\n\r\n", &mut out_buf).unwrap();
+                    c2s.extend_from_slice(&out_buf[..n]);
+                    cli_sent = true;
+                }
+                _ => {}
+            }
+            s2c.drain(..discard);
+
+            let UnbufferedStatus { discard, state } = server.process_tls_records(&mut c2s);
+            match state.unwrap() {
+                ConnectionState::EncodeTlsData(mut enc) => {
+                    let n = enc.encode(&mut out_buf).unwrap();
+                    s2c.extend_from_slice(&out_buf[..n]);
+                }
+                ConnectionState::TransmitTlsData(tx) => tx.done(),
+                ConnectionState::ReadTraffic(mut rd) => {
+                    while let Some(res) = rd.next_record() {
+                        srv_rx.extend_from_slice(res.unwrap().payload);
+                    }
+                }
+                _ => {}
+            }
+            c2s.drain(..discard);
+            if !srv_rx.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(srv_rx, b"GET /health HTTP/1.1\r\n\r\n");
+        assert_eq!(captured_sni.get().as_deref(), Some("api.katari.app"));
+
+        // 2. Unknown SNI MUST fail handshake cleanly (fail-closed).
+        let (srv_cfg2, captured_sni2) =
+            build_public_https_server_config(provider, resolver.clone()).unwrap();
+        let mut server2 = UnbufferedServerConnection::new(srv_cfg2).unwrap();
+        let mut client2 =
+            UnbufferedClientConnection::new(cli_cfg, "unknown.katari.app".try_into().unwrap())
+                .unwrap();
+        let mut c2s2 = Vec::new();
+        let mut s2c2 = Vec::new();
+        let UnbufferedStatus { state, .. } = client2.process_tls_records(&mut s2c2);
+        if let Ok(ConnectionState::EncodeTlsData(mut enc)) = state {
+            let n = enc.encode(&mut out_buf).unwrap();
+            c2s2.extend_from_slice(&out_buf[..n]);
+        }
+        let UnbufferedStatus { state, .. } = server2.process_tls_records(&mut c2s2);
+        assert!(state.is_err(), "unknown SNI must be rejected by SniCertResolver");
+        assert_eq!(captured_sni2.get(), None);
+
+        // 3. Remove works and leaves empty list; inserting other.app works.
+        assert!(resolver.remove("api.katari.app"));
+        assert!(!resolver.remove("api.katari.app"));
+        resolver
+            .insert_pem("other.app", &make_pem_bundle(&other_der, &other_key))
+            .unwrap();
+        assert_eq!(resolver.list_hosts(), vec![String::from("other.app")]);
+
+        // 4. Reject expired certificate (`not_after` before current clock).
+        let exp_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut exp_params =
+            CertificateParams::new(vec![alloc::string::String::from("expired.app")]).unwrap();
+        exp_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        exp_params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let exp_cert = exp_params.signed_by(&exp_key, &ca_cert, &ca_key).unwrap();
+        assert!(
+            resolver
+                .insert_pem(
+                    "expired.app",
+                    &make_pem_bundle(exp_cert.der().as_ref(), &exp_key.serialize_der())
+                )
+                .is_err()
+        );
+
+        // 5. Reject corrupt intermediate certificate in PEM chain.
+        let bad_chain = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encode_b64(&other_der),
+            encode_b64(b"not-a-valid-x509-intermediate"),
+            encode_b64(&other_key),
+        );
+        assert!(resolver.insert_pem("other.app", bad_chain.as_bytes()).is_err());
+
+        // 6. Reject PKCS#8 with extra trailing bytes (anchored offset-0 check).
+        let mut padded_key = other_key.clone();
+        padded_key.push(0x00);
+        assert!(parse_ed25519_pkcs8_seed(&padded_key).is_none());
     }
 }

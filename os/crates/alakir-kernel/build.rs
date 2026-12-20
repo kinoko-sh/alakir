@@ -21,6 +21,7 @@ fn main() {
         ("ALAKIR_WASM_SYS_ELF", "alakir-wasm-sys"),
         ("ALAKIR_TLSD_ELF", "alakir-tlsd"),
         ("ALAKIR_WASM_WORKER_ELF", "alakir-wasm-worker"),
+        ("ALAKIR_INGRESSD_ELF", "alakir-ingressd"),
     ];
 
     for (env_key, bin_name) in bins {

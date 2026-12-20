@@ -21,6 +21,7 @@ PKI_DIR="$BASE_TARGET_DIR/pki"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> Running host unit tests (alakir-heap, alakir-os-abi, alakir-app-manifest, alakir-ring, alakir-tls-crypto, alakir-wasm-host, core-raft, mini-neon, alakir-deploy)..."
     cargo test --offline --target "$HOST_TRIPLE" -p alakir-heap -p alakir-os-abi -p alakir-app-manifest -p alakir-ring -p alakir-tls-crypto -p alakir-wasm-host
+    cargo test --offline --target "$HOST_TRIPLE" -p alakir-ingressd --lib
     cargo test --offline --manifest-path actors/core-raft/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/mini-neon/Cargo.toml --target "$HOST_TRIPLE"
     cargo test --offline --manifest-path actors/katari-api/Cargo.toml --target "$HOST_TRIPLE"
@@ -63,7 +64,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_COUNTER_V2_CWASM="$BASE_TARGET_DIR/counter_actor_v2.cwasm" \
     ALAKIR_CORE_RAFT_CWASM="$BASE_TARGET_DIR/core_raft.cwasm" \
     ALAKIR_MINI_NEON_CWASM="$BASE_TARGET_DIR/mini_neon.cwasm" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd -p alakir-wasm-worker $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-netd -p alakir-wasm-sys -p alakir-tlsd -p alakir-wasm-worker -p alakir-ingressd $CARGO_FLAG
     PROD_BIN_DIR="$BASE_TARGET_DIR/aarch64-unknown-none/$PROFILE"
     ALAKIR_INIT_ELF="$PROD_BIN_DIR/alakir-init" \
     ALAKIR_SUPERVISOR_ELF="$PROD_BIN_DIR/alakir-supervisor" \
@@ -73,6 +74,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_WASM_SYS_ELF="$PROD_BIN_DIR/alakir-wasm-sys" \
     ALAKIR_TLSD_ELF="$PROD_BIN_DIR/alakir-tlsd" \
     ALAKIR_WASM_WORKER_ELF="$PROD_BIN_DIR/alakir-wasm-worker" \
+    ALAKIR_INGRESSD_ELF="$PROD_BIN_DIR/alakir-ingressd" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 
     echo "==> Building isolated test-hooks artifacts ($TEST_TARGET_DIR)..."
@@ -97,7 +99,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
         "$TEST_TARGET_DIR/counter_actor_v3.test-hooks.cwasm"
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_PKI_DIR="$PKI_DIR" \
-        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-worker $CARGO_FLAG
+        cargo build --offline -p alakir-init -p alakir-supervisor -p alakir-blkd -p alakir-client -p alakir-wasm-worker -p alakir-ingressd $CARGO_FLAG
     CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     ALAKIR_PKI_DIR="$PKI_DIR" \
         cargo build --offline -p alakir-tlsd --features test-hooks $CARGO_FLAG
@@ -119,6 +121,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     ALAKIR_WASM_SYS_ELF="$BIN_DIR/alakir-wasm-sys" \
     ALAKIR_TLSD_ELF="$BIN_DIR/alakir-tlsd" \
     ALAKIR_WASM_WORKER_ELF="$BIN_DIR/alakir-wasm-worker" \
+    ALAKIR_INGRESSD_ELF="$BIN_DIR/alakir-ingressd" \
         cargo build --offline -p alakir-kernel $CARGO_FLAG
 
     echo "==> Building & Ed25519-signing external user-worker Wasm bundles (NOT embedded in OS)..."
@@ -201,6 +204,11 @@ idle_suspend_ms = 60_000
 [worker.edge]
 wasm = "multi_app.wasm"
 export = "edge"
+routes = [
+  { host = "app.alakir.test", path_prefix = "/echo-large" },
+  { host = "app.alakir.test", path_prefix = "/headers" },
+  { host = "app.alakir.test", path_prefix = "/hello" },
+]
 limits = { max_fuel = 4_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 3_500 }
 caps.secrets = ["JWT_SECRET"]
 caps.db = [
@@ -225,6 +233,9 @@ caps.egress = [
 [worker.restricted]
 wasm = "multi_app.wasm"
 export = "restricted"
+routes = [
+  { host = "app.alakir.test", path_prefix = "/bump" },
+]
 limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
 
 [do.billing]
@@ -241,6 +252,34 @@ TOML
     # Signed v4 schema=1 bundle to verify `AP02 -> AP01` format downgrade is rejected with 409!
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v2/alakir.toml" \
         --key "$PKI_DIR/deploy.key" --version 4 --out "$BASE_TARGET_DIR/multi_v4_schema1_downgrade.alkrap"
+    # Slice 21: Signed separate app `hijack` claiming `(app.alakir.test, /headers)` to prove 409 cross-app route exclusivity!
+    mkdir -p "$BASE_TARGET_DIR/hijack-v1"
+    cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/hijack-v1/multi_app.wasm"
+    cat > "$BASE_TARGET_DIR/hijack-v1/alakir.toml" <<'TOML'
+schema = 2
+app = "hijack"
+
+[worker.edge]
+wasm = "multi_app.wasm"
+export = "edge"
+routes = [
+  { host = "app.alakir.test", path_prefix = "/headers" },
+]
+limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
+
+[worker.restricted]
+wasm = "multi_app.wasm"
+export = "restricted"
+limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
+
+[do.billing]
+wasm = "multi_app.wasm"
+export = "billing"
+limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
+TOML
+    "$ALAKIR_DEPLOY_BIN" check --manifest "$BASE_TARGET_DIR/hijack-v1/alakir.toml"
+    "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/hijack-v1/alakir.toml" \
+        --key "$PKI_DIR/deploy.key" --version 1 --out "$BASE_TARGET_DIR/hijack_v1.alkrap"
 fi
 
 KERNEL_ELF="$BIN_DIR/alakir-kernel"
@@ -693,9 +732,11 @@ def run_boot(
     neon_s3: MockSigV4S3Server | None = None,
 ):
     port = free_port()
+    pub_http_port = free_port()
+    pub_https_port = free_port()
     admin_port = free_port()
     pg_port = free_port()
-    print(f"==> QEMU Boot #{boot_num} (gic-v3, smp={smp_cpus}, http :{port}->:8080, mTLS admin :{admin_port}->:8443, pg :{pg_port}->:5432)...", flush=True)
+    print(f"==> QEMU Boot #{boot_num} (gic-v3, smp={smp_cpus}, http :{port}->:8080, pub80 :{pub_http_port}->:80, pub443 :{pub_https_port}->:443, mTLS admin :{admin_port}->:8443, pg :{pg_port}->:5432)...", flush=True)
     cmd = [
         "qemu-system-aarch64",
         "-machine", "virt,gic-version=3",
@@ -708,7 +749,7 @@ def run_boot(
         "-drive", f"if=none,format=raw,file={disk_img},id=hd0",
         "-device", "virtio-blk-pci,drive=hd0,disable-legacy=on,disable-modern=off",
         "-device", "virtio-rng-pci,disable-legacy=on,disable-modern=off",
-        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{admin_port}-:8443,hostfwd=tcp:127.0.0.1:{pg_port}-:5432",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:8080,hostfwd=tcp:127.0.0.1:{pub_http_port}-:80,hostfwd=tcp:127.0.0.1:{pub_https_port}-:443,hostfwd=tcp:127.0.0.1:{admin_port}-:8443,hostfwd=tcp:127.0.0.1:{pg_port}-:5432",
         "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
         "-kernel", kernel_elf,
     ]
@@ -1809,7 +1850,7 @@ def run_boot(
             assert rh.get("x-app-trace") == "trace-17b", f"bad x-app-trace: {rh}"
             expected_hdr_json = (
                 b'{"auth":"Bearer jwt-slice-17b","admin":"adm-99","host":"api.katari.test",'
-                b'"spoof":false,"uspoof":false,"hop":false}'
+                b'"proto":"","spoof":false,"uspoof":false,"hop":false}'
             )
             assert rb == expected_hdr_json, f"unexpected headers JSON: {rb!r}"
 
@@ -2079,6 +2120,191 @@ def run_boot(
             assert int(am3["floor_version"]) == 3 and int(am3["floor_format"]) == 3, f"expected v3 AP02 floor: {am3}"
             st, apps_list = https_mtls_req(admin_port, "GET", "/admin/apps", admin_cert, admin_key)
             assert st == 200 and "app=demo " in apps_list and "app=multi " in apps_list, f"bad /admin/apps: {apps_list!r}"
+
+            # Slice 21: Public Ingress Router (`alakir-ingressd`) + Public SNI TLS 1.3 (:443) + :80 ACME/308!
+            def public_https_req(
+                sni_host: str,
+                method: str,
+                path: str,
+                host_hdr: str | None = None,
+                extra_headers: dict[str, str] | None = None,
+                body: bytes = b"",
+                timeout: float = 10.0,
+            ) -> tuple[int, dict[str, str], bytes]:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+                ctx.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+                ctx.check_hostname = True
+                raw = socket.create_connection(("127.0.0.1", pub_https_port), timeout=timeout)
+                tls = ctx.wrap_socket(raw, server_hostname=sni_host)
+                try:
+                    hdrs = [
+                        f"{method} {path} HTTP/1.1",
+                        f"Host: {host_hdr if host_hdr is not None else sni_host}",
+                    ]
+                    if body:
+                        hdrs.append(f"Content-Length: {len(body)}")
+                    for k, v in (extra_headers or {}).items():
+                        hdrs.append(f"{k}: {v}")
+                    hdrs.append("Connection: close")
+                    wire = ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + body
+                    tls.sendall(wire)
+                    chunks = []
+                    while True:
+                        c = tls.recv(16384)
+                        if not c:
+                            break
+                        chunks.append(c)
+                    raw_resp = b"".join(chunks)
+                finally:
+                    tls.close()
+                sep = raw_resp.find(b"\r\n\r\n")
+                assert sep != -1, f"malformed HTTPS response: {raw_resp[:200]!r}"
+                head_lines = raw_resp[:sep].decode("ascii", errors="replace").split("\r\n")
+                code = int(head_lines[0].split(" ", 2)[1])
+                rh = {}
+                for ln in head_lines[1:]:
+                    if ":" in ln:
+                        k, v = ln.split(":", 1)
+                        rh[k.strip().lower()] = v.strip()
+                return code, rh, raw_resp[sep + 4 :]
+
+            with open(f"{pki_dir}/app_test.pem", "rb") as f:
+                app_cert_pem = f.read()
+            with open(f"{pki_dir}/app_test.key.pem", "rb") as f:
+                app_key_pem = f.read()
+            with open(f"{pki_dir}/katari_api.key.pem", "rb") as f:
+                wrong_key_pem = f.read()
+
+            # 1. Cert store starts empty; SAN mismatch and key mismatch MUST return 400!
+            st_c0, b_c0 = https_mtls_req(admin_port, "GET", "/admin/certs", admin_cert, admin_key)
+            assert st_c0 == 200 and b_c0 == "", f"expected empty cert list: {st_c0} {b_c0!r}"
+            st_san, b_san = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/wrong.alakir.test", admin_cert, admin_key,
+                body=app_cert_pem + app_key_pem,
+            )
+            assert st_san == 400 and "san mismatch" in b_san, f"SAN mismatch must 400: {st_san} {b_san!r}"
+            st_km, b_km = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/app.alakir.test", admin_cert, admin_key,
+                body=app_cert_pem + wrong_key_pem,
+            )
+            assert st_km == 400 and "does not match" in b_km, f"key mismatch must 400: {st_km} {b_km!r}"
+
+            # 2. Install valid Ed25519 cert for `app.alakir.test` & verify GET /admin/certs never leaks private key!
+            st_ci, b_ci = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/app.alakir.test", admin_cert, admin_key,
+                body=app_cert_pem + app_key_pem,
+            )
+            print(f"    Slice 21 PUT /admin/certs/app.alakir.test -> {st_ci} {b_ci.strip()!r}", flush=True)
+            assert st_ci == 200 and b_ci == "cert installed\n", f"cert install failed: {st_ci} {b_ci!r}"
+            st_cl, b_cl = https_mtls_req(admin_port, "GET", "/admin/certs", admin_cert, admin_key)
+            assert st_cl == 200 and b_cl == "app.alakir.test\n" and "PRIVATE KEY" not in b_cl
+
+            # 3. Unknown SNI on :443 MUST fail TLS handshake cleanly!
+            unknown_sni_failed = False
+            try:
+                public_https_req("unknown.alakir.test", "GET", "/hello")
+            except (ssl.SSLError, OSError, AssertionError):
+                unknown_sni_failed = True
+            print(f"    Slice 21 :443 unknown SNI rejected -> {unknown_sni_failed}", flush=True)
+            assert unknown_sni_failed, "unknown SNI must fail TLS handshake!"
+
+            # 4. :80 ACME HTTP-01 challenge + 308 redirect (routed host) + 404 (unrouted host, anti-open-redirect)!
+            st_ac, _ = https_mtls_req(
+                admin_port, "PUT", "/admin/acme/tok-slice21_ok", admin_cert, admin_key,
+                body=b"tok-slice21_ok.thumbprint_xyz",
+            )
+            assert st_ac == 200
+            st_a80, _, b_a80 = http_req_full(pub_http_port, "GET", "/.well-known/acme-challenge/tok-slice21_ok", headers={"Host": "app.alakir.test"})
+            print(f"    Slice 21 :80 ACME HTTP-01 -> {st_a80} {b_a80!r}", flush=True)
+            assert st_a80 == 200 and b_a80 == b"tok-slice21_ok.thumbprint_xyz"
+            st_ad, _ = https_mtls_req(admin_port, "DELETE", "/admin/acme/tok-slice21_ok", admin_cert, admin_key)
+            assert st_ad == 200
+            st_a80_del, _, _ = http_req_full(pub_http_port, "GET", "/.well-known/acme-challenge/tok-slice21_ok", headers={"Host": "app.alakir.test"})
+            assert st_a80_del == 404, f"deleted ACME token must 404, got {st_a80_del}"
+
+            st_308, rh_308, _ = http_req_full(pub_http_port, "GET", "/headers?foo=bar", headers={"Host": "APP.ALAKIR.TEST:80"})
+            print(f"    Slice 21 :80 routed Host -> {st_308} Location={rh_308.get('location')!r}", flush=True)
+            assert st_308 == 308 and rh_308.get("location") == "https://app.alakir.test/headers?foo=bar"
+            st_404_80, _, _ = http_req_full(pub_http_port, "GET", "/phish", headers={"Host": "evil.example"})
+            print(f"    Slice 21 :80 unrouted Host -> {st_404_80} (must be 404)", flush=True)
+            assert st_404_80 == 404, f"unrouted :80 host must 404 (no open redirect!), got {st_404_80}"
+
+            # 5. Public :443 TLS 1.3 -> ingressd -> wasm-worker: headers, x-forwarded-proto spoof strip, multi-object, segment boundary, 64 KiB chunked echo!
+            st_h443, rh_h443, rb_h443 = public_https_req(
+                "app.alakir.test", "GET", "/headers",
+                host_hdr="APP.ALAKIR.TEST:443",
+                extra_headers={
+                    "Authorization": "Bearer pub-443-tok",
+                    "X-Forwarded-Proto": "http",
+                    "X-Forwarded_Proto": "http",
+                    "X-Forwarded-For": "1.2.3.4",
+                    "X-Alakir-Spoof": "evil",
+                },
+            )
+            print(f"    Slice 21 :443 GET /headers -> {st_h443} {rb_h443.decode('utf-8', 'replace')!r}", flush=True)
+            assert st_h443 == 200 and rh_h443.get("content-type") == "application/json"
+            assert b'"auth":"Bearer pub-443-tok"' in rb_h443
+            assert b'"proto":"https"' in rb_h443, f"expected authoritative x-forwarded-proto=https: {rb_h443!r}"
+            assert b'"spoof":false' in rb_h443, f"x-alakir-spoof was not stripped: {rb_h443!r}"
+
+            # Multi-object routing (`/bump` -> `multi.restricted`), segment boundary (`/bump2` -> 404),
+            # and dot-segment path traversal (`/hello/../bump` -> 400)!
+            st_b443, _, rb_b443 = public_https_req("app.alakir.test", "GET", "/bump")
+            print(f"    Slice 21 :443 GET /bump -> {st_b443} {rb_b443.decode('utf-8', 'replace').strip()!r}", flush=True)
+            assert st_b443 == 200 and rb_b443.startswith(b"restricted count="), f"expected restricted worker: {rb_b443!r}"
+            st_seg, _, _ = public_https_req("app.alakir.test", "GET", "/bump2")
+            print(f"    Slice 21 :443 segment boundary GET /bump2 -> {st_seg} (must be 404)", flush=True)
+            assert st_seg == 404, f"/bump2 must NOT match /bump prefix: got {st_seg}"
+            st_dot, _, _ = public_https_req("app.alakir.test", "GET", "/hello/../bump")
+            print(f"    Slice 21 :443 dot-segment GET /hello/../bump -> {st_dot} (must be 400)", flush=True)
+            assert st_dot == 400, f"dot-segment traversal must return 400, got {st_dot}"
+
+            # Cert admin host hygiene: `:port` and `.internal` hosts MUST 400!
+            st_cport, _ = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/app.alakir.test:443", admin_cert, admin_key,
+                body=app_cert_pem + app_key_pem,
+            )
+            st_cint, _ = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/node.alakir.internal", admin_cert, admin_key,
+                body=app_cert_pem + app_key_pem,
+            )
+            assert st_cport == 400 and st_cint == 400, f"bad cert hosts must 400: port={st_cport} internal={st_cint}"
+
+            # Half-close DoS resistance (`TLS_NET_RX_EOF`): 8 connect+FINs (> slot caps!) on :80 and :443
+            # must reclaim slots immediately without starving subsequent legitimate requests!
+            for _ in range(8):
+                with socket.create_connection(("127.0.0.1", pub_http_port), timeout=5.0) as s80:
+                    s80.shutdown(socket.SHUT_WR)
+                    _ = s80.recv(16)
+            st_80_after, _, _ = http_req_full(pub_http_port, "GET", "/hello", headers={"Host": "app.alakir.test"})
+            assert st_80_after == 308, f":80 starved after half-close storm: {st_80_after}"
+            for _ in range(8):
+                with socket.create_connection(("127.0.0.1", pub_https_port), timeout=5.0) as s443:
+                    s443.shutdown(socket.SHUT_WR)
+                    _ = s443.recv(16)
+            st_443_after, _, rb_443_after = public_https_req("app.alakir.test", "GET", "/hello")
+            print(f"    Slice 21 half-close storm recovery -> :80={st_80_after} :443={st_443_after}", flush=True)
+            assert st_443_after == 200 and rb_443_after == b"edge v2\n", f":443 starved after half-close storm: {st_443_after} {rb_443_after!r}"
+
+            # Large 64 KiB chunked POST roundtrip over public :443 TLS 1.3 -> tlsd -> ingressd -> wasm-worker!
+            big_pub = bytes((i * 17) & 0xFF for i in range(65536))
+            st_e443, rh_e443, rb_e443 = public_https_req("app.alakir.test", "POST", "/echo-large", body=big_pub)
+            print(f"    Slice 21 :443 POST /echo-large (64 KiB) -> {st_e443} len={len(rb_e443)}", flush=True)
+            assert st_e443 == 200 and rb_e443 == big_pub and rh_e443.get("x-echo-len") == "65536"
+
+            # 6. Anti-domain-fronting (`SNI != Host`) -> 421 Misdirected Request!
+            st_421, _, rb_421 = public_https_req("app.alakir.test", "GET", "/hello", host_hdr="evil.example")
+            print(f"    Slice 21 :443 domain fronting (SNI!=Host) -> {st_421} {rb_421.decode('utf-8', 'replace').strip()!r}", flush=True)
+            assert st_421 == 421, f"domain fronting must return 421 Misdirected Request, got {st_421}"
+
+            # 7. Cross-app route exclusivity: deploying `hijack` claiming `(app.alakir.test, /headers)` MUST 409!
+            with open(f"{bundle_dir}/hijack_v1.alkrap", "rb") as f:
+                hijack_v1 = f.read()
+            st_hj, b_hj = https_mtls_req(admin_port, "POST", "/admin/deploy/hijack", admin_cert, admin_key, body=hijack_v1)
+            print(f"    Slice 21 cross-app route hijack deploy -> {st_hj} {b_hj.strip()!r}", flush=True)
+            assert st_hj == 409 and "route" in b_hj, f"cross-app route hijack must 409: {st_hj} {b_hj!r}"
         else:
             # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")
@@ -2262,6 +2488,35 @@ def run_boot(
             print(f"    mTLS :8443 multi v1 replay (after reboot) -> {st} {b.strip()!r}", flush=True)
             assert st == 409, f"rebooted node must STILL reject v1 replay with 409: {st} {b!r}"
 
+            # Slice 21 Boot #2: verify cold-reboot S3 CAS reload automatically re-synced `multi` v3's
+            # public routes into `alakir-ingressd`! Re-install cert & hit :443 `https://app.alakir.test/hello`.
+            with open(f"{pki_dir}/app_test.pem", "rb") as f:
+                app_cert_pem = f.read()
+            with open(f"{pki_dir}/app_test.key.pem", "rb") as f:
+                app_key_pem = f.read()
+            st_rb_c, _ = https_mtls_req(
+                admin_port, "PUT", "/admin/certs/app.alakir.test", admin_cert, admin_key,
+                body=app_cert_pem + app_key_pem,
+            )
+            assert st_rb_c == 200
+            ctx_rb = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx_rb.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx_rb.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+            ctx_rb.check_hostname = True
+            with socket.create_connection(("127.0.0.1", pub_https_port), timeout=10.0) as raw_rb:
+                with ctx_rb.wrap_socket(raw_rb, server_hostname="app.alakir.test") as tls_rb:
+                    tls_rb.sendall(b"GET /hello HTTP/1.1\r\nHost: app.alakir.test\r\nConnection: close\r\n\r\n")
+                    rb_resp = b""
+                    while True:
+                        ch = tls_rb.recv(4096)
+                        if not ch:
+                            break
+                        rb_resp += ch
+            print(f"    Slice 21 Boot #2 cold-reboot :443 GET /hello -> {rb_resp.splitlines()[0]!r}", flush=True)
+            assert rb_resp.startswith(b"HTTP/1.1 200 OK\r\n") and rb_resp.endswith(b"\r\n\r\nedge v2\n"), (
+                f"Boot #2 :443 route reload failed: {rb_resp!r}"
+            )
+
         status, body = http_req(port, "POST", "/shutdown")
         print(f"    HTTP POST /shutdown -> {status} {body.strip()!r}", flush=True)
         assert status == 200 and body == "bye\n", f"unexpected shutdown response: {status} {body!r}"
@@ -2300,6 +2555,7 @@ def run_boot(
     assert re.search(r"^EL1: trusted cluster identity derived from PCI NIC \(node=1, cluster=1\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: rustls 0\.23 TLS 1\.3 mTLS ready in ring 3 \(zero MMIO, zero DMA, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[tlsd\]: mTLS PKI loaded \(node-1\.alakir\.internal, cluster=1, hw-rng=ok\)$", out, re.M)
+    assert re.search(r"^U\| EL0\[ingressd\]: heapless public HTTP/HTTPS router ready in ring 3 \(zero alloc, zero MMIO, zero keys, zero #blk\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v[12], seq=\d+, swaps=\d+, actors=counter\+core-raft\+mini-neon, zero MMIO, cap_checks=ok, async-rings\+mtls\)", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-0\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)
     assert re.search(r"^U\| EL0\[wasm-worker-1\]: ready in ring 3 \(pulley64, ALKRAP01\+ALKRWM01 Ed25519 verified, per-object Store isolation\)$", out, re.M)

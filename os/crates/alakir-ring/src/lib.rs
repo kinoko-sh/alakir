@@ -80,6 +80,27 @@ pub const TLS_NET_OPEN_CLIENT_EGRESS: u32 = 9;
 /// coupling `tlsd`'s ciphertext TX rate to `xarxa`'s actual TCP send window so multi-MiB TLS
 /// uploads never overflow `netd`'s per-slot stash or head-of-line block sibling connections.
 pub const TLS_NET_TX_ACK: u32 = 10;
+/// Inbound public HTTPS `:443` stream:
+/// - `netd` -> `tlsd` (`SHM_NET_TLS`): raw TCP ciphertext connection opened (`len = 0`).
+/// - `tlsd` -> `ingressd` (`SHM_TLS_INGRESS`): TLS 1.3 handshake complete; `data[..len]` is
+///   the negotiated lowercase ASCII SNI hostname!
+pub const TLS_NET_OPEN_SERVER_PUBLIC_HTTPS: u32 = 11;
+/// Inbound public HTTP `:80` stream (`netd` -> `ingressd` over `SHM_NET_INGRESS`, `len = 0`).
+pub const TLS_NET_OPEN_SERVER_PUBLIC_HTTP: u32 = 12;
+/// Trusted route-table sync start (`tlsd` -> `ingressd` over `SHM_TLS_INGRESS`, `conn_id = 0`):
+/// `arg = expected_route_count` (0 removes all routes for `app`), `data[..len] = app_name`.
+pub const INGRESS_CTL_APP_SYNC_BEGIN: u32 = 13;
+/// Trusted route-table entry (`tlsd` -> `ingressd` over `SHM_TLS_INGRESS`, `conn_id = 0`):
+/// `data[..len]` = `[app_len:u8 | obj_len:u8 | host_len:u8 | path_len:u8 | app | obj | host | path]`.
+/// Once `expected_route_count` entries arrive, `ingressd` swaps `app`'s routes atomically.
+pub const INGRESS_CTL_APP_SYNC_ROUTE: u32 = 14;
+/// Trusted ACME HTTP-01 challenge update (`tlsd` -> `ingressd` over `SHM_TLS_INGRESS`, `conn_id = 0`):
+/// `arg = 1` (set) or `0` (delete); `data[..len]` = `[tok_len:u8 | val_len:u16 | tok | val]`.
+pub const INGRESS_CTL_SET_ACME: u32 = 15;
+/// One-shot client TCP half-close / RX EOF notification (`netd` -> `tlsd` / `ingressd`, `tlsd` -> `ingressd`):
+/// lets `tlsd`/`ingressd` immediately reclaim incomplete handshakes or incomplete HTTP requests
+/// without aborting legitimate half-closed requests awaiting a response.
+pub const TLS_NET_RX_EOF: u32 = 16;
 
 /// `NetCqe::status` discriminators on `SHM_TLS_WASM` CQ (`wasm-sys` -> `tlsd`).
 /// Values `200..=599` are authenticated Admin mTLS HTTP responses.
@@ -739,6 +760,12 @@ impl TlsNetRec {
         rec.len = len as u32;
         rec.data[..len].copy_from_slice(&payload[..len]);
         rec
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        let len = (self.len as usize).min(TLS_CHUNK_BYTES);
+        &self.data[..len]
     }
 }
 

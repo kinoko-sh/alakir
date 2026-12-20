@@ -157,6 +157,9 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                     let host = find_http_header(headers, b"host")
                         .and_then(|v| core::str::from_utf8(v).ok())
                         .unwrap_or("");
+                    let proto = find_http_header(headers, b"x-forwarded-proto")
+                        .and_then(|v| core::str::from_utf8(v).ok())
+                        .unwrap_or("");
                     let spoof = find_http_header(headers, b"x-alakir-spoof").is_some();
                     let uspoof = find_http_header(headers, b"x_alakir_spoof").is_some();
                     let hop = find_http_header(headers, b"x-hop-secret").is_some();
@@ -169,7 +172,7 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                     let mut msg = FmtBuf::<512>::new();
                     let _ = write!(
                         msg,
-                        "{{\"auth\":\"{auth}\",\"admin\":\"{admin}\",\"host\":\"{host}\",\"spoof\":{spoof},\"uspoof\":{uspoof},\"hop\":{hop}}}"
+                        "{{\"auth\":\"{auth}\",\"admin\":\"{admin}\",\"host\":\"{host}\",\"proto\":\"{proto}\",\"spoof\":{spoof},\"uspoof\":{uspoof},\"hop\":{hop}}}"
                     );
                     let _ = batch.push_reply_http_v2(req_id, 200, hwire, msg.as_bytes());
                 } else if path == b"/no-content" {

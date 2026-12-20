@@ -34,6 +34,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alakir-ingressd"
+version = "0.1.0"
+dependencies = [
+ "alakir-os-abi",
+ "alakir-ring",
+ "alakir-syscall",
+]
+
+[[package]]
 name = "alakir-init"
 version = "0.1.0"
 dependencies = [

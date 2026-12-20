@@ -20,13 +20,14 @@ use alakir_ring::{
     RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
     TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
     TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER,
-    TLS_NET_RX_DATA, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    TLS_NET_OPEN_SERVER_PUBLIC_HTTP, TLS_NET_OPEN_SERVER_PUBLIC_HTTPS, TLS_NET_RX_DATA,
+    TLS_NET_RX_EOF, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
-    ANON_PROT_RW, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
-    NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP,
-    NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr, SysError, VirtAddr, WORKER_COUNT, uprintln,
-    user,
+    ANON_PROT_RW, MappedMmio, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO, NETD_CAP_SHM_INGRESS,
+    NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1,
+    NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr,
+    SysError, VirtAddr, WORKER_COUNT, uprintln, user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -48,6 +49,7 @@ const SHM_VA: VirtAddr = VirtAddr(0x0300_0000);
 const SHM_TLS_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_WORKER0_VA: VirtAddr = VirtAddr(0x0320_0000);
 const SHM_WORKER1_VA: VirtAddr = VirtAddr(0x0330_0000);
+const SHM_INGRESS_VA: VirtAddr = VirtAddr(0x0340_0000);
 const DMA_VA: VirtAddr = VirtAddr(0x0110_0000);
 
 const QUEUE_SIZE: usize = 16;
@@ -57,6 +59,8 @@ const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 
 const TAG: &str = "EL0[netd]";
 const HTTP_PORT: u16 = 8080;
+const PUBLIC_HTTP_PORT: u16 = 80;
+const PUBLIC_HTTPS_PORT: u16 = 443;
 const ADMIN_TLS_PORT: u16 = 8443;
 const PEER_PORT: u16 = 9000;
 const PG_PORT: u16 = 5432;
@@ -66,8 +70,13 @@ const MAX_ADMIN_TLS_CONNS: usize = 2;
 const MAX_PEER_IN_CONNS: usize = 4;
 const MAX_PEER_OUT_CONNS: usize = 3;
 const MAX_EGRESS_TLS_CONNS: usize = 6;
-const MAX_TLS_SOCKS: usize =
-    MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS + MAX_PEER_OUT_CONNS + MAX_EGRESS_TLS_CONNS;
+const MAX_PUBLIC_HTTPS_CONNS: usize = 6;
+const MAX_PUBLIC_HTTP_CONNS: usize = 4;
+const MAX_TLS_SOCKS: usize = MAX_ADMIN_TLS_CONNS
+    + MAX_PEER_IN_CONNS
+    + MAX_PEER_OUT_CONNS
+    + MAX_EGRESS_TLS_CONNS
+    + MAX_PUBLIC_HTTPS_CONNS;
 const MAX_NETD_TLS_CONN_ID: u64 = (1u64 << 61) - 1;
 const PG_REQ_ID_BIT: u64 = 1u64 << 62;
 const PG_SSL_REQUEST_CODE: u32 = 8087_7103;
@@ -86,6 +95,9 @@ const TLS_TX_STASH_CAP: usize = 2048;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
 const CONN_HARD_TIMEOUT_MS: u64 = 15_000;
 const ADMIN_TLS_TIMEOUT_MS: u64 = 75_000;
+const PUBLIC_HTTPS_IDLE_TIMEOUT_MS: u64 = 8_000;
+const PUBLIC_HTTPS_HARD_TIMEOUT_MS: u64 = 25_000;
+const PUBLIC_HTTP_TIMEOUT_MS: u64 = 5_000;
 const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const EGRESS_TLS_HARD_TIMEOUT_MS: u64 = 30_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
@@ -420,6 +432,8 @@ struct NetBufs {
     pg_tx: [[u8; HTTP_RESP_BUF_LEN]; MAX_PG_CONNS],
     tls_rx: [[u8; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[u8; 28672]; MAX_TLS_SOCKS],
+    pub80_rx: [[u8; 4096]; MAX_PUBLIC_HTTP_CONNS],
+    pub80_tx: [[u8; 4096]; MAX_PUBLIC_HTTP_CONNS],
 }
 
 /// Pre-allocated heapless `.bss` staging buffers for HTTP/PG requests, responses, large 256 KiB
@@ -443,6 +457,8 @@ static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
     pg_tx: [[0; HTTP_RESP_BUF_LEN]; MAX_PG_CONNS],
     tls_rx: [[0; 4096]; MAX_TLS_SOCKS],
     tls_tx: [[0; 28672]; MAX_TLS_SOCKS],
+    pub80_rx: [[0; 4096]; MAX_PUBLIC_HTTP_CONNS],
+    pub80_tx: [[0; 4096]; MAX_PUBLIC_HTTP_CONNS],
 });
 static NET_SCRATCH: TakeOnce<NetScratch> = TakeOnce::new(NetScratch {
     conn_req_bufs: [[0; HTTP_REQ_BUF_LEN]; MAX_CONNS],
@@ -590,6 +606,8 @@ enum TlsSockKind {
     PeerIn,
     PeerOut { remote_node: u64 },
     Egress,
+    PublicHttps,
+    PublicHttp,
 }
 
 struct TlsSock {
@@ -601,6 +619,7 @@ struct TlsSock {
     awaiting_connect: bool,
     closing: bool,
     close_after_stash: bool,
+    eof_sent: bool,
     next_connect_ms: u64,
     deadline_ms: u64,
     hard_deadline_ms: u64,
@@ -613,6 +632,8 @@ struct TlsSock {
 
 static TLS_TX_STASH: TakeOnce<[[u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]> =
     TakeOnce::new([[0u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]);
+static PUB80_TX_STASH: TakeOnce<[[u8; TLS_TX_STASH_CAP]; MAX_PUBLIC_HTTP_CONNS]> =
+    TakeOnce::new([[0u8; TLS_TX_STASH_CAP]; MAX_PUBLIC_HTTP_CONNS]);
 
 /// RAII guard ensuring VirtIO-Net DMA is always quiesced after `Stack` drops on any return path.
 struct PciResetGuard(VirtioPci);
@@ -1034,6 +1055,7 @@ fn abort_tls_slot(
     slot.awaiting_connect = false;
     slot.closing = true;
     slot.close_after_stash = false;
+    slot.eof_sent = false;
     slot.tx_stash_off = 0;
     slot.tx_stash_len = 0;
     slot.tx_stash_since_ms = 0;
@@ -1173,6 +1195,10 @@ fn run() -> Result<(), SysError> {
     let tls_chan = user::map_shared_typed::<NetTlsChannel>(NETD_CAP_SHM_TLS, SHM_TLS_VA)?;
     let (mut tls_sq, mut tls_cq) = unsafe { NetTlsChannel::split_netd(tls_chan) };
 
+    let ingress_chan =
+        user::map_shared_typed::<NetTlsChannel>(NETD_CAP_SHM_INGRESS, SHM_INGRESS_VA)?;
+    let (mut ingress_sq, mut ingress_cq) = unsafe { NetTlsChannel::split_netd(ingress_chan) };
+
     let w0_chan = user::map_shared_typed::<NetWasmChannel>(NETD_CAP_SHM_WORKER0, SHM_WORKER0_VA)?;
     let w1_chan = user::map_shared_typed::<NetWasmChannel>(NETD_CAP_SHM_WORKER1, SHM_WORKER1_VA)?;
     let (w0_sq, w0_cq) = unsafe { NetWasmChannel::split_client(w0_chan) };
@@ -1182,14 +1208,14 @@ fn run() -> Result<(), SysError> {
     let mut worker_dead = [false; WORKER_COUNT];
     let mut worker_rr = 0usize;
 
-    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty),
+    // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 11..32 empty),
     // and ZERO anonymous heap quota (strictly heapless). Probe VAs stay well outside ELF+`.bss` & MMIO!
     user::verify_cap_hygiene(
         TAG,
-        9,
+        11,
         false,
         VirtAddr(0x0120_0000),
-        VirtAddr(0x0340_0000),
+        VirtAddr(0x0350_0000),
         VirtAddr(0x0130_0000),
     )?;
     user::expect_err(
@@ -1252,6 +1278,18 @@ fn run() -> Result<(), SysError> {
     stack
         .tcp_listener(pg_listener)
         .listen(PG_PORT)
+        .map_err(|_| SysError::Io)?;
+
+    let https_listener = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
+    stack
+        .tcp_listener(https_listener)
+        .listen(PUBLIC_HTTPS_PORT)
+        .map_err(|_| SysError::Io)?;
+
+    let pub80_listener = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
+    stack
+        .tcp_listener(pub80_listener)
+        .listen(PUBLIC_HTTP_PORT)
         .map_err(|_| SysError::Io)?;
 
     let peer_listener = if cluster_size > 1 {
@@ -1349,6 +1387,7 @@ fn run() -> Result<(), SysError> {
     }
     let peer_out_start = MAX_ADMIN_TLS_CONNS + MAX_PEER_IN_CONNS;
     let egress_start = peer_out_start + MAX_PEER_OUT_CONNS;
+    let pub_https_start = egress_start + MAX_EGRESS_TLS_CONNS;
     let mut tls_socks: [TlsSock; MAX_TLS_SOCKS] = core::array::from_fn(|i| {
         let kind = if i < MAX_ADMIN_TLS_CONNS {
             TlsSockKind::Admin
@@ -1359,8 +1398,10 @@ fn run() -> Result<(), SysError> {
             TlsSockKind::PeerOut {
                 remote_node: (peer_idx + 1) as u64,
             }
-        } else {
+        } else if i < pub_https_start {
             TlsSockKind::Egress
+        } else {
+            TlsSockKind::PublicHttps
         };
         TlsSock {
             handle: tls_handles[i].unwrap(),
@@ -1371,6 +1412,7 @@ fn run() -> Result<(), SysError> {
             awaiting_connect: false,
             closing: false,
             close_after_stash: false,
+            eof_sent: false,
             next_connect_ms: 0,
             deadline_ms: 0,
             hard_deadline_ms: 0,
@@ -1382,6 +1424,40 @@ fn run() -> Result<(), SysError> {
         }
     });
     let tls_tx_stashes = TLS_TX_STASH.take().ok_or(SysError::Fault)?;
+
+    let mut pub80_handles = [None; MAX_PUBLIC_HTTP_CONNS];
+    for (slot, (rx, tx)) in pub80_handles
+        .iter_mut()
+        .zip(bufs.pub80_rx.iter_mut().zip(bufs.pub80_tx.iter_mut()))
+    {
+        *slot = Some(
+            stack
+                .add_tcp_socket_with_bufs(rx, tx)
+                .map_err(|_| SysError::NoMem)?,
+        );
+    }
+    let mut pub80_socks: [TlsSock; MAX_PUBLIC_HTTP_CONNS] = core::array::from_fn(|i| TlsSock {
+        handle: pub80_handles[i].unwrap(),
+        kind: TlsSockKind::PublicHttp,
+        busy: false,
+        conn_id: 0,
+        pending_closed_cid: 0,
+        awaiting_connect: false,
+        closing: false,
+        close_after_stash: false,
+        eof_sent: false,
+        next_connect_ms: 0,
+        deadline_ms: 0,
+        hard_deadline_ms: 0,
+        tx_stash_off: 0,
+        tx_stash_len: 0,
+        tx_stash_since_ms: 0,
+        tx_received_from_tlsd: 0,
+        tx_acked_to_tlsd: 0,
+    });
+    let pub80_tx_stashes = PUB80_TX_STASH.take().ok_or(SysError::Fault)?;
+    let mut next_pub80_conn_id = 1u64;
+    let mut ingress_dead = false;
 
     let mut next_tls_conn_id = 1u64;
     let mut ip_logged = false;
@@ -1398,10 +1474,12 @@ fn run() -> Result<(), SysError> {
         {
             let o = v4.octets();
             uprintln!(
-                "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http) and :{} (mTLS admin)",
+                "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http), :{} (public http), :{} (public https), :{} (mTLS admin)",
                 o[0], o[1], o[2], o[3],
                 entry.cidr.prefix_len(),
                 HTTP_PORT,
+                PUBLIC_HTTP_PORT,
+                PUBLIC_HTTPS_PORT,
                 ADMIN_TLS_PORT
             );
             ip_logged = true;
@@ -1496,6 +1574,7 @@ fn run() -> Result<(), SysError> {
                             slot.conn_id = cid;
                             slot.closing = false;
                             slot.close_after_stash = false;
+                            slot.eof_sent = false;
                             slot.tx_stash_off = 0;
                             slot.tx_stash_len = 0;
                             slot.tx_stash_since_ms = 0;
@@ -1503,6 +1582,49 @@ fn run() -> Result<(), SysError> {
                             slot.tx_acked_to_tlsd = 0;
                             slot.hard_deadline_ms = 0;
                             slot.deadline_ms = now_ms.saturating_add(ADMIN_TLS_TIMEOUT_MS);
+                            notify_tlsd = true;
+                        }
+                        Err(RingErr::Full | RingErr::TooLarge) => sock.abort(),
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            return Err(SysError::Fault);
+                        }
+                    }
+                }
+            }
+
+            // 1b. Accept inbound :443 Public HTTPS connections (opaque ciphertext -> `tlsd`).
+            for slot in &mut tls_socks {
+                if slot.kind != TlsSockKind::PublicHttps || slot.busy {
+                    continue;
+                }
+                let Some(token) = stack.tcp_listener(https_listener).accept() else {
+                    break;
+                };
+                let mut sock = stack.tcp_socket(slot.handle);
+                if sock.accept(token).is_ok() {
+                    sock.set_timeout(Some(Duration::from_secs(12)));
+                    let cid = alloc_tls_conn_id(&mut next_tls_conn_id);
+                    match tls_sq.try_push(TlsNetRec::ctrl(
+                        cid,
+                        TLS_NET_OPEN_SERVER_PUBLIC_HTTPS,
+                        0,
+                    )) {
+                        Ok(()) => {
+                            slot.busy = true;
+                            slot.conn_id = cid;
+                            slot.closing = false;
+                            slot.close_after_stash = false;
+                            slot.eof_sent = false;
+                            slot.tx_stash_off = 0;
+                            slot.tx_stash_len = 0;
+                            slot.tx_stash_since_ms = 0;
+                            slot.tx_received_from_tlsd = 0;
+                            slot.tx_acked_to_tlsd = 0;
+                            slot.hard_deadline_ms =
+                                now_ms.saturating_add(PUBLIC_HTTPS_HARD_TIMEOUT_MS);
+                            slot.deadline_ms =
+                                now_ms.saturating_add(PUBLIC_HTTPS_IDLE_TIMEOUT_MS);
                             notify_tlsd = true;
                         }
                         Err(RingErr::Full | RingErr::TooLarge) => sock.abort(),
@@ -1535,6 +1657,7 @@ fn run() -> Result<(), SysError> {
                                     slot.conn_id = cid;
                                     slot.closing = false;
                                     slot.close_after_stash = false;
+                                    slot.eof_sent = false;
                                     slot.tx_stash_off = 0;
                                     slot.tx_stash_len = 0;
                                     slot.tx_stash_since_ms = 0;
@@ -1587,6 +1710,7 @@ fn run() -> Result<(), SysError> {
                                     slot.conn_id = cid;
                                     slot.closing = false;
                                     slot.close_after_stash = false;
+                                    slot.eof_sent = false;
                                     slot.tx_stash_off = 0;
                                     slot.tx_stash_len = 0;
                                     slot.tx_stash_since_ms = 0;
@@ -1634,6 +1758,10 @@ fn run() -> Result<(), SysError> {
                             } else if slot.kind == TlsSockKind::Egress {
                                 slot.deadline_ms = now_ms
                                     .saturating_add(EGRESS_TLS_TIMEOUT_MS)
+                                    .min(slot.hard_deadline_ms);
+                            } else if slot.kind == TlsSockKind::PublicHttps {
+                                slot.deadline_ms = now_ms
+                                    .saturating_add(PUBLIC_HTTPS_IDLE_TIMEOUT_MS)
                                     .min(slot.hard_deadline_ms);
                             }
                         }
@@ -1698,6 +1826,7 @@ fn run() -> Result<(), SysError> {
                         slot.conn_id = rec.conn_id;
                         slot.awaiting_connect = true;
                         slot.closing = false;
+                        slot.eof_sent = false;
                         slot.tx_stash_off = 0;
                         slot.tx_stash_len = 0;
                         slot.tx_stash_since_ms = 0;
@@ -1765,6 +1894,10 @@ fn run() -> Result<(), SysError> {
                                         slot.deadline_ms = now_ms
                                             .saturating_add(EGRESS_TLS_TIMEOUT_MS)
                                             .min(slot.hard_deadline_ms);
+                                    } else if slot.kind == TlsSockKind::PublicHttps {
+                                        slot.deadline_ms = now_ms
+                                            .saturating_add(PUBLIC_HTTPS_IDLE_TIMEOUT_MS)
+                                            .min(slot.hard_deadline_ms);
                                     }
                                 }
                                 Ok(n) => {
@@ -1783,6 +1916,10 @@ fn run() -> Result<(), SysError> {
                                         } else if slot.kind == TlsSockKind::Egress {
                                             slot.deadline_ms = now_ms
                                                 .saturating_add(EGRESS_TLS_TIMEOUT_MS)
+                                                .min(slot.hard_deadline_ms);
+                                        } else if slot.kind == TlsSockKind::PublicHttps {
+                                            slot.deadline_ms = now_ms
+                                                .saturating_add(PUBLIC_HTTPS_IDLE_TIMEOUT_MS)
                                                 .min(slot.hard_deadline_ms);
                                         }
                                     }
@@ -1896,6 +2033,10 @@ fn run() -> Result<(), SysError> {
                                     slot.deadline_ms = now_ms
                                         .saturating_add(EGRESS_TLS_TIMEOUT_MS)
                                         .min(slot.hard_deadline_ms);
+                                } else if slot.kind == TlsSockKind::PublicHttps {
+                                    slot.deadline_ms = now_ms
+                                        .saturating_add(PUBLIC_HTTPS_IDLE_TIMEOUT_MS)
+                                        .min(slot.hard_deadline_ms);
                                 }
                                 rx_rec.len = n as u32;
                                 match tls_sq.try_push(rx_rec) {
@@ -1910,6 +2051,36 @@ fn run() -> Result<(), SysError> {
                             _ => break,
                         }
                     }
+                    if slot.kind == TlsSockKind::PublicHttps
+                        && sock.state() == TcpState::CloseWait
+                        && !sock.can_recv()
+                        && !slot.eof_sent
+                    {
+                        let used = match tls_sq.used_slots() {
+                            Ok(u) => u,
+                            Err(_) => {
+                                uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                return Err(SysError::Fault);
+                            }
+                        };
+                        if used + 2 < TLS_RING_CAP {
+                            match tls_sq.try_push(TlsNetRec::ctrl(
+                                slot.conn_id,
+                                TLS_NET_RX_EOF,
+                                0,
+                            )) {
+                                Ok(()) => {
+                                    slot.eof_sent = true;
+                                    notify_tlsd = true;
+                                }
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    return Err(SysError::Fault);
+                                }
+                            }
+                        }
+                    }
                 }
                 if now_ms >= slot.deadline_ms {
                     sock.abort();
@@ -1918,12 +2089,13 @@ fn run() -> Result<(), SysError> {
                 sock.abort();
             }
 
-            // Never abort an active Admin session on client half-close (`CloseWait`) while awaiting
-            // `wasm-sys` reply; only abort `CloseWait` once closing or on non-Admin drained sockets.
+            // Never abort an active Admin or PublicHttps session on client half-close (`CloseWait`)
+            // while awaiting reply; only abort `CloseWait` once closing or on other drained sockets.
             if sock.state() == TcpState::TimeWait
                 || (sock.state() == TcpState::CloseWait
                     && !sock.can_recv()
-                    && (slot.closing || slot.kind != TlsSockKind::Admin))
+                    && (slot.closing
+                        || !matches!(slot.kind, TlsSockKind::Admin | TlsSockKind::PublicHttps)))
             {
                 sock.abort();
             }
@@ -1933,6 +2105,7 @@ fn run() -> Result<(), SysError> {
                 slot.awaiting_connect = false;
                 slot.closing = false;
                 slot.close_after_stash = false;
+                slot.eof_sent = false;
                 slot.tx_stash_off = 0;
                 slot.tx_stash_len = 0;
                 slot.tx_received_from_tlsd = 0;
@@ -1958,6 +2131,358 @@ fn run() -> Result<(), SysError> {
         if notify_tlsd && let Err(e) = user::notify(NETD_CAP_TLS_EP) {
             uprintln!("{TAG}: tlsd notify fatal {e} -- exiting loudly");
             return Err(e);
+        }
+
+        // Bridge raw public HTTP (:80) sockets <-> `ingressd` (`SHM_NET_INGRESS`) for ACME HTTP-01 & 308 redirect.
+        // Fault isolation: if `ingressd` dies or corrupts `SHM_NET_INGRESS`, quarantine `:80` only
+        // and abort active `:80` sockets without bringing down `netd` (`:8080`, `:5432`, `:8443`, `:9000`).
+        let mut notify_ingressd = false;
+        let mut quarantine_pub80 = false;
+        if !ingress_dead {
+            for slot in &mut pub80_socks {
+                if slot.pending_closed_cid != 0 {
+                    match ingress_sq
+                        .try_push(TlsNetRec::ctrl(slot.pending_closed_cid, TLS_NET_CLOSED, 0))
+                    {
+                        Ok(()) => {
+                            slot.pending_closed_cid = 0;
+                            slot.busy = false;
+                            notify_ingressd = true;
+                        }
+                        Err(RingErr::Full | RingErr::TooLarge) => break,
+                        Err(RingErr::CorruptPeer) => {
+                            quarantine_pub80 = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !ingress_dead && !quarantine_pub80 && shutdown_deadline_ms.is_none() {
+            for slot in &mut pub80_socks {
+                if slot.busy {
+                    continue;
+                }
+                let Some(token) = stack.tcp_listener(pub80_listener).accept() else {
+                    break;
+                };
+                let mut sock = stack.tcp_socket(slot.handle);
+                if sock.accept(token).is_ok() {
+                    sock.set_timeout(Some(Duration::from_secs(6)));
+                    let cid = alloc_tls_conn_id(&mut next_pub80_conn_id);
+                    match ingress_sq.try_push(TlsNetRec::ctrl(
+                        cid,
+                        TLS_NET_OPEN_SERVER_PUBLIC_HTTP,
+                        0,
+                    )) {
+                        Ok(()) => {
+                            slot.busy = true;
+                            slot.conn_id = cid;
+                            slot.closing = false;
+                            slot.close_after_stash = false;
+                            slot.eof_sent = false;
+                            slot.tx_stash_off = 0;
+                            slot.tx_stash_len = 0;
+                            slot.tx_stash_since_ms = 0;
+                            slot.tx_received_from_tlsd = 0;
+                            slot.tx_acked_to_tlsd = 0;
+                            slot.deadline_ms = now_ms.saturating_add(PUBLIC_HTTP_TIMEOUT_MS);
+                            notify_ingressd = true;
+                        }
+                        Err(RingErr::Full | RingErr::TooLarge) => sock.abort(),
+                        Err(RingErr::CorruptPeer) => {
+                            sock.abort();
+                            quarantine_pub80 = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !ingress_dead && !quarantine_pub80 {
+            for (sidx, slot) in pub80_socks.iter_mut().enumerate() {
+                if slot.busy && !slot.closing && slot.tx_stash_off < slot.tx_stash_len {
+                    let mut sock = stack.tcp_socket(slot.handle);
+                    let stash = &pub80_tx_stashes[sidx];
+                    let mut abort_slot = false;
+                    match sock.send_slice(&stash[slot.tx_stash_off..slot.tx_stash_len]) {
+                        Ok(n) => {
+                            slot.tx_stash_off += n;
+                            if n > 0 {
+                                slot.tx_stash_since_ms = now_ms;
+                            }
+                            if slot.tx_stash_off >= slot.tx_stash_len {
+                                slot.tx_stash_off = 0;
+                                slot.tx_stash_len = 0;
+                                slot.tx_stash_since_ms = 0;
+                                if slot.close_after_stash {
+                                    slot.close_after_stash = false;
+                                    slot.closing = true;
+                                    slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                                    sock.close();
+                                }
+                            } else if now_ms
+                                >= slot.tx_stash_since_ms.saturating_add(TX_STASH_MAX_STALL_MS)
+                            {
+                                abort_slot = true;
+                            }
+                        }
+                        Err(_) => abort_slot = true,
+                    }
+                    if abort_slot
+                        && abort_tls_slot(slot, &mut sock, &mut ingress_sq, &mut notify_ingressd, now_ms)
+                            .is_err()
+                    {
+                        quarantine_pub80 = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ingress_dead && !quarantine_pub80 {
+            for _ in 0..TLS_RING_CAP {
+                let rec = match ingress_cq.try_pop() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) => {
+                        quarantine_pub80 = true;
+                        break;
+                    }
+                };
+                let Some((sidx, slot)) = pub80_socks
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| s.busy && !s.closing && s.conn_id == rec.conn_id)
+                else {
+                    continue;
+                };
+                let mut sock = stack.tcp_socket(slot.handle);
+                match rec.op {
+                    TLS_NET_TX_DATA => {
+                        let len = (rec.len as usize).min(TLS_CHUNK_BYTES);
+                        if len > 0 {
+                            slot.tx_received_from_tlsd =
+                                slot.tx_received_from_tlsd.saturating_add(len as u64);
+                            let mut abort_slot = false;
+                            let stash = &mut pub80_tx_stashes[sidx];
+                            if slot.tx_stash_off < slot.tx_stash_len {
+                                let rem = slot.tx_stash_len - slot.tx_stash_off;
+                                if slot.tx_stash_off > 0 {
+                                    stash.copy_within(slot.tx_stash_off..slot.tx_stash_len, 0);
+                                    slot.tx_stash_off = 0;
+                                    slot.tx_stash_len = rem;
+                                }
+                                if rem + len <= TLS_TX_STASH_CAP {
+                                    stash[rem..rem + len].copy_from_slice(&rec.data[..len]);
+                                    slot.tx_stash_len = rem + len;
+                                } else {
+                                    abort_slot = true;
+                                }
+                            } else {
+                                match sock.send_slice(&rec.data[..len]) {
+                                    Ok(n) if n == len => {}
+                                    Ok(n) => {
+                                        let rem = len - n;
+                                        stash[..rem].copy_from_slice(&rec.data[n..len]);
+                                        slot.tx_stash_off = 0;
+                                        slot.tx_stash_len = rem;
+                                        slot.tx_stash_since_ms = now_ms;
+                                    }
+                                    Err(_) => abort_slot = true,
+                                }
+                            }
+                            if abort_slot
+                                && abort_tls_slot(
+                                    slot,
+                                    &mut sock,
+                                    &mut ingress_sq,
+                                    &mut notify_ingressd,
+                                    now_ms,
+                                )
+                                .is_err()
+                            {
+                                quarantine_pub80 = true;
+                                break;
+                            }
+                        }
+                    }
+                    TLS_NET_CLOSE => {
+                        slot.conn_id = 0;
+                        if slot.tx_stash_off < slot.tx_stash_len {
+                            slot.close_after_stash = true;
+                        } else {
+                            slot.closing = true;
+                            slot.close_after_stash = false;
+                            slot.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+                            sock.close();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ingress_dead && !quarantine_pub80 {
+            for slot in &mut pub80_socks {
+                if !slot.busy || slot.pending_closed_cid != 0 {
+                    continue;
+                }
+                let mut sock = stack.tcp_socket(slot.handle);
+                if !slot.closing && slot.conn_id != 0 {
+                    let in_netd = (sock.send_queue()
+                        .saturating_add(slot.tx_stash_len.saturating_sub(slot.tx_stash_off)))
+                        as u64;
+                    let drained = slot.tx_received_from_tlsd.saturating_sub(in_netd);
+                    let ack_delta = drained.saturating_sub(slot.tx_acked_to_tlsd);
+                    if ack_delta >= 2048 || (ack_delta > 0 && in_netd == 0) {
+                        let used = match ingress_sq.used_slots() {
+                            Ok(u) => u,
+                            Err(_) => {
+                                quarantine_pub80 = true;
+                                break;
+                            }
+                        };
+                        if used + 2 < TLS_RING_CAP {
+                            let send_ack = ack_delta.min(u32::MAX as u64) as u32;
+                            match ingress_sq
+                                .try_push(TlsNetRec::ctrl(slot.conn_id, TLS_NET_TX_ACK, send_ack))
+                            {
+                                Ok(()) => {
+                                    slot.tx_acked_to_tlsd =
+                                        slot.tx_acked_to_tlsd.saturating_add(send_ack as u64);
+                                    notify_ingressd = true;
+                                }
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    quarantine_pub80 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    while sock.can_recv() {
+                        let used = match ingress_sq.used_slots() {
+                            Ok(u) => u,
+                            Err(_) => {
+                                quarantine_pub80 = true;
+                                break;
+                            }
+                        };
+                        if used + 2 >= TLS_RING_CAP {
+                            break;
+                        }
+                        let mut rx_rec = TlsNetRec::ctrl(slot.conn_id, TLS_NET_RX_DATA, 0);
+                        match sock.recv_slice(&mut rx_rec.data) {
+                            Ok(n) if n > 0 => {
+                                rx_rec.len = n as u32;
+                                match ingress_sq.try_push(rx_rec) {
+                                    Ok(()) => notify_ingressd = true,
+                                    Err(RingErr::Full | RingErr::TooLarge) => break,
+                                    Err(RingErr::CorruptPeer) => {
+                                        quarantine_pub80 = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if quarantine_pub80 {
+                        break;
+                    }
+                    if sock.state() == TcpState::CloseWait && !sock.can_recv() && !slot.eof_sent {
+                        let used = match ingress_sq.used_slots() {
+                            Ok(u) => u,
+                            Err(_) => {
+                                quarantine_pub80 = true;
+                                break;
+                            }
+                        };
+                        if used + 2 < TLS_RING_CAP {
+                            match ingress_sq.try_push(TlsNetRec::ctrl(
+                                slot.conn_id,
+                                TLS_NET_RX_EOF,
+                                0,
+                            )) {
+                                Ok(()) => {
+                                    slot.eof_sent = true;
+                                    notify_ingressd = true;
+                                }
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    quarantine_pub80 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if now_ms >= slot.deadline_ms {
+                        sock.abort();
+                    }
+                } else if (slot.closing || slot.close_after_stash) && now_ms >= slot.deadline_ms {
+                    sock.abort();
+                }
+                if sock.state() == TcpState::TimeWait
+                    || (sock.state() == TcpState::CloseWait && !sock.can_recv() && slot.closing)
+                {
+                    sock.abort();
+                }
+                if !sock.is_open() {
+                    let old_cid = slot.conn_id;
+                    slot.conn_id = 0;
+                    slot.closing = false;
+                    slot.close_after_stash = false;
+                    slot.eof_sent = false;
+                    slot.tx_stash_off = 0;
+                    slot.tx_stash_len = 0;
+                    slot.tx_received_from_tlsd = 0;
+                    slot.tx_acked_to_tlsd = 0;
+                    if old_cid != 0 {
+                        match ingress_sq.try_push(TlsNetRec::ctrl(old_cid, TLS_NET_CLOSED, 0)) {
+                            Ok(()) => {
+                                slot.busy = false;
+                                notify_ingressd = true;
+                            }
+                            Err(RingErr::Full | RingErr::TooLarge) => {
+                                slot.pending_closed_cid = old_cid
+                            }
+                            Err(RingErr::CorruptPeer) => {
+                                quarantine_pub80 = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        slot.busy = false;
+                    }
+                }
+            }
+        }
+        if !ingress_dead
+            && !quarantine_pub80
+            && notify_ingressd
+            && let Err(e) = user::notify(NETD_CAP_INGRESS_EP)
+        {
+            uprintln!("{TAG}: quarantining dead ingressd on notify ({e})");
+            quarantine_pub80 = true;
+        }
+        if quarantine_pub80 {
+            if !ingress_dead {
+                uprintln!("{TAG}: quarantining ingressd (:80 halted; core services unaffected)");
+            }
+            ingress_dead = true;
+            for slot in &mut pub80_socks {
+                let mut sock = stack.tcp_socket(slot.handle);
+                if sock.is_open() {
+                    sock.abort();
+                }
+                slot.busy = false;
+                slot.conn_id = 0;
+                slot.pending_closed_cid = 0;
+                slot.closing = false;
+                slot.close_after_stash = false;
+                slot.eof_sent = false;
+                slot.tx_stash_off = 0;
+                slot.tx_stash_len = 0;
+            }
         }
 
         // Drain completed plain HTTP (:8080) & native PostgreSQL v3 (:5432) responses from `wasm-sys` CQ ring.

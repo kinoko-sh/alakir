@@ -8,6 +8,10 @@ idle_suspend_ms = 60_000
 [worker.api]
 crate = "katari-api"
 export = "api"
+routes = [
+  { host = "api.katari.app", path_prefix = "/health" },
+  { host = "api.katari.app", path_prefix = "/v1" },
+]
 limits = { max_fuel = 16_000_000, max_memory_kib = 2048, max_turns = 16, reply_timeout_ms = 3_500 }
 # GEMINI_API_KEY is intentionally omitted: worker.api can NEVER read it into Wasm memory.
 # Ring-3 tlsd injects it opaquely as `x-goog-api-key` on approved Gemini egress paths only.

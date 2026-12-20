@@ -2144,3 +2144,120 @@ impl<'a> Iterator for CmdBatchIter<'a> {
         decode_cmd(&self.buf[range])
     }
 }
+
+/// Maximum ACME HTTP-01 challenge token length (RFC 8555 base64url token).
+pub const MAX_ACME_TOKEN_LEN: usize = 128;
+/// Maximum ACME HTTP-01 key authorization length (`<token>.<thumbprint>`).
+pub const MAX_ACME_KEY_AUTH_LEN: usize = 256;
+
+/// Validate an ACME HTTP-01 challenge token (1..=128 URL-safe RFC 8555 characters).
+pub fn is_valid_acme_token(tok: &[u8]) -> bool {
+    !tok.is_empty()
+        && tok.len() <= MAX_ACME_TOKEN_LEN
+        && tok
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validate an ACME HTTP-01 key authorization value (`1..=256`, base64url + `.`).
+pub fn is_valid_acme_key_auth(val: &[u8]) -> bool {
+    !val.is_empty()
+        && val.len() <= MAX_ACME_KEY_AUTH_LEN
+        && val
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Decoded `INGRESS_CTL_APP_SYNC_ROUTE` payload sent from `tlsd` -> `ingressd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedIngressRoute<'a> {
+    pub app: &'a [u8],
+    pub object: &'a [u8],
+    pub host: &'a [u8],
+    pub path_prefix: &'a [u8],
+}
+
+/// Encode `INGRESS_CTL_APP_SYNC_ROUTE` payload (`[app_len:u8 | obj_len:u8 | host_len:u8 | path_len:u8 | app | obj | host | path]`).
+pub fn encode_ingress_route_ctl(
+    buf: &mut [u8],
+    app: &[u8],
+    object: &[u8],
+    host: &[u8],
+    path_prefix: &[u8],
+) -> Option<usize> {
+    if !is_valid_app_name(app)
+        || !is_valid_app_name(object)
+        || !crate::is_valid_hostname(host)
+        || !crate::is_valid_route_path_prefix(path_prefix)
+    {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(u8::try_from(app.len()).ok()?)?;
+    w.u8(u8::try_from(object.len()).ok()?)?;
+    w.u8(u8::try_from(host.len()).ok()?)?;
+    w.u8(u8::try_from(path_prefix.len()).ok()?)?;
+    w.bytes(app)?;
+    w.bytes(object)?;
+    w.bytes(host)?;
+    w.bytes(path_prefix)?;
+    Some(w.finish())
+}
+
+/// Decode `INGRESS_CTL_APP_SYNC_ROUTE` payload with exact length & canonical route grammar checks.
+pub fn decode_ingress_route_ctl(buf: &[u8]) -> Option<DecodedIngressRoute<'_>> {
+    let mut r = WireReader::new(buf);
+    let alen = r.u8()? as usize;
+    let olen = r.u8()? as usize;
+    let hlen = r.u8()? as usize;
+    let plen = r.u8()? as usize;
+    if hlen == 0 || hlen > 253 || plen == 0 || plen > 128 {
+        return None;
+    }
+    let app = r.bytes(alen)?;
+    let object = r.bytes(olen)?;
+    let host = r.bytes(hlen)?;
+    let path_prefix = r.bytes(plen)?;
+    r.finish_exact()?;
+    if !is_valid_app_name(app)
+        || !is_valid_app_name(object)
+        || !crate::is_valid_hostname(host)
+        || !crate::is_valid_route_path_prefix(path_prefix)
+    {
+        return None;
+    }
+    Some(DecodedIngressRoute {
+        app,
+        object,
+        host,
+        path_prefix,
+    })
+}
+
+/// Encode `INGRESS_CTL_SET_ACME` payload (`[tok_len:u8 | val_len:u16 | tok | val]`).
+/// When `key_auth` is empty, represents deletion (`arg == 0`).
+pub fn encode_ingress_acme_ctl(buf: &mut [u8], token: &[u8], key_auth: &[u8]) -> Option<usize> {
+    if !is_valid_acme_token(token) || (!key_auth.is_empty() && !is_valid_acme_key_auth(key_auth)) {
+        return None;
+    }
+    let mut w = WireWriter::new(buf);
+    w.u8(u8::try_from(token.len()).ok()?)?;
+    w.u16(u16::try_from(key_auth.len()).ok()?)?;
+    w.bytes(token)?;
+    w.bytes(key_auth)?;
+    Some(w.finish())
+}
+
+/// Decode `INGRESS_CTL_SET_ACME` payload with exact length & character validation.
+pub fn decode_ingress_acme_ctl(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut r = WireReader::new(buf);
+    let tlen = r.u8()? as usize;
+    let vlen = r.u16()? as usize;
+    let token = r.bytes(tlen)?;
+    let key_auth = r.bytes(vlen)?;
+    r.finish_exact()?;
+    if !is_valid_acme_token(token) || (!key_auth.is_empty() && !is_valid_acme_key_auth(key_auth)) {
+        return None;
+    }
+    Some((token, key_auth))
+}

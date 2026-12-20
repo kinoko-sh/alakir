@@ -299,6 +299,8 @@ def get_rss_mib(pid: int) -> float:
 
 def boot_qemu(disk_img: str):
     http_port = free_port()
+    pub_http_port = free_port()
+    pub_https_port = free_port()
     admin_port = free_port()
     pg_port = free_port()
     cmd = [
@@ -316,6 +318,8 @@ def boot_qemu(disk_img: str):
         "-netdev", (
             f"user,id=n0,"
             f"hostfwd=tcp:127.0.0.1:{http_port}-:8080,"
+            f"hostfwd=tcp:127.0.0.1:{pub_http_port}-:80,"
+            f"hostfwd=tcp:127.0.0.1:{pub_https_port}-:443,"
             f"hostfwd=tcp:127.0.0.1:{admin_port}-:8443,"
             f"hostfwd=tcp:127.0.0.1:{pg_port}-:5432"
         ),
@@ -345,7 +349,7 @@ def boot_qemu(disk_img: str):
                 break
         except Exception:
             time.sleep(0.05)
-    return proc, http_port, admin_port, pg_port, logs
+    return proc, http_port, pub_http_port, pub_https_port, admin_port, pg_port, logs
 
 def pct(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
@@ -470,9 +474,9 @@ with open(bundle_path, "rb") as f:
 proc = None
 try:
     print("==> Boot #1: Starting 4-core HVF AlakirOS (-m 128M)...", flush=True)
-    proc, http_port, admin_port, pg_port, logs = boot_qemu(disk_img)
+    proc, http_port, pub_http_port, pub_https_port, admin_port, pg_port, logs = boot_qemu(disk_img)
     rss_boot = get_rss_mib(proc.pid)
-    print(f"    Booted! http={http_port} admin={admin_port} pg={pg_port} qemu_rss={rss_boot:.1f} MiB", flush=True)
+    print(f"    Booted! http={http_port} pub80={pub_http_port} pub443={pub_https_port} admin={admin_port} pg={pg_port} qemu_rss={rss_boot:.1f} MiB", flush=True)
 
     # Configure S3, egress hosts, secrets, and deploy katari ALKRAP01 v2 bundle
     assert https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=f"10.0.2.2:{s3.port}".encode())[0] == 200
@@ -498,6 +502,44 @@ try:
     print("==> Functional verification of all 15 katari-api endpoints...", flush=True)
     st, _, rb = http_req(http_port, "GET", "/w/katari/api/health")
     assert st == 200 and json.loads(rb)["ok"] is True, f"health pre-init: {st} {rb!r}"
+
+    # Slice 21: Verify public HTTPS :443 (`https://api.katari.app/health` & `/v1/auth/dev`) + :80 308 + 421!
+    with open(f"{pki_dir}/katari_api.pem", "rb") as f:
+        k_cert = f.read()
+    with open(f"{pki_dir}/katari_api.key.pem", "rb") as f:
+        k_key = f.read()
+    assert https_mtls_req(admin_port, "PUT", "/admin/certs/api.katari.app", admin_cert, admin_key, body=k_cert + k_key)[0] == 200
+    st308, rh308, _ = http_req(pub_http_port, "GET", "/v1/entitlement", headers={"Host": "api.katari.app"})
+    assert st308 == 308 and rh308.get("location") == "https://api.katari.app/v1/entitlement", f":80 redirect failed: {st308} {rh308}"
+    def pub_https_katari(method: str, path: str, host_hdr: str = "api.katari.app", body: bytes = b"") -> tuple[int, bytes]:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_verify_locations(cafile=f"{pki_dir}/ca.pem")
+        ctx.check_hostname = True
+        with socket.create_connection(("127.0.0.1", pub_https_port), timeout=10.0) as raw:
+            with ctx.wrap_socket(raw, server_hostname="api.katari.app") as tls:
+                req = (
+                    f"{method} {path} HTTP/1.1\r\n"
+                    f"Host: {host_hdr}\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + body
+                tls.sendall(req)
+                out = b""
+                while True:
+                    c = tls.recv(8192)
+                    if not c:
+                        break
+                    out += c
+        sep = out.find(b"\r\n\r\n")
+        assert sep != -1
+        code = int(out[:sep].split(b" ", 2)[1])
+        return code, out[sep + 4 :]
+    st_kh, rb_kh = pub_https_katari("GET", "/health")
+    assert st_kh == 200 and json.loads(rb_kh)["ok"] is True, f":443 /health failed: {st_kh} {rb_kh!r}"
+    st_k421, _ = pub_https_katari("GET", "/health", host_hdr="evil.example")
+    assert st_k421 == 421, f":443 domain fronting must 421, got {st_k421}"
+    print("    Public HTTPS :443 (https://api.katari.app/health -> 200, :80 -> 308, SNI!=Host -> 421) OK!", flush=True)
 
     st, _, rb = http_req(http_port, "POST", "/w/katari/api/v1/admin/init", headers={"X-Admin-Key": "wrong"})
     assert st == 401, f"bad admin key must 401: {st}"
@@ -790,7 +832,7 @@ try:
 
     # ==================== BOOT #2: COLD REBOOT RECOVERY ====================
     print("==> Boot #2: Cold reboot from SAME VirtIO-Blk disk + persistent S3...", flush=True)
-    proc, http_port, admin_port, pg_port, logs2 = boot_qemu(disk_img)
+    proc, http_port, pub_http_port, pub_https_port, admin_port, pg_port, logs2 = boot_qemu(disk_img)
     assert https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=f"10.0.2.2:{s3.port}".encode())[0] == 200
     for k, v in [("JWT_SECRET", JWT_SECRET), ("ADMIN_API_KEY", ADMIN_KEY), ("DEV_AUTH_SECRET", DEV_SECRET), ("GEMINI_API_KEY", GEMINI_SECRET)]:
         assert https_mtls_req(admin_port, "PUT", f"/admin/secrets/katari/{k}", admin_cert, admin_key, body=v.encode())[0] == 200

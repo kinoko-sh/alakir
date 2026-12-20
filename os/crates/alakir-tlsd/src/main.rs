@@ -21,6 +21,7 @@ mod session;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::panic::PanicInfo;
@@ -32,25 +33,31 @@ use alakir_os_abi::{
     CMD_ERR_IO, CMD_ERR_NOT_FOUND, CMD_ERR_TIMEOUT, EGRESS_METHOD_HEAD, EGRESS_TARGET_S3,
     MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN,
     MAX_PEER_MSG_LEN, WorkerCapReq, decode_egress_wire, decode_worker_cap_req, encode_cluster_cfg,
-    encode_egress_done, encode_http_wire, encode_peer_msg, find_http_header_end,
-    format_s3_app_bundle_path, is_valid_app_name, parse_http_request_head_with_max_body,
+    encode_egress_done, encode_http_wire, encode_ingress_acme_ctl, encode_ingress_route_ctl,
+    encode_peer_msg, find_http_header_end, format_s3_app_bundle_path, is_valid_acme_key_auth,
+    is_valid_acme_token, is_valid_app_name, is_valid_hostname, normalize_dns_host,
+    parse_http_request_head_with_max_body,
 };
 use alakir_ring::{
     ACK_OK, DEPLOY_OP_ABORT, DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE,
-    DEPLOY_SHM_MAX_BUNDLE, DeployShm, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES,
-    NetCqProducer, NetSqConsumer, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES,
-    TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
-    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_ACK,
-    TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, INGRESS_CTL_APP_SYNC_BEGIN, INGRESS_CTL_APP_SYNC_ROUTE,
+    INGRESS_CTL_SET_ACME, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer,
+    NetSqConsumer, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE,
+    TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
+    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_OPEN_SERVER_PUBLIC_HTTPS,
+    TLS_NET_RX_DATA, TLS_NET_RX_EOF, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP,
+    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
-    NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_NET,
-    TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0,
-    TLSD_CAP_SHM_WCAP1, TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr,
-    WASM_TLSD_BADGE, WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
+    INGRESS_TLSD_BADGE, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP,
+    TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_INGRESS, TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0,
+    TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0, TLSD_CAP_SHM_WCAP1,
+    TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, VirtAddr, WASM_TLSD_BADGE,
+    WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::{
-    build_mtls_client_config, build_mtls_server_config, build_tls_client_config, seed_rng,
+    MAX_PUBLIC_CERT_PEM_BYTES, SniCertResolver, build_mtls_client_config,
+    build_mtls_server_config, build_tls_client_config, crypto_provider, seed_rng,
     set_wall_clock_secs,
 };
 use zeroize::Zeroize;
@@ -61,9 +68,10 @@ use crate::caps::{
 };
 
 use crate::deploy::{
-    ActiveDeploy, BootReloadState, DEPLOY_PHASE_TIMEOUT_MS, DEPLOY_QUARANTINE_TIMEOUT_MS,
-    DeployPhase, FenceWaitAbort, PendingAppInspect, ack_code_label, deploy_prepare_timeout_ms,
-    format_app_status_line, list_worker_apps, map_ack_code_to_http, notify_workers,
+    ActiveDeploy, AppRouteEntry, BootReloadState, DEPLOY_PHASE_TIMEOUT_MS,
+    DEPLOY_QUARANTINE_TIMEOUT_MS, DeployPhase, FenceWaitAbort, PendingAppInspect, ack_code_label,
+    deploy_prepare_timeout_ms, exceeds_global_route_limit, format_app_status_line,
+    has_cross_app_route_conflict, list_worker_apps, map_ack_code_to_http, notify_workers,
     publish_deploy_seqlock, quarantine_stale_workers, read_worker_app_slot, reply_admin_session,
     send_internal_wasm_http, start_bundle_publish, validate_incoming_bundle, workers_caught_up,
     workers_have_app_version,
@@ -71,11 +79,12 @@ use crate::deploy::{
 use crate::session::{
     ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer, BUNDLE_S3_TIMEOUT_MS,
     CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT, MAX_ADMIN_HEADER_BYTES,
-    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE,
-    MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR, S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession,
-    build_signed_s3_http_head, build_signed_s3_http_request, has_cross_site_browser_headers,
-    node_identity, parse_ipv4_port, push_egress_done, push_net_cq_or_queue,
-    try_parse_http_response, try_parse_http_response_max, try_take_http_response_in_place,
+    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_PUBLIC_HTTPS_SESSIONS, MAX_TLS_SESSIONS,
+    MAX_TX_PLAIN_QUEUE, MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR, PUBLIC_HTTPS_TIMEOUT_MS,
+    S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession, build_signed_s3_http_head,
+    build_signed_s3_http_request, has_cross_site_browser_headers, node_identity, parse_ipv4_port,
+    push_egress_done, push_net_cq_or_queue, try_parse_http_response, try_parse_http_response_max,
+    try_take_http_response_in_place,
 };
 
 pub(crate) const TAG: &str = "EL0[tlsd]";
@@ -91,6 +100,7 @@ const SHM_WACK0_VA: VirtAddr = VirtAddr(0x0330_0000);
 const SHM_WACK1_VA: VirtAddr = VirtAddr(0x0331_0000);
 const SHM_WCAP0_VA: VirtAddr = VirtAddr(0x0340_0000);
 const SHM_WCAP1_VA: VirtAddr = VirtAddr(0x0350_0000);
+const SHM_INGRESS_VA: VirtAddr = VirtAddr(0x0360_0000);
 
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
 
@@ -112,6 +122,9 @@ fn alloc_egress_conn_id(next: &mut u64) -> u64 {
 }
 
 const MAX_PENDING_WORKER_CAP_CQ: usize = 16;
+const INITIAL_INGRESS_TX_CREDIT: usize = 16 * 1024;
+const MAX_PENDING_INGRESS_CTL: usize = 96;
+const MAX_PENDING_INGRESS_STREAM: usize = 64;
 
 /// Zero-allocation error reply + zeroizing payload reply queued for `SHM_TLS_WORKER{0,1}` CQ.
 enum WorkerCapReply {
@@ -151,14 +164,121 @@ fn abort_session_by_id(sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS], ci
     }
 }
 
+fn push_ingress_ctl(pending: &mut VecDeque<TlsNetRec>, rec: TlsNetRec) -> bool {
+    if pending.len() >= MAX_PENDING_INGRESS_CTL || pending.try_reserve(1).is_err() {
+        return false;
+    }
+    pending.push_back(rec);
+    true
+}
+
+fn push_ingress_stream(pending: &mut VecDeque<TlsNetRec>, rec: TlsNetRec) -> bool {
+    if pending.len() >= MAX_PENDING_INGRESS_STREAM || pending.try_reserve(1).is_err() {
+        return false;
+    }
+    pending.push_back(rec);
+    true
+}
+
+fn push_ingress_closed(pending: &mut VecDeque<TlsNetRec>, cid: u64) {
+    if cid == 0 {
+        return;
+    }
+    let open_still_queued = pending
+        .iter()
+        .any(|r| r.conn_id == cid && r.op == TLS_NET_OPEN_SERVER_PUBLIC_HTTPS);
+    if open_still_queued {
+        pending.retain(|r| r.conn_id != cid);
+        return;
+    }
+    pending.retain(|r| !(r.conn_id == cid && matches!(r.op, TLS_NET_RX_DATA | TLS_NET_RX_EOF)));
+    if pending.try_reserve(1).is_ok() {
+        pending.push_back(TlsNetRec::ctrl(cid, TLS_NET_CLOSED, 0));
+    }
+}
+
+fn quarantine_ingressd(
+    ingress_dead: &mut bool,
+    sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
+    pending_ctl: &mut VecDeque<TlsNetRec>,
+    pending_stream: &mut VecDeque<TlsNetRec>,
+    reason: &str,
+) {
+    if !*ingress_dead {
+        uprintln!("{TAG}: quarantining ingressd ({reason}) -- closing :443 sessions");
+    }
+    *ingress_dead = true;
+    pending_ctl.clear();
+    pending_stream.clear();
+    for sess in sessions.iter_mut().flatten() {
+        if sess.role == TlsRole::ServerPublicHttps {
+            sess.closing = true;
+            sess.ingress_opened = false;
+            sess.abort_tx();
+            sess.rx_plain.zeroize();
+            sess.rx_plain.clear();
+        }
+    }
+}
+
+fn queue_app_routes_sync(
+    pending_ctl: &mut VecDeque<TlsNetRec>,
+    app: &str,
+    routes: &[AppRouteEntry],
+) -> bool {
+    let mut encoded: Vec<TlsNetRec> = Vec::new();
+    if encoded.try_reserve_exact(routes.len()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; TLS_CHUNK_BYTES];
+    for (obj, host, prefix) in routes {
+        if let Some(n) = encode_ingress_route_ctl(
+            &mut buf,
+            app.as_bytes(),
+            obj.as_bytes(),
+            host.as_bytes(),
+            prefix.as_bytes(),
+        ) {
+            encoded.push(TlsNetRec::with_data(
+                0,
+                INGRESS_CTL_APP_SYNC_ROUTE,
+                0,
+                &buf[..n],
+            ));
+        }
+    }
+    if encoded.len() != routes.len() {
+        uprintln!(
+            "{TAG}: WARN dropped {} unencodable route(s) for '{app}' during ingress sync",
+            routes.len().saturating_sub(encoded.len())
+        );
+    }
+    let total = 1usize.saturating_add(encoded.len());
+    if pending_ctl.len().saturating_add(total) > MAX_PENDING_INGRESS_CTL
+        || pending_ctl.try_reserve(total).is_err()
+    {
+        return false;
+    }
+    pending_ctl.push_back(TlsNetRec::with_data(
+        0,
+        INGRESS_CTL_APP_SYNC_BEGIN,
+        encoded.len() as u32,
+        app.as_bytes(),
+    ));
+    for rec in encoded {
+        pending_ctl.push_back(rec);
+    }
+    true
+}
+
 fn run(boot_cfg: u64) -> Result<(), SysError> {
-    // Full 32-slot zero-MMIO self-check, empty slots 11..32 check, + DMA/Root denial checks.
+    // Full 32-slot zero-MMIO self-check, empty slots 13..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
         TAG,
-        11,
+        13,
         true,
         VirtAddr(0x0050_0000),
-        VirtAddr(0x0360_0000),
+        VirtAddr(0x0370_0000),
         VirtAddr(0x0070_0000),
     )?;
 
@@ -187,9 +307,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let srv_cfg = build_mtls_server_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
     let cli_cfg = build_mtls_client_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
     let egress_cli_cfg = build_tls_client_config(CA_DER).map_err(|_| SysError::Fault)?;
+    let public_crypto_provider = crypto_provider();
+    let sni_store = Arc::new(SniCertResolver::new());
 
     let net_chan = user::map_shared_typed::<NetTlsChannel>(TLSD_CAP_SHM_NET, SHM_NET_VA)?;
     let (mut net_sq, mut net_cq) = unsafe { NetTlsChannel::split_tlsd(net_chan) };
+
+    let ingress_chan =
+        user::map_shared_typed::<NetTlsChannel>(TLSD_CAP_SHM_INGRESS, SHM_INGRESS_VA)?;
+    let (mut ingress_sq, mut ingress_cq) = unsafe { NetTlsChannel::split_netd(ingress_chan) };
+    let mut pending_ingress_ctl: VecDeque<TlsNetRec> = VecDeque::new();
+    let mut pending_ingress_stream: VecDeque<TlsNetRec> = VecDeque::new();
+    let mut ingress_dead = false;
+    let mut app_routes: BTreeMap<String, Vec<AppRouteEntry>> = BTreeMap::new();
 
     let wasm_chan = user::map_shared_typed::<NetWasmChannel>(TLSD_CAP_SHM_WASM, SHM_WASM_VA)?;
     let (mut wasm_sq, mut wasm_cq) = unsafe { NetWasmChannel::split_client(wasm_chan) };
@@ -252,6 +382,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     loop {
         let mut did_work = false;
         let mut notify_wasm = false;
+        let mut notify_ingress = false;
         let mut notify_worker = [false; WORKER_COUNT];
         let now_ms = user::clock_ms();
         set_wall_clock_secs(user::wall_clock_ms() / 1000);
@@ -491,7 +622,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             };
                         } else {
                             match validate_incoming_bundle(&deploy_pubkey, app.as_bytes(), &body) {
-                                Ok(valid)
+                                Ok(mut valid)
                                     if valid.version == floor.version
                                         && valid.format == floor.format
                                         && valid.body_sha256 == floor.body_sha256 =>
@@ -509,40 +640,58 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                         };
                                     } else if worker_dead.iter().all(|&d| d) {
                                         boot_reload = BootReloadState::Done;
-                                    } else if let Some((pseq, phase)) = start_bundle_publish(
-                                        deploy_shm,
-                                        &mut deploy_seqlock,
-                                        &app,
-                                        valid.version,
-                                        valid.object_count,
-                                        body,
-                                        false,
-                                    ) {
-                                        let _ = notify_workers(&mut worker_dead);
-                                        let deploy_num = next_deploy_num;
-                                        next_deploy_num = next_deploy_num.wrapping_add(1).max(1);
-                                        active_deploy = Some(ActiveDeploy {
-                                            conn_id: 0,
-                                            is_boot_reload: true,
-                                            deploy_num,
-                                            phase_seq: pseq,
-                                            phase,
-                                            app,
-                                            version: valid.version,
-                                            format: valid.format,
-                                            body_sha256: valid.body_sha256,
-                                            object_count: valid.object_count,
-                                            cap_policy: valid.cap_policy,
-                                            phase_started_ms: now_ms,
-                                        });
-                                        boot_reload = BootReloadState::Deploying {
-                                            pending: next_pending,
-                                        };
                                     } else {
-                                        boot_reload = BootReloadState::Queue {
-                                            pending: next_pending,
-                                            retry_at_ms: now_ms,
-                                        };
+                                        if has_cross_app_route_conflict(
+                                            &app_routes,
+                                            &app,
+                                            &valid.routes,
+                                        ) || exceeds_global_route_limit(
+                                            &app_routes,
+                                            &app,
+                                            &valid.routes,
+                                        ) {
+                                            uprintln!(
+                                                "{TAG}: WARN cold-reboot '{app}' v{} routes conflict or exceed global cap -- skipping public routes",
+                                                valid.version
+                                            );
+                                            valid.routes.clear();
+                                        }
+                                        if let Some((pseq, phase)) = start_bundle_publish(
+                                            deploy_shm,
+                                            &mut deploy_seqlock,
+                                            &app,
+                                            valid.version,
+                                            valid.object_count,
+                                            body,
+                                            false,
+                                        ) {
+                                            let _ = notify_workers(&mut worker_dead);
+                                            let deploy_num = next_deploy_num;
+                                            next_deploy_num = next_deploy_num.wrapping_add(1).max(1);
+                                            active_deploy = Some(ActiveDeploy {
+                                                conn_id: 0,
+                                                is_boot_reload: true,
+                                                deploy_num,
+                                                phase_seq: pseq,
+                                                phase,
+                                                app,
+                                                version: valid.version,
+                                                format: valid.format,
+                                                body_sha256: valid.body_sha256,
+                                                object_count: valid.object_count,
+                                                cap_policy: valid.cap_policy,
+                                                routes: valid.routes,
+                                                phase_started_ms: now_ms,
+                                            });
+                                            boot_reload = BootReloadState::Deploying {
+                                                pending: next_pending,
+                                            };
+                                        } else {
+                                            boot_reload = BootReloadState::Queue {
+                                                pending: next_pending,
+                                                retry_at_ms: now_ms,
+                                            };
+                                        }
                                     }
                                 }
                                 _ => {
@@ -1261,6 +1410,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         if let Some(slot) = app_policies.get_mut(&dep.app) {
                             slot.finish_commit();
                         }
+                        app_routes.insert(dep.app.clone(), dep.routes.clone());
+                        if !ingress_dead
+                            && !queue_app_routes_sync(
+                                &mut pending_ingress_ctl,
+                                &dep.app,
+                                &dep.routes,
+                            )
+                        {
+                            uprintln!(
+                                "{TAG}: WARN ingressd control queue full while syncing routes for '{}'",
+                                dep.app
+                            );
+                        }
                     } else if let Some(slot) = app_policies.get_mut(&dep.app) {
                         slot.abort_commit();
                     }
@@ -1353,7 +1515,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
         }
 
-        // 0a. Flush any deferred control/close records to `net_cq`.
+        // 0a. Flush any deferred control/close records to `net_cq` and `ingress_sq`.
         while let Some(front) = pending_net_cq.front().copied() {
             match net_cq.try_push(front) {
                 Ok(()) => {
@@ -1364,6 +1526,109 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("{TAG}: FAIL netd TLS CQ ring corrupt -- exiting loudly");
                     return Err(SysError::Fault);
+                }
+            }
+        }
+        if !ingress_dead {
+            while let Some(front) = pending_ingress_ctl.front().copied() {
+                match ingress_sq.try_push(front) {
+                    Ok(()) => {
+                        let _ = pending_ingress_ctl.pop_front();
+                        notify_ingress = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full | RingErr::TooLarge) => break,
+                    Err(RingErr::CorruptPeer) => {
+                        quarantine_ingressd(
+                            &mut ingress_dead,
+                            &mut sessions,
+                            &mut pending_ingress_ctl,
+                            &mut pending_ingress_stream,
+                            "SQ ring corrupt",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if !ingress_dead && pending_ingress_ctl.is_empty() {
+            while let Some(front) = pending_ingress_stream.front().copied() {
+                match ingress_sq.try_push(front) {
+                    Ok(()) => {
+                        let _ = pending_ingress_stream.pop_front();
+                        notify_ingress = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full | RingErr::TooLarge) => break,
+                    Err(RingErr::CorruptPeer) => {
+                        quarantine_ingressd(
+                            &mut ingress_dead,
+                            &mut sessions,
+                            &mut pending_ingress_ctl,
+                            &mut pending_ingress_stream,
+                            "SQ ring corrupt",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 0a2. Drain decrypted `:443` TX responses and close directives from `ingressd` (`SHM_TLS_INGRESS` CQ).
+        if !ingress_dead {
+            for _ in 0..TLS_RING_CAP {
+                let rec = match ingress_cq.try_pop() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(_) => {
+                        quarantine_ingressd(
+                            &mut ingress_dead,
+                            &mut sessions,
+                            &mut pending_ingress_ctl,
+                            &mut pending_ingress_stream,
+                            "CQ ring corrupt",
+                        );
+                        break;
+                    }
+                };
+                did_work = true;
+                let Some(sess) = sessions.iter_mut().flatten().find(|s| {
+                    s.conn_id == rec.conn_id
+                        && s.role == TlsRole::ServerPublicHttps
+                        && !s.closing
+                }) else {
+                    continue;
+                };
+                match rec.op {
+                    TLS_NET_TX_DATA => {
+                        let payload = rec.payload();
+                        if !payload.is_empty() && !sess.close_after_tx {
+                            let in_tlsd: usize = sess.tx_plain.iter().map(|v| v.len()).sum();
+                            if in_tlsd.saturating_add(payload.len()) > INITIAL_INGRESS_TX_CREDIT
+                                || sess.tx_plain.len() >= MAX_TX_PLAIN_QUEUE
+                                || sess.tx_plain.try_reserve(1).is_err()
+                            {
+                                sess.closing = true;
+                            } else {
+                                let mut v = Vec::new();
+                                if v.try_reserve_exact(payload.len()).is_err() {
+                                    sess.closing = true;
+                                } else {
+                                    v.extend_from_slice(payload);
+                                    sess.tx_plain.push_back(v);
+                                    sess.ingress_tx_received = sess
+                                        .ingress_tx_received
+                                        .saturating_add(payload.len() as u64);
+                                    sess.drive(self_node_id, &mut scratch);
+                                }
+                            }
+                        }
+                    }
+                    TLS_NET_CLOSE => {
+                        sess.close_after_tx = true;
+                        sess.drive(self_node_id, &mut scratch);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1725,7 +1990,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             did_work = true;
 
             match rec.op {
-                TLS_NET_OPEN_SERVER_PEER | TLS_NET_OPEN_SERVER_ADMIN => {
+                TLS_NET_OPEN_SERVER_PEER
+                | TLS_NET_OPEN_SERVER_ADMIN
+                | TLS_NET_OPEN_SERVER_PUBLIC_HTTPS => {
                     if rec.conn_id == 0 || (rec.conn_id & RESERVED_CONN_ID_MASK) != 0 {
                         push_net_cq_or_queue(
                             &mut net_cq,
@@ -1736,31 +2003,61 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                     let role = if rec.op == TLS_NET_OPEN_SERVER_PEER {
                         TlsRole::ServerPeer
-                    } else {
+                    } else if rec.op == TLS_NET_OPEN_SERVER_ADMIN {
                         TlsRole::ServerAdmin
+                    } else {
+                        TlsRole::ServerPublicHttps
                     };
                     if deploy_upload_conn == Some(rec.conn_id) {
                         deploy_upload_conn = None;
                     }
                     for s in &mut sessions {
-                        if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id) {
-                            *s = None;
+                        if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id)
+                            && let Some(old) = s.take()
+                            && old.role == TlsRole::ServerPublicHttps
+                            && old.ingress_opened
+                            && !ingress_dead
+                        {
+                            push_ingress_closed(&mut pending_ingress_stream, old.conn_id);
                         }
                     }
-                    let admin_cap_ok = role != TlsRole::ServerAdmin
-                        || sessions
-                            .iter()
-                            .flatten()
-                            .filter(|s| s.role == TlsRole::ServerAdmin)
-                            .count()
-                            < MAX_ADMIN_SESSIONS;
-                    let placed = if admin_cap_ok
-                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
-                        && let Some(sess) =
+                    let cap_ok = match role {
+                        TlsRole::ServerAdmin => {
+                            sessions
+                                .iter()
+                                .flatten()
+                                .filter(|s| s.role == TlsRole::ServerAdmin)
+                                .count()
+                                < MAX_ADMIN_SESSIONS
+                        }
+                        TlsRole::ServerPublicHttps => {
+                            !ingress_dead
+                                && sessions
+                                    .iter()
+                                    .flatten()
+                                    .filter(|s| s.role == TlsRole::ServerPublicHttps)
+                                    .count()
+                                    < MAX_PUBLIC_HTTPS_SESSIONS
+                        }
+                        _ => true,
+                    };
+                    let placed = if cap_ok && let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) {
+                        let new_sess = if role == TlsRole::ServerPublicHttps {
+                            TlsSession::new_server_public_https(
+                                rec.conn_id,
+                                public_crypto_provider.clone(),
+                                sni_store.clone(),
+                                now_ms,
+                            )
+                        } else {
                             TlsSession::new_server(rec.conn_id, role, srv_cfg.clone(), now_ms)
-                    {
-                        *dst = Some(sess);
-                        true
+                        };
+                        if let Some(sess) = new_sess {
+                            *dst = Some(sess);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -1788,8 +2085,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         if s.as_ref().is_some_and(|x| {
                             x.conn_id == rec.conn_id
                                 || matches!(x.role, TlsRole::ClientPeer { remote_node: r } if r == remote_node)
-                        }) {
-                            *s = None;
+                        }) && let Some(old) = s.take()
+                            && old.role == TlsRole::ServerPublicHttps
+                            && old.ingress_opened
+                            && !ingress_dead
+                        {
+                            push_ingress_closed(&mut pending_ingress_stream, old.conn_id);
                         }
                     }
                     let placed = if let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
@@ -1860,6 +2161,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         break;
                     }
                 }
+                TLS_NET_RX_EOF => {
+                    if let Some(sess) = sessions
+                        .iter_mut()
+                        .flatten()
+                        .find(|s| s.conn_id == rec.conn_id)
+                    {
+                        if sess.authed.is_none() {
+                            sess.closing = true;
+                        } else if sess.role == TlsRole::ServerPublicHttps {
+                            sess.peer_rx_eof = true;
+                        }
+                    }
+                }
                 TLS_NET_TX_ACK => {
                     if let Some(sess) = sessions
                         .iter_mut()
@@ -1881,6 +2195,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             && let Some(mut sess) = s.take()
                         {
                             match sess.role {
+                                TlsRole::ServerPublicHttps => {
+                                    if sess.ingress_opened && !ingress_dead {
+                                        push_ingress_closed(
+                                            &mut pending_ingress_stream,
+                                            sess.conn_id,
+                                        );
+                                    }
+                                }
                                 TlsRole::ClientEgress { host_io_id } if !sess.egress_replied => {
                                     // Clear TX queues so full `tx_cipher` cannot block decrypting buffered RX!
                                     sess.abort_tx();
@@ -2377,6 +2699,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 };
                 if (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
                     || (sess.role == TlsRole::ServerAdmin && elapsed >= admin_timeout)
+                    || (sess.role == TlsRole::ServerPublicHttps
+                        && elapsed >= PUBLIC_HTTPS_TIMEOUT_MS)
                     || (matches!(sess.role, TlsRole::ClientEgress { .. })
                         && elapsed >= EGRESS_TIMEOUT_MS)
                     || (matches!(sess.role, TlsRole::ClientS3Bundle { .. })
@@ -2402,6 +2726,82 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 sess.rx_plain = Vec::new();
                 sess.rx_plain_cap = 0;
                 sess.closing = true;
+            }
+
+            // Handle authenticated public HTTPS (`:443`) stream shuttle <-> `ingressd` (ZERO HTTP parsing in `tlsd`!).
+            if !sess.closing && sess.authed == Some(AuthedPeer::PublicHttps) {
+                if ingress_dead {
+                    sess.closing = true;
+                } else if !sess.ingress_opened {
+                    if let Some(sni) = sess.captured_sni.as_ref().and_then(|c| c.get())
+                        && pending_ingress_stream.len() < 48
+                        && push_ingress_stream(
+                            &mut pending_ingress_stream,
+                            TlsNetRec::with_data(
+                                sess.conn_id,
+                                TLS_NET_OPEN_SERVER_PUBLIC_HTTPS,
+                                0,
+                                sni.as_bytes(),
+                            ),
+                        )
+                    {
+                        sess.ingress_opened = true;
+                        did_work = true;
+                    } else {
+                        sess.closing = true;
+                    }
+                }
+                if !sess.closing && sess.ingress_opened {
+                    while !sess.rx_plain.is_empty() && pending_ingress_stream.len() < 32 {
+                        let take = sess.rx_plain.len().min(TLS_CHUNK_BYTES);
+                        if !push_ingress_stream(
+                            &mut pending_ingress_stream,
+                            TlsNetRec::with_data(
+                                sess.conn_id,
+                                TLS_NET_RX_DATA,
+                                0,
+                                &sess.rx_plain[..take],
+                            ),
+                        ) {
+                            break;
+                        }
+                        sess.rx_plain[..take].zeroize();
+                        sess.rx_plain.drain(..take);
+                        did_work = true;
+                        if sess.rx_plain.is_empty() && !sess.rx_cipher.is_empty() {
+                            sess.drive(self_node_id, &mut scratch);
+                        }
+                    }
+                    if (sess.peer_rx_eof || sess.peer_closed)
+                        && sess.rx_cipher.is_empty()
+                        && sess.rx_plain.is_empty()
+                        && !sess.ingress_eof_sent
+                        && push_ingress_stream(
+                            &mut pending_ingress_stream,
+                            TlsNetRec::ctrl(sess.conn_id, TLS_NET_RX_EOF, 0),
+                        )
+                    {
+                        sess.ingress_eof_sent = true;
+                        did_work = true;
+                    }
+                    // Replenish TX credit back to `ingressd` as plaintext chunks encrypt into TLS records.
+                    let in_tlsd: u64 = sess.tx_plain.iter().map(|v| v.len() as u64).sum();
+                    let drained = sess.ingress_tx_received.saturating_sub(in_tlsd);
+                    let ack_delta = drained.saturating_sub(sess.ingress_tx_acked);
+                    if (ack_delta >= 4096 || (ack_delta > 0 && in_tlsd == 0))
+                        && pending_ingress_ctl.len() < MAX_PENDING_INGRESS_CTL
+                    {
+                        let send_ack = ack_delta.min(u32::MAX as u64) as u32;
+                        if push_ingress_ctl(
+                            &mut pending_ingress_ctl,
+                            TlsNetRec::ctrl(sess.conn_id, TLS_NET_TX_ACK, send_ack),
+                        ) {
+                            sess.ingress_tx_acked =
+                                sess.ingress_tx_acked.saturating_add(u64::from(send_ack));
+                            did_work = true;
+                        }
+                    }
+                }
             }
 
             // Process decrypted application plaintext.
@@ -2483,6 +2883,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                         Ok((method, path, cl)) => {
                                             let is_deploy = method == b"POST"
                                                 && path.starts_with(b"/admin/deploy/");
+                                            let is_cert_put = method == b"PUT"
+                                                && path.starts_with(b"/admin/certs/");
+                                            let max_non_deploy = if is_cert_put {
+                                                MAX_PUBLIC_CERT_PEM_BYTES
+                                            } else {
+                                                MAX_HTTP_REQ_BODY_LEN
+                                            };
                                             let total_needed = hdr_end + cl;
 
                                             // Pre-body admission: reject oversize non-deploy bodies,
@@ -2491,7 +2898,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             // BEFORE allocating or buffering up to 248 KiB!
                                             let mut early_err: Option<(u16, &'static [u8])> = None;
                                             let mut need_reserve = false;
-                                            if !is_deploy && cl > MAX_HTTP_REQ_BODY_LEN {
+                                            if !is_deploy && cl > max_non_deploy {
                                                 early_err = Some((413, b"payload too large\n"));
                                             } else if sess.rx_plain.len() > total_needed {
                                                 early_err = Some((400, b"bad request\n"));
@@ -2512,9 +2919,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         ));
                                                     } else if active_deploy.is_some()
                                                         || fence_wait.is_some()
-                                                        || matches!(
+                                                        || !matches!(
                                                             boot_reload,
-                                                            BootReloadState::FetchingBundle { .. }
+                                                            BootReloadState::Idle
+                                                                | BootReloadState::Done
                                                         )
                                                         || !workers_caught_up(
                                                             wacks,
@@ -2808,6 +3216,176 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"bad secret path\n",
                                                         );
                                                     }
+                                                } else if method == b"GET"
+                                                    && path == b"/admin/certs"
+                                                {
+                                                    let mut out = String::new();
+                                                    for h in sni_store.list_hosts() {
+                                                        out.push_str(&h);
+                                                        out.push('\n');
+                                                    }
+                                                    sess.queue_admin_reply(200, out.as_bytes());
+                                                } else if let Some(host_bytes) =
+                                                    path.strip_prefix(b"/admin/certs/")
+                                                {
+                                                    let mut norm = [0u8; 253];
+                                                    if !host_bytes.contains(&b':')
+                                                        && let Some(hlen) =
+                                                            normalize_dns_host(host_bytes, &mut norm)
+                                                        && is_valid_hostname(&norm[..hlen])
+                                                        && let Ok(host_s) =
+                                                            core::str::from_utf8(&norm[..hlen])
+                                                    {
+                                                        if method == b"PUT" {
+                                                            match sni_store.insert_pem(host_s, body)
+                                                            {
+                                                                Ok(()) => {
+                                                                    uprintln!(
+                                                                        "{TAG}: installed public TLS cert for SNI '{host_s}'"
+                                                                    );
+                                                                    sess.queue_admin_reply(
+                                                                        200,
+                                                                        b"cert installed\n",
+                                                                    );
+                                                                }
+                                                                Err("cert store full") => {
+                                                                    sess.queue_admin_reply(
+                                                                        507,
+                                                                        b"cert store full\n",
+                                                                    );
+                                                                }
+                                                                Err(msg) => {
+                                                                    let m = format!("{msg}\n");
+                                                                    sess.queue_admin_reply(
+                                                                        400,
+                                                                        m.as_bytes(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else if method == b"DELETE" {
+                                                            if !body.is_empty() {
+                                                                sess.queue_admin_reply(
+                                                                    400,
+                                                                    b"unexpected body\n",
+                                                                );
+                                                            } else if sni_store.remove(host_s) {
+                                                                uprintln!(
+                                                                    "{TAG}: deleted public TLS cert for SNI '{host_s}'"
+                                                                );
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"cert deleted\n",
+                                                                );
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    404,
+                                                                    b"cert not found\n",
+                                                                );
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                405,
+                                                                b"method not allowed\n",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            400,
+                                                            b"bad cert host\n",
+                                                        );
+                                                    }
+                                                } else if let Some(tok_bytes) =
+                                                    path.strip_prefix(b"/admin/acme/")
+                                                {
+                                                    if !is_valid_acme_token(tok_bytes) {
+                                                        sess.queue_admin_reply(
+                                                            400,
+                                                            b"bad acme token\n",
+                                                        );
+                                                    } else if method == b"PUT" {
+                                                        let val = body
+                                                            .strip_suffix(b"\r\n")
+                                                            .or_else(|| body.strip_suffix(b"\n"))
+                                                            .unwrap_or(body);
+                                                        let mut buf = [0u8; TLS_CHUNK_BYTES];
+                                                        if ingress_dead {
+                                                            sess.queue_admin_reply(
+                                                                503,
+                                                                b"ingress unavailable\n",
+                                                            );
+                                                        } else if is_valid_acme_key_auth(val)
+                                                            && let Some(n) = encode_ingress_acme_ctl(
+                                                                &mut buf, tok_bytes, val,
+                                                            )
+                                                        {
+                                                            if push_ingress_ctl(
+                                                                &mut pending_ingress_ctl,
+                                                                TlsNetRec::with_data(
+                                                                    0,
+                                                                    INGRESS_CTL_SET_ACME,
+                                                                    1,
+                                                                    &buf[..n],
+                                                                ),
+                                                            ) {
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"acme challenge set\n",
+                                                                );
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    503,
+                                                                    b"ingress queue busy\n",
+                                                                );
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad acme key authorization\n",
+                                                            );
+                                                        }
+                                                    } else if method == b"DELETE" {
+                                                        let mut buf = [0u8; TLS_CHUNK_BYTES];
+                                                        if ingress_dead {
+                                                            sess.queue_admin_reply(
+                                                                503,
+                                                                b"ingress unavailable\n",
+                                                            );
+                                                        } else if let Some(n) =
+                                                            encode_ingress_acme_ctl(
+                                                                &mut buf, tok_bytes, b"",
+                                                            )
+                                                        {
+                                                            if push_ingress_ctl(
+                                                                &mut pending_ingress_ctl,
+                                                                TlsNetRec::with_data(
+                                                                    0,
+                                                                    INGRESS_CTL_SET_ACME,
+                                                                    0,
+                                                                    &buf[..n],
+                                                                ),
+                                                            ) {
+                                                                sess.queue_admin_reply(
+                                                                    200,
+                                                                    b"acme challenge deleted\n",
+                                                                );
+                                                            } else {
+                                                                sess.queue_admin_reply(
+                                                                    503,
+                                                                    b"ingress queue busy\n",
+                                                                );
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad acme token\n",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            405,
+                                                            b"method not allowed\n",
+                                                        );
+                                                    }
                                                 } else if method == b"GET" && path == b"/admin/workers" {
                                                     // Note: worker counters are untrusted self-reported telemetry.
                                                     let msg = format!(
@@ -2931,9 +3509,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         );
                                                     } else if active_deploy.is_some()
                                                         || fence_wait.is_some()
-                                                        || matches!(
+                                                        || !matches!(
                                                             boot_reload,
-                                                            BootReloadState::FetchingBundle { .. }
+                                                            BootReloadState::Idle
+                                                                | BootReloadState::Done
                                                         )
                                                         || !workers_caught_up(
                                                             wacks,
@@ -2959,6 +3538,31 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                     core::str::from_utf8(app_bytes)
                                                                         .unwrap_or("app"),
                                                                 );
+                                                                if has_cross_app_route_conflict(
+                                                                    &app_routes,
+                                                                    &app_str,
+                                                                    &valid.routes,
+                                                                ) {
+                                                                    uprintln!(
+                                                                        "{TAG}: rejected deploy '{app_str}' due to cross-app route conflict (409)"
+                                                                    );
+                                                                    sess.queue_admin_reply(
+                                                                        409,
+                                                                        b"route already owned by another app\n",
+                                                                    );
+                                                                } else if exceeds_global_route_limit(
+                                                                    &app_routes,
+                                                                    &app_str,
+                                                                    &valid.routes,
+                                                                ) {
+                                                                    uprintln!(
+                                                                        "{TAG}: rejected deploy '{app_str}' due to public route cap (507)"
+                                                                    );
+                                                                    sess.queue_admin_reply(
+                                                                        507,
+                                                                        b"public route table full\n",
+                                                                    );
+                                                                } else {
                                                                 let req_id = alloc_internal_req_id(
                                                                     &mut next_internal_req_seq,
                                                                 );
@@ -3017,6 +3621,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                                 .object_count,
                                                                             cap_policy: valid
                                                                                 .cap_policy,
+                                                                            routes: valid.routes,
                                                                             phase_started_ms: now_ms,
                                                                         });
                                                                 } else {
@@ -3024,6 +3629,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                         503,
                                                                         b"raft floor ring busy\n",
                                                                     );
+                                                                }
                                                                 }
                                                             }
                                                         }
@@ -3170,7 +3776,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         }
                         _ => {}
                     },
-                    None => {}
+                    Some(AuthedPeer::PublicHttps) | None => {}
                 }
             }
 
@@ -3311,6 +3917,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         if deploy_upload_conn == Some(sess.conn_id) {
                             deploy_upload_conn = None;
                         }
+                        if sess.role == TlsRole::ServerPublicHttps
+                            && sess.ingress_opened
+                            && !ingress_dead
+                        {
+                            push_ingress_closed(&mut pending_ingress_stream, sess.conn_id);
+                        }
                         *slot = None;
                         did_work = true;
                     }
@@ -3327,9 +3939,65 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             did_work = true;
         }
 
+        // Flush any ingress records queued during this tick before notifying `ingressd`.
+        if !ingress_dead {
+            while let Some(front) = pending_ingress_ctl.front().copied() {
+                match ingress_sq.try_push(front) {
+                    Ok(()) => {
+                        let _ = pending_ingress_ctl.pop_front();
+                        notify_ingress = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full | RingErr::TooLarge) => break,
+                    Err(RingErr::CorruptPeer) => {
+                        quarantine_ingressd(
+                            &mut ingress_dead,
+                            &mut sessions,
+                            &mut pending_ingress_ctl,
+                            &mut pending_ingress_stream,
+                            "SQ ring corrupt",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if !ingress_dead && pending_ingress_ctl.is_empty() {
+            while let Some(front) = pending_ingress_stream.front().copied() {
+                match ingress_sq.try_push(front) {
+                    Ok(()) => {
+                        let _ = pending_ingress_stream.pop_front();
+                        notify_ingress = true;
+                        did_work = true;
+                    }
+                    Err(RingErr::Full | RingErr::TooLarge) => break,
+                    Err(RingErr::CorruptPeer) => {
+                        quarantine_ingressd(
+                            &mut ingress_dead,
+                            &mut sessions,
+                            &mut pending_ingress_ctl,
+                            &mut pending_ingress_stream,
+                            "SQ ring corrupt",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
         if notify_wasm && let Err(e) = user::notify(TLSD_CAP_WASM_EP) {
             uprintln!("{TAG}: FAIL wasm-sys notify error {e} -- exiting loudly");
             return Err(e);
+        }
+        if notify_ingress && !ingress_dead && let Err(e) = user::notify(TLSD_CAP_INGRESS_EP) {
+            quarantine_ingressd(
+                &mut ingress_dead,
+                &mut sessions,
+                &mut pending_ingress_ctl,
+                &mut pending_ingress_stream,
+                "notify error",
+            );
+            let _ = e;
         }
         let worker_eps = [TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP];
         for w in 0..WORKER_COUNT {
@@ -3347,6 +4015,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             || deploy_upload_conn.is_some()
             || !pending_app_inspects.is_empty()
             || !pending_net_cq.is_empty()
+            || (!ingress_dead
+                && (!pending_ingress_ctl.is_empty() || !pending_ingress_stream.is_empty()))
             || pending_cluster_cfg.is_some()
             || !pending_egress_replies.is_empty()
             || pending_worker_cap_cq.iter().any(|q| !q.is_empty())
@@ -3358,6 +4028,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     || s.close_after_tx
                     || s.authed.is_none()
                     || s.role == TlsRole::ServerAdmin
+                    || s.role == TlsRole::ServerPublicHttps
                     || matches!(
                         s.role,
                         TlsRole::ClientEgress { .. }
@@ -3372,7 +4043,11 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
             let (badge, words) = user::ipc_recv(TLSD_CAP_EP)?;
             if badge == NOTIFY_BADGE {
-                let _mask = words[0] & (NETD_TLSD_BADGE.0 | WASM_TLSD_BADGE.0 | WORKER_TLSD_BADGE.0);
+                let _mask = words[0]
+                    & (NETD_TLSD_BADGE.0
+                        | WASM_TLSD_BADGE.0
+                        | WORKER_TLSD_BADGE.0
+                        | INGRESS_TLSD_BADGE.0);
             } else {
                 let _ = user::ipc_reply([SysError::Perm.to_raw() as u64, 0, 0, 0]);
             }

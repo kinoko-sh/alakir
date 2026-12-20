@@ -1,0 +1,10 @@
+[package]
+name = "alakir-ingressd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alakir-os-abi = { path = "../alakir-os-abi" }
+alakir-ring = { path = "../alakir-ring" }
+alakir-syscall = { path = "../alakir-syscall" }

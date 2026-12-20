@@ -64,6 +64,8 @@ fn main() {
         && out_dir.join("s3.pem").is_file()
         && out_dir.join("appleid.pem").is_file()
         && out_dir.join("gemini.pem").is_file()
+        && out_dir.join("app_test.pem").is_file()
+        && out_dir.join("katari_api.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
         && out_dir.join("deploy.key").is_file()
         && out_dir.join("deploy.pub").is_file()
@@ -110,6 +112,8 @@ fn main() {
         && out_dir.join("s3.pem").is_file()
         && out_dir.join("appleid.pem").is_file()
         && out_dir.join("gemini.pem").is_file()
+        && out_dir.join("app_test.pem").is_file()
+        && out_dir.join("katari_api.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
     {
         return;
@@ -187,6 +191,28 @@ fn main() {
     );
     fs::write(out_dir.join("gemini.pem"), gem_cert.pem()).unwrap();
     fs::write(out_dir.join("gemini.key.pem"), gem_key.serialize_pem()).unwrap();
+
+    let (app_cert, app_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "app.alakir.test",
+        &["app.alakir.test"],
+        false,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    fs::write(out_dir.join("app_test.pem"), app_cert.pem()).unwrap();
+    fs::write(out_dir.join("app_test.key.pem"), app_key.serialize_pem()).unwrap();
+
+    let (katari_cert, katari_key) = sign_leaf(
+        &ca_cert,
+        &ca_key,
+        "api.katari.app",
+        &["api.katari.app"],
+        false,
+        &[ExtendedKeyUsagePurpose::ServerAuth],
+    );
+    fs::write(out_dir.join("katari_api.pem"), katari_cert.pem()).unwrap();
+    fs::write(out_dir.join("katari_api.key.pem"), katari_key.serialize_pem()).unwrap();
 
     let (rogue_ca, rogue_ca_key) = make_ca("Untrusted Rogue CA");
     let (rogue_cert, rogue_key) = sign_leaf(

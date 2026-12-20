@@ -86,6 +86,7 @@ pub const fn http_reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
+        421 => "Misdirected Request",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -540,6 +541,17 @@ impl<'a> HttpHeaderWriter<'a> {
 /// except `host`) and internal `x-alakir*` / `x_alakir*` headers; fails closed if `dst` overflows
 /// or header count exceeds `MAX_HTTP_HEADERS`.
 pub fn encode_http_headers_from_raw(raw_head: &[u8], dst: &mut [u8]) -> Option<usize> {
+    encode_http_headers_from_raw_ex(raw_head, dst, None)
+}
+
+/// Like [`encode_http_headers_from_raw`], but when `forwarded_proto` is `Some(proto)` (e.g.
+/// `b"https"` in `alakir-ingressd`), strips any untrusted client-supplied `x-forwarded-proto` /
+/// `x_forwarded_proto` headers and appends the authoritative `x-forwarded-proto: <proto>` header.
+pub fn encode_http_headers_from_raw_ex(
+    raw_head: &[u8],
+    dst: &mut [u8],
+    forwarded_proto: Option<&[u8]>,
+) -> Option<usize> {
     const MAX_CONN_TOKENS: usize = 16;
     let crlf = raw_head.windows(2).position(|w| w == b"\r\n")?;
     let header_block = &raw_head[crlf + 2..];
@@ -602,6 +614,11 @@ pub fn encode_http_headers_from_raw(raw_head: &[u8], dst: &mut [u8]) -> Option<u
         let line = &rest[..pos];
         rest = &rest[pos + 2..];
         if line.is_empty() {
+            if let Some(proto) = forwarded_proto
+                && !writer.push(b"x-forwarded-proto", proto)
+            {
+                return None;
+            }
             return Some(writer.finish()?.len());
         }
         let colon = line.iter().position(|&b| b == b':')?;
@@ -617,7 +634,8 @@ pub fn encode_http_headers_from_raw(raw_head: &[u8], dst: &mut [u8]) -> Option<u
         let name_lower = &lower[..name.len()];
         let is_conn_nominated = (0..conn_count)
             .any(|i| &conn_tokens[i][..conn_lens[i]] == name_lower);
-        if is_conn_nominated || !is_allowed_req_header_name(name_lower) {
+        let strip_proxy_hdr = forwarded_proto.is_some() && is_untrusted_proxy_header(name_lower);
+        if is_conn_nominated || strip_proxy_hdr || !is_allowed_req_header_name(name_lower) {
             continue;
         }
         if !writer.push(name_lower, val) {
@@ -625,6 +643,104 @@ pub fn encode_http_headers_from_raw(raw_head: &[u8], dst: &mut [u8]) -> Option<u
         }
     }
     None
+}
+
+/// Returns `true` if `name_lower` is an untrusted client-supplied proxy header that must be
+/// stripped on public ingress before injecting authoritative `x-forwarded-proto`
+/// (`forwarded`, `x-real-ip`, and any `x-forwarded-*`, folding `_` -> `-` to block underscore smuggling).
+#[inline]
+fn is_untrusted_proxy_header(name_lower: &[u8]) -> bool {
+    if name_lower == b"forwarded" {
+        return true;
+    }
+    let mut folded = [0u8; MAX_HTTP_HEADER_NAME_LEN];
+    if name_lower.len() > folded.len() {
+        return true;
+    }
+    for (i, &b) in name_lower.iter().enumerate() {
+        folded[i] = if b == b'_' { b'-' } else { b };
+    }
+    let f = &folded[..name_lower.len()];
+    f == b"x-real-ip" || f == b"x-forwarded" || f.starts_with(b"x-forwarded-")
+}
+
+/// Extract the unique `Host` header value from a validated HTTP/1.x request head (`raw_head`
+/// ending with `\r\n\r\n`). Returns `None` if `Host` is missing or duplicated (fail-closed!).
+pub fn extract_http_host_from_raw(raw_head: &[u8]) -> Option<&[u8]> {
+    let crlf = raw_head.windows(2).position(|w| w == b"\r\n")?;
+    let mut rest = &raw_head[crlf + 2..];
+    let mut found: Option<&[u8]> = None;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            return found;
+        }
+        let colon = line.iter().position(|&b| b == b':')?;
+        let name = &line[..colon];
+        if name.eq_ignore_ascii_case(b"host") {
+            if found.is_some() {
+                return None;
+            }
+            let val = trim_http_ows(&line[colon + 1..]);
+            if !is_valid_http_host_value(val) {
+                return None;
+            }
+            found = Some(val);
+        }
+    }
+    None
+}
+
+/// Normalize an HTTP `Host` header value (`host[:port]`) to a strict lowercase ASCII DNS
+/// hostname (port stripped, 1..=253 bytes, valid RFC 1035/1123 labels, no leading/trailing dot,
+/// no IP literals, no userinfo/path chars). Used for `SNI == Host` verification and route lookup.
+pub fn normalize_dns_host(raw_host: &[u8], out: &mut [u8; 253]) -> Option<usize> {
+    if raw_host.is_empty() || raw_host[0] == b'[' {
+        return None;
+    }
+    let host = if let Some(colon) = raw_host.iter().position(|&b| b == b':') {
+        if !is_valid_port_digits(&raw_host[colon + 1..]) {
+            return None;
+        }
+        &raw_host[..colon]
+    } else {
+        raw_host
+    };
+    if host.is_empty() || host.len() > 253 || host.starts_with(b".") || host.ends_with(b".") {
+        return None;
+    }
+    let mut label_len = 0usize;
+    let mut prev = b'.';
+    let mut all_numeric_or_dot = true;
+    for (i, &b) in host.iter().enumerate() {
+        let lb = b.to_ascii_lowercase();
+        if lb == b'.' {
+            if label_len == 0 || prev == b'-' {
+                return None;
+            }
+            label_len = 0;
+        } else if lb.is_ascii_lowercase() || lb.is_ascii_digit() || lb == b'-' {
+            if label_len == 0 && lb == b'-' {
+                return None;
+            }
+            label_len += 1;
+            if label_len > 63 {
+                return None;
+            }
+            if !lb.is_ascii_digit() {
+                all_numeric_or_dot = false;
+            }
+        } else {
+            return None;
+        }
+        prev = lb;
+        out[i] = lb;
+    }
+    if label_len == 0 || prev == b'-' || all_numeric_or_dot {
+        return None;
+    }
+    Some(host.len())
 }
 
 /// Format an HTTP/1.1 response head (`status` + validated guest `headers_wire` + authoritative

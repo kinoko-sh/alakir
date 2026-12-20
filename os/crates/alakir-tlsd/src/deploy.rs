@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
-use alakir_app_manifest::{APP_MANIFEST_FORMAT_V2, parse_app_bundle, validate_manifest};
+use alakir_app_manifest::{APP_MANIFEST_FORMAT_V2, ObjectKind, parse_app_bundle, validate_manifest};
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, AppFloorWire,
     MAX_DEPLOY_APP_NAME_LEN, PULLEY_ABI_HASH, encode_http_wire, is_valid_app_name,
@@ -73,6 +73,9 @@ pub(crate) enum DeployPhase {
     },
 }
 
+/// `(object_name, host, path_prefix)` route owned by an `ALKRAP01` app.
+pub(crate) type AppRouteEntry = (String, String, String);
+
 pub(crate) struct ActiveDeploy {
     pub(crate) conn_id: u64,
     pub(crate) is_boot_reload: bool,
@@ -85,6 +88,7 @@ pub(crate) struct ActiveDeploy {
     pub(crate) body_sha256: [u8; 32],
     pub(crate) object_count: usize,
     pub(crate) cap_policy: AppCapPolicy,
+    pub(crate) routes: Vec<AppRouteEntry>,
     pub(crate) phase_started_ms: u64,
 }
 
@@ -218,6 +222,46 @@ pub(crate) struct ValidatedBundle {
     pub(crate) object_count: usize,
     pub(crate) cwasm_len: usize,
     pub(crate) cap_policy: AppCapPolicy,
+    pub(crate) routes: Vec<AppRouteEntry>,
+}
+
+/// Maximum total public routes accepted across all apps (matches `alakir-ingressd::router::MAX_ROUTES`).
+pub(crate) const MAX_PUBLIC_INGRESS_ROUTES: usize = 64;
+
+/// Check if any OTHER live app already owns any `(host, path_prefix)` in `incoming`.
+/// Enforces cross-app route exclusivity (`409 Conflict` on deploy).
+pub(crate) fn has_cross_app_route_conflict(
+    live_routes: &alloc::collections::BTreeMap<String, Vec<AppRouteEntry>>,
+    incoming_app: &str,
+    incoming: &[AppRouteEntry],
+) -> bool {
+    for (other_app, other_routes) in live_routes {
+        if other_app == incoming_app {
+            continue;
+        }
+        for (_, h_a, p_a) in other_routes {
+            for (_, h_b, p_b) in incoming {
+                if h_a == h_b && p_a == p_b {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Check if replacing `incoming_app`'s routes with `incoming` would exceed `MAX_PUBLIC_INGRESS_ROUTES`.
+pub(crate) fn exceeds_global_route_limit(
+    live_routes: &alloc::collections::BTreeMap<String, Vec<AppRouteEntry>>,
+    incoming_app: &str,
+    incoming: &[AppRouteEntry],
+) -> bool {
+    let other_count: usize = live_routes
+        .iter()
+        .filter(|(app, _)| app.as_str() != incoming_app)
+        .map(|(_, rs)| rs.len())
+        .sum();
+    other_count.saturating_add(incoming.len()) > MAX_PUBLIC_INGRESS_ROUTES
 }
 
 pub(crate) fn validate_incoming_bundle(
@@ -257,6 +301,14 @@ pub(crate) fn validate_incoming_bundle(
             APP_FORMAT_AP01
         };
         let cap_policy = AppCapPolicy::from_manifest(&parsed.manifest);
+        let mut routes = Vec::new();
+        for obj in &parsed.manifest.objects {
+            if obj.kind == ObjectKind::Worker {
+                for r in &obj.routes {
+                    routes.push((obj.name.clone(), r.host.clone(), r.path_prefix.clone()));
+                }
+            }
+        }
         Ok(ValidatedBundle {
             version: parsed.manifest.version,
             format,
@@ -264,6 +316,7 @@ pub(crate) fn validate_incoming_bundle(
             object_count: parsed.manifest.objects.len(),
             cwasm_len: total_cwasm,
             cap_policy,
+            routes,
         })
     } else if body.starts_with(b"ALKRWM01") {
         let parsed = parse_deploy_bundle(body).ok_or((400u16, &b"bad deploy bundle\n"[..]))?;
@@ -281,6 +334,7 @@ pub(crate) fn validate_incoming_bundle(
             object_count: 1,
             cwasm_len: parsed.cwasm.len(),
             cap_policy: AppCapPolicy::default(),
+            routes: Vec::new(),
         })
     } else {
         Err((400, b"bad deploy bundle\n"))

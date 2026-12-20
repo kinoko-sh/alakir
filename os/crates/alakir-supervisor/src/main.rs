@@ -9,17 +9,22 @@ use alakir_ring::{
 use alakir_syscall::{
     BLKD_CAP_EP, BLKD_CAP_MMIO, BLKD_CAP_SHM_CLIENT, BLKD_CAP_SHM_WASM, BLKD_CAP_WASM_EP,
     BLKD_WASM_BADGE, CLIENT_BLK_BADGE, CLIENT_CAP_BLK_EP, CLIENT_CAP_SHM, CapSlot, ElfId,
-    GrantMode, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0,
+    GrantMode, INGRESS_CAP_EP, INGRESS_CAP_SHM_NET, INGRESS_CAP_SHM_TLS, INGRESS_CAP_SHM_WORKER0,
+    INGRESS_CAP_SHM_WORKER1, INGRESS_CAP_TLS_EP, INGRESS_CAP_WORKER0_EP, INGRESS_CAP_WORKER1_EP,
+    INGRESS_TLSD_BADGE, INGRESS_WORKER_BADGE, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO,
+    NETD_CAP_SHM_INGRESS, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0,
     NETD_CAP_SHM_WORKER1, NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP,
-    NETD_CAP_WORKER1_EP, NETD_TLSD_BADGE, NETD_WASM_BADGE, NETD_WORKER_BADGE, NOTIFY_BADGE,
-    SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, TLSD_CAP_EP, TLSD_CAP_SHM_DEPLOY,
-    TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0, TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM,
-    TLSD_CAP_SHM_WCAP0, TLSD_CAP_SHM_WCAP1, TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP,
-    TLSD_CAP_WORKER1_EP, TLSD_WASM_BADGE, TLSD_WORKER_BADGE, WASM_BLK_BADGE, WASM_CAP_BLK_EP,
-    WASM_CAP_EP, WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS, WASM_CAP_SHM_W0,
-    WASM_CAP_SHM_W1, WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP, WASM_TLSD_BADGE,
-    WASM_WORKER_BADGE, WORKER0_WASM_BADGE, WORKER1_WASM_BADGE, WORKER_CAP_EP, WORKER_CAP_SHM_ACK,
-    WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS,
+    NETD_CAP_WORKER1_EP, NETD_INGRESS_BADGE, NETD_TLSD_BADGE, NETD_WASM_BADGE, NETD_WORKER_BADGE,
+    NOTIFY_BADGE, SUP_CAP_BLK_MMIO, SUP_CAP_NET_MMIO, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP,
+    TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_INGRESS, TLSD_CAP_SHM_NET, TLSD_CAP_SHM_WACK0,
+    TLSD_CAP_SHM_WACK1, TLSD_CAP_SHM_WASM, TLSD_CAP_SHM_WCAP0, TLSD_CAP_SHM_WCAP1,
+    TLSD_CAP_WASM_EP, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, TLSD_INGRESS_BADGE,
+    TLSD_WASM_BADGE, TLSD_WORKER_BADGE, WASM_BLK_BADGE, WASM_CAP_BLK_EP, WASM_CAP_EP,
+    WASM_CAP_SHM_BLK, WASM_CAP_SHM_NET, WASM_CAP_SHM_TLS, WASM_CAP_SHM_W0, WASM_CAP_SHM_W1,
+    WASM_CAP_TLS_EP, WASM_CAP_WORKER0_EP, WASM_CAP_WORKER1_EP, WASM_TLSD_BADGE, WASM_WORKER_BADGE,
+    WORKER0_INGRESS_BADGE, WORKER0_WASM_BADGE, WORKER1_INGRESS_BADGE, WORKER1_WASM_BADGE,
+    WORKER_CAP_EP, WORKER_CAP_INGRESS_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
+    WORKER_CAP_SHM_INGRESS, WORKER_CAP_SHM_NET, WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS,
     WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, WORKER_TLSD_BADGE, uprintln, user,
 };
 
@@ -42,6 +47,11 @@ const SUP_CAP_SHM_TLS_WORKER0: CapSlot = CapSlot(18);
 const SUP_CAP_SHM_TLS_WORKER1: CapSlot = CapSlot(19);
 const SUP_CAP_SHM_SYS_WORKER0: CapSlot = CapSlot(20);
 const SUP_CAP_SHM_SYS_WORKER1: CapSlot = CapSlot(21);
+const SUP_CAP_INGRESS_EP: CapSlot = CapSlot(22);
+const SUP_CAP_SHM_NET_INGRESS: CapSlot = CapSlot(23);
+const SUP_CAP_SHM_TLS_INGRESS: CapSlot = CapSlot(24);
+const SUP_CAP_SHM_INGRESS_WORKER0: CapSlot = CapSlot(25);
+const SUP_CAP_SHM_INGRESS_WORKER1: CapSlot = CapSlot(26);
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
     uprintln!("EL0[supervisor]: booting isolated EL0 services");
@@ -95,11 +105,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     //    `tlsd` receives trusted `(node_id, cluster_size)` directly from EL1 -> supervisor via `arg0`.
     let wasm_sys = user::spawn(ElfId::WasmSys, 0)?;
     let tlsd = user::spawn(ElfId::Tlsd, boot_cfg)?;
+    let ingressd = user::spawn(ElfId::Ingressd, 0)?;
     let worker0 = user::spawn(ElfId::WasmWorker, 0)?;
     let worker1 = user::spawn(ElfId::WasmWorker, 1)?;
 
     user::new_endpoint(wasm_sys, SUP_CAP_WASM_EP, WASM_CAP_EP)?;
     user::new_endpoint(tlsd, SUP_CAP_TLS_EP, TLSD_CAP_EP)?;
+    user::new_endpoint(ingressd, SUP_CAP_INGRESS_EP, INGRESS_CAP_EP)?;
     user::new_endpoint(worker0, SUP_CAP_WORKER0_EP, WORKER_CAP_EP)?;
     user::new_endpoint(worker1, SUP_CAP_WORKER1_EP, WORKER_CAP_EP)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_NET_WASM)?;
@@ -114,6 +126,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_TLS_WORKER1)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_SYS_WORKER0)?;
     user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_SYS_WORKER1)?;
+    user::new_shared(NET_TLS_PAGES, SUP_CAP_SHM_NET_INGRESS)?;
+    user::new_shared(NET_TLS_PAGES, SUP_CAP_SHM_TLS_INGRESS)?;
+    user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_INGRESS_WORKER0)?;
+    user::new_shared(NET_WASM_PAGES, SUP_CAP_SHM_INGRESS_WORKER1)?;
 
     // Grant blkd its badged async completion notify cap BEFORE wasm-sys gets #blk.
     user::grant(
@@ -238,10 +254,66 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         TLSD_CAP_SHM_WCAP1,
         GrantMode::ReadWrite,
     )?;
+    user::grant(
+        tlsd,
+        SUP_CAP_INGRESS_EP,
+        TLSD_CAP_INGRESS_EP,
+        GrantMode::Badge(TLSD_INGRESS_BADGE),
+    )?;
+    user::grant(
+        tlsd,
+        SUP_CAP_SHM_TLS_INGRESS,
+        TLSD_CAP_SHM_INGRESS,
+        GrantMode::ReadWrite,
+    )?;
+
+    // Grant heapless ingressd: ZERO MMIO/DMA/#blk/DeployShm/private-keys/wasm-sys!
+    user::grant(
+        ingressd,
+        SUP_CAP_SHM_NET_INGRESS,
+        INGRESS_CAP_SHM_NET,
+        GrantMode::ReadWrite,
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_TLS_EP,
+        INGRESS_CAP_TLS_EP,
+        GrantMode::Badge(INGRESS_TLSD_BADGE),
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_SHM_TLS_INGRESS,
+        INGRESS_CAP_SHM_TLS,
+        GrantMode::ReadWrite,
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_WORKER0_EP,
+        INGRESS_CAP_WORKER0_EP,
+        GrantMode::Badge(INGRESS_WORKER_BADGE),
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_SHM_INGRESS_WORKER0,
+        INGRESS_CAP_SHM_WORKER0,
+        GrantMode::ReadWrite,
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_WORKER1_EP,
+        INGRESS_CAP_WORKER1_EP,
+        GrantMode::Badge(INGRESS_WORKER_BADGE),
+    )?;
+    user::grant(
+        ingressd,
+        SUP_CAP_SHM_INGRESS_WORKER1,
+        INGRESS_CAP_SHM_WORKER1,
+        GrantMode::ReadWrite,
+    )?;
 
     // Grant wasm-worker-{0,1}: ZERO MMIO, ZERO DMA, ZERO #blk, ZERO private keys;
     // `DeployShm` is mapped strictly `GrantMode::ReadOnly` (`PagePerm::UserRo`)!
-    for (worker, shm_net, shm_ack, shm_tls, shm_sys, sys_badge) in [
+    for (worker, shm_net, shm_ack, shm_tls, shm_sys, sys_badge, shm_ingress, ingress_badge) in [
         (
             worker0,
             SUP_CAP_SHM_NET_WORKER0,
@@ -249,6 +321,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             SUP_CAP_SHM_TLS_WORKER0,
             SUP_CAP_SHM_SYS_WORKER0,
             WORKER0_WASM_BADGE,
+            SUP_CAP_SHM_INGRESS_WORKER0,
+            WORKER0_INGRESS_BADGE,
         ),
         (
             worker1,
@@ -257,6 +331,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             SUP_CAP_SHM_TLS_WORKER1,
             SUP_CAP_SHM_SYS_WORKER1,
             WORKER1_WASM_BADGE,
+            SUP_CAP_SHM_INGRESS_WORKER1,
+            WORKER1_INGRESS_BADGE,
         ),
     ] {
         user::grant(worker, shm_net, WORKER_CAP_SHM_NET, GrantMode::ReadWrite)?;
@@ -281,18 +357,32 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             WORKER_CAP_SYS_EP,
             GrantMode::Badge(sys_badge),
         )?;
+        user::grant(
+            worker,
+            shm_ingress,
+            WORKER_CAP_SHM_INGRESS,
+            GrantMode::ReadWrite,
+        )?;
+        user::grant(
+            worker,
+            SUP_CAP_INGRESS_EP,
+            WORKER_CAP_INGRESS_EP,
+            GrantMode::Badge(ingress_badge),
+        )?;
     }
 
     user::start(wasm_sys)?;
     user::start(tlsd)?;
+    user::start(ingressd)?;
     user::start(worker0)?;
     user::start(worker1)?;
 
-    // Verify wasm-sys, tlsd, and both wasm-workers enforce caller badge attenuation: supervisor's
+    // Verify wasm-sys, tlsd, ingressd, and both wasm-workers enforce caller badge attenuation: supervisor's
     // unbadged (Badge(0)) endpoint copies must be rejected on sync ipc_call (Perm) & notify (InvalidArg).
     for (name, ep) in [
         ("wasm-sys", SUP_CAP_WASM_EP),
         ("tlsd", SUP_CAP_TLS_EP),
+        ("ingressd", SUP_CAP_INGRESS_EP),
         ("wasm-worker-0", SUP_CAP_WORKER0_EP),
         ("wasm-worker-1", SUP_CAP_WORKER1_EP),
     ] {
@@ -367,6 +457,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         netd,
         SUP_CAP_SHM_NET_WORKER1,
         NETD_CAP_SHM_WORKER1,
+        GrantMode::ReadWrite,
+    )?;
+    user::grant(
+        netd,
+        SUP_CAP_INGRESS_EP,
+        NETD_CAP_INGRESS_EP,
+        GrantMode::Badge(NETD_INGRESS_BADGE),
+    )?;
+    user::grant(
+        netd,
+        SUP_CAP_SHM_NET_INGRESS,
+        NETD_CAP_SHM_INGRESS,
         GrantMode::ReadWrite,
     )?;
     user::start(netd)?;

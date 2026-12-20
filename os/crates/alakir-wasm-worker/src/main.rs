@@ -57,14 +57,14 @@ use alakir_ring::{
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
     DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
     DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES,
-    NetCqConsumer, NetCqProducer, NetSqProducer, NetWasmChannel, RING_FLAG_CHUNK_CONT,
-    RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr, WorkerAckShm,
-    volatile_copy_from_shm,
+    NetCqConsumer, NetCqProducer, NetSqConsumer, NetSqProducer, NetWasmChannel,
+    RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
+    WorkerAckShm, volatile_copy_from_shm,
 };
 use alakir_syscall::{
-    CapSlot, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK,
-    WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_NET, WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS,
-    WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, uprintln, user,
+    CapSlot, NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_INGRESS_EP,
+    WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY, WORKER_CAP_SHM_INGRESS, WORKER_CAP_SHM_NET,
+    WORKER_CAP_SHM_SYS, WORKER_CAP_SHM_TLS, WORKER_CAP_SYS_EP, WORKER_CAP_TLS_EP, uprintln, user,
 };
 use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signature};
 use alakir_wasm_host::{GuestInstance, StepError, build_engine};
@@ -83,6 +83,7 @@ const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
 const SHM_TLS_VA: VirtAddr = VirtAddr(0x0330_0000);
 const SHM_SYS_VA: VirtAddr = VirtAddr(0x0340_0000);
+const SHM_INGRESS_VA: VirtAddr = VirtAddr(0x0350_0000);
 const MAX_DO_NEST_DEPTH: u8 = 2;
 type DoIoBufPair = (Box<[u8]>, Box<[u8]>);
 
@@ -510,13 +511,13 @@ fn update_app_counters(
 }
 
 fn run(worker_id: u64) -> Result<(), SysError> {
-    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 8..32 empty.
+    // Full 32-slot capability hygiene self-check: ZERO MMIO/DMA/Root/#blk/keys; slots 10..32 empty.
     user::verify_cap_hygiene(
         "EL0[wasm-worker]",
-        8,
+        10,
         true,
         VirtAddr(0x0400_0000),
-        VirtAddr(0x0350_0000),
+        VirtAddr(0x0360_0000),
         VirtAddr(0x0410_0000),
     )?;
 
@@ -531,10 +532,45 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let ack_ptr = user::map_shared_typed::<WorkerAckShm>(WORKER_CAP_SHM_ACK, SHM_ACK_VA)?;
     let tls_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_TLS, SHM_TLS_VA)?;
     let sys_ch = user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_SYS, SHM_SYS_VA)?;
+    let ingress_ch =
+        user::map_shared_typed::<NetWasmChannel>(WORKER_CAP_SHM_INGRESS, SHM_INGRESS_VA)?;
 
-    let (mut net_sq, mut net_cq) = unsafe { NetWasmChannel::split_server(net_ch) };
+    let (net_sq, net_cq) = unsafe { NetWasmChannel::split_server(net_ch) };
+    let (ingress_sq, ingress_cq) = unsafe { NetWasmChannel::split_server(ingress_ch) };
     let (mut tls_sq, mut tls_cq) = unsafe { NetWasmChannel::split_client(tls_ch) };
     let (mut sys_sq, mut sys_cq) = unsafe { NetWasmChannel::split_client(sys_ch) };
+    struct HttpChannel {
+        label: &'static str,
+        sq: NetSqConsumer,
+        cq: NetCqProducer,
+        notify_ep: Option<CapSlot>,
+        fatal_on_corrupt: bool,
+        dead: bool,
+        pending_cqes: VecDeque<WorkerReply>,
+        rx_chunks: BTreeMap<u64, RxChunkState>,
+    }
+    let mut http_chans = [
+        HttpChannel {
+            label: "netd",
+            sq: net_sq,
+            cq: net_cq,
+            notify_ep: None,
+            fatal_on_corrupt: true,
+            dead: false,
+            pending_cqes: VecDeque::new(),
+            rx_chunks: BTreeMap::new(),
+        },
+        HttpChannel {
+            label: "ingressd",
+            sq: ingress_sq,
+            cq: ingress_cq,
+            notify_ep: Some(WORKER_CAP_INGRESS_EP),
+            fatal_on_corrupt: false,
+            dead: false,
+            pending_cqes: VecDeque::new(),
+            rx_chunks: BTreeMap::new(),
+        },
+    ];
     let mut cap_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     let mut next_cap_req_id = 1u64;
     unsafe {
@@ -561,8 +597,6 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
     let mut deploy_bundle_buf = alloc::vec![0u8; DEPLOY_SHM_MAX_BUNDLE].into_boxed_slice();
-    let mut pending_cqes: VecDeque<WorkerReply> = VecDeque::new();
-    let mut rx_chunks: BTreeMap<u64, RxChunkState> = BTreeMap::new();
     let mut next_rx_seq = 1u64;
 
     uprintln!(
@@ -573,13 +607,15 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         let mut did_work = false;
 
         // 0. If `tlsd` quarantined this worker (e.g. after 30 s deploy timeout), evict all live
-        //    Stores and exit cleanly so `netd` observes `SysError::Fault` and stops routing `/w/*`
+        //    Stores and exit cleanly so `netd`/`ingressd` observe `SysError::Fault` and stop routing
         //    to us (zero stale/revoked version split-brain!).
         if (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit) != 0 {
             drop(staged.take());
             drop(chunk_rx.take());
             apps.clear();
-            rx_chunks.clear();
+            for ch in &mut http_chans {
+                ch.rx_chunks.clear();
+            }
             publish_app_summaries(ack_ptr, &apps);
             unsafe {
                 (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -624,7 +660,9 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 staged = None;
                 chunk_rx = None;
                 apps.clear();
-                rx_chunks.clear();
+                for ch in &mut http_chans {
+                    ch.rx_chunks.clear();
+                }
                 publish_app_summaries(ack_ptr, &apps);
                 unsafe {
                     (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -771,7 +809,9 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                             desynced = true;
                             staged = None;
                             apps.clear();
-                            rx_chunks.clear();
+                            for ch in &mut http_chans {
+                                ch.rx_chunks.clear();
+                            }
                             publish_app_summaries(ack_ptr, &apps);
                             unsafe {
                                 (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -817,195 +857,257 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             }
         }
 
-        // 2. Drain any queued CQEs back to `netd` (supports multi-chunk > 32 KiB replies).
-        while let Some(mut cqe) = pending_cqes.pop_front() {
-            let prev_off = cqe.tx_off;
-            match try_pump_reply(&mut net_cq, &mut cqe) {
-                Ok(true) => did_work = true,
-                Ok(false) => {
-                    if cqe.tx_off > prev_off {
+        // 2 & 3. Drain queued CQEs and process inbound HTTP requests on BOTH `netd` (:8080)
+        //        and `ingressd` (:443) channels symmetrically!
+        for ch in &mut http_chans {
+            if ch.dead {
+                continue;
+            }
+            let mut notify_peer = false;
+            while let Some(mut cqe) = ch.pending_cqes.pop_front() {
+                let prev_off = cqe.tx_off;
+                match try_pump_reply(&mut ch.cq, &mut cqe) {
+                    Ok(true) => {
                         did_work = true;
+                        notify_peer = true;
                     }
-                    pending_cqes.push_front(cqe);
+                    Ok(false) => {
+                        if cqe.tx_off > prev_off {
+                            did_work = true;
+                            notify_peer = true;
+                        }
+                        ch.pending_cqes.push_front(cqe);
+                        break;
+                    }
+                    Err(()) => {
+                        if ch.fatal_on_corrupt {
+                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL {} CQ corrupt", ch.label);
+                            return Err(SysError::Fault);
+                        }
+                        uprintln!(
+                            "EL0[wasm-worker-{worker_id}]: quarantining dead {} channel (CQ corrupt)",
+                            ch.label
+                        );
+                        ch.dead = true;
+                        ch.pending_cqes.clear();
+                        ch.rx_chunks.clear();
+                        break;
+                    }
+                }
+            }
+            if ch.dead {
+                continue;
+            }
+
+            if !ch.rx_chunks.is_empty() {
+                let now_ms = user::clock_ms();
+                ch.rx_chunks.retain(|_, st| {
+                    now_ms.saturating_sub(st.age_key().0) <= RX_CHUNK_TIMEOUT_MS
+                });
+            }
+            for _ in 0..NET_RING_CAP {
+                if !ch.pending_cqes.is_empty()
+                    || unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } != last_deploy_seq
+                    || (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) }
+                        & worker_bit)
+                        != 0
+                {
                     break;
                 }
-                Err(()) => {
-                    uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
-                    return Err(SysError::Fault);
-                }
-            }
-        }
-
-        // 3. Reap stale orphaned chunk reassembly streams (> 15 s idle) and process inbound HTTP
-        //    requests routed to `/w/<app>[/<object>][/<subpath>]`.
-        //    Gate SQ consumption on `pending_cqes.is_empty()` so at most ONE large reply (`<= 272 KiB`)
-        //    is ever buffered in `OsHeap` (`netd` always drains CQ first -> deadlock-free).
-        if !rx_chunks.is_empty() {
-            let now_ms = user::clock_ms();
-            rx_chunks.retain(|_, st| {
-                now_ms.saturating_sub(st.age_key().0) <= RX_CHUNK_TIMEOUT_MS
-            });
-        }
-        for _ in 0..NET_RING_CAP {
-            if !pending_cqes.is_empty()
-                || unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } != last_deploy_seq
-                || (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit)
-                    != 0
-            {
-                break;
-            }
-            let (req_id, sq_flags, plen) = match net_sq.try_recv_flags(&mut ipc_buf) {
-                Ok(Some(v)) => v,
-                Ok(None) => break,
-                Err(_) => {
-                    uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd SQ corrupt");
-                    return Err(SysError::Fault);
-                }
-            };
-            did_work = true;
-            let is_start = (sq_flags & RING_FLAG_CHUNK_START) != 0;
-            let is_cont = (sq_flags & RING_FLAG_CHUNK_CONT) != 0;
-            let is_end = (sq_flags & RING_FLAG_CHUNK_END) != 0;
-            let assembled: Option<Vec<u8>> = if is_start {
-                let now_ms = user::clock_ms();
-                let seq = next_rx_seq;
-                next_rx_seq = next_rx_seq.wrapping_add(1).max(1);
-                if !rx_chunks.contains_key(&req_id) && rx_chunks.len() >= MAX_RX_CHUNK_STREAMS {
-                    // Evict strictly by oldest arrival `(started_ms, seq)` — never lowest `req_id`!
-                    if let Some((&oldest_id, _)) = rx_chunks.iter().min_by_key(|(_, st)| st.age_key()) {
-                        rx_chunks.remove(&oldest_id);
+                let (req_id, sq_flags, plen) = match ch.sq.try_recv_flags(&mut ipc_buf) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if ch.fatal_on_corrupt {
+                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL {} SQ corrupt", ch.label);
+                            return Err(SysError::Fault);
+                        }
+                        uprintln!(
+                            "EL0[wasm-worker-{worker_id}]: quarantining dead {} channel (SQ corrupt)",
+                            ch.label
+                        );
+                        ch.dead = true;
+                        ch.pending_cqes.clear();
+                        ch.rx_chunks.clear();
+                        break;
                     }
-                }
-                if plen > MAX_NET_IPC_CHUNKED_LEN {
-                    rx_chunks.insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
-                    pending_cqes.push_back(make_cqe(req_id, 413, b"payload too large\n"));
-                } else {
-                    let mut buf = Vec::new();
-                    if buf.try_reserve_exact(plen).is_err() {
-                        rx_chunks.insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
-                        pending_cqes.push_back(make_cqe(req_id, 503, b"worker busy\n"));
+                };
+                did_work = true;
+                let is_start = (sq_flags & RING_FLAG_CHUNK_START) != 0;
+                let is_cont = (sq_flags & RING_FLAG_CHUNK_CONT) != 0;
+                let is_end = (sq_flags & RING_FLAG_CHUNK_END) != 0;
+                let assembled: Option<Vec<u8>> = if is_start {
+                    let now_ms = user::clock_ms();
+                    let seq = next_rx_seq;
+                    next_rx_seq = next_rx_seq.wrapping_add(1).max(1);
+                    if !ch.rx_chunks.contains_key(&req_id)
+                        && ch.rx_chunks.len() >= MAX_RX_CHUNK_STREAMS
+                        && let Some((&oldest_id, _)) =
+                            ch.rx_chunks.iter().min_by_key(|(_, st)| st.age_key())
+                    {
+                        ch.rx_chunks.remove(&oldest_id);
+                    }
+                    if plen > MAX_NET_IPC_CHUNKED_LEN {
+                        ch.rx_chunks
+                            .insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
+                        ch.pending_cqes
+                            .push_back(make_cqe(req_id, 413, b"payload too large\n"));
                     } else {
-                        buf.extend_from_slice(&ipc_buf[..plen]);
-                        rx_chunks.insert(
-                            req_id,
+                        let mut buf = Vec::new();
+                        if buf.try_reserve_exact(plen).is_err() {
+                            ch.rx_chunks
+                                .insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
+                            ch.pending_cqes
+                                .push_back(make_cqe(req_id, 503, b"worker busy\n"));
+                        } else {
+                            buf.extend_from_slice(&ipc_buf[..plen]);
+                            ch.rx_chunks.insert(
+                                req_id,
+                                RxChunkState::Accum {
+                                    seq,
+                                    started_ms: now_ms,
+                                    chunks: 1,
+                                    buf,
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                } else if is_cont {
+                    if let Some(state) = ch.rx_chunks.get_mut(&req_id) {
+                        let fail_status: Option<(u16, &'static [u8], u64, u64)> = match state {
+                            RxChunkState::Rejected { .. } => None,
                             RxChunkState::Accum {
                                 seq,
-                                started_ms: now_ms,
-                                chunks: 1,
+                                started_ms,
+                                chunks,
                                 buf,
-                            },
-                        );
+                            } => {
+                                *chunks = chunks.saturating_add(1);
+                                if *chunks >= MAX_IPC_CHUNKS
+                                    || buf.len().saturating_add(plen) > MAX_NET_IPC_CHUNKED_LEN
+                                {
+                                    Some((413, b"payload too large\n", *seq, *started_ms))
+                                } else if buf.try_reserve_exact(plen).is_err() {
+                                    Some((503, b"worker busy\n", *seq, *started_ms))
+                                } else {
+                                    buf.extend_from_slice(&ipc_buf[..plen]);
+                                    None
+                                }
+                            }
+                        };
+                        if let Some((status, msg, seq, started_ms)) = fail_status {
+                            *state = RxChunkState::Rejected { seq, started_ms };
+                            ch.pending_cqes.push_back(make_cqe(req_id, status, msg));
+                        }
                     }
-                }
-                continue;
-            } else if is_cont {
-                // ONLY extend an existing `CHUNK_START`-opened stream (never open a new stream on CONT!).
-                if let Some(state) = rx_chunks.get_mut(&req_id) {
-                    let fail_status: Option<(u16, &'static [u8], u64, u64)> = match state {
-                        RxChunkState::Rejected { .. } => None,
-                        RxChunkState::Accum {
-                            seq,
-                            started_ms,
-                            chunks,
-                            buf,
-                        } => {
-                            *chunks = chunks.saturating_add(1);
-                            if *chunks >= MAX_IPC_CHUNKS
+                    continue;
+                } else if is_end {
+                    match ch.rx_chunks.remove(&req_id) {
+                        Some(RxChunkState::Accum {
+                            chunks, mut buf, ..
+                        }) => {
+                            if chunks >= MAX_IPC_CHUNKS
                                 || buf.len().saturating_add(plen) > MAX_NET_IPC_CHUNKED_LEN
                             {
-                                Some((413, b"payload too large\n", *seq, *started_ms))
-                            } else if buf.try_reserve_exact(plen).is_err() {
-                                Some((503, b"worker busy\n", *seq, *started_ms))
-                            } else {
-                                buf.extend_from_slice(&ipc_buf[..plen]);
-                                None
+                                ch.pending_cqes
+                                    .push_back(make_cqe(req_id, 413, b"payload too large\n"));
+                                continue;
                             }
+                            if buf.try_reserve_exact(plen).is_err() {
+                                ch.pending_cqes
+                                    .push_back(make_cqe(req_id, 503, b"worker busy\n"));
+                                continue;
+                            }
+                            buf.extend_from_slice(&ipc_buf[..plen]);
+                            Some(buf)
                         }
-                    };
-                    if let Some((status, msg, seq, started_ms)) = fail_status {
-                        *state = RxChunkState::Rejected { seq, started_ms };
-                        pending_cqes.push_back(make_cqe(req_id, status, msg));
-                    }
-                }
-                continue;
-            } else if is_end {
-                match rx_chunks.remove(&req_id) {
-                    Some(RxChunkState::Accum {
-                        chunks, mut buf, ..
-                    }) => {
-                        if chunks >= MAX_IPC_CHUNKS
-                            || buf.len().saturating_add(plen) > MAX_NET_IPC_CHUNKED_LEN
-                        {
-                            pending_cqes.push_back(make_cqe(req_id, 413, b"payload too large\n"));
+                        Some(RxChunkState::Rejected { .. }) => continue,
+                        None => {
+                            ch.pending_cqes
+                                .push_back(make_cqe(req_id, 400, b"bad chunk\n"));
                             continue;
                         }
-                        if buf.try_reserve_exact(plen).is_err() {
-                            pending_cqes.push_back(make_cqe(req_id, 503, b"worker busy\n"));
-                            continue;
-                        }
-                        buf.extend_from_slice(&ipc_buf[..plen]);
-                        Some(buf)
                     }
-                    Some(RxChunkState::Rejected { .. }) => {
-                        // Already sent one error CQE when the stream was rejected; stay silent.
-                        continue;
-                    }
-                    None => {
-                        pending_cqes.push_back(make_cqe(req_id, 400, b"bad chunk\n"));
-                        continue;
-                    }
-                }
-            } else {
-                // Single-frame request (`<= 32 KiB`): discard any stale partial chunks for `req_id`.
-                rx_chunks.remove(&req_id);
-                None
-            };
-
-            let wire_slice: &[u8] = match &assembled {
-                Some(v) => v.as_slice(),
-                None => &ipc_buf[..plen],
-            };
-            let mut cqe = if desynced {
-                make_cqe(req_id, 503, b"worker desynced\n")
-            } else {
-                let mut cap_ch = CapChannels {
-                    deploy_shm,
-                    worker_bit,
-                    tls_sq: &mut tls_sq,
-                    tls_cq: &mut tls_cq,
-                    sys_sq: &mut sys_sq,
-                    sys_cq: &mut sys_cq,
-                    cap_buf: &mut cap_buf,
-                    next_cap_req_id: &mut next_cap_req_id,
+                } else {
+                    ch.rx_chunks.remove(&req_id);
+                    None
                 };
-                dispatch_request(
-                    worker_id,
-                    &engine,
-                    &mut apps,
-                    ack_ptr,
-                    &mut cap_ch,
-                    &mut do_bufs,
-                    req_id,
-                    wire_slice,
-                    &mut in_buf,
-                    &mut out_buf,
-                )
-            };
-            drop(assembled);
-            match try_pump_reply(&mut net_cq, &mut cqe) {
-                Ok(true) => {}
-                Ok(false) => pending_cqes.push_back(cqe),
-                Err(()) => {
-                    uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
-                    return Err(SysError::Fault);
+
+                let wire_slice: &[u8] = match &assembled {
+                    Some(v) => v.as_slice(),
+                    None => &ipc_buf[..plen],
+                };
+                let mut cqe = if desynced {
+                    make_cqe(req_id, 503, b"worker desynced\n")
+                } else {
+                    let mut cap_ch = CapChannels {
+                        deploy_shm,
+                        worker_bit,
+                        tls_sq: &mut tls_sq,
+                        tls_cq: &mut tls_cq,
+                        sys_sq: &mut sys_sq,
+                        sys_cq: &mut sys_cq,
+                        cap_buf: &mut cap_buf,
+                        next_cap_req_id: &mut next_cap_req_id,
+                    };
+                    dispatch_request(
+                        worker_id,
+                        &engine,
+                        &mut apps,
+                        ack_ptr,
+                        &mut cap_ch,
+                        &mut do_bufs,
+                        req_id,
+                        wire_slice,
+                        &mut in_buf,
+                        &mut out_buf,
+                    )
+                };
+                drop(assembled);
+                let prev_off = cqe.tx_off;
+                match try_pump_reply(&mut ch.cq, &mut cqe) {
+                    Ok(true) => notify_peer = true,
+                    Ok(false) => {
+                        if cqe.tx_off > prev_off {
+                            notify_peer = true;
+                        }
+                        ch.pending_cqes.push_back(cqe);
+                    }
+                    Err(()) => {
+                        if ch.fatal_on_corrupt {
+                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL {} CQ corrupt", ch.label);
+                            return Err(SysError::Fault);
+                        }
+                        uprintln!(
+                            "EL0[wasm-worker-{worker_id}]: quarantining dead {} channel (CQ corrupt)",
+                            ch.label
+                        );
+                        ch.dead = true;
+                        ch.pending_cqes.clear();
+                        ch.rx_chunks.clear();
+                        break;
+                    }
                 }
+            }
+            if !ch.dead && notify_peer && let Some(ep) = ch.notify_ep && user::notify(ep).is_err() {
+                uprintln!(
+                    "EL0[wasm-worker-{worker_id}]: quarantining dead {} channel (notify error)",
+                    ch.label
+                );
+                ch.dead = true;
+                ch.pending_cqes.clear();
+                ch.rx_chunks.clear();
             }
         }
 
         if did_work {
             continue;
         }
-        if !pending_cqes.is_empty() {
+        if http_chans
+            .iter()
+            .any(|ch| !ch.dead && !ch.pending_cqes.is_empty())
+        {
             user::yield_now();
             continue;
         }
