@@ -131,14 +131,17 @@ data = json.loads(sys.argv[1])
 ips = data.get("cluster_ips", {}).get("value", "")
 ids = data.get("node_ids", {}).get("value", [])
 key_id = data.get("ssh_key_id", {}).get("value", "")
+priv_key = data.get("ssh_private_key_path", {}).get("value", "")
 print(ips)
 print(",".join(str(x) for x in ids) if isinstance(ids, list) else "")
 print(str(key_id) if key_id is not None else "")
+print(str(priv_key) if priv_key is not None else "")
 PY
 )"
     tofu_ips="$(printf '%s\n' "$readarray_out" | sed -n '1p')"
     tofu_ids="$(printf '%s\n' "$readarray_out" | sed -n '2p')"
     tofu_key="$(printf '%s\n' "$readarray_out" | sed -n '3p')"
+    tofu_priv="$(printf '%s\n' "$readarray_out" | sed -n '4p')"
     if [ -z "$IPS" ]; then
         IPS="$tofu_ips"
     fi
@@ -147,6 +150,9 @@ PY
     fi
     if [ -z "$HCLOUD_SSH_KEY_ID" ] && [ -n "$tofu_key" ]; then
         HCLOUD_SSH_KEY_ID="$tofu_key"
+    fi
+    if [ -z "$SSH_KEY" ] && [ -n "$tofu_priv" ] && [ -f "$tofu_priv" ]; then
+        SSH_KEY="$tofu_priv"
     fi
 fi
 
@@ -506,44 +512,45 @@ else:
             f"error: --auto-rescue needs --hcloud-ssh-key-id (or --tofu-dir); found {len(keys)} SSH keys in project ({names})"
         )
 
-# 2. Map every target IPv4 to its Hetzner server ID (paginated, strict 1:1 match).
-by_ip: dict[str, tuple[int, str]] = {}
+# 2. Map every target IPv4 to its Hetzner server ID + power status (paginated, strict 1:1 match).
+by_ip: dict[str, tuple[int, str, str]] = {}
 page = 1
 while True:
     res = hcloud_req("GET", f"/servers?per_page=50&page={page}")
     for srv in res.get("servers", []):
         ip = (srv.get("public_net") or {}).get("ipv4", {}).get("ip")
         if ip:
-            by_ip[ip] = (int(srv["id"]), srv["name"])
+            by_ip[ip] = (int(srv["id"]), srv["name"], srv.get("status", "running"))
     nxt = (res.get("meta") or {}).get("pagination", {}).get("next_page")
     if not nxt:
         break
     page = int(nxt)
 
-targets: list[tuple[int, str, str]] = []
+targets: list[tuple[int, str, str, str]] = []
 for idx, ip in enumerate(ips):
     if ip not in by_ip:
         raise SystemExit(f"error: target IP {ip} not found among Hetzner Cloud servers")
-    sid, name = by_ip[ip]
+    sid, name, status = by_ip[ip]
     if idx < len(hint_ids) and str(sid) != hint_ids[idx]:
         raise SystemExit(f"error: tofu node_id {hint_ids[idx]} does not match live server id {sid} for IP {ip}")
-    targets.append((sid, name, ip))
+    targets.append((sid, name, ip, status))
 
-# 3. Enable Rescue System (linux64 + SSH key) on all target servers, then hard-reset them.
+# 3. Enable Rescue System (linux64 + SSH key) on all target servers, then poweron (if off) or reset (if running).
 rescue_actions = []
-for sid, name, ip in targets:
+for sid, name, ip, _ in targets:
     print(f"    Enabling Rescue System on {name} (id={sid}, ip={ip})...", flush=True)
     r = hcloud_req("POST", f"/servers/{sid}/actions/enable_rescue", {"type": "linux64", "ssh_keys": [ssh_key_id]})
     rescue_actions.append((int(r["action"]["id"]), f"enable_rescue:{name}"))
 for aid, lbl in rescue_actions:
     wait_action(aid, lbl)
 
-reset_actions = []
-for sid, name, ip in targets:
-    print(f"    Resetting {name} ({ip}) into Rescue System...", flush=True)
-    r = hcloud_req("POST", f"/servers/{sid}/actions/reset")
-    reset_actions.append((int(r["action"]["id"]), f"reset:{name}"))
-for aid, lbl in reset_actions:
+boot_actions = []
+for sid, name, ip, status in targets:
+    act = "poweron" if status == "off" else "reset"
+    print(f"    Booting {name} ({ip}) into Rescue System ({act})...", flush=True)
+    r = hcloud_req("POST", f"/servers/{sid}/actions/{act}")
+    boot_actions.append((int(r["action"]["id"]), f"{act}:{name}"))
+for aid, lbl in boot_actions:
     wait_action(aid, lbl)
 
 # 4. Wait until ALL servers answer Rescue SSH with BatchMode=yes and report Rescue System!
@@ -562,7 +569,7 @@ ready: set[str] = set()
 deadline = time.time() + 180.0
 time.sleep(8.0)
 while len(ready) < len(targets) and time.time() < deadline:
-    for _, name, ip in targets:
+    for _, name, ip, _ in targets:
         if ip in ready:
             continue
         try:
@@ -585,7 +592,7 @@ while len(ready) < len(targets) and time.time() < deadline:
         time.sleep(3.0)
 
 if len(ready) < len(targets):
-    missing = [f"{n}({ip})" for _, n, ip in targets if ip not in ready]
+    missing = [f"{n}({ip})" for _, n, ip, _ in targets if ip not in ready]
     raise SystemExit(f"error: timed out waiting for Rescue SSH on: {', '.join(missing)}")
 PY
     fi

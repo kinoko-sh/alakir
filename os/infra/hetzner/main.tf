@@ -32,6 +32,10 @@ resource "hcloud_primary_ip" "node" {
     cluster    = var.cluster_name
     node_id    = tostring(count.index + 1)
   }
+
+  lifecycle {
+    ignore_changes = [assignee_id, assignee_type]
+  }
 }
 
 resource "hcloud_firewall" "cluster" {
@@ -123,7 +127,7 @@ resource "hcloud_server" "node" {
   public_net {
     ipv4_enabled = true
     ipv4         = hcloud_primary_ip.node[count.index].id
-    ipv6_enabled = false
+    ipv6_enabled = var.enable_ipv6
   }
 
   labels = {
@@ -135,6 +139,6 @@ resource "hcloud_server" "node" {
 
   lifecycle {
     # After initial creation, disks are flashed directly to native zero-Linux AlakirOS.
-    ignore_changes = [image, ssh_keys]
+    ignore_changes = [image, ssh_keys, public_net]
   }
 }

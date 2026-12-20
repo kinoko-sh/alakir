@@ -18,6 +18,11 @@ output "ssh_key_id" {
   value       = hcloud_ssh_key.deploy.id
 }
 
+output "ssh_private_key_path" {
+  description = "Local SSH private key path matching hcloud_ssh_key.deploy"
+  value       = pathexpand(trimsuffix(var.ssh_public_key_path, ".pub"))
+}
+
 output "firewall_id" {
   description = "Hetzner Cloud Firewall ID attached to all cluster nodes"
   value       = hcloud_firewall.cluster.id

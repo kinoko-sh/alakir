@@ -86,3 +86,9 @@ variable "primary_ip_auto_delete" {
   type        = bool
   default     = true
 }
+
+variable "enable_ipv6" {
+  description = "Keep IPv6 enabled on server public_net (set true when importing Hetzner servers created with default IPv6)."
+  type        = bool
+  default     = false
+}
