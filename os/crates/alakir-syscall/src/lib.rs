@@ -52,7 +52,10 @@ pub const fn pack_boot_cluster_cfg(node_id: u64, cluster_size: u8) -> u64 {
 pub const fn unpack_boot_cluster_cfg(raw: u64) -> Option<(u64, u8)> {
     let node_id = raw >> 8;
     let cluster_size = (raw & 0xFF) as u8;
-    if node_id >= 1 && node_id <= 3 && cluster_size >= 1 && cluster_size <= 3 {
+    if (cluster_size == 1 || cluster_size == 3)
+        && node_id >= 1
+        && node_id <= (cluster_size as u64)
+    {
         Some((node_id, cluster_size))
     } else {
         None

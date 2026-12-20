@@ -14,3 +14,6 @@ alakir-syscall = { path = "../alakir-syscall" }
 alakir-virtio = { path = "../alakir-virtio" }
 xarxa = { git = "https://github.com/embassy-rs/xarxa.git", rev = "aded8b7317227e2c94a0ada30327d4c00b74a44c", default-features = false, features = ["medium-ethernet", "ipv4", "udp", "udp-socket-count-8", "tcp", "tcp-socket-count-64", "tcp-listener", "tcp-listener-count-8", "tcp-listener-backlog-16", "tcp-cubic", "tcp-sack", "tcp-timestamps", "dhcpv4", "dhcpv4-options", "dhcp-options-buf-size-512", "icmp-ping-reply"] }
 xarxa-driver = { git = "https://github.com/embassy-rs/xarxa.git", rev = "aded8b7317227e2c94a0ada30327d4c00b74a44c", default-features = false }
+
+[build-dependencies]
+alakir-os-abi = { path = "../alakir-os-abi" }

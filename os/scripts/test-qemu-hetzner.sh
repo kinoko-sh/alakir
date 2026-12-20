@@ -60,16 +60,18 @@ VPS_IMG="$TMP_DIR/hetzner-cax21.img"
     --size-mib 128 \
     --esp-mib 48
 
-python3 - "$VPS_IMG" "$EDK2_CODE" "$PKI_DIR" "$ACCEL" "$TMP_DIR" <<'PY'
+python3 - "$VPS_IMG" "$EDK2_CODE" "$PKI_DIR" "$ACCEL" "$TMP_DIR" "$ROOT_DIR" "$KERNEL_ELF" <<'PY'
 import hashlib
+import os
 import re
+import select
 import socket
 import ssl
 import subprocess
 import sys
 import time
 
-vps_img, edk2_code, pki_dir, accel, tmp_dir = sys.argv[1:6]
+vps_img, edk2_code, pki_dir, accel, tmp_dir, root_dir, kernel_elf = sys.argv[1:8]
 admin_cert = f"{pki_dir}/admin.pem"
 admin_key = f"{pki_dir}/admin.key.pem"
 ca_pem = f"{pki_dir}/ca.pem"
@@ -577,5 +579,236 @@ assert "on-link /32 gateway 172.31.1.1 configured (Option 121 / ARP shim active)
 assert "resolved on-link gateway 172.31.1.1 -> fe:00:00:00:01:01" in txt3, txt3[-2500:]
 assert "dhcpv4 up ip=78.18.39.44/32," in txt3, txt3[-2500:]
 
-print("==> PASS: Slice 25 Exact Hetzner CAX21 Mirror (EDK2 UEFI + pcie-root-port Bus 1..6 + VirtIO-SCSI + UEFI RTC + Live /32 Option-121 ARP/ICMP/TCP) verified!", flush=True)
+# ==============================================================================
+# Boot #4 (Slice 27): Real Cloud 3-Node Cluster Config (`ALAKIR_NODE_ID=2`,
+# `ALAKIR_CLUSTER_SIZE=3`, `ALAKIR_PEER_ADDRS`) over live Hetzner `/32` wire!
+# Proves authoritative EL1 -> supervisor -> tlsd & netd `boot_cfg`, `/32` GW ARP
+# gating, `:9000` source-IP allowlist (drops unauthorized `EXT_IP`, accepts
+# authorized `PEER1_IP`), and real outbound TCP SYNs to BOTH remote peers routed
+# via `fe:00:00:00:01:01` (with ZERO SYNs to self or `10.0.2.2`).
+# ==============================================================================
+print("==> Boot #4: Slice 27 Cloud 3-Node Cluster Config over live Hetzner /32 wire...", flush=True)
+cluster_tdir = f"{tmp_dir}/slice27-target"
+test_bin_dir = os.path.dirname(os.path.abspath(kernel_elf))
+peer_addrs_cfg = "1=198.51.100.1:9000,2=78.18.39.44:9000,3=198.51.100.3:9000"
+cenv = os.environ.copy()
+cenv.update({
+    "RUSTC_WRAPPER": "",
+    "CARGO_TARGET_DIR": cluster_tdir,
+    "CARGO_BUILD_BUILD_DIR": f"{cluster_tdir}/build-dir",
+    "ALAKIR_PEER_ADDRS": peer_addrs_cfg,
+})
+subprocess.run(
+    [
+        "cargo", "build", "--manifest-path", f"{root_dir}/Cargo.toml", "--offline",
+        "--target", "aarch64-unknown-none", "--release", "-p", "alakir-netd", "--features", "test-hooks",
+    ],
+    check=True,
+    env=cenv,
+    stdout=subprocess.DEVNULL,
+)
+cluster_netd = f"{cluster_tdir}/aarch64-unknown-none/release/alakir-netd"
+kenv = cenv.copy()
+kenv.update({
+    "ALAKIR_INIT_ELF": f"{test_bin_dir}/alakir-init",
+    "ALAKIR_SUPERVISOR_ELF": f"{test_bin_dir}/alakir-supervisor",
+    "ALAKIR_BLKD_ELF": f"{test_bin_dir}/alakir-blkd",
+    "ALAKIR_CLIENT_ELF": f"{test_bin_dir}/alakir-client",
+    "ALAKIR_NETD_ELF": cluster_netd,
+    "ALAKIR_WASM_SYS_ELF": f"{test_bin_dir}/alakir-wasm-sys",
+    "ALAKIR_TLSD_ELF": f"{test_bin_dir}/alakir-tlsd",
+    "ALAKIR_WASM_WORKER_ELF": f"{test_bin_dir}/alakir-wasm-worker",
+    "ALAKIR_INGRESSD_ELF": f"{test_bin_dir}/alakir-ingressd",
+    "ALAKIR_NODE_ID": "2",
+    "ALAKIR_CLUSTER_SIZE": "3",
+    "ALAKIR_CLUSTER_MACS": "",
+})
+subprocess.run(
+    [
+        "cargo", "build", "--manifest-path", f"{root_dir}/Cargo.toml", "--offline",
+        "--target", "aarch64-unknown-none", "--release", "-p", "alakir-kernel", "--features", "test-hooks",
+    ],
+    check=True,
+    env=kenv,
+    stdout=subprocess.DEVNULL,
+)
+cluster_kernel = f"{cluster_tdir}/aarch64-unknown-none/release/alakir-kernel"
+cluster_img = f"{tmp_dir}/hetzner-cax21-cluster.img"
+subprocess.run(
+    [
+        f"{root_dir}/scripts/build-vps-image.sh",
+        "--kernel", cluster_kernel,
+        "--out", cluster_img,
+        "--size-mib", "128",
+        "--esp-mib", "48",
+        "--skip-uefi-build",
+    ],
+    check=True,
+    stdout=subprocess.DEVNULL,
+)
+
+PEER1_IP = bytes([198, 51, 100, 1])
+PEER3_IP = bytes([198, 51, 100, 3])
+SLIRP_GW_IP = bytes([10, 0, 2, 2])
+
+srv4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv4.bind(("127.0.0.1", 0))
+sock_port4 = srv4.getsockname()[1]
+srv4.listen(1)
+srv4.settimeout(30.0)
+
+log4 = f"{tmp_dir}/hetzner_boot4_cluster.log"
+lf4 = open(log4, "w")
+cmd4 = [
+    "qemu-system-aarch64",
+    "-machine", "virt,gic-version=3",
+    *accel_args3,
+    "-smp", "2",
+    "-m", "512M",
+    "-nographic",
+    "-no-reboot",
+    "-drive", f"if=pflash,format=raw,readonly=on,file={edk2_code}",
+    "-device", "virtio-gpu-pci,addr=0x1.0,disable-legacy=on,disable-modern=off",
+    "-device", "pcie-root-port,id=rp1,bus=pcie.0,addr=0x2.0,multifunction=on,chassis=1",
+    "-device", "pcie-root-port,id=rp5,bus=pcie.0,addr=0x2.4,chassis=5",
+    "-device", "pcie-root-port,id=rp6,bus=pcie.0,addr=0x2.5,chassis=6",
+    "-netdev", f"socket,id=n0,connect=127.0.0.1:{sock_port4}",
+    "-device", "virtio-net-pci,bus=rp1,netdev=n0,mac=92:00:0a:d7:ee:fc,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-rng-pci,bus=rp5,disable-legacy=on,disable-modern=off",
+    "-device", "virtio-scsi-pci,id=scsi0,bus=rp6,disable-legacy=on,disable-modern=off",
+    "-drive", f"if=none,format=raw,file={cluster_img},id=hd0",
+    "-device", "scsi-hd,bus=scsi0.0,scsi-id=1,drive=hd0",
+]
+p4 = subprocess.Popen(cmd4, stdout=lf4, stderr=subprocess.STDOUT)
+conn4 = None
+try:
+    conn4, _ = srv4.accept()
+    conn4.settimeout(25.0)
+    saw_peer_syns = set()
+    got_gw_arp4 = False
+    sent_peer_in_probes = False
+    got_peer1_synack = False
+    shut4_stage = "wait_peers"
+    c_seq4, s_seq4 = 7000, 0
+    sport4 = 45690
+    sport_unauth = 45691
+    sport_peer1 = 45692
+    http_rx4 = bytearray()
+    deadline4 = time.time() + 45.0
+    while time.time() < deadline4 and shut4_stage != "shut_done":
+        if p4.poll() is not None:
+            break
+        if not select.select([conn4], [], [], 0.5)[0]:
+            continue
+        frame = recv_frame(conn4)
+        if frame is None:
+            break
+        if len(frame) < 14:
+            continue
+        dst_m, src_m, etype = frame[0:6], frame[6:12], struct.unpack("!H", frame[12:14])[0]
+        if etype == 0x0806 and len(frame) >= 42:
+            op = struct.unpack("!H", frame[20:22])[0]
+            sha, spa, tpa = frame[22:28], frame[28:32], frame[38:42]
+            if op == 1 and tpa == GW_IP and spa == GUEST_IP:
+                got_gw_arp4 = True
+                send_frame(conn4, build_arp(src_m, GW_MAC, 2, GW_MAC, GW_IP, sha, spa))
+            continue
+        if etype != 0x0800 or len(frame) < 34:
+            continue
+        ihl = (frame[14] & 0x0F) * 4
+        proto = frame[23]
+        ip_src, ip_dst = frame[26:30], frame[30:34]
+        l4 = frame[14 + ihl:]
+        if proto == 17 and len(l4) >= 8 + 240:
+            sp, dp = struct.unpack("!HH", l4[:4])
+            if sp == 68 and dp == 67:
+                bootp = l4[8:]
+                xid, chaddr, opts = bootp[4:8], bootp[28:34], bootp[240:]
+                i, mtype = 0, 0
+                while i < len(opts) and opts[i] != 255:
+                    if opts[i] == 0:
+                        i += 1
+                        continue
+                    code, ln = opts[i], opts[i + 1]
+                    if code == 53 and ln == 1:
+                        mtype = opts[i + 2]
+                    i += 2 + ln
+                if mtype == 1:
+                    send_frame(conn4, build_hetzner_dhcp(2, xid, chaddr))
+                elif mtype == 3:
+                    send_frame(conn4, build_hetzner_dhcp(5, xid, chaddr))
+            continue
+        if proto == 6 and ip_src == GUEST_IP and len(l4) >= 20:
+            sp, dp, seq, ack, off_b, flags = struct.unpack("!HHIIBB", l4[:14])
+            data = l4[(off_b >> 4) * 4:]
+            # Audit EVERY outbound TCP SYN (no port pre-filter!) so leaked SLIRP 10.0.2.2 SYNs cannot escape.
+            if (flags & 0x12) == 0x02:
+                assert got_gw_arp4, "PeerOut sent TCP SYN before /32 on-link GW ARP resolved!"
+                assert dst_m == GW_MAC, f"PeerOut SYN sent to wrong MAC {dst_m.hex()}"
+                assert ip_dst != GUEST_IP, "Node 2 tried to connect PeerOut to itself!"
+                assert ip_dst != SLIRP_GW_IP, f"Node 2 leaked PeerOut SYN to QEMU 10.0.2.2:{dp}!"
+                assert dp == 9000, f"Unexpected outbound TCP SYN port {dp} to {list(ip_dst)}"
+                assert ip_dst in (PEER1_IP, PEER3_IP), f"Unexpected PeerOut target {list(ip_dst)}"
+                saw_peer_syns.add(ip_dst)
+                if not sent_peer_in_probes and saw_peer_syns == {PEER1_IP, PEER3_IP}:
+                    sent_peer_in_probes = True
+                    print("    Slice 27 /32 PeerOut TCP SYNs verified to BOTH 198.51.100.1:9000 and 198.51.100.3:9000 via GW MAC!", flush=True)
+                    # Probe :9000 inbound source-IP allowlist:
+                    # 1) Unauthorized EXT_IP (1.1.1.1) MUST be dropped silently (no SYN|ACK)!
+                    syn_unauth = build_tcp(EXT_IP, GUEST_IP, sport_unauth, 9000, 9100, 0, 0x02)
+                    send_frame(conn4, GUEST_MAC + GW_MAC + b"\x08\x00" + build_ipv4(6, EXT_IP, GUEST_IP, syn_unauth, ident=18))
+                    # 2) Authorized PEER1_IP (198.51.100.1) MUST receive SYN|ACK via GW_MAC!
+                    syn_p1 = build_tcp(PEER1_IP, GUEST_IP, sport_peer1, 9000, 9200, 0, 0x02)
+                    send_frame(conn4, GUEST_MAC + GW_MAC + b"\x08\x00" + build_ipv4(6, PEER1_IP, GUEST_IP, syn_p1, ident=19))
+            elif sp == 9000 and (flags & 0x12) == 0x12:
+                assert ip_dst != EXT_IP, "Unauthorized EXT_IP received SYN|ACK on :9000 (allowlist bypassed)!"
+                if ip_dst == PEER1_IP and dp == sport_peer1 and not got_peer1_synack:
+                    assert dst_m == GW_MAC, f"PeerIn SYN|ACK sent to wrong MAC {dst_m.hex()}"
+                    got_peer1_synack = True
+                    print("    Slice 27 :9000 inbound allowlist verified (1.1.1.1 dropped, 198.51.100.1 SYN|ACK ok)!", flush=True)
+                    syn_s = build_tcp(EXT_IP, GUEST_IP, sport4, 8080, c_seq4, 0, 0x02)
+                    send_frame(conn4, GUEST_MAC + GW_MAC + b"\x08\x00" + build_ipv4(6, EXT_IP, GUEST_IP, syn_s, ident=20))
+                    shut4_stage = "syn_shut"
+            elif ip_dst == EXT_IP and dp == sport4:
+                assert dst_m == GW_MAC, f"Shutdown TCP segment sent to wrong MAC {dst_m.hex()}"
+                if shut4_stage == "syn_shut" and (flags & 0x12) == 0x12:
+                    c_seq4 += 1
+                    s_seq4 = seq + 1
+                    req = b"POST /shutdown HTTP/1.1\r\nHost: 78.18.39.44\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    seg = build_tcp(EXT_IP, GUEST_IP, sport4, 8080, c_seq4, s_seq4, 0x18, req)
+                    send_frame(conn4, GUEST_MAC + GW_MAC + b"\x08\x00" + build_ipv4(6, EXT_IP, GUEST_IP, seg, ident=21))
+                    c_seq4 += len(req)
+                    shut4_stage = "est_shut"
+                elif shut4_stage == "est_shut" and data:
+                    http_rx4.extend(data)
+                    s_seq4 = seq + len(data)
+                    ack_seg = build_tcp(EXT_IP, GUEST_IP, sport4, 8080, c_seq4, s_seq4, 0x10)
+                    send_frame(conn4, GUEST_MAC + GW_MAC + b"\x08\x00" + build_ipv4(6, EXT_IP, GUEST_IP, ack_seg, ident=22))
+                    if b"200 OK" in http_rx4 and b"bye" in http_rx4:
+                        shut4_stage = "shut_done"
+
+    assert saw_peer_syns == {PEER1_IP, PEER3_IP}, f"Missing PeerOut SYNs: saw={saw_peer_syns}"
+    assert got_peer1_synack, "Authorized PEER1_IP never received SYN|ACK on :9000"
+    assert shut4_stage == "shut_done", f"Boot #4 shutdown incomplete (stage={shut4_stage})"
+    assert p4.wait(timeout=15) == 0, "Boot #4 QEMU exited non-zero"
+finally:
+    if conn4 is not None:
+        conn4.close()
+    srv4.close()
+    if p4.poll() is None:
+        p4.kill()
+    lf4.close()
+
+with open(log4, "r", errors="replace") as f:
+    txt4 = f.read()
+assert "EL1: trusted cluster identity derived from PCI NIC (node=2, cluster=3)" in txt4, txt4[:3500]
+assert "EL0[tlsd]: mTLS PKI loaded (node-2.alakir.internal, cluster=3," in txt4, txt4[:4500]
+assert "EL0[netd]: virtio-net-pci ready in ring 3 (mac=92:00:0a:d7:ee:fc, node=2, cluster=3)" in txt4, txt4[:4500]
+assert "EL0[netd]: cluster peer mesh configured (mode=static-addrs, n1=198.51.100.1:9000, n2=78.18.39.44:9000, n3=198.51.100.3:9000)" in txt4, txt4[:4500]
+assert "WARN local dhcpv4" not in txt4, f"Unexpected local IP warning in Boot #4:\n{txt4}"
+assert ":9000 (mTLS peer)" in txt4, txt4[-2500:]
+assert "ALL SLICE 11 CHECKS PASSED (online_cpus=2," in txt4, txt4[-1500:]
+
+print("==> PASS: Slice 25-27 Exact Hetzner CAX21 Mirror (UEFI + PCIe Buses 1..6 + VirtIO-SCSI + VirtIO-GPU + /32 Option-121 ARP/ICMP/TCP + 3-Node Cloud Cluster PeerOut) verified!", flush=True)
 PY

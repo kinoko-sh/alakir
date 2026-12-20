@@ -409,7 +409,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
 
     // 4. Spawn netd with ONLY virtio-net-pci BAR, #wasm + SHM_NET_WASM, #tls + SHM_NET_TLS,
     //    and per-worker #worker{0,1} + SHM_NET_WORKER{0,1}. ZERO #blk, ZERO SHM_TLS_WASM, ZERO DeployShm!
-    let netd = user::spawn(ElfId::Netd, 0)?;
+    //    Pass authoritative EL1 `boot_cfg` via `arg0` so `netd` and `tlsd` always agree on `(node_id, cluster_size)`.
+    let netd = user::spawn(ElfId::Netd, boot_cfg)?;
     user::grant(netd, SUP_CAP_NET_MMIO, NETD_CAP_MMIO, GrantMode::PassThrough)?;
     user::grant(
         netd,

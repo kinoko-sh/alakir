@@ -10,6 +10,7 @@
 
 pub mod boot;
 pub mod bundle;
+pub mod cluster;
 pub mod dns;
 pub mod gpt;
 pub mod guest;
@@ -20,6 +21,7 @@ pub mod wire;
 
 pub use boot::*;
 pub use bundle::*;
+pub use cluster::*;
 pub use dns::*;
 pub use gpt::*;
 pub use http::*;
@@ -446,6 +448,11 @@ mod tests {
             let _ = AppFloorListIter::new(slice);
             let _ = decode_worker_cap_req(slice);
             let _ = decode_worker_sys_req(slice);
+            if let Ok(s) = core::str::from_utf8(slice) {
+                let _ = parse_cluster_peer_addrs(s);
+                let _ = parse_cluster_macs(s);
+                let _ = parse_static_node_cfg(s, s);
+            }
             if slice.len() >= 32 && slice.len() <= 256 {
                 let sha: [u8; 32] = slice[..32].try_into().unwrap();
                 let _ = format_s3_app_bundle_path(&slice[32..], i, &sha);

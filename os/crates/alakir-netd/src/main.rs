@@ -13,8 +13,8 @@ use alakir_os_abi::{
     MAX_NET_IPC_CHUNKED_LEN, MAX_PG_BRANCH_LEN, decode_cqe_http_v2, decode_dns_a_response_status,
     encode_dns_a_query, encode_http_headers_from_raw, encode_http_wire, encode_http_wire_v2,
     encode_pg_wire, find_http_header_end, is_valid_app_name, is_valid_hostname,
-    is_valid_http_reply, parse_dhcp_option_121_default_gw, parse_http_request_head_with_max_body,
-    write_http_response_head, write_http_response_head_v2,
+    is_valid_http_reply, parse_cluster_peer_addrs, parse_dhcp_option_121_default_gw,
+    parse_http_request_head_with_max_body, write_http_response_head, write_http_response_head_v2,
 };
 use alakir_ring::{
     NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer,
@@ -29,7 +29,7 @@ use alakir_syscall::{
     ANON_PROT_RW, MappedMmio, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO, NETD_CAP_SHM_INGRESS,
     NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM, NETD_CAP_SHM_WORKER0, NETD_CAP_SHM_WORKER1,
     NETD_CAP_TLS_EP, NETD_CAP_WASM_EP, NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP, PhysAddr,
-    SysError, VirtAddr, WORKER_COUNT, uprintln, user,
+    SysError, VirtAddr, WORKER_COUNT, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_virtio::{
     VIRTQ_AVAIL_F_NO_INTERRUPT, VRING_DESC_F_WRITE, VirtioPci, VirtqAvail, VirtqDesc, VirtqUsed,
@@ -1487,7 +1487,7 @@ fn enqueue_http_request(
     }
 }
 
-fn run() -> Result<(), SysError> {
+fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mmio = user::map_mmio(NETD_CAP_MMIO, MMIO_VA)?;
     // Verify EL1 rejects SYS_WRITE over UserDevice MMIO BAR pages.
     if user::write_raw(mmio.base(), 16) != Err(SysError::Fault) {
@@ -1536,19 +1536,66 @@ fn run() -> Result<(), SysError> {
     let _pci_guard = PciResetGuard(driver.pci);
     let mac = driver.mac;
 
-    // Alakir 3-node cluster identity encoded in locally-administered MAC `52:54:a1:<base_hi>:<base_lo>:<node_id>`.
-    // Default QEMU MAC `52:54:00:12:34:56` runs single-node mode (100% Slice 01..08 compatible).
-    let (node_id, cluster_size, peer_base_port) =
+    // Authoritative `(node_id, cluster_size)` comes strictly from EL1 -> supervisor `arg0`
+    // (identical to `tlsd`), with optional compile-time `ALAKIR_PEER_ADDRS` for cloud VPS meshes
+    // and automatic fallback to QEMU's `52:54:a1:<base_hi>:<base_lo>:<node_id>` synthetic MAC.
+    let Some((node_id, cluster_size)) = unpack_boot_cluster_cfg(boot_cfg) else {
+        uprintln!("{TAG}: FAIL invalid boot_cfg={boot_cfg:#x} from supervisor");
+        return Err(SysError::InvalidArg);
+    };
+    let peer_addrs = match parse_cluster_peer_addrs(env!("ALAKIR_PEER_ADDRS")) {
+        Ok(addrs) => addrs,
+        Err(_) => {
+            uprintln!("{TAG}: FAIL invalid compile-time ALAKIR_PEER_ADDRS");
+            return Err(SysError::InvalidArg);
+        }
+    };
+    if peer_addrs.is_some() && cluster_size != 3 {
+        uprintln!(
+            "{TAG}: FAIL ALAKIR_PEER_ADDRS requires cluster_size=3 (got cluster_size={cluster_size})"
+        );
+        return Err(SysError::InvalidArg);
+    }
+    let qemu_peer_base_port =
         if mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0xA1 && (1..=3).contains(&mac[5]) {
-            (mac[5] as u64, 3u8, u16::from_be_bytes([mac[3], mac[4]]))
+            let base = u16::from_be_bytes([mac[3], mac[4]]);
+            if (1..=u16::MAX - 3).contains(&base) {
+                base
+            } else {
+                0u16
+            }
         } else {
-            (1u64, 1u8, 0u16)
+            0u16
         };
+    if cluster_size > 1 && peer_addrs.is_none() && qemu_peer_base_port == 0 {
+        uprintln!(
+            "{TAG}: FAIL cluster_size={cluster_size} requires ALAKIR_PEER_ADDRS or QEMU synthetic MAC"
+        );
+        return Err(SysError::InvalidArg);
+    }
 
     uprintln!(
         "EL0[netd]: virtio-net-pci ready in ring 3 (mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, node={}, cluster={})",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], node_id, cluster_size,
     );
+    if cluster_size > 1 {
+        if let Some(addrs) = peer_addrs {
+            let (ip1, p1) = addrs[0];
+            let (ip2, p2) = addrs[1];
+            let (ip3, p3) = addrs[2];
+            uprintln!(
+                "EL0[netd]: cluster peer mesh configured (mode=static-addrs, n1={}.{}.{}.{}:{}, n2={}.{}.{}.{}:{}, n3={}.{}.{}.{}:{})",
+                ip1[0], ip1[1], ip1[2], ip1[3], p1,
+                ip2[0], ip2[1], ip2[2], ip2[3], p2,
+                ip3[0], ip3[1], ip3[2], ip3[3], p3,
+            );
+        } else {
+            uprintln!(
+                "EL0[netd]: cluster peer mesh configured (mode=qemu-slirp, base_port={})",
+                qemu_peer_base_port
+            );
+        }
+    }
 
     // Seed TCP ISN generator strictly from EL1 hardware VirtIO-RNG (`SYS_GETRANDOM`).
     let mut seed_bytes = [0u8; 8];
@@ -1601,10 +1648,20 @@ fn run() -> Result<(), SysError> {
         .map_err(|_| SysError::Io)?;
 
     let peer_listener = if cluster_size > 1 {
+        let listen_port = peer_addrs
+            .map(|addrs| addrs[(node_id - 1) as usize].1)
+            .unwrap_or(PEER_PORT);
+        if matches!(
+            listen_port,
+            HTTP_PORT | PUBLIC_HTTP_PORT | PUBLIC_HTTPS_PORT | ADMIN_TLS_PORT | PG_PORT
+        ) {
+            uprintln!("{TAG}: FAIL peer listen port {listen_port} collides with service port");
+            return Err(SysError::InvalidArg);
+        }
         let pl = stack.add_tcp_listener().map_err(|_| SysError::NoMem)?;
         stack
             .tcp_listener(pl)
-            .listen(PEER_PORT)
+            .listen(listen_port)
             .map_err(|_| SysError::Io)?;
         Some(pl)
     } else {
@@ -1822,7 +1879,20 @@ fn run() -> Result<(), SysError> {
             while stack.routes_mut().remove_default_ipv4_route().is_some() {}
 
             if let Some((addr_cidr, opt3_gw, has_opt121, opt121_gw)) = lease_info {
-                self_ipv4 = Some(addr_cidr.address().octets());
+                let ip_octets = addr_cidr.address().octets();
+                if let Some(addrs) = peer_addrs {
+                    for (idx, &(peer_ip, _)) in addrs.iter().enumerate() {
+                        if idx != (node_id - 1) as usize && peer_ip == ip_octets {
+                            uprintln!(
+                                "{TAG}: FAIL local DHCPv4 {}.{}.{}.{} belongs to cluster node {} (this image is node {}) -- refusing duplicate Raft identity",
+                                ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3],
+                                idx + 1, node_id
+                            );
+                            return Err(SysError::InvalidArg);
+                        }
+                    }
+                }
+                self_ipv4 = Some(ip_octets);
                 // Strict RFC 3442 §"Router Option": if Option 121 is present, ignore Option 3!
                 let raw_gw = if has_opt121 { opt121_gw } else { opt3_gw };
                 let gw = raw_gw.filter(|&g| g != addr_cidr.address());
@@ -1904,15 +1974,51 @@ fn run() -> Result<(), SysError> {
         {
             let o = v4.octets();
             self_ipv4 = Some(o);
-            uprintln!(
-                "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http), :{} (public http), :{} (public https), :{} (mTLS admin)",
-                o[0], o[1], o[2], o[3],
-                entry.cidr.prefix_len(),
-                HTTP_PORT,
-                PUBLIC_HTTP_PORT,
-                PUBLIC_HTTPS_PORT,
-                ADMIN_TLS_PORT
-            );
+            if cluster_size > 1 {
+                let listen_port = peer_addrs
+                    .map(|addrs| addrs[(node_id - 1) as usize].1)
+                    .unwrap_or(PEER_PORT);
+                if let Some(addrs) = peer_addrs {
+                    for (idx, &(peer_ip, _)) in addrs.iter().enumerate() {
+                        if idx != (node_id - 1) as usize && peer_ip == o {
+                            uprintln!(
+                                "{TAG}: FAIL local DHCPv4 {}.{}.{}.{} belongs to cluster node {} (this image is node {}) -- refusing duplicate Raft identity",
+                                o[0], o[1], o[2], o[3], idx + 1, node_id
+                            );
+                            return Err(SysError::InvalidArg);
+                        }
+                    }
+                    let (expected_ip, _) = addrs[(node_id - 1) as usize];
+                    if expected_ip != o {
+                        uprintln!(
+                            "EL0[netd]: WARN local dhcpv4 {}.{}.{}.{} differs from ALAKIR_PEER_ADDRS[node={}] {}.{}.{}.{}",
+                            o[0], o[1], o[2], o[3],
+                            node_id,
+                            expected_ip[0], expected_ip[1], expected_ip[2], expected_ip[3],
+                        );
+                    }
+                }
+                uprintln!(
+                    "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http), :{} (public http), :{} (public https), :{} (mTLS admin), :{} (mTLS peer)",
+                    o[0], o[1], o[2], o[3],
+                    entry.cidr.prefix_len(),
+                    HTTP_PORT,
+                    PUBLIC_HTTP_PORT,
+                    PUBLIC_HTTPS_PORT,
+                    ADMIN_TLS_PORT,
+                    listen_port
+                );
+            } else {
+                uprintln!(
+                    "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http), :{} (public http), :{} (public https), :{} (mTLS admin)",
+                    o[0], o[1], o[2], o[3],
+                    entry.cidr.prefix_len(),
+                    HTTP_PORT,
+                    PUBLIC_HTTP_PORT,
+                    PUBLIC_HTTPS_PORT,
+                    ADMIN_TLS_PORT
+                );
+            }
             ip_logged = true;
         }
 
@@ -2074,7 +2180,28 @@ fn run() -> Result<(), SysError> {
                         if slot.kind != TlsSockKind::PeerIn || slot.busy {
                             continue;
                         }
-                        let Some(token) = stack.tcp_listener(pl).accept() else {
+                        // When static cloud peer IPs are configured, filter inbound `:9000` SYNs
+                        // BEFORE sending SYN|ACK or allocating a socket/TLS session so public-Internet
+                        // scanners can never exhaust `MAX_PEER_IN_CONNS = 4`.
+                        let mut accepted_token = None;
+                        for _ in 0..16 {
+                            let Some(tok) = stack.tcp_listener(pl).accept() else {
+                                break;
+                            };
+                            if let Some(addrs) = peer_addrs {
+                                let src = tok.remote_addr().addr;
+                                let allowed = addrs.iter().enumerate().any(|(idx, &(ip, _))| {
+                                    idx != (node_id - 1) as usize
+                                        && src == IpAddr::V4(Ipv4Addr::from(ip))
+                                });
+                                if !allowed {
+                                    continue;
+                                }
+                            }
+                            accepted_token = Some(tok);
+                            break;
+                        }
+                        let Some(token) = accepted_token else {
                             break;
                         };
                         let mut sock = stack.tcp_socket(slot.handle);
@@ -2109,6 +2236,11 @@ fn run() -> Result<(), SysError> {
                 }
 
                 // Keep persistent outbound peer TCP sockets connected & hand off to `tlsd` once Established.
+                // On cloud `/32` links (e.g. Hetzner CAX21), wait until both DHCPv4 and the on-link
+                // gateway ARP MAC are active so initial SYNs are never blackholed before ARP resolves.
+                let net_ready = self_ipv4.is_some()
+                    && (ONLINK_GW.gw_ip_be.load(Ordering::Acquire) == 0
+                        || last_gw_mac_inserted.is_some());
                 for slot in &mut tls_socks {
                     let TlsSockKind::PeerOut { remote_node } = slot.kind else {
                         continue;
@@ -2121,12 +2253,21 @@ fn run() -> Result<(), SysError> {
                         if matches!(sock.state(), TcpState::CloseWait | TcpState::TimeWait) {
                             sock.abort();
                         }
-                        if !sock.is_open() && now_ms >= slot.next_connect_ms {
-                            let remote_port = peer_base_port.wrapping_add(remote_node as u16);
-                            let _ = sock.connect(
-                                (IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)), remote_port),
-                                0u16,
-                            );
+                        if !sock.is_open() && net_ready && now_ms >= slot.next_connect_ms {
+                            let (remote_ip, remote_port) = if let Some(addrs) = peer_addrs {
+                                let (ip, port) = addrs[(remote_node - 1) as usize];
+                                if self_ipv4 == Some(ip) {
+                                    slot.next_connect_ms = now_ms.saturating_add(PEER_RECONNECT_MS);
+                                    continue;
+                                }
+                                (Ipv4Addr::from(ip), port)
+                            } else {
+                                (
+                                    Ipv4Addr::new(10, 0, 2, 2),
+                                    qemu_peer_base_port.wrapping_add(remote_node as u16),
+                                )
+                            };
+                            let _ = sock.connect((IpAddr::V4(remote_ip), remote_port), 0u16);
                             sock.set_timeout(Some(Duration::from_secs(10)));
                             slot.next_connect_ms = now_ms.saturating_add(PEER_RECONNECT_MS);
                         } else if sock.state() == TcpState::Established {
@@ -4151,8 +4292,8 @@ fn run() -> Result<(), SysError> {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(_arg0: u64) -> ! {
-    match run() {
+pub extern "C" fn _start(arg0: u64) -> ! {
+    match run(arg0) {
         Ok(()) => user::exit(0),
         Err(e) => {
             uprintln!("EL0[netd]: FAIL {e}");

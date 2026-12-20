@@ -475,19 +475,38 @@ pub fn disable_bus_master(pci_bdf: u16) {
 }
 
 /// Read the hardware MAC address directly from `virtio-net-pci`'s `device_cfg[0..6]` in EL1
-/// before handing the BAR to EL0 `netd`, deriving trusted `(node_id, cluster_size)`.
+/// before handing the BAR to EL0 `netd`, deriving authoritative `(node_id, cluster_size)`.
+///
+/// Supports optional compile-time cloud cluster configuration (`ALAKIR_NODE_ID` +
+/// `ALAKIR_CLUSTER_SIZE`, or unified `ALAKIR_CLUSTER_MACS`), failing closed on invalid or
+/// unrecognized host MACs while preserving the QEMU `52:54:A1:...` convention when unset.
 pub fn read_trusted_cluster_cfg(net_cap: &KernelCap) -> (u64, u8) {
+    let static_cfg = alakir_os_abi::parse_static_node_cfg(
+        env!("ALAKIR_NODE_ID"),
+        env!("ALAKIR_CLUSTER_SIZE"),
+    )
+    .expect("invalid compile-time ALAKIR_NODE_ID / ALAKIR_CLUSTER_SIZE (fail-closed)");
+    let mac_map = alakir_os_abi::parse_cluster_macs(env!("ALAKIR_CLUSTER_MACS"))
+        .expect("invalid compile-time ALAKIR_CLUSTER_MACS (fail-closed)");
+
+    let mut mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
     if let KernelCap::Mmio { paddr, layout, .. } = *net_cap {
-        let base = phys_to_virt(paddr.add(layout.device_off as u64)) as usize;
-        let mut mac = [0u8; 6];
-        for (i, b) in mac.iter_mut().enumerate() {
-            *b = unsafe { crate::mmio::r8(base + i) };
+        let common = phys_to_virt(paddr.add(layout.common_off as u64)) as usize;
+        unsafe {
+            crate::mmio::w32(common, 0);
         }
-        if mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0xA1 && (1..=3).contains(&mac[5]) {
-            return (mac[5] as u64, 3u8);
+        let dev_features_lo = unsafe { crate::mmio::r32(common + 0x04) };
+        // VirtIO 1.0 §5.1.3: only read `device_cfg[0..6]` when `VIRTIO_NET_F_MAC` (bit 5) is offered,
+        // matching `VirtioNet::init` in `alakir-netd`.
+        if (dev_features_lo & (1 << 5)) != 0 {
+            let base = phys_to_virt(paddr.add(layout.device_off as u64)) as usize;
+            for (i, b) in mac.iter_mut().enumerate() {
+                *b = unsafe { crate::mmio::r8(base + i) };
+            }
         }
     }
-    (1u64, 1u8)
+    alakir_os_abi::resolve_cluster_identity(mac, static_cfg, mac_map)
+        .expect("cluster identity resolution failed (unrecognized NIC MAC or conflicting config)")
 }
 
 /// Scan PCIe Buses `0..15` (including devices behind Bus-0 `pcie-root-port` bridges) for modern

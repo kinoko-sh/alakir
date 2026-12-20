@@ -10,3 +10,6 @@ test-hooks = []
 [dependencies]
 alakir-os-abi = { path = "../alakir-os-abi" }
 alakir-syscall = { path = "../alakir-syscall" }
+
+[build-dependencies]
+alakir-os-abi = { path = "../alakir-os-abi" }
