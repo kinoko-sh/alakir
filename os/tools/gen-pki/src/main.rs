@@ -11,8 +11,17 @@ use std::path::PathBuf;
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_ED25519, SanType, date_time_ymd,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ED25519, SanType, date_time_ymd,
 };
+
+fn write_secret_file(path: &PathBuf, contents: impl AsRef<[u8]>) {
+    fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
 
 fn make_ca(cn: &str) -> (rcgen::Certificate, KeyPair) {
     let key = KeyPair::generate_for(&PKCS_ED25519).expect("ed25519 ca key");
@@ -66,6 +75,8 @@ fn main() {
         && out_dir.join("gemini.pem").is_file()
         && out_dir.join("app_test.pem").is_file()
         && out_dir.join("katari_api.pem").is_file()
+        && out_dir.join("acme.pem").is_file()
+        && out_dir.join("ca.key.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
         && out_dir.join("deploy.key").is_file()
         && out_dir.join("deploy.pub").is_file()
@@ -114,6 +125,8 @@ fn main() {
         && out_dir.join("gemini.pem").is_file()
         && out_dir.join("app_test.pem").is_file()
         && out_dir.join("katari_api.pem").is_file()
+        && out_dir.join("acme.pem").is_file()
+        && out_dir.join("ca.key.pem").is_file()
         && out_dir.join("rogue.pem").is_file()
     {
         return;
@@ -122,6 +135,7 @@ fn main() {
     let (ca_cert, ca_key) = make_ca("AlakirOS Cluster CA");
     fs::write(out_dir.join("ca.der"), ca_cert.der().as_ref()).unwrap();
     fs::write(out_dir.join("ca.pem"), ca_cert.pem()).unwrap();
+    write_secret_file(&out_dir.join("ca.key.pem"), ca_key.serialize_pem());
 
     for i in 1..=3 {
         let cn = format!("node-{i}");
@@ -213,6 +227,20 @@ fn main() {
     );
     fs::write(out_dir.join("katari_api.pem"), katari_cert.pem()).unwrap();
     fs::write(out_dir.join("katari_api.key.pem"), katari_key.serialize_pem()).unwrap();
+
+    // Slice 22: ECDSA P-256 leaf cert for mock RFC 8555 ACME server (`acme.alakir.test`)
+    // signed by our Cluster CA to exercise Ring-3 `tlsd` ECDSA P-256 WebPKI verification live!
+    let acme_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("p256 acme key");
+    let mut acme_params = CertificateParams::new(vec!["acme.alakir.test".to_string()]).unwrap();
+    acme_params.not_before = date_time_ymd(2025, 1, 1);
+    acme_params.not_after = date_time_ymd(2035, 1, 1);
+    acme_params.distinguished_name.push(DnType::CommonName, "acme.alakir.test");
+    acme_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let acme_cert = acme_params
+        .signed_by(&acme_key, &ca_cert, &ca_key)
+        .expect("sign acme leaf");
+    fs::write(out_dir.join("acme.pem"), acme_cert.pem()).unwrap();
+    write_secret_file(&out_dir.join("acme.key.pem"), acme_key.serialize_pem());
 
     let (rogue_ca, rogue_ca_key) = make_ca("Untrusted Rogue CA");
     let (rogue_cert, rogue_key) = sign_leaf(

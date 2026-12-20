@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod acme;
 mod caps;
 mod deploy;
 mod session;
@@ -43,10 +44,11 @@ use alakir_ring::{
     DEPLOY_SHM_MAX_BUNDLE, DeployShm, INGRESS_CTL_APP_SYNC_BEGIN, INGRESS_CTL_APP_SYNC_ROUTE,
     INGRESS_CTL_SET_ACME, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer,
     NetSqConsumer, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE,
-    TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
-    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_OPEN_SERVER_PUBLIC_HTTPS,
-    TLS_NET_RX_DATA, TLS_NET_RX_EOF, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP,
-    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    TLS_NET_CLOSED, TLS_NET_DNS_QUERY, TLS_NET_DNS_RESULT, TLS_NET_DNS_SET_SERVER,
+    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
+    TLS_NET_OPEN_SERVER_PEER, TLS_NET_OPEN_SERVER_PUBLIC_HTTPS, TLS_NET_RX_DATA, TLS_NET_RX_EOF,
+    TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER,
+    TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     INGRESS_TLSD_BADGE, NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_INGRESS_EP,
@@ -56,11 +58,18 @@ use alakir_syscall::{
     WORKER_COUNT, WORKER_TLSD_BADGE, unpack_boot_cluster_cfg, uprintln, user,
 };
 use alakir_tls_crypto::{
-    MAX_PUBLIC_CERT_PEM_BYTES, SniCertResolver, build_mtls_client_config,
-    build_mtls_server_config, build_tls_client_config, crypto_provider, seed_rng,
-    set_wall_clock_secs,
+    AcmeP256Key, MAX_PUBLIC_CERT_PEM_BYTES, MAX_PUBLIC_TLS_CERTS, SniCertResolver,
+    build_mtls_client_config, build_mtls_server_config, build_public_egress_client_config,
+    build_tls_client_config, crypto_provider, random_u32, seed_rng, set_wall_clock_secs,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::acme::{
+    ACME_JOB_TIMEOUT_MS, AcmeHttpResponse, AcmeJob, AcmePhase, AcmeStepOutcome,
+    DEFAULT_ACME_DIRECTORY_URL, DNS_WAIT_TIMEOUT_MS, DnsCache, MAX_PENDING_DNS_WAITS,
+    PendingDnsKind, PendingDnsWait, is_valid_dns_server_ipv4, parse_https_url,
+    try_parse_acme_http_response, try_parse_http_response_strict,
+};
 
 use crate::caps::{
     ALLOW_QEMU_SLIRP_GATEWAY, AppPolicySlot, EgressHostTable, SecretStore,
@@ -77,14 +86,14 @@ use crate::deploy::{
     workers_have_app_version,
 };
 use crate::session::{
-    ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer, BUNDLE_S3_TIMEOUT_MS,
-    CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT, MAX_ADMIN_HEADER_BYTES,
-    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_PUBLIC_HTTPS_SESSIONS, MAX_TLS_SESSIONS,
-    MAX_TX_PLAIN_QUEUE, MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR, PUBLIC_HTTPS_TIMEOUT_MS,
-    S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession, build_signed_s3_http_head,
-    build_signed_s3_http_request, has_cross_site_browser_headers, node_identity, parse_ipv4_port,
-    push_egress_done, push_net_cq_or_queue, try_parse_http_response, try_parse_http_response_max,
-    try_take_http_response_in_place,
+    ACME_HTTP_TIMEOUT_MS, ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer,
+    BUNDLE_S3_TIMEOUT_MS, CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT,
+    MAX_ADMIN_HEADER_BYTES, MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_PUBLIC_HTTPS_SESSIONS,
+    MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE, MAX_USER_EGRESS_SESSIONS, PEER_FRAME_HDR,
+    PUBLIC_HTTPS_TIMEOUT_MS, S3_HOST_SNI, S3BundleOp, TLS_SCRATCH_BYTES, TlsRole, TlsSession,
+    build_signed_s3_http_head, build_signed_s3_http_request, has_cross_site_browser_headers,
+    node_identity, parse_ipv4_port, push_egress_done, push_net_cq_or_queue,
+    try_parse_http_response, try_take_http_response_in_place,
 };
 
 pub(crate) const TAG: &str = "EL0[tlsd]";
@@ -197,11 +206,31 @@ fn push_ingress_closed(pending: &mut VecDeque<TlsNetRec>, cid: u64) {
     }
 }
 
+fn purge_acme_dns_waits(pending_dns_waits: &mut Vec<PendingDnsWait>, target_gen: u64) {
+    let mut i = 0;
+    while i < pending_dns_waits.len() {
+        if matches!(
+            pending_dns_waits[i].kind,
+            PendingDnsKind::Acme { job_gen, .. } if job_gen == target_gen
+        ) {
+            let mut old = pending_dns_waits.swap_remove(i);
+            old.zeroize_secrets();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn quarantine_ingressd(
     ingress_dead: &mut bool,
     sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
     pending_ctl: &mut VecDeque<TlsNetRec>,
     pending_stream: &mut VecDeque<TlsNetRec>,
+    acme_job: &mut Option<AcmeJob>,
+    acme_last_status: &mut String,
+    deferred_acme_cleanup: &mut Option<String>,
+    pending_dns_waits: &mut Vec<PendingDnsWait>,
     reason: &str,
 ) {
     if !*ingress_dead {
@@ -210,6 +239,14 @@ fn quarantine_ingressd(
     *ingress_dead = true;
     pending_ctl.clear();
     pending_stream.clear();
+    *deferred_acme_cleanup = None;
+    if let Some(failed) = acme_job.take() {
+        if let Some(cid) = failed.active_cid {
+            abort_session_by_id(sessions, cid);
+        }
+        purge_acme_dns_waits(pending_dns_waits, failed.job_gen);
+        *acme_last_status = format!("error host={} ingress unavailable\n", failed.host);
+    }
     for sess in sessions.iter_mut().flatten() {
         if sess.role == TlsRole::ServerPublicHttps {
             sess.closing = true;
@@ -271,6 +308,90 @@ fn queue_app_routes_sync(
     true
 }
 
+fn cleanup_acme_challenge(
+    job: &mut AcmeJob,
+    ingress_dead: bool,
+    pending_ingress_ctl: &mut VecDeque<TlsNetRec>,
+    deferred_acme_cleanup: &mut Option<String>,
+) {
+    if job.token_installed
+        && !ingress_dead
+        && let Some(ref tok) = job.chall_token
+    {
+        let mut del_buf = [0u8; TLS_CHUNK_BYTES];
+        if let Some(del_n) = encode_ingress_acme_ctl(&mut del_buf, tok.as_bytes(), b"") {
+            // Strip any un-flushed install (`arg == 1`) for the same token before deleting.
+            let tok_b = tok.as_bytes();
+            pending_ingress_ctl.retain(|r| {
+                !(r.op == INGRESS_CTL_SET_ACME
+                    && r.arg == 1
+                    && r.payload().len() >= 2 + tok_b.len()
+                    && r.payload()[0] as usize == tok_b.len()
+                    && &r.payload()[2..2 + tok_b.len()] == tok_b)
+            });
+            if !push_ingress_ctl(
+                pending_ingress_ctl,
+                TlsNetRec::with_data(0, INGRESS_CTL_SET_ACME, 0, &del_buf[..del_n]),
+            ) {
+                *deferred_acme_cleanup = Some(tok.clone());
+            }
+        }
+    }
+    job.token_installed = false;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_user_egress_session(
+    sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
+    net_cq: &mut alakir_ring::Producer<TlsNetRec, TLS_RING_CAP>,
+    pending_net_cq: &mut VecDeque<TlsNetRec>,
+    next_egress_seq: &mut u64,
+    worker_idx: usize,
+    cap_req_id: u64,
+    eff_max: usize,
+    timeout_ms: u32,
+    is_head: bool,
+    host_s: &str,
+    ip: [u8; 4],
+    port: u16,
+    cli_cfg: Arc<rustls::ClientConfig>,
+    http_head: Zeroizing<Vec<u8>>,
+    body_owned: Vec<u8>,
+    now_ms: u64,
+) -> Result<bool, SysError> {
+    let active_user_egress = sessions
+        .iter()
+        .flatten()
+        .filter(|s| !s.closing && matches!(s.role, TlsRole::ClientUserEgress { .. }))
+        .count();
+    if active_user_egress < MAX_USER_EGRESS_SESSIONS
+        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+    {
+        let cid = alloc_egress_conn_id(next_egress_seq);
+        if let Some(sess) = TlsSession::new_client_user_egress(
+            cid,
+            worker_idx,
+            cap_req_id,
+            eff_max,
+            timeout_ms,
+            is_head,
+            host_s,
+            cli_cfg,
+            http_head,
+            body_owned,
+            now_ms,
+        ) {
+            let open_rec = TlsNetRec::with_data(cid, TLS_NET_OPEN_CLIENT_EGRESS, port as u32, &ip);
+            if !push_net_cq_or_queue(net_cq, pending_net_cq, open_rec)? {
+                return Ok(false);
+            }
+            *dst = Some(sess);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn run(boot_cfg: u64) -> Result<(), SysError> {
     // Full 32-slot zero-MMIO self-check, empty slots 13..32 check, + DMA/Root denial checks.
     user::verify_cap_hygiene(
@@ -307,6 +428,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let srv_cfg = build_mtls_server_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
     let cli_cfg = build_mtls_client_config(CA_DER, cert_der, key_der).map_err(|_| SysError::Fault)?;
     let egress_cli_cfg = build_tls_client_config(CA_DER).map_err(|_| SysError::Fault)?;
+    let public_egress_cli_cfg =
+        build_public_egress_client_config(ALLOW_QEMU_SLIRP_GATEWAY.then_some(CA_DER))
+            .map_err(|_| SysError::Fault)?;
     let public_crypto_provider = crypto_provider();
     let sni_store = Arc::new(SniCertResolver::new());
 
@@ -365,12 +489,24 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut pending_s3_bundle_done: VecDeque<(u64, S3BundleOp, u16, Vec<u8>)> = VecDeque::new();
 
     let mut s3_endpoint: Option<([u8; 4], u16)> = None;
+    let mut dns_cache = DnsCache::default();
+    let mut dns_server_override: Option<([u8; 4], u16)> = None;
+    let mut dns_epoch = 1u64;
+    let mut pending_dns_waits: Vec<PendingDnsWait> = Vec::new();
+    let mut next_dns_query_id = 1u64;
+    let mut acme_job: Option<AcmeJob> = None;
+    let mut acme_acct: Option<(String, AcmeP256Key, Option<String>)> = None;
+    let mut deferred_acme_cleanup: Option<String> = None;
+    let mut next_acme_job_gen = 1u64;
+    let mut acme_last_status = String::from("idle\n");
+    let mut pending_acme_done: VecDeque<(u64, Result<AcmeHttpResponse, &'static str>)> =
+        VecDeque::new();
     let mut next_egress_seq = 1u64;
     let mut pending_cluster_cfg: Option<(u64, u8)> = Some((self_node_id, cluster_size));
     let mut pending_net_cq: VecDeque<TlsNetRec> = VecDeque::new();
     let mut pending_egress_replies: VecDeque<(u64, u16, Vec<u8>)> = VecDeque::new();
     let mut sessions: [Option<TlsSession>; MAX_TLS_SESSIONS] = [const { None }; MAX_TLS_SESSIONS];
-    let mut scratch = [0u8; 4096];
+    let mut scratch = alloc::boxed::Box::new([0u8; TLS_SCRATCH_BYTES]);
     let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
 
     set_wall_clock_secs(user::wall_clock_ms() / 1000);
@@ -468,6 +604,327 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 did_work = true;
             } else {
                 insp_idx += 1;
+            }
+        }
+
+        // 0-acme-cleanup. Retry any deferred ACME HTTP-01 challenge deletion if ingress_ctl was full.
+        if !ingress_dead
+            && let Some(ref tok) = deferred_acme_cleanup
+        {
+            let mut del_buf = [0u8; TLS_CHUNK_BYTES];
+            if let Some(del_n) = encode_ingress_acme_ctl(&mut del_buf, tok.as_bytes(), b"")
+                && push_ingress_ctl(
+                    &mut pending_ingress_ctl,
+                    TlsNetRec::with_data(0, INGRESS_CTL_SET_ACME, 0, &del_buf[..del_n]),
+                )
+            {
+                deferred_acme_cleanup = None;
+                did_work = true;
+            }
+        }
+
+        // 0-dns. Expire timed-out live UDP DNS queries cleanly (fail-closed).
+        let mut dns_idx = 0usize;
+        while dns_idx < pending_dns_waits.len() {
+            if now_ms.saturating_sub(pending_dns_waits[dns_idx].started_ms) >= DNS_WAIT_TIMEOUT_MS {
+                let mut expired = pending_dns_waits.swap_remove(dns_idx);
+                expired.zeroize_secrets();
+                match expired.kind {
+                    PendingDnsKind::UserEgress {
+                        worker_idx,
+                        cap_req_id,
+                        ..
+                    } => {
+                        push_worker_cap_reply(
+                            &mut pending_worker_cap_cq[worker_idx],
+                            WorkerCapReply::Err {
+                                cap_req_id,
+                                code: CMD_ERR_TIMEOUT,
+                            },
+                        );
+                    }
+                    PendingDnsKind::Acme { job_gen, .. } => {
+                        if acme_job.as_ref().is_some_and(|j| j.job_gen == job_gen) {
+                            let mut job = acme_job.take().unwrap();
+                            cleanup_acme_challenge(
+                                &mut job,
+                                ingress_dead,
+                                &mut pending_ingress_ctl,
+                                &mut deferred_acme_cleanup,
+                            );
+                            acme_last_status = format!("error host={} dns timeout\n", job.host);
+                            uprintln!("{TAG}: ACME failed for '{}': dns timeout", job.host);
+                        }
+                    }
+                }
+                did_work = true;
+            } else {
+                dns_idx += 1;
+            }
+        }
+
+        // 0-acme. Consume completed ACME HTTP responses and drive the active RFC 8555 ACME job.
+        while let Some((jgen, res)) = pending_acme_done.pop_front() {
+            did_work = true;
+            if !acme_job.as_ref().is_some_and(|j| j.job_gen == jgen) {
+                continue;
+            }
+            let job = acme_job.as_mut().unwrap();
+            job.active_cid = None;
+            let outcome = match res {
+                Ok(resp) => job.on_response(resp, now_ms),
+                Err(msg) => AcmeStepOutcome::Failed(String::from(msg)),
+            };
+            if job.kid.is_some()
+                && acme_acct
+                    .as_ref()
+                    .is_none_or(|(u, _, k)| u != &job.directory_url || k.is_none())
+            {
+                acme_acct = Some((
+                    job.directory_url.clone(),
+                    job.acct_key.clone(),
+                    job.kid.clone(),
+                ));
+            }
+            match outcome {
+                AcmeStepOutcome::Continue => {}
+                AcmeStepOutcome::InstallChallenge { token, key_auth } => {
+                    let mut buf = [0u8; TLS_CHUNK_BYTES];
+                    let ok = !ingress_dead
+                        && encode_ingress_acme_ctl(&mut buf, token.as_bytes(), key_auth.as_bytes())
+                            .is_some_and(|n| {
+                                push_ingress_ctl(
+                                    &mut pending_ingress_ctl,
+                                    TlsNetRec::with_data(0, INGRESS_CTL_SET_ACME, 1, &buf[..n]),
+                                )
+                            });
+                    if ok {
+                        if deferred_acme_cleanup.as_deref() == Some(token.as_str()) {
+                            deferred_acme_cleanup = None;
+                        }
+                        job.token_installed = true;
+                        // Give `ingressd` 50 ms to consume `INGRESS_CTL_SET_ACME` before triggering ACME server validation.
+                        job.wait_until_ms = now_ms.saturating_add(50);
+                        uprintln!("{TAG}: ACME installed HTTP-01 challenge for '{}'", job.host);
+                    } else {
+                        let mut failed = acme_job.take().unwrap();
+                        purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                        cleanup_acme_challenge(
+                            &mut failed,
+                            ingress_dead,
+                            &mut pending_ingress_ctl,
+                            &mut deferred_acme_cleanup,
+                        );
+                        acme_last_status = format!("error host={} ingress acme busy\n", failed.host);
+                    }
+                }
+                AcmeStepOutcome::InstallCert {
+                    host,
+                    cert_chain_pem,
+                } => {
+                    let mut done_job = acme_job.take().unwrap();
+                    purge_acme_dns_waits(&mut pending_dns_waits, done_job.job_gen);
+                    let install_res = sni_store.insert_cert_chain_and_p256_key(
+                        &host,
+                        &cert_chain_pem,
+                        &done_job.leaf_key,
+                    );
+                    cleanup_acme_challenge(
+                        &mut done_job,
+                        ingress_dead,
+                        &mut pending_ingress_ctl,
+                        &mut deferred_acme_cleanup,
+                    );
+                    match install_res {
+                        Ok(()) => {
+                            uprintln!(
+                                "{TAG}: ACME HTTP-01 issued & installed ECDSA P-256 TLS cert for '{host}'"
+                            );
+                            acme_last_status = format!("ok host={host}\n");
+                        }
+                        Err(e) => {
+                            uprintln!("{TAG}: ACME cert validation failed for '{host}': {e}");
+                            acme_last_status = format!("error host={host} {e}\n");
+                        }
+                    }
+                }
+                AcmeStepOutcome::Failed(reason) => {
+                    let mut failed = acme_job.take().unwrap();
+                    if let Some(cid) = failed.active_cid {
+                        abort_session_by_id(&mut sessions, cid);
+                    }
+                    purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                    cleanup_acme_challenge(
+                        &mut failed,
+                        ingress_dead,
+                        &mut pending_ingress_ctl,
+                        &mut deferred_acme_cleanup,
+                    );
+                    uprintln!("{TAG}: ACME failed for '{}': {reason}", failed.host);
+                    acme_last_status = format!("error host={} {reason}\n", failed.host);
+                }
+            }
+        }
+        if let Some(job_ref) = acme_job.as_ref() {
+            if now_ms.saturating_sub(job_ref.started_ms) >= ACME_JOB_TIMEOUT_MS {
+                let mut failed = acme_job.take().unwrap();
+                if let Some(cid) = failed.active_cid {
+                    abort_session_by_id(&mut sessions, cid);
+                }
+                purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                cleanup_acme_challenge(
+                    &mut failed,
+                    ingress_dead,
+                    &mut pending_ingress_ctl,
+                    &mut deferred_acme_cleanup,
+                );
+                uprintln!("{TAG}: ACME timed out for '{}'", failed.host);
+                acme_last_status = format!("error host={} timeout\n", failed.host);
+                did_work = true;
+            } else if job_ref.active_cid.is_none()
+                && !job_ref.awaiting_dns
+                && now_ms >= job_ref.wait_until_ms
+                && !(job_ref.phase == AcmePhase::TriggerChallenge
+                    && !pending_ingress_ctl.is_empty())
+                && sessions.iter().any(|s| s.is_none())
+                && pending_dns_waits.len() < MAX_PENDING_DNS_WAITS
+            {
+                let spec_res = acme_job.as_mut().unwrap().build_next_request();
+                match spec_res {
+                    Err(e) => {
+                        let mut failed = acme_job.take().unwrap();
+                        purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                        cleanup_acme_challenge(
+                            &mut failed,
+                            ingress_dead,
+                            &mut pending_ingress_ctl,
+                            &mut deferred_acme_cleanup,
+                        );
+                        acme_last_status = format!("error host={} {e}\n", failed.host);
+                        did_work = true;
+                    }
+                    Ok(spec) => {
+                        if let Some((req_host, req_port, _)) = parse_https_url(&spec.url) {
+                            let resolved = egress_hosts
+                                .resolve(&req_host)
+                                .and_then(|(ip, ep)| {
+                                    (req_port == 443 || req_port == ep).then_some((ip, ep))
+                                })
+                                .or_else(|| dns_cache.get(&req_host, now_ms).map(|ip| (ip, req_port)));
+                            if let Some((ip, port)) = resolved {
+                                if let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) {
+                                    let job = acme_job.as_mut().unwrap();
+                                    let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                                    if let Some(sess) = TlsSession::new_client_acme(
+                                        cid,
+                                        job.job_gen,
+                                        spec.is_head,
+                                        &req_host,
+                                        public_egress_cli_cfg.clone(),
+                                        spec.raw_http,
+                                        now_ms,
+                                    ) {
+                                        let open_rec = TlsNetRec::with_data(
+                                            cid,
+                                            TLS_NET_OPEN_CLIENT_EGRESS,
+                                            port as u32,
+                                            &ip,
+                                        );
+                                        if push_net_cq_or_queue(
+                                            &mut net_cq,
+                                            &mut pending_net_cq,
+                                            open_rec,
+                                        )? {
+                                            *dst = Some(sess);
+                                            job.active_cid = Some(cid);
+                                        } else {
+                                            let mut failed = acme_job.take().unwrap();
+                                            purge_acme_dns_waits(
+                                                &mut pending_dns_waits,
+                                                failed.job_gen,
+                                            );
+                                            cleanup_acme_challenge(
+                                                &mut failed,
+                                                ingress_dead,
+                                                &mut pending_ingress_ctl,
+                                                &mut deferred_acme_cleanup,
+                                            );
+                                            acme_last_status = format!(
+                                                "error host={} net ring full\n",
+                                                failed.host
+                                            );
+                                        }
+                                        did_work = true;
+                                    } else {
+                                        let mut failed = acme_job.take().unwrap();
+                                        purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                                        cleanup_acme_challenge(
+                                            &mut failed,
+                                            ingress_dead,
+                                            &mut pending_ingress_ctl,
+                                            &mut deferred_acme_cleanup,
+                                        );
+                                        acme_last_status =
+                                            format!("error host={} tls session failed\n", failed.host);
+                                        did_work = true;
+                                    }
+                                }
+                            } else {
+                                let qid = next_dns_query_id;
+                                next_dns_query_id = next_dns_query_id.wrapping_add(1).max(1);
+                                let dns_rand = random_u32().unwrap_or(qid as u32);
+                                if push_net_cq_or_queue(
+                                    &mut net_cq,
+                                    &mut pending_net_cq,
+                                    TlsNetRec::with_data(
+                                        qid,
+                                        TLS_NET_DNS_QUERY,
+                                        dns_rand,
+                                        req_host.as_bytes(),
+                                    ),
+                                )? {
+                                    let job = acme_job.as_mut().unwrap();
+                                    job.awaiting_dns = true;
+                                    pending_dns_waits.push(PendingDnsWait {
+                                        query_id: qid,
+                                        dns_epoch,
+                                        host: req_host,
+                                        started_ms: now_ms,
+                                        kind: PendingDnsKind::Acme {
+                                            job_gen: job.job_gen,
+                                            port: req_port,
+                                            is_head: spec.is_head,
+                                            http_req: spec.raw_http,
+                                        },
+                                    });
+                                } else {
+                                    let mut failed = acme_job.take().unwrap();
+                                    purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                                    cleanup_acme_challenge(
+                                        &mut failed,
+                                        ingress_dead,
+                                        &mut pending_ingress_ctl,
+                                        &mut deferred_acme_cleanup,
+                                    );
+                                    acme_last_status =
+                                        format!("error host={} dns ring full\n", failed.host);
+                                }
+                                did_work = true;
+                            }
+                        } else {
+                            let mut failed = acme_job.take().unwrap();
+                            purge_acme_dns_waits(&mut pending_dns_waits, failed.job_gen);
+                            cleanup_acme_challenge(
+                                &mut failed,
+                                ingress_dead,
+                                &mut pending_ingress_ctl,
+                                &mut deferred_acme_cleanup,
+                            );
+                            acme_last_status = format!("error host={} bad acme url\n", failed.host);
+                            did_work = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -825,22 +1282,23 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                         port as u32,
                                         &ip,
                                     );
-                                    push_net_cq_or_queue(
+                                    if push_net_cq_or_queue(
                                         &mut net_cq,
                                         &mut pending_net_cq,
                                         open_rec,
-                                    )?;
-                                    *dst = Some(sess);
-                                    boot_reload = BootReloadState::FetchingBundle {
-                                        app,
-                                        floor,
-                                        app_retries,
-                                        egress_conn_id: cid,
-                                        started_ms: now_ms,
-                                        pending,
-                                    };
-                                    did_work = true;
-                                    break;
+                                    )? {
+                                        *dst = Some(sess);
+                                        boot_reload = BootReloadState::FetchingBundle {
+                                            app,
+                                            floor,
+                                            app_retries,
+                                            egress_conn_id: cid,
+                                            started_ms: now_ms,
+                                            pending,
+                                        };
+                                        did_work = true;
+                                        break;
+                                    }
                                 }
                             }
                             // No free TLS session slot right now: re-queue and retry after brief backoff.
@@ -1231,14 +1689,17 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 port as u32,
                                 &ip,
                             );
-                            push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)?;
-                            *dst = Some(sess);
-                            dep.phase = DeployPhase::UploadingS3 {
-                                prepare_seq,
-                                egress_conn_id: cid,
-                            };
-                            dep.phase_started_ms = now_ms;
-                            true
+                            if push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)? {
+                                *dst = Some(sess);
+                                dep.phase = DeployPhase::UploadingS3 {
+                                    prepare_seq,
+                                    egress_conn_id: cid,
+                                };
+                                dep.phase_started_ms = now_ms;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -1544,6 +2005,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             &mut sessions,
                             &mut pending_ingress_ctl,
                             &mut pending_ingress_stream,
+                            &mut acme_job,
+                            &mut acme_last_status,
+                            &mut deferred_acme_cleanup,
+                            &mut pending_dns_waits,
                             "SQ ring corrupt",
                         );
                         break;
@@ -1566,6 +2031,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             &mut sessions,
                             &mut pending_ingress_ctl,
                             &mut pending_ingress_stream,
+                            &mut acme_job,
+                            &mut acme_last_status,
+                            &mut deferred_acme_cleanup,
+                            &mut pending_dns_waits,
                             "SQ ring corrupt",
                         );
                         break;
@@ -1586,6 +2055,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             &mut sessions,
                             &mut pending_ingress_ctl,
                             &mut pending_ingress_stream,
+                            &mut acme_job,
+                            &mut acme_last_status,
+                            &mut deferred_acme_cleanup,
+                            &mut pending_dns_waits,
                             "CQ ring corrupt",
                         );
                         break;
@@ -1605,9 +2078,19 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         if !payload.is_empty() && !sess.close_after_tx {
                             let in_tlsd: usize = sess.tx_plain.iter().map(|v| v.len()).sum();
                             if in_tlsd.saturating_add(payload.len()) > INITIAL_INGRESS_TX_CREDIT
-                                || sess.tx_plain.len() >= MAX_TX_PLAIN_QUEUE
-                                || sess.tx_plain.try_reserve(1).is_err()
+                                || sess.tx_plain.len() >= 32
                             {
+                                sess.closing = true;
+                            } else if let Some(back) = sess.tx_plain.back_mut()
+                                && back.len().saturating_add(payload.len()) <= 3800
+                                && back.try_reserve(payload.len()).is_ok()
+                            {
+                                back.extend_from_slice(payload);
+                                sess.ingress_tx_received = sess
+                                    .ingress_tx_received
+                                    .saturating_add(payload.len() as u64);
+                                sess.drive(self_node_id, &mut scratch);
+                            } else if sess.tx_plain.try_reserve(1).is_err() {
                                 sess.closing = true;
                             } else {
                                 let mut v = Vec::new();
@@ -1864,16 +2347,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             }
                             None => None,
                         };
-                        let Some((ip, port)) = egress_hosts.resolve(host_s) else {
-                            push_worker_cap_reply(
-                                &mut pending_worker_cap_cq[w],
-                                WorkerCapReply::Err {
-                                    cap_req_id,
-                                    code: CMD_ERR_IO,
-                                },
-                            );
-                            continue;
-                        };
+                        let resolved_target = egress_hosts
+                            .resolve(host_s)
+                            .or_else(|| dns_cache.get(host_s, now_ms).map(|ip| (ip, 443u16)));
                         let Some(http_head) = build_user_egress_http_head(
                             auth.method_str,
                             host_s,
@@ -1905,8 +2381,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             body_owned.extend_from_slice(body);
                         }
                         // Each worker is synchronous: cancel any orphaned prior `ClientUserEgress`
-                        // for this `worker_idx` (e.g. from a timed-out request) so stale connections
-                        // can NEVER accumulate or starve S3 / Admin / Raft!
+                        // or pending DNS wait for this `worker_idx` so stale lookups never accumulate!
                         for old in sessions.iter_mut().flatten() {
                             if matches!(
                                 old.role,
@@ -1919,51 +2394,92 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                 old.rx_plain.clear();
                             }
                         }
-                        let active_user_egress = sessions
-                            .iter()
-                            .flatten()
-                            .filter(|s| {
-                                !s.closing && matches!(s.role, TlsRole::ClientUserEgress { .. })
-                            })
-                            .count();
-                        let opened = if active_user_egress < MAX_USER_EGRESS_SESSIONS
-                            && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
-                        {
-                            let cid = alloc_egress_conn_id(&mut next_egress_seq);
-                            let eff_max = (max_resp_bytes as usize).min(auth.max_resp_bytes);
-                            if let Some(sess) = TlsSession::new_client_user_egress(
-                                cid,
+                        let mut pw_i = 0;
+                        while pw_i < pending_dns_waits.len() {
+                            if matches!(
+                                pending_dns_waits[pw_i].kind,
+                                PendingDnsKind::UserEgress { worker_idx, .. } if worker_idx == w
+                            ) {
+                                let mut old_w = pending_dns_waits.swap_remove(pw_i);
+                                old_w.zeroize_secrets();
+                            } else {
+                                pw_i += 1;
+                            }
+                        }
+                        let eff_max = (max_resp_bytes as usize).min(auth.max_resp_bytes);
+                        if let Some((ip, port)) = resolved_target {
+                            let opened = start_user_egress_session(
+                                &mut sessions,
+                                &mut net_cq,
+                                &mut pending_net_cq,
+                                &mut next_egress_seq,
                                 w,
                                 cap_req_id,
                                 eff_max,
                                 timeout_ms,
                                 method_bit == EGRESS_METHOD_HEAD,
                                 host_s,
-                                egress_cli_cfg.clone(),
+                                ip,
+                                port,
+                                public_egress_cli_cfg.clone(),
                                 http_head,
                                 body_owned,
                                 now_ms,
-                            ) {
-                                let open_rec = TlsNetRec::with_data(
-                                    cid,
-                                    TLS_NET_OPEN_CLIENT_EGRESS,
-                                    port as u32,
-                                    &ip,
+                            )?;
+                            if !opened {
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[w],
+                                    WorkerCapReply::Err {
+                                        cap_req_id,
+                                        code: CMD_ERR_IO,
+                                    },
                                 );
-                                push_net_cq_or_queue(
-                                    &mut net_cq,
-                                    &mut pending_net_cq,
-                                    open_rec,
-                                )?;
-                                *dst = Some(sess);
-                                true
+                            }
+                        } else if pending_dns_waits.len() < MAX_PENDING_DNS_WAITS {
+                            let qid = next_dns_query_id;
+                            next_dns_query_id = next_dns_query_id.wrapping_add(1).max(1);
+                            let dns_rand = random_u32().unwrap_or(qid as u32);
+                            if push_net_cq_or_queue(
+                                &mut net_cq,
+                                &mut pending_net_cq,
+                                TlsNetRec::with_data(
+                                    qid,
+                                    TLS_NET_DNS_QUERY,
+                                    dns_rand,
+                                    host_s.as_bytes(),
+                                ),
+                            )? {
+                                pending_dns_waits.push(PendingDnsWait {
+                                    query_id: qid,
+                                    dns_epoch,
+                                    host: String::from(host_s),
+                                    started_ms: now_ms,
+                                    kind: PendingDnsKind::UserEgress {
+                                        worker_idx: w,
+                                        cap_req_id,
+                                        max_resp_bytes: eff_max,
+                                        timeout_ms,
+                                        is_head: method_bit == EGRESS_METHOD_HEAD,
+                                        http_head,
+                                        body: body_owned,
+                                    },
+                                });
                             } else {
-                                false
+                                let mut head_drop = http_head;
+                                head_drop.zeroize();
+                                body_owned.zeroize();
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[w],
+                                    WorkerCapReply::Err {
+                                        cap_req_id,
+                                        code: CMD_ERR_IO,
+                                    },
+                                );
                             }
                         } else {
-                            false
-                        };
-                        if !opened {
+                            let mut head_drop = http_head;
+                            head_drop.zeroize();
+                            body_owned.zeroize();
                             push_worker_cap_reply(
                                 &mut pending_worker_cap_cq[w],
                                 WorkerCapReply::Err {
@@ -2127,11 +2643,196 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                     TlsRole::ClientEgress { .. }
                                         | TlsRole::ClientS3Bundle { .. }
                                         | TlsRole::ClientUserEgress { .. }
+                                        | TlsRole::ClientAcme { .. }
                                 )
                         })
                     {
                         sess.awaiting_tcp = false;
                         sess.drive(self_node_id, &mut scratch);
+                    }
+                }
+                TLS_NET_DNS_RESULT => {
+                    if let Some(pos) = pending_dns_waits
+                        .iter()
+                        .position(|w| w.query_id == rec.conn_id)
+                    {
+                        let mut wait = pending_dns_waits.swap_remove(pos);
+                        if wait.dns_epoch != dns_epoch {
+                            wait.zeroize_secrets();
+                            match wait.kind {
+                                PendingDnsKind::UserEgress {
+                                    worker_idx,
+                                    cap_req_id,
+                                    ..
+                                } => {
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[worker_idx],
+                                        WorkerCapReply::Err {
+                                            cap_req_id,
+                                            code: CMD_ERR_IO,
+                                        },
+                                    );
+                                }
+                                PendingDnsKind::Acme { job_gen, .. } => {
+                                    if let Some(job) =
+                                        acme_job.as_mut().filter(|j| j.job_gen == job_gen)
+                                    {
+                                        job.awaiting_dns = false;
+                                    }
+                                    pending_acme_done
+                                        .push_back((job_gen, Err("dns server changed")));
+                                }
+                            }
+                            continue;
+                        }
+                        let payload = rec.payload();
+                        let mut chosen_ip: Option<[u8; 4]> = None;
+                        let mut had_any_ip = false;
+                        if rec.arg > 0 && payload.len() >= 4 && payload.len().is_multiple_of(4) {
+                            for &ip in payload.as_chunks::<4>().0 {
+                                had_any_ip = true;
+                                if is_allowed_egress_ipv4(ip, ALLOW_QEMU_SLIRP_GATEWAY) {
+                                    chosen_ip = Some(ip);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ip) = chosen_ip {
+                            dns_cache.insert(&wait.host, ip, rec.arg, now_ms);
+                            match wait.kind {
+                                PendingDnsKind::UserEgress {
+                                    worker_idx,
+                                    cap_req_id,
+                                    max_resp_bytes,
+                                    timeout_ms,
+                                    is_head,
+                                    http_head,
+                                    body,
+                                } => {
+                                    let opened = start_user_egress_session(
+                                        &mut sessions,
+                                        &mut net_cq,
+                                        &mut pending_net_cq,
+                                        &mut next_egress_seq,
+                                        worker_idx,
+                                        cap_req_id,
+                                        max_resp_bytes,
+                                        timeout_ms,
+                                        is_head,
+                                        &wait.host,
+                                        ip,
+                                        443,
+                                        public_egress_cli_cfg.clone(),
+                                        http_head,
+                                        body,
+                                        now_ms,
+                                    )?;
+                                    if !opened {
+                                        push_worker_cap_reply(
+                                            &mut pending_worker_cap_cq[worker_idx],
+                                            WorkerCapReply::Err {
+                                                cap_req_id,
+                                                code: CMD_ERR_IO,
+                                            },
+                                        );
+                                    }
+                                }
+                                PendingDnsKind::Acme {
+                                    job_gen,
+                                    port,
+                                    is_head,
+                                    http_req,
+                                } => {
+                                    if acme_job.as_ref().is_some_and(|j| j.job_gen == job_gen) {
+                                        let job = acme_job.as_mut().unwrap();
+                                        job.awaiting_dns = false;
+                                        let opened = if let Some(dst) =
+                                            sessions.iter_mut().find(|s| s.is_none())
+                                        {
+                                            let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                                            if let Some(sess) = TlsSession::new_client_acme(
+                                                cid,
+                                                job_gen,
+                                                is_head,
+                                                &wait.host,
+                                                public_egress_cli_cfg.clone(),
+                                                http_req,
+                                                now_ms,
+                                            ) {
+                                                let open_rec = TlsNetRec::with_data(
+                                                    cid,
+                                                    TLS_NET_OPEN_CLIENT_EGRESS,
+                                                    port as u32,
+                                                    &ip,
+                                                );
+                                                if push_net_cq_or_queue(
+                                                    &mut net_cq,
+                                                    &mut pending_net_cq,
+                                                    open_rec,
+                                                )? {
+                                                    *dst = Some(sess);
+                                                    job.active_cid = Some(cid);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        if !opened {
+                                            pending_acme_done
+                                                .push_back((job_gen, Err("acme session full")));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let ssrf_blocked = had_any_ip;
+                            if ssrf_blocked {
+                                uprintln!(
+                                    "{TAG}: blocked DNS SSRF/rebinding result for '{}' (fail-closed)",
+                                    wait.host
+                                );
+                            }
+                            wait.zeroize_secrets();
+                            match wait.kind {
+                                PendingDnsKind::UserEgress {
+                                    worker_idx,
+                                    cap_req_id,
+                                    ..
+                                } => {
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[worker_idx],
+                                        WorkerCapReply::Err {
+                                            cap_req_id,
+                                            code: if ssrf_blocked {
+                                                CMD_ERR_CAP_DENIED
+                                            } else {
+                                                CMD_ERR_IO
+                                            },
+                                        },
+                                    );
+                                }
+                                PendingDnsKind::Acme { job_gen, .. } => {
+                                    if let Some(job) =
+                                        acme_job.as_mut().filter(|j| j.job_gen == job_gen)
+                                    {
+                                        job.awaiting_dns = false;
+                                    }
+                                    pending_acme_done.push_back((
+                                        job_gen,
+                                        Err(if ssrf_blocked {
+                                            "dns ssrf blocked"
+                                        } else {
+                                            "dns lookup failed"
+                                        }),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 TLS_NET_RX_DATA => {
@@ -2271,31 +2972,55 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             break;
                                         }
                                     }
-                                    let (st, body) = try_parse_http_response_max(
+                                    match try_parse_http_response_strict(
                                         &sess.rx_plain,
                                         sess.peer_closed,
                                         is_head,
                                         max_resp_bytes,
-                                    )
-                                    .unwrap_or((0, Vec::new()));
-                                    if st == 0 {
-                                        push_worker_cap_reply(
-                                            &mut pending_worker_cap_cq[worker_idx],
-                                            WorkerCapReply::Err {
-                                                cap_req_id,
-                                                code: CMD_ERR_IO,
-                                            },
-                                        );
-                                    } else {
-                                        push_worker_cap_reply(
-                                            &mut pending_worker_cap_cq[worker_idx],
-                                            WorkerCapReply::Ok {
-                                                cap_req_id,
-                                                status: st,
-                                                body,
-                                            },
-                                        );
+                                    ) {
+                                        Ok(Some(resp)) => {
+                                            push_worker_cap_reply(
+                                                &mut pending_worker_cap_cq[worker_idx],
+                                                WorkerCapReply::Ok {
+                                                    cap_req_id,
+                                                    status: resp.status,
+                                                    body: resp.body,
+                                                },
+                                            );
+                                        }
+                                        _ => {
+                                            push_worker_cap_reply(
+                                                &mut pending_worker_cap_cq[worker_idx],
+                                                WorkerCapReply::Err {
+                                                    cap_req_id,
+                                                    code: CMD_ERR_IO,
+                                                },
+                                            );
+                                        }
                                     }
+                                }
+                                TlsRole::ClientAcme { job_gen, is_head }
+                                    if !sess.egress_replied =>
+                                {
+                                    sess.abort_tx();
+                                    loop {
+                                        let before = sess.rx_cipher.len();
+                                        sess.drive(self_node_id, &mut scratch);
+                                        if sess.rx_cipher.is_empty()
+                                            || sess.rx_cipher.len() >= before
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let res = match try_parse_acme_http_response(
+                                        &sess.rx_plain,
+                                        sess.peer_closed,
+                                        is_head,
+                                    ) {
+                                        Ok(Some(r)) => Ok(r),
+                                        _ => Err("acme http io error"),
+                                    };
+                                    pending_acme_done.push_back((job_gen, res));
                                 }
                                 _ => {}
                             }
@@ -2364,9 +3089,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             port as u32,
                             &ip,
                         );
-                        push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)?;
-                        *dst = Some(sess);
-                        true
+                        if push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)? {
+                            *dst = Some(sess);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -2709,6 +3437,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         sess.role,
                         TlsRole::ClientUserEgress { timeout_ms, .. } if elapsed >= timeout_ms
                     )
+                    || (matches!(sess.role, TlsRole::ClientAcme { .. })
+                        && elapsed >= ACME_HTTP_TIMEOUT_MS)
                 {
                     sess.closing = true;
                 }
@@ -2789,7 +3519,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     let drained = sess.ingress_tx_received.saturating_sub(in_tlsd);
                     let ack_delta = drained.saturating_sub(sess.ingress_tx_acked);
                     if (ack_delta >= 4096 || (ack_delta > 0 && in_tlsd == 0))
-                        && pending_ingress_ctl.len() < MAX_PENDING_INGRESS_CTL
+                        && pending_ingress_ctl.len() < MAX_PENDING_INGRESS_CTL.saturating_sub(8)
                     {
                         let send_ack = ack_delta.min(u32::MAX as u64) as u32;
                         if push_ingress_ctl(
@@ -3294,6 +4024,270 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             b"bad cert host\n",
                                                         );
                                                     }
+                                                } else if method == b"GET" && path == b"/admin/dns"
+                                                {
+                                                    let msg = match dns_server_override {
+                                                        Some((ip, port)) => format!(
+                                                            "server={}.{}.{}.{}:{port} cache={}\n",
+                                                            ip[0],
+                                                            ip[1],
+                                                            ip[2],
+                                                            ip[3],
+                                                            dns_cache.len()
+                                                        ),
+                                                        None => format!(
+                                                            "server=dhcp cache={}\n",
+                                                            dns_cache.len()
+                                                        ),
+                                                    };
+                                                    sess.queue_admin_reply(200, msg.as_bytes());
+                                                } else if method == b"POST"
+                                                    && path == b"/admin/dns"
+                                                {
+                                                    if body.is_empty() {
+                                                        if push_net_cq_or_queue(
+                                                            &mut net_cq,
+                                                            &mut pending_net_cq,
+                                                            TlsNetRec::ctrl(
+                                                                0,
+                                                                TLS_NET_DNS_SET_SERVER,
+                                                                0,
+                                                            ),
+                                                        )? {
+                                                            dns_server_override = None;
+                                                            dns_cache.clear();
+                                                            dns_epoch =
+                                                                dns_epoch.wrapping_add(1).max(1);
+                                                            for mut old_w in
+                                                                pending_dns_waits.drain(..)
+                                                            {
+                                                                old_w.zeroize_secrets();
+                                                                match old_w.kind {
+                                                                    PendingDnsKind::UserEgress {
+                                                                        worker_idx,
+                                                                        cap_req_id,
+                                                                        ..
+                                                                    } => {
+                                                                        push_worker_cap_reply(
+                                                                            &mut pending_worker_cap_cq
+                                                                                [worker_idx],
+                                                                            WorkerCapReply::Err {
+                                                                                cap_req_id,
+                                                                                code: CMD_ERR_IO,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    PendingDnsKind::Acme {
+                                                                        job_gen,
+                                                                        ..
+                                                                    } => {
+                                                                        if let Some(job) = acme_job
+                                                                            .as_mut()
+                                                                            .filter(|j| {
+                                                                                j.job_gen == job_gen
+                                                                            })
+                                                                        {
+                                                                            job.awaiting_dns =
+                                                                                false;
+                                                                        }
+                                                                        pending_acme_done.push_back(
+                                                                            (
+                                                                                job_gen,
+                                                                                Err(
+                                                                                    "dns server changed",
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            sess.queue_admin_reply(
+                                                                200,
+                                                                b"dns reset to dhcp\n",
+                                                            );
+                                                        } else {
+                                                            sess.queue_admin_reply(503, b"busy\n");
+                                                        }
+                                                    } else if let Some((ip, port)) =
+                                                        parse_ipv4_port(body)
+                                                        && is_valid_dns_server_ipv4(ip, port)
+                                                    {
+                                                        if push_net_cq_or_queue(
+                                                            &mut net_cq,
+                                                            &mut pending_net_cq,
+                                                            TlsNetRec::with_data(
+                                                                0,
+                                                                TLS_NET_DNS_SET_SERVER,
+                                                                u32::from(port),
+                                                                &ip,
+                                                            ),
+                                                        )? {
+                                                            dns_server_override = Some((ip, port));
+                                                            dns_cache.clear();
+                                                            dns_epoch =
+                                                                dns_epoch.wrapping_add(1).max(1);
+                                                            for mut old_w in
+                                                                pending_dns_waits.drain(..)
+                                                            {
+                                                                old_w.zeroize_secrets();
+                                                                match old_w.kind {
+                                                                    PendingDnsKind::UserEgress {
+                                                                        worker_idx,
+                                                                        cap_req_id,
+                                                                        ..
+                                                                    } => {
+                                                                        push_worker_cap_reply(
+                                                                            &mut pending_worker_cap_cq
+                                                                                [worker_idx],
+                                                                            WorkerCapReply::Err {
+                                                                                cap_req_id,
+                                                                                code: CMD_ERR_IO,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    PendingDnsKind::Acme {
+                                                                        job_gen,
+                                                                        ..
+                                                                    } => {
+                                                                        if let Some(job) = acme_job
+                                                                            .as_mut()
+                                                                            .filter(|j| {
+                                                                                j.job_gen == job_gen
+                                                                            })
+                                                                        {
+                                                                            job.awaiting_dns =
+                                                                                false;
+                                                                        }
+                                                                        pending_acme_done.push_back(
+                                                                            (
+                                                                                job_gen,
+                                                                                Err(
+                                                                                    "dns server changed",
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            uprintln!(
+                                                                "{TAG}: configured DNS server {}.{}.{}.{}:{port}",
+                                                                ip[0],
+                                                                ip[1],
+                                                                ip[2],
+                                                                ip[3]
+                                                            );
+                                                            sess.queue_admin_reply(
+                                                                200,
+                                                                b"dns configured\n",
+                                                            );
+                                                        } else {
+                                                            sess.queue_admin_reply(503, b"busy\n");
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            400,
+                                                            b"bad dns server\n",
+                                                        );
+                                                    }
+                                                } else if method == b"GET"
+                                                    && path == b"/admin/acme/status"
+                                                {
+                                                    let msg = if let Some(ref j) = acme_job {
+                                                        format!("in_progress host={}\n", j.host)
+                                                    } else {
+                                                        acme_last_status.clone()
+                                                    };
+                                                    sess.queue_admin_reply(200, msg.as_bytes());
+                                                } else if method == b"POST"
+                                                    && let Some(host_bytes) =
+                                                        path.strip_prefix(b"/admin/acme/issue/")
+                                                {
+                                                    let mut norm = [0u8; 253];
+                                                    if ingress_dead {
+                                                        sess.queue_admin_reply(
+                                                            503,
+                                                            b"ingress unavailable\n",
+                                                        );
+                                                    } else if acme_job.is_some() {
+                                                        sess.queue_admin_reply(
+                                                            409,
+                                                            b"acme issuance in progress\n",
+                                                        );
+                                                    } else if !host_bytes.contains(&b':')
+                                                        && let Some(hlen) = normalize_dns_host(
+                                                            host_bytes,
+                                                            &mut norm,
+                                                        )
+                                                        && is_valid_hostname(&norm[..hlen])
+                                                        && let Ok(host_s) =
+                                                            core::str::from_utf8(&norm[..hlen])
+                                                    {
+                                                        let dir_str = if body.is_empty() {
+                                                            Ok(DEFAULT_ACME_DIRECTORY_URL)
+                                                        } else {
+                                                            core::str::from_utf8(body)
+                                                                .map(str::trim)
+                                                                .map_err(|_| ())
+                                                        };
+                                                        if !sni_store.contains_host(host_s)
+                                                            && sni_store.len()
+                                                                >= MAX_PUBLIC_TLS_CERTS
+                                                        {
+                                                            sess.queue_admin_reply(
+                                                                507,
+                                                                b"cert store full\n",
+                                                            );
+                                                        } else if let Ok(dir) = dir_str
+                                                            && parse_https_url(dir).is_some()
+                                                        {
+                                                            let jgen = next_acme_job_gen;
+                                                            next_acme_job_gen = next_acme_job_gen
+                                                                .wrapping_add(1)
+                                                                .max(1);
+                                                            let cached = acme_acct.as_ref().and_then(
+                                                                |(u, k, kid)| {
+                                                                    (u == dir).then(|| {
+                                                                        (k.clone(), kid.clone())
+                                                                    })
+                                                                },
+                                                            );
+                                                            match AcmeJob::new(
+                                                                jgen,
+                                                                String::from(host_s),
+                                                                String::from(dir),
+                                                                cached,
+                                                                now_ms,
+                                                            ) {
+                                                                Ok(job) => {
+                                                                    uprintln!(
+                                                                        "{TAG}: starting ACME HTTP-01 issuance for '{host_s}' via {dir}"
+                                                                    );
+                                                                    acme_job = Some(job);
+                                                                    sess.queue_admin_reply(
+                                                                        202,
+                                                                        b"acme issuance started\n",
+                                                                    );
+                                                                }
+                                                                Err(msg) => {
+                                                                    let m = format!("{msg}\n");
+                                                                    sess.queue_admin_reply(
+                                                                        500,
+                                                                        m.as_bytes(),
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else {
+                                                            sess.queue_admin_reply(
+                                                                400,
+                                                                b"bad acme directory url\n",
+                                                            );
+                                                        }
+                                                    } else {
+                                                        sess.queue_admin_reply(
+                                                            400,
+                                                            b"bad acme host\n",
+                                                        );
+                                                    }
                                                 } else if let Some(tok_bytes) =
                                                     path.strip_prefix(b"/admin/acme/")
                                                 {
@@ -3738,18 +4732,36 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             is_head,
                             ..
                         } if !sess.egress_replied => {
-                            if let Some((st, body)) = try_parse_http_response_max(
+                            match try_parse_http_response_strict(
                                 &sess.rx_plain,
                                 sess.peer_closed,
                                 is_head,
                                 max_resp_bytes,
                             ) {
-                                sess.egress_replied = true;
-                                sess.abort_tx();
-                                sess.rx_plain.zeroize();
-                                sess.rx_plain.clear();
-                                if st == 0 {
-                                    // Immediately tear down bad/oversize/chunked upstream without
+                                Ok(Some(resp)) => {
+                                    sess.egress_replied = true;
+                                    sess.abort_tx();
+                                    sess.rx_plain.zeroize();
+                                    sess.rx_plain.clear();
+                                    sess.close_after_tx = true;
+                                    push_worker_cap_reply(
+                                        &mut pending_worker_cap_cq[worker_idx],
+                                        WorkerCapReply::Ok {
+                                            cap_req_id,
+                                            status: resp.status,
+                                            body: resp.body,
+                                        },
+                                    );
+                                    sess.drive(self_node_id, &mut scratch);
+                                    did_work = true;
+                                }
+                                Ok(None) => {}
+                                Err(()) => {
+                                    sess.egress_replied = true;
+                                    sess.abort_tx();
+                                    sess.rx_plain.zeroize();
+                                    sess.rx_plain.clear();
+                                    // Immediately tear down bad/oversize/smuggled upstream without
                                     // waiting on peer `tx_credit`!
                                     sess.closing = true;
                                     push_worker_cap_reply(
@@ -3759,19 +4771,34 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             code: CMD_ERR_IO,
                                         },
                                     );
-                                } else {
-                                    sess.close_after_tx = true;
-                                    push_worker_cap_reply(
-                                        &mut pending_worker_cap_cq[worker_idx],
-                                        WorkerCapReply::Ok {
-                                            cap_req_id,
-                                            status: st,
-                                            body,
-                                        },
-                                    );
-                                    sess.drive(self_node_id, &mut scratch);
+                                    did_work = true;
                                 }
-                                did_work = true;
+                            }
+                        }
+                        TlsRole::ClientAcme { job_gen, is_head } if !sess.egress_replied => {
+                            match try_parse_acme_http_response(
+                                &sess.rx_plain,
+                                sess.peer_closed,
+                                is_head,
+                            ) {
+                                Ok(Some(resp)) => {
+                                    sess.egress_replied = true;
+                                    sess.abort_tx();
+                                    sess.rx_plain.clear();
+                                    sess.close_after_tx = true;
+                                    pending_acme_done.push_back((job_gen, Ok(resp)));
+                                    sess.drive(self_node_id, &mut scratch);
+                                    did_work = true;
+                                }
+                                Ok(None) => {}
+                                Err(()) => {
+                                    sess.egress_replied = true;
+                                    sess.closing = true;
+                                    sess.abort_tx();
+                                    sess.rx_plain.clear();
+                                    pending_acme_done.push_back((job_gen, Err("malformed acme http")));
+                                    did_work = true;
+                                }
                             }
                         }
                         _ => {}
@@ -3825,38 +4852,54 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         timeout_ms,
                         is_head,
                     } => {
-                        let (st, body) = try_parse_http_response_max(
+                        let parsed = try_parse_http_response_strict(
                             &sess.rx_plain,
                             sess.peer_closed,
                             is_head,
                             max_resp_bytes,
-                        )
-                        .unwrap_or((0, Vec::new()));
+                        );
                         let elapsed = now_ms.saturating_sub(sess.created_ms);
                         let timed_out = (sess.authed.is_none() && elapsed >= HANDSHAKE_TIMEOUT_MS)
                             || elapsed >= timeout_ms;
                         sess.egress_replied = true;
                         sess.closing = true;
-                        if st == 0 {
-                            let code = if timed_out {
-                                CMD_ERR_TIMEOUT
-                            } else {
-                                CMD_ERR_IO
-                            };
-                            push_worker_cap_reply(
-                                &mut pending_worker_cap_cq[worker_idx],
-                                WorkerCapReply::Err { cap_req_id, code },
-                            );
-                        } else {
-                            push_worker_cap_reply(
-                                &mut pending_worker_cap_cq[worker_idx],
-                                WorkerCapReply::Ok {
-                                    cap_req_id,
-                                    status: st,
-                                    body,
-                                },
-                            );
+                        match parsed {
+                            Ok(Some(resp)) => {
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[worker_idx],
+                                    WorkerCapReply::Ok {
+                                        cap_req_id,
+                                        status: resp.status,
+                                        body: resp.body,
+                                    },
+                                );
+                            }
+                            _ => {
+                                let code = if timed_out {
+                                    CMD_ERR_TIMEOUT
+                                } else {
+                                    CMD_ERR_IO
+                                };
+                                push_worker_cap_reply(
+                                    &mut pending_worker_cap_cq[worker_idx],
+                                    WorkerCapReply::Err { cap_req_id, code },
+                                );
+                            }
                         }
+                        did_work = true;
+                    }
+                    TlsRole::ClientAcme { job_gen, is_head } => {
+                        let res = match try_parse_acme_http_response(
+                            &sess.rx_plain,
+                            sess.peer_closed,
+                            is_head,
+                        ) {
+                            Ok(Some(r)) => Ok(r),
+                            _ => Err("acme http closed"),
+                        };
+                        sess.egress_replied = true;
+                        sess.closing = true;
+                        pending_acme_done.push_back((job_gen, res));
                         did_work = true;
                     }
                     _ => {}
@@ -3955,6 +4998,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             &mut sessions,
                             &mut pending_ingress_ctl,
                             &mut pending_ingress_stream,
+                            &mut acme_job,
+                            &mut acme_last_status,
+                            &mut deferred_acme_cleanup,
+                            &mut pending_dns_waits,
                             "SQ ring corrupt",
                         );
                         break;
@@ -3977,6 +5024,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             &mut sessions,
                             &mut pending_ingress_ctl,
                             &mut pending_ingress_stream,
+                            &mut acme_job,
+                            &mut acme_last_status,
+                            &mut deferred_acme_cleanup,
+                            &mut pending_dns_waits,
                             "SQ ring corrupt",
                         );
                         break;
@@ -3995,6 +5046,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 &mut sessions,
                 &mut pending_ingress_ctl,
                 &mut pending_ingress_stream,
+                &mut acme_job,
+                &mut acme_last_status,
+                &mut deferred_acme_cleanup,
+                &mut pending_dns_waits,
                 "notify error",
             );
             let _ = e;
@@ -4011,6 +5066,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         let has_pending_work = active_deploy.is_some()
             || !matches!(boot_reload, BootReloadState::Idle | BootReloadState::Done)
             || !pending_s3_bundle_done.is_empty()
+            || acme_job.is_some()
+            || deferred_acme_cleanup.is_some()
+            || !pending_dns_waits.is_empty()
+            || !pending_acme_done.is_empty()
             || fence_wait.is_some()
             || deploy_upload_conn.is_some()
             || !pending_app_inspects.is_empty()
@@ -4023,7 +5082,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             || sessions.iter().flatten().any(|s| {
                 (!s.tx_cipher.is_empty() && s.tx_credit > 0)
                     || ((!s.tx_plain.is_empty() || s.tx_stream.is_some())
-                        && s.tx_cipher.len() + 4096 <= MAX_CIPHER_BUF)
+                        && s.tx_cipher.len() + TLS_SCRATCH_BYTES <= MAX_CIPHER_BUF)
                     || s.closing
                     || s.close_after_tx
                     || s.authed.is_none()
@@ -4034,6 +5093,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         TlsRole::ClientEgress { .. }
                             | TlsRole::ClientS3Bundle { .. }
                             | TlsRole::ClientUserEgress { .. }
+                            | TlsRole::ClientAcme { .. }
                     )
             });
         if !did_work {

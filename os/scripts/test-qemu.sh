@@ -1524,6 +1524,29 @@ def run_boot(
             assert post_413_count >= 3, f"edge Store was reset by 413 InputTooLarge! count={post_413_count}"
 
             # Proof (6): Per-object capability enforcement (live DB vs CapDenied vs BlockRead 500)!
+            # Point live UDP DNS at a local NXDOMAIN responder during offline CapGate checks so
+            # `/egress-ok` (`api.stripe.com`) and `/v2-egress-get` (`appleid.apple.com`) stay
+            # deterministic offline & online without contacting real internet APIs!
+            import struct as _nx_struct
+            _nx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            _nx_sock.bind(("127.0.0.1", 0))
+            _nx_port = _nx_sock.getsockname()[1]
+            _nx_sock.settimeout(0.2)
+            _nx_stop = [False]
+            def _nx_loop():
+                while not _nx_stop[0]:
+                    try:
+                        data, addr = _nx_sock.recvfrom(512)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if len(data) >= 12:
+                        hdr = data[0:2] + _nx_struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0)
+                        _nx_sock.sendto(hdr + data[12:], addr)
+            _nx_thr = threading.Thread(target=_nx_loop, daemon=True)
+            _nx_thr.start()
+            assert https_mtls_req(admin_port, "POST", "/admin/dns", admin_cert, admin_key, body=f"10.0.2.2:{_nx_port}".encode())[0] == 200
             cap_checks = [
                 ("/w/multi/edge/db-ok", 200, 'db main ro: Ok(200)={"cols":["?column?"],"rows":[["1"]]}\n'),
                 ("/w/multi/edge/db-denied", 200, "db other ro: CapDenied\n"),
@@ -1734,6 +1757,8 @@ def run_boot(
                     return None
                 if mode == "chunked":
                     return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+                if mode == "smuggle":
+                    return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n\r\n"
                 if mode == "oversize":
                     big = b"X" * (25 * 1024)
                     return f"HTTP/1.1 200 OK\r\nContent-Length: {len(big)}\r\nConnection: close\r\n\r\n".encode() + big
@@ -1785,10 +1810,13 @@ def run_boot(
                 # Restore valid secret for any subsequent test.
                 assert https_mtls_req(admin_port, "PUT", "/admin/secrets/multi/GEMINI_API_KEY", admin_cert, admin_key, body=b"opaque-gemini-secret-99")[0] == 200
 
-                # Negative upstream Transfer-Encoding: chunked & oversize (>24 KiB) MUST fail closed (IoErr)!
+                # Valid RFC 9112 chunked upstream MUST decode cleanly; CL+TE smuggling & oversize (>24 KiB) MUST fail closed (IoErr)!
                 apple_mode[0] = "chunked"
                 st_ch, b_ch = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
-                assert st_ch == 200 and b_ch == "v2 egress get: IoErr\n", f"chunked upstream must IoErr: {st_ch} {b_ch!r}"
+                assert st_ch == 200 and b_ch == "v2 egress get: Ok(200)=ok\n", f"valid chunked upstream must decode: {st_ch} {b_ch!r}"
+                apple_mode[0] = "smuggle"
+                st_sm, b_sm = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
+                assert st_sm == 200 and b_sm == "v2 egress get: IoErr\n", f"CL+TE smuggling must IoErr: {st_sm} {b_sm!r}"
                 apple_mode[0] = "oversize"
                 st_ov, b_ov = http_req(port, "GET", "/w/multi/edge/v2-egress-get")
                 assert st_ov == 200 and b_ov == "v2 egress get: IoErr\n", f"oversize upstream must IoErr: {st_ov} {b_ov!r}"
@@ -2305,6 +2333,370 @@ def run_boot(
             st_hj, b_hj = https_mtls_req(admin_port, "POST", "/admin/deploy/hijack", admin_cert, admin_key, body=hijack_v1)
             print(f"    Slice 21 cross-app route hijack deploy -> {st_hj} {b_hj.strip()!r}", flush=True)
             assert st_hj == 409 and "route" in b_hj, f"cross-app route hijack must 409: {st_hj} {b_hj!r}"
+
+            # 18. Slice 22: Live UDP DNS (with CNAME chasing & SSRF rebinding block) + ECDSA P-256
+            #               WebPKI verification + Full RFC 8555 ACME HTTP-01 automatic cert issuance!
+            import base64 as _b64, hashlib as _hashlib, struct as _struct, tempfile as _tempfile
+
+            def _b64u_dec(s):
+                pad = "=" * ((4 - len(s) % 4) % 4)
+                return _b64.urlsafe_b64decode(s + pad)
+
+            def _b64u_enc(b):
+                return _b64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+            class MockDnsServer:
+                def __init__(self, records):
+                    self.records = records
+                    self.queries = []
+                    self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    self.sock.bind(("127.0.0.1", 0))
+                    self.port = self.sock.getsockname()[1]
+                    self.sock.settimeout(0.2)
+                    self._stop = False
+                    self._thr = threading.Thread(target=self._loop, daemon=True)
+                    self._thr.start()
+
+                def _parse_qname(self, pkt):
+                    pos = 12
+                    labels = []
+                    while pos < len(pkt):
+                        ln = pkt[pos]
+                        pos += 1
+                        if ln == 0:
+                            break
+                        labels.append(pkt[pos:pos + ln].decode("ascii", "ignore").lower())
+                        pos += ln
+                    return ".".join(labels), pos + 4
+
+                def _loop(self):
+                    while not self._stop:
+                        try:
+                            data, addr = self.sock.recvfrom(512)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        if len(data) < 12:
+                            continue
+                        txid = data[0:2]
+                        qname, qend = self._parse_qname(data)
+                        self.queries.append(qname)
+                        rec = self.records.get(qname)
+                        if not rec:
+                            # NXDOMAIN
+                            hdr = txid + _struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0)
+                            self.sock.sendto(hdr + data[12:qend], addr)
+                            continue
+                        cname, ip_str = rec
+                        ip_bytes = socket.inet_aton(ip_str)
+                        ans = bytearray()
+                        ancount = 0
+                        owner_ptr = b"\xc0\x0c"
+                        if cname:
+                            wire_cn = b"".join(bytes([len(l)]) + l.encode("ascii") for l in cname.split(".")) + b"\x00"
+                            ans += owner_ptr + _struct.pack("!HHIH", 5, 1, 60, len(wire_cn))
+                            cn_off = qend + len(ans)
+                            ans += wire_cn
+                            owner_ptr = _struct.pack("!H", 0xC000 | cn_off)
+                            ancount += 1
+                        ans += owner_ptr + _struct.pack("!HHIH", 1, 1, 60, 4) + ip_bytes
+                        ancount += 1
+                        hdr = txid + _struct.pack("!HHHHH", 0x8180, 1, ancount, 0, 0)
+                        self.sock.sendto(hdr + data[12:qend] + bytes(ans), addr)
+
+                def close(self):
+                    self._stop = True
+                    self.sock.close()
+                    self._thr.join(timeout=2)
+
+            class MockAcmeServer:
+                def __init__(self, cert_path, key_path, ca_pem_path, ca_key_path, http80_port):
+                    self.ca_pem_path = ca_pem_path
+                    self.ca_key_path = ca_key_path
+                    self.http80_port = http80_port
+                    self.token = "slice22_acme_tok_ok"
+                    self.thumbprint = None
+                    self.order_host = None
+                    self.order_status = "pending"
+                    self.issued_cert_pem = None
+                    self.http01_verified = False
+                    self.bad_nonce_injected = False
+                    self.nonce_seq = 0
+                    self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    self.srv.bind(("127.0.0.1", 0))
+                    self.port = self.srv.getsockname()[1]
+                    self.srv.listen(8)
+                    self.srv.settimeout(0.2)
+                    self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                    self.ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+                    self._stop = False
+                    self._thr = threading.Thread(target=self._loop, daemon=True)
+                    self._thr.start()
+
+                def _next_nonce(self):
+                    self.nonce_seq += 1
+                    return f"nonce-slice22-{self.nonce_seq}"
+
+                def _base(self):
+                    return f"https://acme.alakir.test:{self.port}"
+
+                def _sign_csr_with_openssl(self, csr_der):
+                    with _tempfile.TemporaryDirectory() as td:
+                        csr_p = f"{td}/req.csr.der"
+                        crt_p = f"{td}/leaf.pem"
+                        srl_p = f"{td}/ca.srl"
+                        with open(csr_p, "wb") as f:
+                            f.write(csr_der)
+                        # Verify CSR signature first!
+                        subprocess.run(
+                            ["openssl", "req", "-inform", "DER", "-in", csr_p, "-verify", "-noout"],
+                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        subprocess.run(
+                            [
+                                "openssl", "x509", "-req", "-inform", "DER", "-in", csr_p,
+                                "-CA", self.ca_pem_path, "-CAkey", self.ca_key_path,
+                                "-CAcreateserial", "-CAserial", srl_p,
+                                "-copy_extensions", "copy", "-days", "30", "-out", crt_p,
+                            ],
+                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        with open(crt_p, "rb") as f:
+                            return f.read()
+
+                def _send_resp(self, conn, status, body, extra_hdrs=None, chunked=False):
+                    hdrs = [
+                        f"HTTP/1.1 {status} OK",
+                        f"Replay-Nonce: {self._next_nonce()}",
+                        "Connection: close",
+                    ]
+                    if extra_hdrs:
+                        hdrs.extend(extra_hdrs)
+                    if chunked:
+                        hdrs.append("Transfer-Encoding: chunked")
+                        head = ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii")
+                        wire = bytearray(head)
+                        for i in range(0, len(body), 128):
+                            ch = body[i:i + 128]
+                            wire += f"{len(ch):x}\r\n".encode("ascii") + ch + b"\r\n"
+                        wire += b"0\r\n\r\n"
+                        conn.sendall(bytes(wire))
+                    else:
+                        hdrs.append(f"Content-Length: {len(body)}")
+                        head = ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii")
+                        conn.sendall(head + body)
+
+                def _handle(self, raw_conn):
+                    try:
+                        with self.ctx.wrap_socket(raw_conn, server_side=True) as conn:
+                            conn.settimeout(5.0)
+                            buf = b""
+                            while b"\r\n\r\n" not in buf:
+                                ch = conn.recv(4096)
+                                if not ch:
+                                    return
+                                buf += ch
+                            he = buf.index(b"\r\n\r\n") + 4
+                            head_lines = buf[:he - 4].decode("latin1").split("\r\n")
+                            method, path, _ = head_lines[0].split(" ", 2)
+                            cl = 0
+                            for ln in head_lines[1:]:
+                                if ln.lower().startswith("content-length:"):
+                                    cl = int(ln.split(":", 1)[1].strip())
+                            while len(buf) < he + cl:
+                                ch = conn.recv(4096)
+                                if not ch:
+                                    break
+                                buf += ch
+                            body = buf[he:he + cl]
+                            base = self._base()
+                            if method == "GET" and path == "/dir":
+                                d = _json.dumps({
+                                    "newNonce": f"{base}/nonce",
+                                    "newAccount": f"{base}/new-acct",
+                                    "newOrder": f"{base}/new-order",
+                                }).encode()
+                                self._send_resp(conn, 200, d)
+                            elif method == "HEAD" and path == "/nonce":
+                                hdrs = (
+                                    f"HTTP/1.1 200 OK\r\nReplay-Nonce: {self._next_nonce()}\r\n"
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                ).encode("ascii")
+                                conn.sendall(hdrs)
+                            elif method == "POST" and path == "/new-acct":
+                                jws = _json.loads(body.decode())
+                                prot = _json.loads(_b64u_dec(jws["protected"]).decode())
+                                assert prot["alg"] == "ES256" and prot["jwk"]["crv"] == "P-256"
+                                jwk = prot["jwk"]
+                                canon = _json.dumps(
+                                    {"crv": jwk["crv"], "kty": jwk["kty"], "x": jwk["x"], "y": jwk["y"]},
+                                    separators=(",", ":"),
+                                ).encode("ascii")
+                                self.thumbprint = _b64u_enc(_hashlib.sha256(canon).digest())
+                                self._send_resp(conn, 201, b'{"status":"valid"}', [f"Location: {base}/acct/1"])
+                            elif method == "POST" and path == "/new-order":
+                                if not self.bad_nonce_injected:
+                                    self.bad_nonce_injected = True
+                                    self._send_resp(
+                                        conn,
+                                        400,
+                                        b'{"type":"urn:ietf:params:acme:error:badNonce","detail":"stale nonce"}',
+                                    )
+                                    return
+                                jws = _json.loads(body.decode())
+                                pay = _json.loads(_b64u_dec(jws["payload"]).decode())
+                                self.order_host = pay["identifiers"][0]["value"]
+                                self.order_status = "pending"
+                                d = _json.dumps({
+                                    "status": "pending",
+                                    "authorizations": [f"{base}/authz/1"],
+                                    "finalize": f"{base}/finalize/1",
+                                }).encode()
+                                self._send_resp(conn, 201, d, [f"Location: {base}/order/1"])
+                            elif method == "POST" and path == "/authz/1":
+                                d = _json.dumps({
+                                    "status": "pending",
+                                    "challenges": [{
+                                        "type": "http-01",
+                                        "url": f"{base}/chall/1",
+                                        "token": self.token,
+                                    }],
+                                }).encode()
+                                self._send_resp(conn, 200, d)
+                            elif method == "POST" and path == "/chall/1":
+                                # Real HTTP-01 callback against AlakirOS `alakir-ingressd` `:80`!
+                                st80, _, b80 = http_req_full(
+                                    self.http80_port, "GET",
+                                    f"/.well-known/acme-challenge/{self.token}",
+                                    headers={"Host": self.order_host},
+                                )
+                                expected_ka = f"{self.token}.{self.thumbprint}".encode("ascii")
+                                if st80 == 200 and b80 == expected_ka:
+                                    self.http01_verified = True
+                                    self.order_status = "ready"
+                                    self._send_resp(conn, 200, b'{"status":"valid"}')
+                                else:
+                                    self.order_status = "invalid"
+                                    self._send_resp(conn, 400, b'{"status":"invalid"}')
+                            elif method == "POST" and path == "/order/1":
+                                obj = {"status": self.order_status}
+                                if self.issued_cert_pem:
+                                    obj["certificate"] = f"{base}/cert/1"
+                                self._send_resp(conn, 200, _json.dumps(obj).encode())
+                            elif method == "POST" and path == "/finalize/1":
+                                jws = _json.loads(body.decode())
+                                pay = _json.loads(_b64u_dec(jws["payload"]).decode())
+                                csr_der = _b64u_dec(pay["csr"])
+                                self.issued_cert_pem = self._sign_csr_with_openssl(csr_der)
+                                self.order_status = "valid"
+                                d = _json.dumps({
+                                    "status": "valid",
+                                    "certificate": f"{base}/cert/1",
+                                }).encode()
+                                self._send_resp(conn, 200, d)
+                            elif method == "POST" and path == "/cert/1":
+                                # Deliver PEM chain with chunked transfer encoding to exercise RFC 9112 chunked decoder!
+                                self._send_resp(conn, 200, self.issued_cert_pem, chunked=True)
+                            else:
+                                self._send_resp(conn, 404, b"not found")
+                    except Exception:
+                        pass
+
+                def _loop(self):
+                    while not self._stop:
+                        try:
+                            c, _ = self.srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+                def close(self):
+                    self._stop = True
+                    self.srv.close()
+                    self._thr.join(timeout=2)
+
+            dns_srv = MockDnsServer({
+                "acme.alakir.test": ("edge.acme.alakir.test", "10.0.2.2"),
+                "ssrf-rebind.alakir.test": (None, "169.254.169.254"),
+            })
+            acme_srv = MockAcmeServer(
+                f"{pki_dir}/acme.pem",
+                f"{pki_dir}/acme.key.pem",
+                f"{pki_dir}/ca.pem",
+                f"{pki_dir}/ca.key.pem",
+                pub_http_port,
+            )
+            try:
+                # 1. Configure live UDP DNS server on `netd` via mTLS `/admin/dns`!
+                st_dns, b_dns = https_mtls_req(
+                    admin_port, "POST", "/admin/dns", admin_cert, admin_key,
+                    body=f"10.0.2.2:{dns_srv.port}".encode("ascii"),
+                )
+                assert st_dns == 200 and b_dns == "dns configured\n", f"dns cfg failed: {st_dns} {b_dns!r}"
+                st_dg, b_dg = https_mtls_req(admin_port, "GET", "/admin/dns", admin_cert, admin_key)
+                assert st_dg == 200 and f"server=10.0.2.2:{dns_srv.port}" in b_dg
+
+                # 2. Prove live DNS SSRF/rebinding (`169.254.169.254`) is blocked fail-closed by `tlsd`!
+                st_sr, _ = https_mtls_req(
+                    admin_port, "POST", "/admin/acme/issue/app.alakir.test", admin_cert, admin_key,
+                    body=b"https://ssrf-rebind.alakir.test:14000/dir",
+                )
+                assert st_sr == 202, f"ssrf acme start failed: {st_sr}"
+                ssrf_blocked = False
+                for _ in range(40):
+                    st_as, b_as = https_mtls_req(admin_port, "GET", "/admin/acme/status", admin_cert, admin_key)
+                    if st_as == 200 and "dns ssrf blocked" in b_as:
+                        ssrf_blocked = True
+                        break
+                    time.sleep(0.1)
+                print(f"    Slice 22 live DNS SSRF rebind block (169.254.169.254) -> blocked={ssrf_blocked}", flush=True)
+                assert ssrf_blocked, "DNS SSRF rebinding to 169.254.169.254 MUST fail closed!"
+
+                # 3. Remove static Ed25519 cert for `app.alakir.test`, then issue a fresh ECDSA P-256 cert
+                #    via live UDP DNS (with CNAME) + ECDSA P-256 TLS + RFC 8555 ACME HTTP-01!
+                st_delc, _ = https_mtls_req(admin_port, "DELETE", "/admin/certs/app.alakir.test", admin_cert, admin_key)
+                assert st_delc == 200
+                st_iss, _ = https_mtls_req(
+                    admin_port, "POST", "/admin/acme/issue/app.alakir.test", admin_cert, admin_key,
+                    body=f"https://acme.alakir.test:{acme_srv.port}/dir".encode("ascii"),
+                )
+                assert st_iss == 202, f"acme issue start failed: {st_iss}"
+                acme_ok = False
+                last_acme = ""
+                for _ in range(80):
+                    st_as, b_as = https_mtls_req(admin_port, "GET", "/admin/acme/status", admin_cert, admin_key)
+                    last_acme = b_as
+                    if st_as == 200 and b_as == "ok host=app.alakir.test\n":
+                        acme_ok = True
+                        break
+                    if st_as == 200 and b_as.startswith("error "):
+                        break
+                    time.sleep(0.1)
+                print(f"    Slice 22 RFC 8555 ACME HTTP-01 issuance -> status={last_acme.strip()!r} http01_verified={acme_srv.http01_verified} badNonce_retried={acme_srv.bad_nonce_injected} dns_queries={dns_srv.queries}", flush=True)
+                assert acme_ok and acme_srv.http01_verified and acme_srv.bad_nonce_injected, f"ACME HTTP-01 failed: {last_acme!r}"
+                assert "acme.alakir.test" in dns_srv.queries, f"expected live UDP DNS query for acme.alakir.test: {dns_srv.queries}"
+
+                # 4. Verify temporary ACME HTTP-01 challenge token was automatically cleaned up from `ingressd`!
+                st_cln, _, _ = http_req_full(
+                    pub_http_port, "GET", f"/.well-known/acme-challenge/{acme_srv.token}",
+                    headers={"Host": "app.alakir.test"},
+                )
+                assert st_cln == 404, f"ACME token leaked after issuance: got {st_cln}"
+
+                # 5. Serve live public HTTPS `:443` using the brand-new ACME-issued ECDSA P-256 certificate!
+                st_p256, _, rb_p256 = public_https_req("app.alakir.test", "GET", "/hello")
+                print(f"    Slice 22 :443 GET /hello with ACME-issued ECDSA P-256 cert -> {st_p256} {rb_p256!r}", flush=True)
+                assert st_p256 == 200 and rb_p256 == b"edge v2\n", f"ACME P-256 :443 failed: {st_p256} {rb_p256!r}"
+            finally:
+                _nx_stop[0] = True
+                _nx_sock.close()
+                acme_srv.close()
+                dns_srv.close()
         else:
             # Boot 2: Verify core-raft recovered HardState (term=2) + full WAL + KV + JSON body + Chubby leases!
             st, body = http_req(port, "GET", "/raft/status")

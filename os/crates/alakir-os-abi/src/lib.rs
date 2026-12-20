@@ -9,6 +9,7 @@
 //! and every encoder uses checked arithmetic.
 
 pub mod bundle;
+pub mod dns;
 pub mod guest;
 pub mod http;
 pub mod superblock;
@@ -16,6 +17,7 @@ pub mod validate;
 pub mod wire;
 
 pub use bundle::*;
+pub use dns::*;
 pub use http::*;
 pub use superblock::*;
 pub use validate::*;

@@ -10,7 +10,7 @@ use alakir_os_abi::{
     FmtBuf, HttpRespHeadParse, HttpRespParse, MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
     MAX_HTTP_HEADER_BYTES, MAX_USER_EGRESS_RESP_BYTES, OS_MAX_REPLY_TIMEOUT_MS, encode_egress_done,
     find_http_header_end, parse_http_response, parse_http_response_head_info,
-    parse_http_response_with_max_body_ex, write_http_response_head,
+    write_http_response_head,
 };
 use alakir_ring::{
     NetSqProducer, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
@@ -35,7 +35,9 @@ pub(crate) const MAX_TLS_SESSIONS: usize = 24;
 pub(crate) const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
 pub(crate) const MAX_PUBLIC_HTTPS_SESSIONS: usize = 6; // Cap public :443 slots so public traffic can never starve Admin/Raft/S3
 pub(crate) const MAX_USER_EGRESS_SESSIONS: usize = 2; // At most 1 per worker; reserves >=4 netd egress sockets for S3/CAS!
-pub(crate) const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
+pub(crate) const TLS_SCRATCH_BYTES: usize = 18_432; // Fits full RFC 8446 16,645 B multi-cert TLS 1.3 flight!
+pub(crate) const MAX_CIPHER_BUF: usize = 40 * 1024; // >= 22 KiB buffered + 18 KiB scratch headroom
+pub(crate) const MAX_EGRESS_HDR_BYTES: usize = 8 * 1024; // Fits real-world API headers (CSP/HSTS/NEL/cookies)
 /// Initial per-connection TCP TX credit (`< 28 KiB` `netd` `tls_tx` socket buffer), replenished
 /// via `TLS_NET_TX_ACK` as TCP ACKs drain `netd`'s send queue.
 pub(crate) const INITIAL_TLS_TX_CREDIT: usize = 20 * 1024;
@@ -57,6 +59,8 @@ pub(crate) const EGRESS_TIMEOUT_MS: u64 = 3_500;
 /// cleanly before `netd` aborts and returns `CMD_ERR_TIMEOUT`.
 pub(crate) const USER_EGRESS_TIMEOUT_MS: u64 = OS_MAX_REPLY_TIMEOUT_MS as u64;
 pub(crate) const BUNDLE_S3_TIMEOUT_MS: u64 = 20_000;
+pub(crate) const ACME_HTTP_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const MAX_ACME_RESP_BYTES: usize = 32 * 1024;
 pub(crate) const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
 
 // S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
@@ -110,6 +114,10 @@ pub(crate) enum TlsRole {
         cap_req_id: u64,
         max_resp_bytes: usize,
         timeout_ms: u64,
+        is_head: bool,
+    },
+    ClientAcme {
+        job_gen: u64,
         is_head: bool,
     },
 }
@@ -371,7 +379,7 @@ impl TlsSession {
         drop(http_head);
         let capped_resp = max_resp_bytes.min(MAX_USER_EGRESS_RESP_BYTES);
         let capped_timeout = (timeout_ms as u64).clamp(1, USER_EGRESS_TIMEOUT_MS);
-        let rx_cap = capped_resp.saturating_add(MAX_HTTP_HEADER_BYTES);
+        let rx_cap = capped_resp.saturating_add(MAX_EGRESS_HDR_BYTES);
         let mut sess = Self::new_base(
             conn_id,
             TlsRole::ClientUserEgress {
@@ -391,6 +399,38 @@ impl TlsSession {
             sess.tx_stream = Some((body, 0));
         }
         Some(sess)
+    }
+
+    pub(crate) fn new_client_acme(
+        conn_id: u64,
+        job_gen: u64,
+        is_head: bool,
+        sni: &str,
+        cfg: Arc<ClientConfig>,
+        http_req: Vec<u8>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let server_name = ServerName::try_from(sni).ok()?.to_owned();
+        let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
+        let mut tx_plain: VecDeque<Vec<u8>> = VecDeque::new();
+        for chunk in http_req.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
+            let mut v = Vec::new();
+            if v.try_reserve_exact(chunk.len()).is_err() {
+                return None;
+            }
+            v.extend_from_slice(chunk);
+            tx_plain.push_back(v);
+        }
+        let rx_cap = MAX_ACME_RESP_BYTES.saturating_add(MAX_EGRESS_HDR_BYTES);
+        Some(Self::new_base(
+            conn_id,
+            TlsRole::ClientAcme { job_gen, is_head },
+            TlsConn::Client(conn),
+            true,
+            rx_cap,
+            tx_plain,
+            now_ms,
+        ))
     }
 
     /// Immediately drop and zeroize all pending TX plaintext, streaming body, and ciphertext buffers.
@@ -418,7 +458,7 @@ impl TlsSession {
         status: u16,
         body: &[u8],
         self_node_id: u64,
-        scratch: &mut [u8; 4096],
+        scratch: &mut [u8; TLS_SCRATCH_BYTES],
     ) {
         self.admin_req_sent = true;
         self.rx_plain_cap = 0;
@@ -441,8 +481,9 @@ impl TlsSession {
             }
             TlsRole::ClientEgress { .. }
             | TlsRole::ClientS3Bundle { .. }
-            | TlsRole::ClientUserEgress { .. } => {
-                // Client already verified server SAN against Cluster CA during handshake.
+            | TlsRole::ClientUserEgress { .. }
+            | TlsRole::ClientAcme { .. } => {
+                // Client already verified server SAN against trusted CA roots during handshake.
                 self.authed = Some(AuthedPeer::Egress);
                 true
             }
@@ -495,7 +536,7 @@ impl TlsSession {
 
     /// Step the sans-IO `rustls` state machine. Checks `tx_cipher` headroom BEFORE calling
     /// `process_tls_records` so `EncodeTlsData` is never dropped unencoded (rustls 0.23 invariant).
-    pub(crate) fn drive(&mut self, self_node_id: u64, scratch: &mut [u8; 4096]) {
+    pub(crate) fn drive(&mut self, self_node_id: u64, scratch: &mut [u8; TLS_SCRATCH_BYTES]) {
         if self.awaiting_tcp {
             return;
         }
@@ -672,7 +713,7 @@ fn step_tls_records<Data>(
     tx_cipher: &mut VecDeque<u8>,
     rx_plain: &mut Vec<u8>,
     tx_plain: &mut VecDeque<Vec<u8>>,
-    scratch: &mut [u8; 4096],
+    scratch: &mut [u8; TLS_SCRATCH_BYTES],
 ) -> StepOutcome {
     let UnbufferedStatus { discard, state } = status;
     let mut out = StepOutcome {
@@ -869,27 +910,6 @@ pub(crate) fn parse_ipv4_port(body: &[u8]) -> Option<([u8; 4], u16)> {
     Some((octets, port))
 }
 
-/// Strict outbound HTTP/1.x response parser with caller-specified `max_body`.
-pub(crate) fn try_parse_http_response_max(
-    buf: &[u8],
-    eof: bool,
-    is_head: bool,
-    max_body: usize,
-) -> Option<(u16, Vec<u8>)> {
-    match parse_http_response_with_max_body_ex(buf, eof, is_head, max_body) {
-        HttpRespParse::Incomplete => None,
-        HttpRespParse::Complete { status, body } => {
-            let mut out = Vec::new();
-            if out.try_reserve_exact(body.len()).is_err() {
-                return Some((0, Vec::new()));
-            }
-            out.extend_from_slice(body);
-            Some((status, out))
-        }
-        HttpRespParse::Invalid => Some((0, Vec::new())),
-    }
-}
-
 /// Strict outbound HTTP/1.x response parser delegating to `alakir_os_abi::parse_http_response`.
 /// Returns `Some((status, body))` when complete, or `Some((0, []))` on invalid/truncated/chunked/oversize.
 pub(crate) fn try_parse_http_response(buf: &[u8], eof: bool) -> Option<(u16, Vec<u8>)> {
@@ -1072,22 +1092,24 @@ pub(crate) fn push_net_cq_or_queue(
     net_cq: &mut Producer<TlsNetRec, TLS_RING_CAP>,
     pending: &mut VecDeque<TlsNetRec>,
     rec: TlsNetRec,
-) -> Result<(), SysError> {
+) -> Result<bool, SysError> {
     if pending.is_empty() {
         match net_cq.try_push(rec) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(RingErr::Full | RingErr::TooLarge) => {
-                if pending.len() < 32 {
+                if pending.len() < 32 && pending.try_reserve(1).is_ok() {
                     pending.push_back(rec);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(())
             }
             Err(RingErr::CorruptPeer) => Err(SysError::Fault),
         }
+    } else if pending.len() < 32 && pending.try_reserve(1).is_ok() {
+        pending.push_back(rec);
+        Ok(true)
     } else {
-        if pending.len() < 32 {
-            pending.push_back(rec);
-        }
-        Ok(())
+        Ok(false)
     }
 }

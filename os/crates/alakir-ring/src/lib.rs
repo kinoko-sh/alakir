@@ -101,6 +101,15 @@ pub const INGRESS_CTL_SET_ACME: u32 = 15;
 /// lets `tlsd`/`ingressd` immediately reclaim incomplete handshakes or incomplete HTTP requests
 /// without aborting legitimate half-closed requests awaiting a response.
 pub const TLS_NET_RX_EOF: u32 = 16;
+/// Live UDP DNS `A`-record lookup request (`tlsd` -> `netd` over `SHM_NET_TLS` CQ):
+/// `conn_id = query_id`, `arg = csprng_txid (u16)`, `data[..len] = lowercase ASCII hostname`.
+pub const TLS_NET_DNS_QUERY: u32 = 17;
+/// Live UDP DNS `A`-record lookup result (`netd` -> `tlsd` over `SHM_NET_TLS` SQ):
+/// `conn_id = query_id`, `arg = min_ttl_secs` (`0` = failed/timeout), `data[..len] = 4*N IPv4 bytes` (N <= 4).
+pub const TLS_NET_DNS_RESULT: u32 = 18;
+/// Configure upstream UDP DNS server (`tlsd` -> `netd` over `SHM_NET_TLS` CQ, `conn_id = 0`):
+/// `arg = port`, `data[..4] = ipv4` (if `len == 0`, clears override back to DHCPv4 DNS / `1.1.1.1:53`).
+pub const TLS_NET_DNS_SET_SERVER: u32 = 19;
 
 /// `NetCqe::status` discriminators on `SHM_TLS_WASM` CQ (`wasm-sys` -> `tlsd`).
 /// Values `200..=599` are authenticated Admin mTLS HTTP responses.

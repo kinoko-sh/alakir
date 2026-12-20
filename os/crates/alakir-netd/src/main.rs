@@ -8,20 +8,22 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_HEADER_BYTES, MAX_HTTP_REQ_BODY_LEN,
-    MAX_HTTP_REQ_BODY_LEN_V2, MAX_HTTP_RESP_BODY_LEN_V2, MAX_NET_IPC_CHUNKED_LEN,
-    MAX_PG_BRANCH_LEN, decode_cqe_http_v2, encode_http_headers_from_raw, encode_http_wire,
-    encode_http_wire_v2, encode_pg_wire, find_http_header_end, is_valid_app_name,
+    DNS_MAX_PACKET_LEN, DnsDecode, FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_HEADER_BYTES,
+    MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_REQ_BODY_LEN_V2, MAX_HTTP_RESP_BODY_LEN_V2,
+    MAX_NET_IPC_CHUNKED_LEN, MAX_PG_BRANCH_LEN, decode_cqe_http_v2, decode_dns_a_response_status,
+    encode_dns_a_query, encode_http_headers_from_raw, encode_http_wire, encode_http_wire_v2,
+    encode_pg_wire, find_http_header_end, is_valid_app_name, is_valid_hostname,
     is_valid_http_reply, parse_http_request_head_with_max_body, write_http_response_head,
     write_http_response_head_v2,
 };
 use alakir_ring::{
     NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer,
     RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
-    TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
-    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER,
-    TLS_NET_OPEN_SERVER_PUBLIC_HTTP, TLS_NET_OPEN_SERVER_PUBLIC_HTTPS, TLS_NET_RX_DATA,
-    TLS_NET_RX_EOF, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_DNS_QUERY, TLS_NET_DNS_RESULT,
+    TLS_NET_DNS_SET_SERVER, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
+    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_OPEN_SERVER_PUBLIC_HTTP,
+    TLS_NET_OPEN_SERVER_PUBLIC_HTTPS, TLS_NET_RX_DATA, TLS_NET_RX_EOF, TLS_NET_TX_ACK,
+    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
     ANON_PROT_RW, MappedMmio, NETD_CAP_INGRESS_EP, NETD_CAP_MMIO, NETD_CAP_SHM_INGRESS,
@@ -98,6 +100,25 @@ const ADMIN_TLS_TIMEOUT_MS: u64 = 75_000;
 const PUBLIC_HTTPS_IDLE_TIMEOUT_MS: u64 = 8_000;
 const PUBLIC_HTTPS_HARD_TIMEOUT_MS: u64 = 25_000;
 const PUBLIC_HTTP_TIMEOUT_MS: u64 = 5_000;
+const MAX_DNS_QUERIES: usize = 4;
+const DNS_RETRY_MS: u64 = 800;
+const DNS_TIMEOUT_MS: u64 = 2_500;
+const DNS_FALLBACK_SERVER: ([u8; 4], u16) = ([1, 1, 1, 1], 53);
+
+fn is_valid_dhcp_dns_ip(ip: [u8; 4], self_ip: Option<[u8; 4]>) -> bool {
+    if self_ip == Some(ip) {
+        return false;
+    }
+    let [a, b, _, _] = ip;
+    if a == 0 || a == 127 || a >= 224 {
+        return false;
+    }
+    // Block link-local except AWS VPC DNS `169.254.169.253`.
+    if a == 169 && b == 254 && ip != [169, 254, 169, 253] {
+        return false;
+    }
+    true
+}
 const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const EGRESS_TLS_HARD_TIMEOUT_MS: u64 = 30_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
@@ -634,6 +655,41 @@ static TLS_TX_STASH: TakeOnce<[[u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]> =
     TakeOnce::new([[0u8; TLS_TX_STASH_CAP]; MAX_TLS_SOCKS]);
 static PUB80_TX_STASH: TakeOnce<[[u8; TLS_TX_STASH_CAP]; MAX_PUBLIC_HTTP_CONNS]> =
     TakeOnce::new([[0u8; TLS_TX_STASH_CAP]; MAX_PUBLIC_HTTP_CONNS]);
+
+#[derive(Clone, Copy)]
+struct DnsQuerySlot {
+    active: bool,
+    query_id: u64,
+    txid: u16,
+    host: [u8; 253],
+    host_len: u8,
+    server_ip: [u8; 4],
+    server_port: u16,
+    started_ms: u64,
+    next_send_ms: u64,
+    attempts: u8,
+}
+
+impl DnsQuerySlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            query_id: 0,
+            txid: 0,
+            host: [0u8; 253],
+            host_len: 0,
+            server_ip: [0u8; 4],
+            server_port: 0,
+            started_ms: 0,
+            next_send_ms: 0,
+            attempts: 0,
+        }
+    }
+}
+
+static DNS_QUERY_SLOTS: TakeOnce<[DnsQuerySlot; MAX_DNS_QUERIES]> =
+    TakeOnce::new([DnsQuerySlot::empty(); MAX_DNS_QUERIES]);
+static DNS_PKT_BUF: TakeOnce<[u8; DNS_MAX_PACKET_LEN]> = TakeOnce::new([0u8; DNS_MAX_PACKET_LEN]);
 
 /// RAII guard ensuring VirtIO-Net DMA is always quiesced after `Stack` drops on any return path.
 struct PciResetGuard(VirtioPci);
@@ -1459,6 +1515,17 @@ fn run() -> Result<(), SysError> {
     let mut next_pub80_conn_id = 1u64;
     let mut ingress_dead = false;
 
+    let dns_udp_handles: [xarxa::udp::UdpHandle; MAX_DNS_QUERIES] = [
+        stack.add_udp_socket().map_err(|_| SysError::NoMem)?,
+        stack.add_udp_socket().map_err(|_| SysError::NoMem)?,
+        stack.add_udp_socket().map_err(|_| SysError::NoMem)?,
+        stack.add_udp_socket().map_err(|_| SysError::NoMem)?,
+    ];
+    let dns_slots = DNS_QUERY_SLOTS.take().ok_or(SysError::Fault)?;
+    let dns_pkt_buf = DNS_PKT_BUF.take().ok_or(SysError::Fault)?;
+    let mut dns_override: Option<([u8; 4], u16)> = None;
+    let mut self_ipv4: Option<[u8; 4]> = None;
+
     let mut next_tls_conn_id = 1u64;
     let mut ip_logged = false;
     let mut last_tick_notify_ms = 0u64;
@@ -1473,6 +1540,7 @@ fn run() -> Result<(), SysError> {
             && let IpAddr::V4(v4) = entry.cidr.address()
         {
             let o = v4.octets();
+            self_ipv4 = Some(o);
             uprintln!(
                 "EL0[netd]: dhcpv4 up ip={}.{}.{}.{}/{}, listening on :{} (http), :{} (public http), :{} (public https), :{} (mTLS admin)",
                 o[0], o[1], o[2], o[3],
@@ -1809,19 +1877,21 @@ fn run() -> Result<(), SysError> {
             };
             if rec.op == TLS_NET_OPEN_CLIENT_EGRESS {
                 let port = rec.arg as u16;
+                let dst_ip = [rec.data[0], rec.data[1], rec.data[2], rec.data[3]];
                 let opened = if ip_logged
                     && shutdown_deadline_ms.is_none()
                     && rec.conn_id != 0
                     && port != 0
                     && rec.len == 4
+                    && self_ipv4 != Some(dst_ip)
                     && let Some(slot) = tls_socks
                         .iter_mut()
                         .find(|s| s.kind == TlsSockKind::Egress && !s.busy)
                 {
                     let mut sock = stack.tcp_socket(slot.handle);
-                    let ip = Ipv4Addr::new(rec.data[0], rec.data[1], rec.data[2], rec.data[3]);
+                    let ip = Ipv4Addr::from(dst_ip);
                     if !sock.is_open() && sock.connect((IpAddr::V4(ip), port), 0u16).is_ok() {
-                        sock.set_timeout(Some(Duration::from_secs(6)));
+                        sock.set_timeout(Some(Duration::from_secs(12)));
                         slot.busy = true;
                         slot.conn_id = rec.conn_id;
                         slot.awaiting_connect = true;
@@ -1843,6 +1913,106 @@ fn run() -> Result<(), SysError> {
                 };
                 if !opened {
                     match tls_sq.try_push(TlsNetRec::ctrl(rec.conn_id, TLS_NET_CLOSED, 0)) {
+                        Ok(()) => notify_tlsd = true,
+                        Err(RingErr::Full | RingErr::TooLarge) => {}
+                        Err(RingErr::CorruptPeer) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            return Err(SysError::Fault);
+                        }
+                    }
+                }
+                continue;
+            }
+            if rec.op == TLS_NET_DNS_SET_SERVER {
+                if rec.len == 4 && rec.arg > 0 && rec.arg <= 65535 {
+                    dns_override = Some((
+                        [rec.data[0], rec.data[1], rec.data[2], rec.data[3]],
+                        rec.arg as u16,
+                    ));
+                } else if rec.len == 0 {
+                    dns_override = None;
+                }
+                // Cancel any in-flight queries bound to the previous DNS server!
+                for (i, slot) in dns_slots.iter_mut().enumerate() {
+                    if slot.active {
+                        slot.active = false;
+                        stack.udp_socket(dns_udp_handles[i]).close();
+                    }
+                }
+                continue;
+            }
+            if rec.op == TLS_NET_DNS_QUERY {
+                let hlen = (rec.len as usize).min(TLS_CHUNK_BYTES);
+                let host = &rec.data[..hlen];
+                let queued = if ip_logged
+                    && shutdown_deadline_ms.is_none()
+                    && rec.conn_id != 0
+                    && hlen > 0
+                    && hlen <= 253
+                    && is_valid_hostname(host)
+                {
+                    let slot_idx = dns_slots
+                        .iter()
+                        .position(|s| !s.active)
+                        .unwrap_or_else(|| {
+                            // Evict oldest active slot so superseded queries never starve fresh lookups.
+                            dns_slots
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, s)| s.started_ms)
+                                .map_or(0, |(idx, _)| idx)
+                        });
+                    let (srv_ip, srv_port) = dns_override
+                        .or_else(|| {
+                            stack
+                                .iface(iface)
+                                .dhcpv4_lease()
+                                .and_then(|l| {
+                                    l.dns_servers
+                                        .iter()
+                                        .copied()
+                                        .find(|ip| is_valid_dhcp_dns_ip(ip.octets(), self_ipv4))
+                                })
+                                .map(|ip| (ip.octets(), 53))
+                        })
+                        .unwrap_or(DNS_FALLBACK_SERVER);
+                    // Unpack CSPRNG 16-bit txid + 14-bit randomized ephemeral UDP port (30-bit entropy!).
+                    let txid = (rec.arg & 0xFFFF) as u16;
+                    let port_seed = ((rec.arg >> 16) & 0x3FFF) as u16;
+                    let mut udp = stack.udp_socket(dns_udp_handles[slot_idx]);
+                    if udp.is_open() {
+                        udp.close();
+                    }
+                    let mut bound = false;
+                    for attempt in 0..8u16 {
+                        let eph_port = 49152u16 + ((port_seed.wrapping_add(attempt * 137)) & 0x3FFF);
+                        if udp.bind(eph_port, 0u16).is_ok() {
+                            bound = true;
+                            break;
+                        }
+                    }
+                    if bound {
+                        let slot = &mut dns_slots[slot_idx];
+                        slot.active = true;
+                        slot.query_id = rec.conn_id;
+                        slot.txid = txid;
+                        slot.host[..hlen].copy_from_slice(host);
+                        slot.host_len = hlen as u8;
+                        slot.server_ip = srv_ip;
+                        slot.server_port = srv_port;
+                        slot.started_ms = now_ms;
+                        slot.next_send_ms = now_ms;
+                        slot.attempts = 0;
+                        true
+                    } else {
+                        dns_slots[slot_idx].active = false;
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !queued {
+                    match tls_sq.try_push(TlsNetRec::ctrl(rec.conn_id, TLS_NET_DNS_RESULT, 0)) {
                         Ok(()) => notify_tlsd = true,
                         Err(RingErr::Full | RingErr::TooLarge) => {}
                         Err(RingErr::CorruptPeer) => {
@@ -2124,6 +2294,130 @@ fn run() -> Result<(), SysError> {
                     }
                 } else {
                     slot.busy = false;
+                }
+            }
+        }
+
+        // 4b. Pump live UDP DNS `A`-record queries/responses (1 per-query ephemeral UDP socket per slot!).
+        if ip_logged {
+            for (sidx, slot) in dns_slots.iter_mut().enumerate() {
+                if !slot.active {
+                    continue;
+                }
+                let mut udp = stack.udp_socket(dns_udp_handles[sidx]);
+                // Send initial or retry DNS query.
+                if slot.attempts < 2 && now_ms >= slot.next_send_ms {
+                    let host = &slot.host[..slot.host_len as usize];
+                    if let Some(pkt_len) = encode_dns_a_query(dns_pkt_buf, slot.txid, host) {
+                        let dest = (IpAddr::V4(Ipv4Addr::from(slot.server_ip)), slot.server_port);
+                        if udp.send_slice(&dns_pkt_buf[..pkt_len], dest).is_ok() {
+                            slot.attempts += 1;
+                            slot.next_send_ms = now_ms.saturating_add(DNS_RETRY_MS);
+                        }
+                    } else {
+                        slot.attempts = 2;
+                        slot.started_ms = 0;
+                    }
+                }
+                // Check `tls_sq` headroom BEFORE dequeuing UDP datagrams so valid replies are never lost!
+                for _ in 0..4 {
+                    if !slot.active || !udp.can_recv() {
+                        break;
+                    }
+                    let used = match tls_sq.used_slots() {
+                        Ok(u) => u,
+                        Err(_) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            return Err(SysError::Fault);
+                        }
+                    };
+                    if used + 2 >= TLS_RING_CAP {
+                        break;
+                    }
+                    let (n, meta) = match udp.recv_slice(dns_pkt_buf) {
+                        Ok(v) => v,
+                        Err(xarxa::udp::RecvError::Truncated) => continue,
+                        Err(_) => break,
+                    };
+                    let IpAddr::V4(src_v4) = meta.remote_addr.addr;
+                    if src_v4.octets() != slot.server_ip || meta.remote_addr.port != slot.server_port
+                    {
+                        continue;
+                    }
+                    let host = &slot.host[..slot.host_len as usize];
+                    match decode_dns_a_response_status(&dns_pkt_buf[..n], slot.txid, host) {
+                        DnsDecode::Ok(resp) => {
+                            let mut ip_bytes = [0u8; 16];
+                            for i in 0..resp.count {
+                                ip_bytes[i * 4..i * 4 + 4].copy_from_slice(&resp.addrs[i]);
+                            }
+                            let rec = TlsNetRec::with_data(
+                                slot.query_id,
+                                TLS_NET_DNS_RESULT,
+                                resp.min_ttl,
+                                &ip_bytes[..resp.count * 4],
+                            );
+                            match tls_sq.try_push(rec) {
+                                Ok(()) => {
+                                    slot.active = false;
+                                    udp.close();
+                                    notify_tlsd = true;
+                                }
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    return Err(SysError::Fault);
+                                }
+                            }
+                        }
+                        DnsDecode::Failed => {
+                            match tls_sq.try_push(TlsNetRec::ctrl(
+                                slot.query_id,
+                                TLS_NET_DNS_RESULT,
+                                0,
+                            )) {
+                                Ok(()) => {
+                                    slot.active = false;
+                                    udp.close();
+                                    notify_tlsd = true;
+                                }
+                                Err(RingErr::Full | RingErr::TooLarge) => {}
+                                Err(RingErr::CorruptPeer) => {
+                                    uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                    return Err(SysError::Fault);
+                                }
+                            }
+                        }
+                        DnsDecode::Mismatch => {}
+                    }
+                }
+                // Expire timed-out DNS query.
+                if slot.active && now_ms.saturating_sub(slot.started_ms) >= DNS_TIMEOUT_MS {
+                    let used = match tls_sq.used_slots() {
+                        Ok(u) => u,
+                        Err(_) => {
+                            uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                            return Err(SysError::Fault);
+                        }
+                    };
+                    if used + 2 < TLS_RING_CAP {
+                        match tls_sq.try_push(TlsNetRec::ctrl(
+                            slot.query_id,
+                            TLS_NET_DNS_RESULT,
+                            0,
+                        )) {
+                            Ok(()) => {
+                                slot.active = false;
+                                udp.close();
+                                notify_tlsd = true;
+                            }
+                            Err(RingErr::Full | RingErr::TooLarge) => {}
+                            Err(RingErr::CorruptPeer) => {
+                                uprintln!("{TAG}: tlsd SQ ring corrupt -- exiting loudly");
+                                return Err(SysError::Fault);
+                            }
+                        }
+                    }
                 }
             }
         }

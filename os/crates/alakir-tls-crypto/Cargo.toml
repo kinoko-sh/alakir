@@ -8,11 +8,15 @@ license.workspace = true
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.12.4", default-features = false }
 hmac = { version = "0.12.1", default-features = false }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "ecdh", "sha256"] }
+p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "sha384"] }
+rsa = { version = "0.9.10", default-features = false, features = ["sha2"] }
 rustls = { version = "0.23.48", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10.9", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
+webpki-roots = "1.0.12"
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.9.2", default-features = false }
 

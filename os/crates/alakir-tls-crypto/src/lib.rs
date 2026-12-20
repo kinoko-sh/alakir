@@ -10,8 +10,12 @@
 
 extern crate alloc;
 
+pub mod acme_crypto;
 pub mod chacha20poly1305;
 pub mod sigv4;
+mod verify;
+
+pub use acme_crypto::{AcmeP256Key, base64_encode, base64url_encode};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -27,6 +31,7 @@ use core::time::Duration;
 use ed25519_dalek::{Signature, Signer as _, SigningKey as EdSigningKey, VerifyingKey};
 use hkdf::Hkdf as RustHkdf;
 use hmac::{Hmac, Mac};
+use p256::ecdsa::{DerSignature as P256DerSig, SigningKey as P256SigningKey};
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter,
     Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls13AeadAlgorithm,
@@ -37,7 +42,7 @@ use rustls::crypto::hmac::Tag as HmacTag;
 use rustls::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError};
 use rustls::crypto::{
     ActiveKeyExchange, CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SharedSecret,
-    SupportedKxGroup, WebPkiSupportedAlgorithms,
+    SupportedKxGroup,
 };
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
@@ -47,13 +52,15 @@ use rustls::{
     RootCertStore, ServerConfig, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite,
     Tls13CipherSuite, version::TLS13,
 };
-use rustls_pki_types::{
-    AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer,
-    SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, UnixTime, alg_id,
-};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, SubjectPublicKeyInfoDer, UnixTime};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::verify::{
+    ECDSA_P256_SHA256_VERIFY, ED25519_VERIFY, P256TlsKey, SUPPORTED_SIG_ALGS,
+    parse_p256_pkcs8_scalar,
+};
 
 /// Baseline UNIX timestamp (2026-01-01T00:00:00Z) used before EL1 wall-clock is reported.
 pub const BUILD_EPOCH_SECS: u64 = 1_767_225_600;
@@ -161,6 +168,20 @@ fn fill_random(buf: &mut [u8]) -> Result<(), GetRandomFailed> {
     };
     RNG.lock.store(false, Ordering::Release);
     res
+}
+
+/// Draw a cryptographically unpredictable `u16` (e.g., for RFC 1035 DNS transaction IDs).
+pub fn random_u16() -> Result<u16, GetRandomFailed> {
+    let mut b = [0u8; 2];
+    fill_random(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+/// Draw a cryptographically unpredictable `u32` (e.g., 16-bit DNS txid + 14-bit ephemeral UDP port).
+pub fn random_u32() -> Result<u32, GetRandomFailed> {
+    let mut b = [0u8; 4];
+    fill_random(&mut b)?;
+    Ok(u32::from_le_bytes(b))
 }
 
 // ---------- SHA-256 ----------
@@ -431,44 +452,65 @@ impl ActiveKeyExchange for X25519ActiveKx {
     }
 }
 
-// ---------- Ed25519 Signing & WebPKI Verification ----------
+// ---------- secp256r1 (P-256) ECDHE Key Exchange (RFC 8446 §9.1) ----------
 
 #[derive(Debug)]
-struct Ed25519Verify;
+struct Secp256r1Group;
 
-impl SignatureVerificationAlgorithm for Ed25519Verify {
-    fn verify_signature(
-        &self,
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), InvalidSignature> {
-        let pk_arr: [u8; 32] = public_key.try_into().map_err(|_| InvalidSignature)?;
-        let sig_arr: [u8; 64] = signature.try_into().map_err(|_| InvalidSignature)?;
-        let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| InvalidSignature)?;
-        let sig = Signature::from_bytes(&sig_arr);
-        vk.verify_strict(message, &sig)
-            .map_err(|_| InvalidSignature)
+struct Secp256r1Active {
+    secret: p256::SecretKey,
+    public: [u8; 65],
+}
+
+impl SupportedKxGroup for Secp256r1Group {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        for _ in 0..16 {
+            fill_random(&mut *raw).map_err(|_| Error::FailedToGetRandomBytes)?;
+            if let Ok(secret) = p256::SecretKey::from_slice(&*raw) {
+                use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+                let ep = secret.public_key().to_encoded_point(false);
+                let pt = ep.as_bytes();
+                if pt.len() == 65 {
+                    let mut public = [0u8; 65];
+                    public.copy_from_slice(pt);
+                    return Ok(Box::new(Secp256r1Active { secret, public }));
+                }
+            }
+        }
+        Err(Error::FailedToGetRandomBytes)
     }
 
-    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::ED25519
-    }
-
-    fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::ED25519
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp256r1
     }
 }
 
-static ED25519_VERIFY: Ed25519Verify = Ed25519Verify;
+impl ActiveKeyExchange for Secp256r1Active {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
+        if peer_pub_key.len() != 65 || peer_pub_key[0] != 0x04 {
+            return Err(Error::from(rustls::PeerMisbehaved::InvalidKeyShare));
+        }
+        let peer_pk = p256::PublicKey::from_sec1_bytes(peer_pub_key)
+            .map_err(|_| Error::from(rustls::PeerMisbehaved::InvalidKeyShare))?;
+        let shared = p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), peer_pk.as_affine());
+        let raw_bytes = Zeroizing::new(*shared.raw_secret_bytes());
+        Ok(SharedSecret::from(raw_bytes.as_slice()))
+    }
 
-static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[&ED25519_VERIFY],
-    mapping: &[(SignatureScheme::ED25519, &[&ED25519_VERIFY])],
-};
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::secp256r1
+    }
+}
+
+// ---------- Ed25519 PKCS#8 Parsing & TLS Signing ----------
 
 /// Parse standard RFC 8410 Ed25519 PKCS#8 DER private key (anchored strictly at offset 0).
-fn parse_ed25519_pkcs8_seed(der: &[u8]) -> Option<[u8; 32]> {
+fn parse_ed25519_pkcs8_seed(der: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
     // RFC 8410 Ed25519 PKCS#8 v1 (48 bytes exact):
     //   30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed>
     const V1_PREFIX: &[u8] = &[
@@ -476,7 +518,9 @@ fn parse_ed25519_pkcs8_seed(der: &[u8]) -> Option<[u8; 32]> {
         0x20,
     ];
     if der.len() == 48 && der.starts_with(V1_PREFIX) {
-        return der[16..48].try_into().ok();
+        let mut s = Zeroizing::new([0u8; 32]);
+        s.copy_from_slice(&der[16..48]);
+        return Some(s);
     }
     // RFC 8410 Ed25519 PKCS#8 v2 (83 bytes exact, with [1] publicKey BIT STRING):
     //   30 51 02 01 01 30 05 06 03 2b 65 70 04 22 04 20 <32-byte seed> 81 21 00 <32-byte pub>
@@ -491,13 +535,17 @@ fn parse_ed25519_pkcs8_seed(der: &[u8]) -> Option<[u8; 32]> {
         0x20,
     ];
     if der.len() == 83 && der.starts_with(V2_PREFIX_83) && der[48..51] == [0x81, 0x21, 0x00] {
-        return der[16..48].try_into().ok();
+        let mut s = Zeroizing::new([0u8; 32]);
+        s.copy_from_slice(&der[16..48]);
+        return Some(s);
     }
     if der.len() == 85
         && der.starts_with(V2_PREFIX_85)
         && der[48..53] == [0xa1, 0x23, 0x03, 0x21, 0x00]
     {
-        return der[16..48].try_into().ok();
+        let mut s = Zeroizing::new([0u8; 32]);
+        s.copy_from_slice(&der[16..48]);
+        return Some(s);
     }
     None
 }
@@ -576,20 +624,30 @@ impl KeyProvider for AlakirCrypto {
         key_der: PrivateKeyDer<'static>,
     ) -> Result<Arc<dyn SigningKey>, Error> {
         let PrivateKeyDer::Pkcs8(pkcs8) = key_der else {
-            return Err(Error::General("expected PKCS#8 Ed25519 private key".into()));
+            return Err(Error::General(
+                "expected PKCS#8 Ed25519 or ECDSA P-256 private key".into(),
+            ));
         };
-        let mut seed = parse_ed25519_pkcs8_seed(pkcs8.secret_pkcs8_der())
-            .ok_or_else(|| Error::General("invalid Ed25519 PKCS#8 DER".into()))?;
-        let key = EdSigningKey::from_bytes(&seed);
-        seed.zeroize();
-        Ok(Arc::new(Ed25519TlsKey { key: Arc::new(key) }))
+        let raw = pkcs8.secret_pkcs8_der();
+        if let Some(seed) = parse_ed25519_pkcs8_seed(raw) {
+            let key = EdSigningKey::from_bytes(&seed);
+            return Ok(Arc::new(Ed25519TlsKey { key: Arc::new(key) }));
+        }
+        if let Some(scalar) = parse_p256_pkcs8_scalar(raw) {
+            let key = P256SigningKey::from_slice(&*scalar)
+                .map_err(|_| Error::General("invalid ECDSA P-256 scalar".into()))?;
+            return Ok(Arc::new(P256TlsKey { key: Arc::new(key) }));
+        }
+        Err(Error::General(
+            "unsupported PKCS#8 DER key (expected Ed25519 or P-256)".into(),
+        ))
     }
 }
 
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: vec![TLS13_CHACHA20_POLY1305_SHA256],
-        kx_groups: vec![&X25519Group],
+        kx_groups: vec![&X25519Group, &Secp256r1Group],
         signature_verification_algorithms: SUPPORTED_SIG_ALGS,
         secure_random: &AlakirCrypto,
         key_provider: &AlakirCrypto,
@@ -652,6 +710,29 @@ pub fn build_tls_client_config(ca_der: &[u8]) -> Result<Arc<ClientConfig>, Error
         .add(CertificateDer::from(ca_der.to_vec()))
         .map_err(|e| Error::General(format!("bad CA cert: {e}")))?;
 
+    let cfg = ClientConfig::builder_with_details(provider, Arc::new(AlakirClock))
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Build a TLS 1.3 outbound public internet HTTPS client config anchored in Mozilla's WebPKI
+/// Root CA bundle (`webpki-roots`, supporting RSA-2048/4096 PKCS#1/PSS, ECDSA P-256/P-384, and
+/// Ed25519), plus an optional extra CA cert (e.g. local test CA in QEMU).
+/// Never use this for internal `:9000`/`:8443` mTLS or internal S3 CAS!
+pub fn build_public_egress_client_config(
+    extra_ca_der: Option<&[u8]>,
+) -> Result<Arc<ClientConfig>, Error> {
+    let provider = crypto_provider();
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(ca_der) = extra_ca_der {
+        roots
+            .add(CertificateDer::from(ca_der.to_vec()))
+            .map_err(|e| Error::General(format!("bad extra CA cert: {e}")))?;
+    }
     let cfg = ClientConfig::builder_with_details(provider, Arc::new(AlakirClock))
         .with_protocol_versions(&[&TLS13])?
         .with_root_certificates(roots)
@@ -727,14 +808,14 @@ fn decode_pem_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 /// Read one DER TLV `(tag, value, remaining)` with strict canonical length checks.
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let &tag = input.first()?;
     let &len_b = input.get(1)?;
     let (val_len, hdr_len) = if len_b < 0x80 {
         (usize::from(len_b), 2usize)
     } else {
         let nbytes = usize::from(len_b & 0x7F);
-        if nbytes == 0 || nbytes > 3 || input.len() < 2 + nbytes {
+        if nbytes == 0 || nbytes > 3 || input.len() < 2 + nbytes || input[2] == 0 {
             return None;
         }
         let mut acc = 0usize;
@@ -927,18 +1008,50 @@ pub fn parse_cert_key_pem_bundle(
     Ok((certs, key))
 }
 
-/// Validate an Ed25519 leaf certificate chain + PKCS#8 private key for exact DNS hostname `host`:
-/// - `host` must be a valid lowercase DNS name (`rustls_pki_types::ServerName::DnsName`)
-/// - Leaf cert must parse as a valid X.509 end-entity cert, be currently valid (`notBefore <= now <= notAfter`),
-///   and have a DNS SAN matching `host`
-/// - Every intermediate cert in `certs[1..]` must parse as a valid X.509 certificate
-/// - PKCS#8 key must be a strictly anchored RFC 8410 Ed25519 private key whose public key
-///   cryptographically verifies a signature against the leaf cert (`verify_signature` + `keys_match`)
-pub fn build_validated_ed25519_certified_key(
+/// Strictly parse a PEM certificate chain containing 1..=4 `CERTIFICATE` blocks ONLY (e.g. from ACME).
+pub fn parse_cert_chain_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, &'static str> {
+    if pem.is_empty() || pem.len() > MAX_PUBLIC_CERT_PEM_BYTES {
+        return Err("invalid pem length");
+    }
+    const CERT_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const CERT_END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    let mut rest = pem;
+    loop {
+        while let Some(&b) = rest.first() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+        let after = rest
+            .strip_prefix(CERT_BEGIN)
+            .ok_or("unexpected pem block")?;
+        if certs.len() >= MAX_PUBLIC_CERT_CHAIN_LEN {
+            return Err("certificate chain too long");
+        }
+        let end_pos = after
+            .windows(CERT_END.len())
+            .position(|w| w == CERT_END)
+            .ok_or("unterminated certificate pem")?;
+        let der = decode_pem_base64(&after[..end_pos]).ok_or("bad certificate base64")?;
+        certs.push(CertificateDer::from(der.to_vec()));
+        rest = &after[end_pos + CERT_END.len()..];
+    }
+    if certs.is_empty() {
+        return Err("missing certificate");
+    }
+    Ok(certs)
+}
+
+fn validate_cert_chain_for_host<'a>(
     host: &str,
-    certs: Vec<CertificateDer<'static>>,
-    key_pkcs8_der: Zeroizing<Vec<u8>>,
-) -> Result<Arc<CertifiedKey>, &'static str> {
+    certs: &'a [CertificateDer<'static>],
+) -> Result<webpki::EndEntityCert<'a>, &'static str> {
     if certs.is_empty() || certs.len() > MAX_PUBLIC_CERT_CHAIN_LEN {
         return Err("invalid cert chain");
     }
@@ -947,12 +1060,6 @@ pub fn build_validated_ed25519_certified_key(
     if !matches!(server_name, rustls_pki_types::ServerName::DnsName(_)) {
         return Err("host must be dns name");
     }
-
-    let mut seed = parse_ed25519_pkcs8_seed(&key_pkcs8_der).ok_or("invalid ed25519 pkcs8 key")?;
-    drop(key_pkcs8_der);
-    let sk = EdSigningKey::from_bytes(&seed);
-    seed.zeroize();
-
     let ee = webpki::EndEntityCert::try_from(&certs[0]).map_err(|_| "invalid x509 leaf cert")?;
     let (not_before, not_after) =
         extract_cert_validity_secs(certs[0].as_ref()).ok_or("invalid cert validity")?;
@@ -968,23 +1075,70 @@ pub fn build_validated_ed25519_certified_key(
             return Err("invalid intermediate certificate");
         }
     }
+    Ok(ee)
+}
 
-    // Cryptographically prove the private key matches the leaf certificate's public key.
+/// Validate an Ed25519 or ECDSA P-256 leaf certificate chain + PKCS#8 private key for exact DNS
+/// hostname `host`:
+/// - `host` must be a valid lowercase DNS name (`rustls_pki_types::ServerName::DnsName`)
+/// - Leaf cert must parse as a valid X.509 end-entity cert, be currently valid (`notBefore <= now <= notAfter`),
+///   and have a DNS SAN matching `host`
+/// - Every intermediate cert in `certs[1..]` must parse as a valid X.509 certificate
+/// - PKCS#8 key must be a strictly parsed Ed25519 or ECDSA P-256 private key whose public key
+///   cryptographically verifies a probe signature against the leaf cert (`verify_signature` + `keys_match`)
+pub fn build_validated_certified_key(
+    host: &str,
+    certs: Vec<CertificateDer<'static>>,
+    key_pkcs8_der: Zeroizing<Vec<u8>>,
+) -> Result<Arc<CertifiedKey>, &'static str> {
     const KEY_MATCH_PROBE: &[u8] = b"ALAKIR-OS-SNI-CERT-KEY-MATCH-V1";
-    let probe_sig = sk.sign(KEY_MATCH_PROBE).to_bytes();
-    if ee
-        .verify_signature(&ED25519_VERIFY, KEY_MATCH_PROBE, &probe_sig)
-        .is_err()
-    {
-        return Err("private key does not match certificate");
-    }
+    let signing_key: Arc<dyn SigningKey> = {
+        let ee = validate_cert_chain_for_host(host, &certs)?;
+        if let Some(seed) = parse_ed25519_pkcs8_seed(&key_pkcs8_der) {
+            drop(key_pkcs8_der);
+            let sk = EdSigningKey::from_bytes(&seed);
+            let probe_sig = sk.sign(KEY_MATCH_PROBE).to_bytes();
+            if ee
+                .verify_signature(&ED25519_VERIFY, KEY_MATCH_PROBE, &probe_sig)
+                .is_err()
+            {
+                return Err("private key does not match certificate");
+            }
+            Arc::new(Ed25519TlsKey { key: Arc::new(sk) })
+        } else if let Some(scalar) = parse_p256_pkcs8_scalar(&key_pkcs8_der) {
+            drop(key_pkcs8_der);
+            let sk = P256SigningKey::from_slice(&*scalar).map_err(|_| "invalid p256 scalar")?;
+            let probe_sig: P256DerSig = sk.sign(KEY_MATCH_PROBE);
+            if ee
+                .verify_signature(
+                    &ECDSA_P256_SHA256_VERIFY,
+                    KEY_MATCH_PROBE,
+                    probe_sig.as_bytes(),
+                )
+                .is_err()
+            {
+                return Err("private key does not match certificate");
+            }
+            Arc::new(P256TlsKey { key: Arc::new(sk) })
+        } else {
+            return Err("invalid ed25519 or p256 pkcs8 key");
+        }
+    };
 
-    let signing_key: Arc<dyn SigningKey> = Arc::new(Ed25519TlsKey { key: Arc::new(sk) });
     let ck = CertifiedKey::new(certs, signing_key);
     if ck.keys_match().is_err() {
         return Err("certified key mismatch");
     }
     Ok(Arc::new(ck))
+}
+
+/// Backwards-compatible alias for [`build_validated_certified_key`].
+pub fn build_validated_ed25519_certified_key(
+    host: &str,
+    certs: Vec<CertificateDer<'static>>,
+    key_pkcs8_der: Zeroizing<Vec<u8>>,
+) -> Result<Arc<CertifiedKey>, &'static str> {
+    build_validated_certified_key(host, certs, key_pkcs8_der)
 }
 
 /// Dynamic thread-safe SNI certificate store for public TLS 1.3 `:443` termination in `tlsd`.
@@ -1031,12 +1185,52 @@ impl SniCertResolver {
         out
     }
 
-    /// Insert or replace a validated certificate for lowercase DNS `host`.
+    /// Insert or replace a validated certificate (Ed25519 or ECDSA P-256) for lowercase DNS `host`.
     /// Enforces `MAX_PUBLIC_TLS_CERTS` (replacing an existing host always succeeds).
     pub fn insert_pem(&self, host: &str, pem_bundle: &[u8]) -> Result<(), &'static str> {
         let host_lower = host.to_ascii_lowercase();
         let (certs, key_der) = parse_cert_key_pem_bundle(pem_bundle)?;
-        let ck = build_validated_ed25519_certified_key(&host_lower, certs, key_der)?;
+        let ck = build_validated_certified_key(&host_lower, certs, key_der)?;
+        self.with_map(|map| {
+            if !map.contains_key(&host_lower) && map.len() >= MAX_PUBLIC_TLS_CERTS {
+                return Err("cert store full");
+            }
+            map.insert(host_lower, ck);
+            Ok(())
+        })
+    }
+
+    /// Insert or replace a validated ACME-issued PEM certificate chain with an in-memory ECDSA P-256 key.
+    pub fn insert_cert_chain_and_p256_key(
+        &self,
+        host: &str,
+        cert_chain_pem: &[u8],
+        key: &AcmeP256Key,
+    ) -> Result<(), &'static str> {
+        let host_lower = host.to_ascii_lowercase();
+        let certs = parse_cert_chain_pem(cert_chain_pem)?;
+        const KEY_MATCH_PROBE: &[u8] = b"ALAKIR-OS-SNI-CERT-KEY-MATCH-V1";
+        let sk = key.signing_key();
+        {
+            let ee = validate_cert_chain_for_host(&host_lower, &certs)?;
+            let probe_sig: P256DerSig = sk.sign(KEY_MATCH_PROBE);
+            if ee
+                .verify_signature(
+                    &ECDSA_P256_SHA256_VERIFY,
+                    KEY_MATCH_PROBE,
+                    probe_sig.as_bytes(),
+                )
+                .is_err()
+            {
+                return Err("private key does not match certificate");
+            }
+        }
+        let signing_key: Arc<dyn SigningKey> = Arc::new(P256TlsKey { key: sk });
+        let ck = CertifiedKey::new(certs, signing_key);
+        if ck.keys_match().is_err() {
+            return Err("certified key mismatch");
+        }
+        let ck = Arc::new(ck);
         self.with_map(|map| {
             if !map.contains_key(&host_lower) && map.len() >= MAX_PUBLIC_TLS_CERTS {
                 return Err("cert store full");
@@ -1054,6 +1248,14 @@ impl SniCertResolver {
     pub fn contains_host(&self, host: &str) -> bool {
         let host_lower = host.to_ascii_lowercase();
         self.with_map(|map| map.contains_key(&host_lower))
+    }
+
+    pub fn len(&self) -> usize {
+        self.with_map(|map| map.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Return sorted installed hostnames ONLY (never private keys).
@@ -1858,5 +2060,255 @@ mod tests {
         let mut padded_key = other_key.clone();
         padded_key.push(0x00);
         assert!(parse_ed25519_pkcs8_seed(&padded_key).is_none());
+    }
+
+    #[test]
+    fn webpki_roots_ecdsa_p256_p384_rsa_and_acme_crypto() {
+        use p256::ecdsa::{
+            Signature as P256RawSig, VerifyingKey as P256Vk, signature::Verifier as _,
+        };
+        use rcgen::{
+            BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+            PKCS_ECDSA_P384_SHA384,
+        };
+        use rustls::client::UnbufferedClientConnection;
+        use rustls::server::UnbufferedServerConnection;
+        use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
+
+        seed_rng([0x77; 32]);
+        assert!(
+            webpki_roots::TLS_SERVER_ROOTS.len() > 100,
+            "expected Mozilla WebPKI root store"
+        );
+
+        // 1. Test ECDSA P-256 and ECDSA P-384 cert chains through `build_public_egress_client_config`!
+        let provider = crypto_provider();
+        for (alg, host) in [
+            (&PKCS_ECDSA_P256_SHA256, "p256.katari.app"),
+            (&PKCS_ECDSA_P384_SHA384, "p384.katari.app"),
+        ] {
+            let ca_key = KeyPair::generate_for(alg).unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+            ca_params.not_after = rcgen::date_time_ymd(2035, 1, 1);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+            // Leaf uses ECDSA P-256 (supported as TLS 1.3 server key by AlakirCrypto) signed by the CA (P-256, P-384, or RSA-2048!).
+            let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut leaf_params =
+                CertificateParams::new(vec![alloc::string::String::from(host)]).unwrap();
+            leaf_params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+            leaf_params.not_after = rcgen::date_time_ymd(2035, 1, 1);
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+            let resolver = Arc::new(SniCertResolver::new());
+            let mut pem_bundle = Vec::new();
+            pem_bundle.extend_from_slice(leaf_cert.pem().as_bytes());
+            pem_bundle.extend_from_slice(leaf_key.serialize_pem().as_bytes());
+            resolver.insert_pem(host, &pem_bundle).unwrap();
+
+            let (srv_cfg, captured_sni) =
+                build_public_https_server_config(provider.clone(), resolver.clone()).unwrap();
+            let cli_cfg =
+                build_public_egress_client_config(Some(ca_cert.der().as_ref())).unwrap();
+
+            let mut server = UnbufferedServerConnection::new(srv_cfg).unwrap();
+            let mut client =
+                UnbufferedClientConnection::new(cli_cfg, host.try_into().unwrap()).unwrap();
+
+            let mut c2s = Vec::new();
+            let mut s2c = Vec::new();
+            let mut out_buf = [0u8; 16384];
+            let mut cli_sent = false;
+            let mut srv_rx = Vec::new();
+
+            for _ in 0..32 {
+                let UnbufferedStatus { discard, state } = client.process_tls_records(&mut s2c);
+                match state.unwrap() {
+                    ConnectionState::EncodeTlsData(mut enc) => {
+                        let n = enc.encode(&mut out_buf).unwrap();
+                        c2s.extend_from_slice(&out_buf[..n]);
+                    }
+                    ConnectionState::TransmitTlsData(tx) => tx.done(),
+                    ConnectionState::WriteTraffic(mut wt) if !cli_sent => {
+                        let n = wt.encrypt(b"PING", &mut out_buf).unwrap();
+                        c2s.extend_from_slice(&out_buf[..n]);
+                        cli_sent = true;
+                    }
+                    _ => {}
+                }
+                s2c.drain(..discard);
+
+                let UnbufferedStatus { discard, state } = server.process_tls_records(&mut c2s);
+                match state.unwrap() {
+                    ConnectionState::EncodeTlsData(mut enc) => {
+                        let n = enc.encode(&mut out_buf).unwrap();
+                        s2c.extend_from_slice(&out_buf[..n]);
+                    }
+                    ConnectionState::TransmitTlsData(tx) => tx.done(),
+                    ConnectionState::ReadTraffic(mut rd) => {
+                        while let Some(res) = rd.next_record() {
+                            srv_rx.extend_from_slice(res.unwrap().payload);
+                        }
+                    }
+                    _ => {}
+                }
+                c2s.drain(..discard);
+                if !srv_rx.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(srv_rx, b"PING");
+            assert_eq!(captured_sni.get().as_deref(), Some(host));
+        }
+
+        // 1b. Verify RSA-2048 PKCS#1 v1.5 and RSA-PSS SHA-256 verification (and 1024-bit RSA rejection)!
+        {
+            use rsa::pkcs1::EncodeRsaPublicKey as _;
+            use rsa::pkcs1v15::SigningKey as RsaPkcs1Sk;
+            use rsa::pss::BlindedSigningKey as RsaPssSk;
+            use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
+            use rsa::{RsaPrivateKey, RsaPublicKey};
+            use rsa::rand_core;
+            struct TestRng(u64);
+            impl rand_core::RngCore for TestRng {
+                fn next_u32(&mut self) -> u32 {
+                    self.next_u64() as u32
+                }
+                fn next_u64(&mut self) -> u64 {
+                    self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    self.0
+                }
+                fn fill_bytes(&mut self, dest: &mut [u8]) {
+                    for b in dest {
+                        *b = (self.next_u64() >> 56) as u8;
+                    }
+                }
+                fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+                    self.fill_bytes(dest);
+                    Ok(())
+                }
+            }
+            impl rand_core::CryptoRng for TestRng {}
+
+            let mut rng = TestRng(0xCAFE_BABE_1234_5678);
+            let rsa_sk = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+            let rsa_pk = RsaPublicKey::from(&rsa_sk);
+            let pk_der = rsa_pk.to_pkcs1_der().unwrap();
+            let msg = b"TLS 1.3 CertificateVerify transcript";
+
+            let pkcs1_sig = RsaPkcs1Sk::<Sha256>::new(rsa_sk.clone()).sign(msg);
+            let pss_sig = RsaPssSk::<Sha256>::new(rsa_sk).sign_with_rng(&mut rng, msg);
+
+            let pkcs1_alg = SUPPORTED_SIG_ALGS
+                .all
+                .iter()
+                .find(|a| a.signature_alg_id() == rustls_pki_types::alg_id::RSA_PKCS1_SHA256)
+                .unwrap();
+            let pss_alg = SUPPORTED_SIG_ALGS
+                .all
+                .iter()
+                .find(|a| a.signature_alg_id() == rustls_pki_types::alg_id::RSA_PSS_SHA256)
+                .unwrap();
+            pkcs1_alg
+                .verify_signature(pk_der.as_bytes(), msg, &pkcs1_sig.to_bytes())
+                .unwrap();
+            pss_alg
+                .verify_signature(pk_der.as_bytes(), msg, &pss_sig.to_bytes())
+                .unwrap();
+            // Tampered byte must fail!
+            let mut bad_sig = pss_sig.to_bytes().to_vec();
+            bad_sig[0] ^= 0xFF;
+            assert!(pss_alg.verify_signature(pk_der.as_bytes(), msg, &bad_sig).is_err());
+
+            // Weak 1024-bit RSA key MUST be rejected!
+            let weak_sk = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+            let weak_pk_der = RsaPublicKey::from(&weak_sk).to_pkcs1_der().unwrap();
+            let weak_sig = RsaPkcs1Sk::<Sha256>::new(weak_sk).sign(msg);
+            assert!(
+                pkcs1_alg
+                    .verify_signature(weak_pk_der.as_bytes(), msg, &weak_sig.to_bytes())
+                    .is_err()
+            );
+        }
+
+        // 2. Verify ACME keygen, PKCS#8 roundtrip, JWK thumbprint, ES256 JWS, and PKCS#10 CSR!
+        let acct = AcmeP256Key::generate().unwrap();
+        let pkcs8 = acct.to_pkcs8_der();
+        let acct2 = AcmeP256Key::from_pkcs8_der(&pkcs8).unwrap();
+        assert_eq!(acct.jwk_thumbprint_b64url(), acct2.jwk_thumbprint_b64url());
+        assert_eq!(acct.jwk_thumbprint_b64url().len(), 43); // 32-byte SHA-256 base64url
+
+        let jws = acct
+            .sign_jws_es256("https://acme.test/new-acct", "nonce-123", None, b"{}")
+            .unwrap();
+        // JWS injection via `"` or `\` in url/kid/nonce MUST fail closed!
+        assert!(
+            acct.sign_jws_es256("https://acme.test/x\",\"crit\":[]", "nonce-123", None, b"{}")
+                .is_err()
+        );
+        assert!(
+            acct.sign_jws_es256("https://acme.test/x", "bad\"nonce", None, b"{}")
+                .is_err()
+        );
+        // Long hostname (> 64 bytes) CSR MUST succeed with empty Subject + critical SAN!
+        let long_host = "a123456789012345678901234567890.b123456789012345678901234567890.katari.app";
+        assert!(long_host.len() > 64);
+        assert!(acct.build_csr_der(long_host).is_ok());
+        assert!(acct.build_csr_der("..bad..host").is_err());
+        // Extract protected, payload, signature from JSON and verify ES256 signature with p256!
+        let extract = |key: &str| -> alloc::string::String {
+            let pat = format!("\"{key}\":\"");
+            let s = jws.find(&pat).unwrap() + pat.len();
+            let e = s + jws[s..].find('"').unwrap();
+            alloc::string::String::from(&jws[s..e])
+        };
+        let prot_b64 = extract("protected");
+        let pay_b64 = extract("payload");
+        let sig_b64 = extract("signature");
+        let mut sig_std = sig_b64.replace('-', "+").replace('_', "/");
+        while !sig_std.len().is_multiple_of(4) {
+            sig_std.push('=');
+        }
+        let sig_bytes = decode_pem_base64(sig_std.as_bytes()).unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+        let vk = P256Vk::from_sec1_bytes(&acct.public_sec1_uncompressed()).unwrap();
+        let raw_sig = P256RawSig::from_slice(&sig_bytes).unwrap();
+        let signing_input = format!("{prot_b64}.{pay_b64}");
+        vk.verify(signing_input.as_bytes(), &raw_sig).unwrap();
+
+        // Build DER PKCS#10 CSR and verify its outer DER structure + signature over CertificationRequestInfo!
+        let leaf = AcmeP256Key::generate().unwrap();
+        let csr_der = leaf.build_csr_der("auto.alakir.test").unwrap();
+        let (outer_tag, outer_val, rem) = read_der_tlv(&csr_der).unwrap();
+        assert_eq!(outer_tag, 0x30);
+        assert!(rem.is_empty());
+        let (cri_tag, cri_val, rest) = read_der_tlv(outer_val).unwrap();
+        assert_eq!(cri_tag, 0x30);
+        let cri_full_len = outer_val.len() - rest.len();
+        let cri_full = &outer_val[..cri_full_len];
+        let _ = cri_val;
+        let (_alg_tag, _alg_val, rest) = read_der_tlv(rest).unwrap();
+        let (sig_tag, sig_bits, tail) = read_der_tlv(rest).unwrap();
+        assert_eq!(sig_tag, 0x03);
+        assert!(tail.is_empty());
+        assert_eq!(sig_bits[0], 0x00);
+        let leaf_vk = P256Vk::from_sec1_bytes(&leaf.public_sec1_uncompressed()).unwrap();
+        let csr_sig = p256::ecdsa::DerSignature::try_from(&sig_bits[1..]).unwrap();
+        leaf_vk.verify(cri_full, &csr_sig).unwrap();
+
+        // Also test `insert_cert_chain_and_p256_key` directly with a cert signed for `leaf`!
+        let pem_leaf = leaf.to_pkcs8_pem();
+        let rc_leaf_key = KeyPair::from_pem(core::str::from_utf8(&pem_leaf).unwrap()).unwrap();
+        let mut lp = CertificateParams::new(vec![alloc::string::String::from("auto.alakir.test")]).unwrap();
+        lp.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        lp.not_after = rcgen::date_time_ymd(2035, 1, 1);
+        let self_cert = lp.self_signed(&rc_leaf_key).unwrap();
+        let resolver = SniCertResolver::new();
+        resolver
+            .insert_cert_chain_and_p256_key("auto.alakir.test", self_cert.pem().as_bytes(), &leaf)
+            .unwrap();
+        assert!(resolver.contains_host("auto.alakir.test"));
     }
 }

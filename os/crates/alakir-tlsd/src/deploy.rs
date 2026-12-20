@@ -27,7 +27,7 @@ use alakir_tls_crypto::{sha256_bytes, verify_app_manifest, verify_deploy_signatu
 
 use crate::TAG;
 use crate::caps::AppCapPolicy;
-use crate::session::{MAX_TLS_SESSIONS, TlsRole, TlsSession};
+use crate::session::{MAX_TLS_SESSIONS, TLS_SCRATCH_BYTES, TlsRole, TlsSession};
 
 /// Exceeds `OS_MAX_REPLY_TIMEOUT_MS` (3.5 s) + 2x Wasm fuel turns so an in-flight `call_tlsd_cap`
 /// on a worker never triggers a spurious 2PC deploy phase timeout.
@@ -450,7 +450,7 @@ pub(crate) fn reply_admin_session(
     sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS],
     conn_id: u64,
     self_node_id: u64,
-    scratch: &mut [u8; 4096],
+    scratch: &mut [u8; TLS_SCRATCH_BYTES],
     status: u16,
     body: &[u8],
 ) {
