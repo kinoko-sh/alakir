@@ -29,8 +29,10 @@ pub const APP_SIGN_DOMAIN: &[u8] = b"ALAKIR-OS-APP-V1\0";
 pub const APP_ENVELOPE_HEADER_LEN: usize = 8 + 4 + 64; // magic + manifest_len + ed25519_sig
 pub const MAX_APP_MANIFEST_BYTES: usize = 8 * 1024;
 pub const MAX_APP_MODULES: usize = 4;
-pub const MAX_APP_TOTAL_CWASM_BYTES: usize = 232 * 1024;
-pub const MAX_APP_BUNDLE_BYTES: usize = 248 * 1024; // == DEPLOY_SHM_MAX_BUNDLE (<= 64 pages!)
+/// Slice 17b-2: Multi-MiB signed app bundles (transferred over the 256 KiB `DeployShm` in
+/// 248 KiB `DEPLOY_OP_CHUNK` frames and persisted in S3 CAS for verified cold-reboot reload).
+pub const MAX_APP_TOTAL_CWASM_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_APP_BUNDLE_BYTES: usize = MAX_APP_TOTAL_CWASM_BYTES + 16 * 1024;
 pub const MAX_OBJECTS_PER_APP: usize = 4;
 pub const MAX_DATABASES_PER_APP: usize = 4;
 pub const MAX_STREAMS_PER_APP: usize = 4;
@@ -174,6 +176,95 @@ impl AppFloorWire {
             format,
             body_sha256,
         })
+    }
+}
+
+/// Format the deterministic S3 CAS object path for a deployed app bundle:
+/// `/alakir-os/apps/<app>/<version>-<body_sha256_hex>.bundle`.
+pub fn format_s3_app_bundle_path(
+    app: &[u8],
+    version: u64,
+    body_sha256: &[u8; 32],
+) -> Option<crate::FmtBuf<160>> {
+    use core::fmt::Write as _;
+    if !crate::is_valid_app_name(app) || version == 0 {
+        return None;
+    }
+    let app_str = core::str::from_utf8(app).ok()?;
+    let mut out = crate::FmtBuf::<160>::new();
+    write!(out, "/alakir-os/apps/{app_str}/{version}-").ok()?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex_buf = [0u8; 64];
+    for (i, &b) in body_sha256.iter().enumerate() {
+        hex_buf[i * 2] = HEX[(b >> 4) as usize];
+        hex_buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    if !out.push_bytes(&hex_buf) || !out.push_bytes(b".bundle") {
+        return None;
+    }
+    Some(out)
+}
+
+/// Maximum number of durable `AppFloor` entries returned by `GET /_internal/app-floors`.
+pub const MAX_APP_FLOOR_LIST_ENTRIES: usize = 16;
+
+/// Zero-`alloc` validated iterator over a `GET /_internal/app-floors` binary payload:
+/// `[count:u16 | (alen:u8 | app_name | AppFloorWire(41B))*]`.
+pub struct AppFloorListIter<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    remaining: u16,
+}
+
+impl<'a> AppFloorListIter<'a> {
+    pub fn new(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() < 2 {
+            return None;
+        }
+        let count = u16::from_le_bytes([buf[0], buf[1]]);
+        if usize::from(count) > MAX_APP_FLOOR_LIST_ENTRIES {
+            return None;
+        }
+        let mut scan = 2usize;
+        for _ in 0..count {
+            let alen = *buf.get(scan)? as usize;
+            scan += 1;
+            let aend = scan.checked_add(alen)?;
+            let name = buf.get(scan..aend)?;
+            if !crate::is_valid_app_name(name) {
+                return None;
+            }
+            let fend = aend.checked_add(APP_FLOOR_WIRE_LEN)?;
+            AppFloorWire::decode(buf.get(aend..fend)?)?;
+            scan = fend;
+        }
+        if scan != buf.len() {
+            return None;
+        }
+        Some(Self {
+            buf,
+            pos: 2,
+            remaining: count,
+        })
+    }
+}
+
+impl<'a> Iterator for AppFloorListIter<'a> {
+    type Item = (&'a [u8], AppFloorWire);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let alen = self.buf[self.pos] as usize;
+        let astart = self.pos + 1;
+        let aend = astart + alen;
+        let fend = aend + APP_FLOOR_WIRE_LEN;
+        let name = &self.buf[astart..aend];
+        let floor = AppFloorWire::decode(&self.buf[aend..fend])?;
+        self.pos = fend;
+        self.remaining -= 1;
+        Some((name, floor))
     }
 }
 

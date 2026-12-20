@@ -155,7 +155,12 @@ pub fn encode_raft_msg(msg: &RaftMsg<RaftCmd, Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 pub fn encode_floor_req(corr_id: u64, app: &str, set: Option<AppFloorEntry>) -> Option<Vec<u8>> {
-    if !is_valid_app_name(app.as_bytes()) {
+    // Empty `app` with `set == None` encodes `AppFloorList` (`GET /_internal/app-floors`).
+    if app.is_empty() {
+        if set.is_some() {
+            return None;
+        }
+    } else if !is_valid_app_name(app.as_bytes()) {
         return None;
     }
     let mut out = Vec::with_capacity(64);
@@ -171,7 +176,7 @@ pub fn encode_floor_req(corr_id: u64, app: &str, set: Option<AppFloorEntry>) -> 
 }
 
 pub fn encode_floor_resp(corr_id: u64, status: u16, body: &[u8]) -> Option<Vec<u8>> {
-    if body.len() > 256 {
+    if body.len() > MAX_PEER_MSG_LEN.saturating_sub(13) {
         return None;
     }
     let mut out = Vec::with_capacity(13 + body.len());
@@ -193,12 +198,12 @@ pub fn decode_peer_wire_msg(buf: &[u8]) -> Option<PeerWireMsg> {
         let corr_id = get_u64(buf, &mut pos)?;
         let is_set = get_bool(buf, &mut pos)?;
         let alen = get_u8(buf, &mut pos)? as usize;
-        if alen == 0 || alen > MAX_DEPLOY_APP_NAME_LEN {
+        if alen > MAX_DEPLOY_APP_NAME_LEN || (alen == 0 && is_set) {
             return None;
         }
         let aend = pos.checked_add(alen)?;
         let app_bytes = buf.get(pos..aend)?;
-        if !is_valid_app_name(app_bytes) {
+        if alen > 0 && !is_valid_app_name(app_bytes) {
             return None;
         }
         let app = core::str::from_utf8(app_bytes).ok()?.to_string();
@@ -221,7 +226,7 @@ pub fn decode_peer_wire_msg(buf: &[u8]) -> Option<PeerWireMsg> {
             return None;
         }
         let blen = get_u16(buf, &mut pos)? as usize;
-        if blen > 256 {
+        if blen > MAX_PEER_MSG_LEN.saturating_sub(13) {
             return None;
         }
         let bend = pos.checked_add(blen)?;
@@ -438,5 +443,67 @@ mod tests {
             enc.push(0);
             assert_eq!(decode_raft_msg(&enc), None);
         }
+    }
+
+    #[test]
+    fn floor_req_and_resp_codec_roundtrip_and_negative_cases() {
+        // List request (`app == ""`, `set == None`).
+        let mut list_req = encode_floor_req(42, "", None).expect("encode list req");
+        assert_eq!(
+            decode_peer_wire_msg(&list_req),
+            Some(PeerWireMsg::FloorReq {
+                corr_id: 42,
+                app: String::new(),
+                set: None,
+            })
+        );
+        list_req.push(0);
+        assert_eq!(decode_peer_wire_msg(&list_req), None);
+
+        // `app == ""` with `set == Some` must fail closed on both encode and decode!
+        let entry = AppFloorEntry {
+            version: 2,
+            format: alakir_os_abi::APP_FORMAT_AP02,
+            body_sha256: [0xCD; 32],
+        };
+        assert_eq!(encode_floor_req(43, "", Some(entry)), None);
+        let mut forged = vec![MSG_FLOOR_REQ];
+        forged.extend_from_slice(&43u64.to_le_bytes());
+        forged.push(1); // is_set = true
+        forged.push(0); // alen = 0
+        forged.extend_from_slice(&entry.encode());
+        assert_eq!(decode_peer_wire_msg(&forged), None);
+
+        // Single-app GET & POST roundtrip + invalid app name rejected.
+        assert_eq!(encode_floor_req(44, "BAD_NAME", None), None);
+        let set_req = encode_floor_req(45, "demo", Some(entry)).expect("encode set req");
+        assert_eq!(
+            decode_peer_wire_msg(&set_req),
+            Some(PeerWireMsg::FloorReq {
+                corr_id: 45,
+                app: "demo".into(),
+                set: Some(entry),
+            })
+        );
+
+        // FloorResp max payload fits; +1 byte fails closed; invalid status rejected.
+        let max_body = vec![0x5Au8; MAX_PEER_MSG_LEN - 13];
+        let mut ok_resp = encode_floor_resp(99, 200, &max_body).expect("max floor resp");
+        assert_eq!(
+            decode_peer_wire_msg(&ok_resp),
+            Some(PeerWireMsg::FloorResp {
+                corr_id: 99,
+                status: 200,
+                body: max_body,
+            })
+        );
+        ok_resp.push(1);
+        assert_eq!(decode_peer_wire_msg(&ok_resp), None);
+        assert_eq!(
+            encode_floor_resp(99, 200, &vec![0u8; MAX_PEER_MSG_LEN - 12]),
+            None
+        );
+        let bad_status = encode_floor_resp(99, 418, b"teapot").unwrap();
+        assert_eq!(decode_peer_wire_msg(&bad_status), None);
     }
 }

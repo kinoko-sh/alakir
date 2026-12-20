@@ -27,17 +27,19 @@ use core::sync::atomic::Ordering;
 
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
-    APP_FORMAT_AP01, APP_FORMAT_AP02, AppFloorWire, EGRESS_TARGET_S3, MAX_APP_BUNDLE_BYTES,
-    MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN,
-    decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire, encode_peer_msg,
-    find_http_header_end, is_valid_app_name, parse_http_request_head_with_max_body,
+    APP_FORMAT_AP01, APP_FORMAT_AP02, AppFloorListIter, AppFloorWire, EGRESS_TARGET_S3,
+    MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN,
+    MAX_PEER_MSG_LEN, decode_egress_wire, encode_cluster_cfg, encode_egress_done, encode_http_wire,
+    encode_peer_msg, find_http_header_end, format_s3_app_bundle_path, is_valid_app_name,
+    parse_http_request_head_with_max_body,
 };
 use alakir_ring::{
-    ACK_OK, DEPLOY_OP_ABORT, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DeployShm, INTERNAL_WASM_REQ_BIT,
-    NET_RING_CAP, NET_SLAB_BYTES, NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES,
-    TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER,
-    TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_DATA,
-    TLS_RING_CAP, TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
+    ACK_OK, DEPLOY_OP_ABORT, DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, INTERNAL_WASM_REQ_BIT, NET_RING_CAP, NET_SLAB_BYTES,
+    NetTlsChannel, NetWasmChannel, RingErr, TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED,
+    TLS_NET_OPEN_CLIENT_EGRESS, TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN,
+    TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA, TLS_NET_TX_ACK, TLS_NET_TX_DATA, TLS_RING_CAP,
+    TLS_WASM_CQE_EGRESS, TLS_WASM_CQE_PEER, TlsNetRec, WorkerAckShm,
 };
 use alakir_syscall::{
     NETD_TLSD_BADGE, NOTIFY_BADGE, SysError, TLSD_CAP_EP, TLSD_CAP_SHM_DEPLOY, TLSD_CAP_SHM_NET,
@@ -51,18 +53,21 @@ use alakir_tls_crypto::{
 use zeroize::Zeroize;
 
 use crate::deploy::{
-    ActiveDeploy, DEPLOY_PHASE_TIMEOUT_MS, DEPLOY_QUARANTINE_TIMEOUT_MS, DeployPhase,
-    FenceWaitAbort, PendingAppInspect, ack_code_label, deploy_prepare_timeout_ms,
+    ActiveDeploy, BootReloadState, DEPLOY_PHASE_TIMEOUT_MS, DEPLOY_QUARANTINE_TIMEOUT_MS,
+    DeployPhase, FenceWaitAbort, PendingAppInspect, ack_code_label, deploy_prepare_timeout_ms,
     format_app_status_line, list_worker_apps, map_ack_code_to_http, notify_workers,
     publish_deploy_seqlock, quarantine_stale_workers, read_worker_app_slot, reply_admin_session,
-    send_internal_wasm_http, validate_incoming_bundle, workers_caught_up,
+    send_internal_wasm_http, start_bundle_publish, validate_incoming_bundle, workers_caught_up,
+    workers_have_app_version,
 };
 use crate::session::{
-    ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer, CA_DER, EGRESS_TIMEOUT_MS,
-    HANDSHAKE_TIMEOUT_MS, MAX_ADMIN_HEADER_BYTES, MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF,
-    MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE, PEER_FRAME_HDR, S3_HOST_SNI, TlsRole, TlsSession,
+    ADMIN_DEPLOY_SESSION_TIMEOUT_MS, ADMIN_REQ_TIMEOUT_MS, AuthedPeer, BUNDLE_S3_TIMEOUT_MS,
+    CA_DER, EGRESS_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, INITIAL_TLS_TX_CREDIT, MAX_ADMIN_HEADER_BYTES,
+    MAX_ADMIN_SESSIONS, MAX_CIPHER_BUF, MAX_TLS_SESSIONS, MAX_TX_PLAIN_QUEUE, PEER_FRAME_HDR,
+    S3_HOST_SNI, S3BundleOp, TlsRole, TlsSession, build_signed_s3_http_head,
     build_signed_s3_http_request, has_cross_site_browser_headers, node_identity, parse_ipv4_port,
     push_egress_done, push_net_cq_or_queue, try_parse_http_response,
+    try_take_http_response_in_place,
 };
 
 pub(crate) const TAG: &str = "EL0[tlsd]";
@@ -78,6 +83,35 @@ const SHM_WACK0_VA: VirtAddr = VirtAddr(0x0330_0000);
 const SHM_WACK1_VA: VirtAddr = VirtAddr(0x0331_0000);
 
 static DEPLOY_PUBKEY_RAW: &[u8] = include_bytes!(env!("ALAKIR_DEPLOY_PUB"));
+
+const RESERVED_CONN_ID_MASK: u64 = (1u64 << 63) | INTERNAL_WASM_REQ_BIT;
+const CONN_ID_SEQ_MASK: u64 = INTERNAL_WASM_REQ_BIT - 1;
+
+fn alloc_internal_req_id(next: &mut u64) -> u64 {
+    let seq = ((*next) & CONN_ID_SEQ_MASK).max(1);
+    let next_seq = seq.wrapping_add(1) & CONN_ID_SEQ_MASK;
+    *next = if next_seq == 0 { 1 } else { next_seq };
+    INTERNAL_WASM_REQ_BIT | seq
+}
+
+fn alloc_egress_conn_id(next: &mut u64) -> u64 {
+    let seq = ((*next) & CONN_ID_SEQ_MASK).max(1);
+    let next_seq = seq.wrapping_add(1) & CONN_ID_SEQ_MASK;
+    *next = if next_seq == 0 { 1 } else { next_seq };
+    (1u64 << 63) | seq
+}
+
+fn abort_session_by_id(sessions: &mut [Option<TlsSession>; MAX_TLS_SESSIONS], cid: u64) {
+    if cid == 0 {
+        return;
+    }
+    if let Some(sess) = sessions.iter_mut().flatten().find(|s| s.conn_id == cid) {
+        sess.egress_replied = true;
+        sess.closing = true;
+        sess.abort_tx();
+        sess.rx_plain.clear();
+    }
+}
 
 fn run(boot_cfg: u64) -> Result<(), SysError> {
     // Full 32-slot zero-MMIO self-check, empty slots 9..32 check, + DMA/Root denial checks.
@@ -143,9 +177,12 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
     let mut next_internal_req_seq = 1u64;
     let mut worker_dead = [false; WORKER_COUNT];
     let mut active_deploy: Option<ActiveDeploy> = None;
+    let mut boot_reload: BootReloadState = BootReloadState::Idle;
+    let mut boot_reload_dirty = false;
     let mut fence_wait: Option<FenceWaitAbort> = None;
     let mut deploy_upload_conn: Option<u64> = None;
     let mut pending_app_inspects: Vec<PendingAppInspect> = Vec::new();
+    let mut pending_s3_bundle_done: VecDeque<(u64, S3BundleOp, u16, Vec<u8>)> = VecDeque::new();
 
     let mut s3_endpoint: Option<([u8; 4], u16)> = None;
     let mut next_egress_seq = 1u64;
@@ -251,8 +288,396 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             }
         }
 
-        // 0. Drive 2-phase seqlock deploy (`CheckingFloor` -> `Preparing` -> `SettingFloor` -> `Committing` | `Aborting`)
-        //    so both workers and `core-raft` AppFloor converge atomically with zero split-brain.
+        // 0-s3-bundle. Consume completed internal S3 CAS bundle PUT/GET replies without holding a
+        //              mutable borrow on `sessions`.
+        while let Some((cid, op, status, body)) = pending_s3_bundle_done.pop_front() {
+            did_work = true;
+            match op {
+                S3BundleOp::Put => {
+                    if let Some(dep) = active_deploy.as_mut()
+                        && let DeployPhase::UploadingS3 {
+                            prepare_seq,
+                            egress_conn_id,
+                        } = dep.phase
+                        && egress_conn_id == cid
+                    {
+                        if matches!(status, 200 | 201 | 204) {
+                            uprintln!(
+                                "{TAG}: persisted '{}' v{} bundle to S3 CAS",
+                                dep.app,
+                                dep.version
+                            );
+                            let req_id = alloc_internal_req_id(&mut next_internal_req_seq);
+                            let floor_path = format!("/_internal/app-floor/{}", dep.app);
+                            let wire = AppFloorWire {
+                                version: dep.version,
+                                format: dep.format,
+                                body_sha256: dep.body_sha256,
+                            }
+                            .encode();
+                            if send_internal_wasm_http(
+                                &mut wasm_sq,
+                                &mut ipc_buf,
+                                &mut notify_wasm,
+                                req_id,
+                                b"POST",
+                                floor_path.as_bytes(),
+                                &wire,
+                            )? {
+                                dep.phase = DeployPhase::SettingFloor {
+                                    req_id,
+                                    prepare_seq,
+                                };
+                                dep.phase_started_ms = now_ms;
+                            } else if let Some(aseq) = publish_deploy_seqlock(
+                                deploy_shm,
+                                &mut deploy_seqlock,
+                                DEPLOY_OP_ABORT,
+                                prepare_seq,
+                                dep.version,
+                                dep.app.as_bytes(),
+                                &[],
+                            ) {
+                                dep.phase = DeployPhase::Aborting {
+                                    status: 503,
+                                    msg: String::from("raft floor ring busy\n"),
+                                };
+                                dep.phase_seq = aseq;
+                                dep.phase_started_ms = now_ms;
+                                let _ = notify_workers(&mut worker_dead);
+                            } else {
+                                let dep = active_deploy.take().unwrap();
+                                reply_admin_session(
+                                    &mut sessions,
+                                    dep.conn_id,
+                                    self_node_id,
+                                    &mut scratch,
+                                    500,
+                                    b"deploy sequence exhausted\n",
+                                );
+                            }
+                        } else {
+                            uprintln!(
+                                "{TAG}: S3 CAS upload failed for '{}' v{} (status={status}) -- aborting deploy",
+                                dep.app,
+                                dep.version
+                            );
+                            if let Some(aseq) = publish_deploy_seqlock(
+                                deploy_shm,
+                                &mut deploy_seqlock,
+                                DEPLOY_OP_ABORT,
+                                prepare_seq,
+                                dep.version,
+                                dep.app.as_bytes(),
+                                &[],
+                            ) {
+                                dep.phase = DeployPhase::Aborting {
+                                    status: 502,
+                                    msg: String::from("s3 bundle upload failed\n"),
+                                };
+                                dep.phase_seq = aseq;
+                                dep.phase_started_ms = now_ms;
+                                let _ = notify_workers(&mut worker_dead);
+                            } else {
+                                let dep = active_deploy.take().unwrap();
+                                reply_admin_session(
+                                    &mut sessions,
+                                    dep.conn_id,
+                                    self_node_id,
+                                    &mut scratch,
+                                    500,
+                                    b"deploy sequence exhausted\n",
+                                );
+                            }
+                        }
+                    }
+                }
+                S3BundleOp::Get => {
+                    let matches_fetch = matches!(
+                        boot_reload,
+                        BootReloadState::FetchingBundle { egress_conn_id, .. } if egress_conn_id == cid
+                    );
+                    if matches_fetch
+                        && let BootReloadState::FetchingBundle {
+                            app,
+                            floor,
+                            app_retries,
+                            pending,
+                            ..
+                        } = core::mem::replace(&mut boot_reload, BootReloadState::Done)
+                    {
+                        let mut next_pending = pending;
+                        if status != 200 {
+                            let transient = status == 0
+                                || status == 429
+                                || (500..=599).contains(&status);
+                            if transient && app_retries < 5 {
+                                uprintln!(
+                                    "{TAG}: cold-reboot S3 GET transient failure for '{app}' v{} (status={status}, retry={})",
+                                    floor.version,
+                                    app_retries + 1
+                                );
+                                next_pending.push_back((app, floor, app_retries + 1));
+                                boot_reload = BootReloadState::Queue {
+                                    pending: next_pending,
+                                    retry_at_ms: now_ms.saturating_add(250),
+                                };
+                            } else {
+                                uprintln!(
+                                    "{TAG}: cold-reboot S3 GET failed for '{app}' v{} (status={status})",
+                                    floor.version
+                                );
+                                boot_reload = BootReloadState::Queue {
+                                    pending: next_pending,
+                                    retry_at_ms: now_ms,
+                                };
+                            }
+                        } else if workers_have_app_version(wacks, worker_dead, &app, floor.version) {
+                            boot_reload = BootReloadState::Queue {
+                                pending: next_pending,
+                                retry_at_ms: now_ms,
+                            };
+                        } else {
+                            match validate_incoming_bundle(&deploy_pubkey, app.as_bytes(), &body) {
+                                Ok(valid)
+                                    if valid.version == floor.version
+                                        && valid.format == floor.format
+                                        && valid.body_sha256 == floor.body_sha256 =>
+                                {
+                                    if active_deploy.is_some()
+                                        || fence_wait.is_some()
+                                        || deploy_upload_conn.is_some()
+                                        || !workers_caught_up(wacks, worker_dead, fenced_seq)
+                                    {
+                                        // Manual deploy took priority: re-queue and retry after it finishes.
+                                        next_pending.push_front((app, floor, app_retries));
+                                        boot_reload = BootReloadState::Queue {
+                                            pending: next_pending,
+                                            retry_at_ms: now_ms,
+                                        };
+                                    } else if worker_dead.iter().all(|&d| d) {
+                                        boot_reload = BootReloadState::Done;
+                                    } else if let Some((pseq, phase)) = start_bundle_publish(
+                                        deploy_shm,
+                                        &mut deploy_seqlock,
+                                        &app,
+                                        valid.version,
+                                        valid.object_count,
+                                        body,
+                                        false,
+                                    ) {
+                                        let _ = notify_workers(&mut worker_dead);
+                                        let deploy_num = next_deploy_num;
+                                        next_deploy_num = next_deploy_num.wrapping_add(1).max(1);
+                                        active_deploy = Some(ActiveDeploy {
+                                            conn_id: 0,
+                                            is_boot_reload: true,
+                                            deploy_num,
+                                            phase_seq: pseq,
+                                            phase,
+                                            app,
+                                            version: valid.version,
+                                            format: valid.format,
+                                            body_sha256: valid.body_sha256,
+                                            object_count: valid.object_count,
+                                            phase_started_ms: now_ms,
+                                        });
+                                        boot_reload = BootReloadState::Deploying {
+                                            pending: next_pending,
+                                        };
+                                    } else {
+                                        boot_reload = BootReloadState::Queue {
+                                            pending: next_pending,
+                                            retry_at_ms: now_ms,
+                                        };
+                                    }
+                                }
+                                _ => {
+                                    uprintln!(
+                                        "{TAG}: rejected tampered/mismatched S3 CAS bundle for '{app}' v{} (fail-closed)",
+                                        floor.version
+                                    );
+                                    boot_reload = BootReloadState::Queue {
+                                        pending: next_pending,
+                                        retry_at_ms: now_ms,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0-reload. Drive verified cold-reboot app auto-reload from S3 CAS (`BootReloadState`).
+        match &boot_reload {
+            BootReloadState::RetryWait {
+                retry_at_ms,
+                retries,
+            } if now_ms >= *retry_at_ms && s3_endpoint.is_some() => {
+                let retries = *retries;
+                let req_id = alloc_internal_req_id(&mut next_internal_req_seq);
+                if send_internal_wasm_http(
+                    &mut wasm_sq,
+                    &mut ipc_buf,
+                    &mut notify_wasm,
+                    req_id,
+                    b"GET",
+                    b"/_internal/app-floors",
+                    b"",
+                )? {
+                    boot_reload = BootReloadState::ListingFloors {
+                        req_id,
+                        started_ms: now_ms,
+                        retries,
+                    };
+                    did_work = true;
+                }
+            }
+            BootReloadState::ListingFloors {
+                started_ms,
+                retries,
+                ..
+            } if now_ms.saturating_sub(*started_ms) >= DEPLOY_PHASE_TIMEOUT_MS => {
+                let retries = *retries;
+                if retries < 20 {
+                    boot_reload = BootReloadState::RetryWait {
+                        retry_at_ms: now_ms.saturating_add(250),
+                        retries: retries + 1,
+                    };
+                } else {
+                    boot_reload = BootReloadState::Done;
+                }
+                did_work = true;
+            }
+            BootReloadState::FetchingBundle { started_ms, .. }
+                if now_ms.saturating_sub(*started_ms) >= BUNDLE_S3_TIMEOUT_MS + 5_000 =>
+            {
+                if let BootReloadState::FetchingBundle {
+                    app,
+                    floor,
+                    app_retries,
+                    egress_conn_id,
+                    mut pending,
+                    ..
+                } = core::mem::replace(&mut boot_reload, BootReloadState::Done)
+                {
+                    abort_session_by_id(&mut sessions, egress_conn_id);
+                    if app_retries < 5 {
+                        pending.push_back((app, floor, app_retries + 1));
+                        boot_reload = BootReloadState::Queue {
+                            pending,
+                            retry_at_ms: now_ms.saturating_add(250),
+                        };
+                    } else if !pending.is_empty() {
+                        boot_reload = BootReloadState::Queue {
+                            pending,
+                            retry_at_ms: now_ms,
+                        };
+                    }
+                    did_work = true;
+                }
+            }
+            BootReloadState::Queue { retry_at_ms, .. }
+                if now_ms >= *retry_at_ms
+                    && active_deploy.is_none()
+                    && fence_wait.is_none()
+                    && deploy_upload_conn.is_none()
+                    && workers_caught_up(wacks, worker_dead, fenced_seq) =>
+            {
+                if let BootReloadState::Queue { mut pending, .. } =
+                    core::mem::replace(&mut boot_reload, BootReloadState::Done)
+                {
+                    if s3_endpoint.is_none() || worker_dead.iter().all(|&d| d) {
+                        boot_reload = BootReloadState::Done;
+                    } else {
+                        while let Some((app, floor, app_retries)) = pending.pop_front() {
+                            if workers_have_app_version(wacks, worker_dead, &app, floor.version) {
+                                continue;
+                            }
+                            let Some((ip, port)) = s3_endpoint else {
+                                break;
+                            };
+                            let Some(s3_path) = format_s3_app_bundle_path(
+                                app.as_bytes(),
+                                floor.version,
+                                &floor.body_sha256,
+                            ) else {
+                                continue;
+                            };
+                            if let Some(dst) = sessions.iter_mut().find(|s| s.is_none()) {
+                                let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                                let head = build_signed_s3_http_head("GET", s3_path.as_str(), b"");
+                                if let Some(sess) = TlsSession::new_client_s3_bundle(
+                                    cid,
+                                    S3BundleOp::Get,
+                                    S3_HOST_SNI,
+                                    egress_cli_cfg.clone(),
+                                    head,
+                                    None,
+                                    now_ms,
+                                ) {
+                                    let open_rec = TlsNetRec::with_data(
+                                        cid,
+                                        TLS_NET_OPEN_CLIENT_EGRESS,
+                                        port as u32,
+                                        &ip,
+                                    );
+                                    push_net_cq_or_queue(
+                                        &mut net_cq,
+                                        &mut pending_net_cq,
+                                        open_rec,
+                                    )?;
+                                    *dst = Some(sess);
+                                    boot_reload = BootReloadState::FetchingBundle {
+                                        app,
+                                        floor,
+                                        app_retries,
+                                        egress_conn_id: cid,
+                                        started_ms: now_ms,
+                                        pending,
+                                    };
+                                    did_work = true;
+                                    break;
+                                }
+                            }
+                            // No free TLS session slot right now: re-queue and retry after brief backoff.
+                            pending.push_front((app, floor, app_retries));
+                            boot_reload = BootReloadState::Queue {
+                                pending,
+                                retry_at_ms: now_ms.saturating_add(50),
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+            BootReloadState::Deploying { .. } if active_deploy.is_none() => {
+                if let BootReloadState::Deploying { pending } =
+                    core::mem::replace(&mut boot_reload, BootReloadState::Done)
+                {
+                    if boot_reload_dirty {
+                        boot_reload_dirty = false;
+                        boot_reload = BootReloadState::RetryWait {
+                            retry_at_ms: now_ms,
+                            retries: 0,
+                        };
+                    } else if pending.is_empty() {
+                        boot_reload = BootReloadState::Done;
+                    } else {
+                        boot_reload = BootReloadState::Queue {
+                            pending,
+                            retry_at_ms: now_ms,
+                        };
+                    }
+                    did_work = true;
+                }
+            }
+            _ => {}
+        }
+
+        // 0. Drive 2-phase seqlock deploy (`CheckingFloor` -> `StreamingChunks` -> `Preparing` -> `UploadingS3` -> `SettingFloor` -> `Committing` | `Aborting`)
+        //    so both workers, S3 CAS, and `core-raft` AppFloor converge atomically with zero split-brain.
         if active_deploy.is_some() {
             enum DeployAction {
                 None,
@@ -260,12 +685,20 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     status: u16,
                     msg: String,
                 },
+                NextChunkOrPrepare,
                 PrepareTimeout,
+                StartS3Upload {
+                    prepare_seq: u64,
+                },
                 PostFloor {
+                    prepare_seq: u64,
+                },
+                CommitBootReload {
                     prepare_seq: u64,
                 },
                 SendAbort {
                     prepare_seq: u64,
+                    abort_egress_cid: Option<u64>,
                     status: u16,
                     msg: String,
                 },
@@ -287,9 +720,60 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             DeployAction::None
                         }
                     }
+                    DeployPhase::StreamingChunks { .. } => {
+                        if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
+                            let mut err_code: Option<u32> = None;
+                            let mut live_count = 0usize;
+                            let mut c0 = ACK_OK;
+                            let mut c1 = ACK_OK;
+                            for w in 0..WORKER_COUNT {
+                                if worker_dead[w] {
+                                    continue;
+                                }
+                                live_count += 1;
+                                let c = unsafe { (*wacks[w]).ack_code.load(Ordering::Relaxed) };
+                                if w == 0 {
+                                    c0 = c;
+                                } else {
+                                    c1 = c;
+                                }
+                                if c != ACK_OK && err_code.is_none() {
+                                    err_code = Some(c);
+                                }
+                            }
+                            if live_count == 0 {
+                                DeployAction::FailImmediate {
+                                    status: 503,
+                                    msg: String::from("worker unavailable\n"),
+                                }
+                            } else if let Some(code) = err_code {
+                                DeployAction::SendAbort {
+                                    prepare_seq: 0,
+                                    abort_egress_cid: None,
+                                    status: map_ack_code_to_http(code),
+                                    msg: format!(
+                                        "deploy chunk failed {} v{} (w0={} w1={})\n",
+                                        dep.app,
+                                        dep.version,
+                                        if worker_dead[0] { "dead" } else { ack_code_label(c0) },
+                                        if worker_dead[1] { "dead" } else { ack_code_label(c1) },
+                                    ),
+                                }
+                            } else {
+                                DeployAction::NextChunkOrPrepare
+                            }
+                        } else if now_ms.saturating_sub(dep.phase_started_ms)
+                            >= DEPLOY_PHASE_TIMEOUT_MS
+                        {
+                            DeployAction::PrepareTimeout
+                        } else {
+                            DeployAction::None
+                        }
+                    }
                     DeployPhase::Preparing {
                         prepare_seq,
                         timeout_ms,
+                        bundle,
                     } => {
                         if workers_caught_up(wacks, worker_dead, dep.phase_seq) {
                             let mut err_code: Option<u32> = None;
@@ -319,6 +803,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             } else if let Some(code) = err_code {
                                 DeployAction::SendAbort {
                                     prepare_seq: *prepare_seq,
+                                    abort_egress_cid: None,
                                     status: map_ack_code_to_http(code),
                                     msg: format!(
                                         "deploy failed {} v{} (w0={} w1={})\n",
@@ -327,6 +812,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                         if worker_dead[0] { "dead" } else { ack_code_label(c0) },
                                         if worker_dead[1] { "dead" } else { ack_code_label(c1) },
                                     ),
+                                }
+                            } else if dep.is_boot_reload {
+                                DeployAction::CommitBootReload {
+                                    prepare_seq: *prepare_seq,
+                                }
+                            } else if s3_endpoint.is_some() && bundle.is_some() {
+                                DeployAction::StartS3Upload {
+                                    prepare_seq: *prepare_seq,
                                 }
                             } else {
                                 DeployAction::PostFloor {
@@ -339,10 +832,26 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             DeployAction::None
                         }
                     }
+                    DeployPhase::UploadingS3 {
+                        prepare_seq,
+                        egress_conn_id,
+                    } => {
+                        if now_ms.saturating_sub(dep.phase_started_ms) >= BUNDLE_S3_TIMEOUT_MS {
+                            DeployAction::SendAbort {
+                                prepare_seq: *prepare_seq,
+                                abort_egress_cid: Some(*egress_conn_id),
+                                status: 504,
+                                msg: String::from("s3 bundle upload timeout\n"),
+                            }
+                        } else {
+                            DeployAction::None
+                        }
+                    }
                     DeployPhase::SettingFloor { prepare_seq, .. } => {
                         if now_ms.saturating_sub(dep.phase_started_ms) >= DEPLOY_PHASE_TIMEOUT_MS {
                             DeployAction::SendAbort {
                                 prepare_seq: *prepare_seq,
+                                abort_egress_cid: None,
                                 status: 504,
                                 msg: String::from(
                                     "deploy floor outcome unknown (retry same bundle)\n",
@@ -391,6 +900,79 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     );
                     did_work = true;
                 }
+                DeployAction::NextChunkOrPrepare => {
+                    let dep = active_deploy.as_mut().unwrap();
+                    let prev_phase = core::mem::replace(&mut dep.phase, DeployPhase::Committing);
+                    if let DeployPhase::StreamingChunks {
+                        bundle,
+                        next_offset,
+                    } = prev_phase
+                    {
+                        if next_offset < bundle.len() {
+                            let end = next_offset
+                                .saturating_add(DEPLOY_SHM_MAX_BUNDLE)
+                                .min(bundle.len());
+                            if let Some(cseq) = publish_deploy_seqlock(
+                                deploy_shm,
+                                &mut deploy_seqlock,
+                                DEPLOY_OP_CHUNK,
+                                next_offset as u64,
+                                bundle.len() as u64,
+                                dep.app.as_bytes(),
+                                &bundle[next_offset..end],
+                            ) {
+                                dep.phase_seq = cseq;
+                                dep.phase = DeployPhase::StreamingChunks {
+                                    bundle,
+                                    next_offset: end,
+                                };
+                                dep.phase_started_ms = now_ms;
+                                let _ = notify_workers(&mut worker_dead);
+                            } else {
+                                let dep = active_deploy.take().unwrap();
+                                reply_admin_session(
+                                    &mut sessions,
+                                    dep.conn_id,
+                                    self_node_id,
+                                    &mut scratch,
+                                    500,
+                                    b"deploy sequence exhausted\n",
+                                );
+                            }
+                        } else if let Some(prep_seq) = publish_deploy_seqlock(
+                            deploy_shm,
+                            &mut deploy_seqlock,
+                            DEPLOY_OP_PREPARE,
+                            bundle.len() as u64,
+                            dep.version,
+                            dep.app.as_bytes(),
+                            &[],
+                        ) {
+                            // Always retain `bundle` across `Preparing` on non-reload deploys so a
+                            // concurrent `POST /admin/egress/s3` mid-deploy still persists to S3 CAS.
+                            let retained = (!dep.is_boot_reload).then_some(bundle);
+                            dep.phase_seq = prep_seq;
+                            dep.phase = DeployPhase::Preparing {
+                                prepare_seq: prep_seq,
+                                timeout_ms: deploy_prepare_timeout_ms(dep.object_count),
+                                bundle: retained,
+                            };
+                            dep.phase_started_ms = now_ms;
+                            let _ = notify_workers(&mut worker_dead);
+                        } else {
+                            let dep = active_deploy.take().unwrap();
+                            reply_admin_session(
+                                &mut sessions,
+                                dep.conn_id,
+                                self_node_id,
+                                &mut scratch,
+                                500,
+                                b"deploy sequence exhausted\n",
+                            );
+                        }
+                    }
+                    did_work = true;
+                }
                 DeployAction::PrepareTimeout => {
                     let dep = active_deploy.take().unwrap();
                     let pseq = match dep.phase {
@@ -415,10 +997,106 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     );
                     did_work = true;
                 }
+                DeployAction::StartS3Upload { prepare_seq } => {
+                    let dep = active_deploy.as_mut().unwrap();
+                    let bundle_opt = match &mut dep.phase {
+                        DeployPhase::Preparing { bundle, .. } => bundle.take(),
+                        _ => None,
+                    };
+                    let started = if let (Some(bundle), Some((ip, port))) =
+                        (bundle_opt, s3_endpoint)
+                        && let Some(s3_path) = format_s3_app_bundle_path(
+                            dep.app.as_bytes(),
+                            dep.version,
+                            &dep.body_sha256,
+                        )
+                        && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
+                    {
+                        let cid = alloc_egress_conn_id(&mut next_egress_seq);
+                        let head = build_signed_s3_http_head("PUT", s3_path.as_str(), &bundle);
+                        if let Some(sess) = TlsSession::new_client_s3_bundle(
+                            cid,
+                            S3BundleOp::Put,
+                            S3_HOST_SNI,
+                            egress_cli_cfg.clone(),
+                            head,
+                            Some(bundle),
+                            now_ms,
+                        ) {
+                            let open_rec = TlsNetRec::with_data(
+                                cid,
+                                TLS_NET_OPEN_CLIENT_EGRESS,
+                                port as u32,
+                                &ip,
+                            );
+                            push_net_cq_or_queue(&mut net_cq, &mut pending_net_cq, open_rec)?;
+                            *dst = Some(sess);
+                            dep.phase = DeployPhase::UploadingS3 {
+                                prepare_seq,
+                                egress_conn_id: cid,
+                            };
+                            dep.phase_started_ms = now_ms;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !started {
+                        if let Some(aseq) = publish_deploy_seqlock(
+                            deploy_shm,
+                            &mut deploy_seqlock,
+                            DEPLOY_OP_ABORT,
+                            prepare_seq,
+                            dep.version,
+                            dep.app.as_bytes(),
+                            &[],
+                        ) {
+                            dep.phase = DeployPhase::Aborting {
+                                status: 502,
+                                msg: String::from("s3 bundle upload failed\n"),
+                            };
+                            dep.phase_seq = aseq;
+                            dep.phase_started_ms = now_ms;
+                            let _ = notify_workers(&mut worker_dead);
+                        } else {
+                            let dep = active_deploy.take().unwrap();
+                            reply_admin_session(
+                                &mut sessions,
+                                dep.conn_id,
+                                self_node_id,
+                                &mut scratch,
+                                500,
+                                b"deploy sequence exhausted\n",
+                            );
+                        }
+                    }
+                    did_work = true;
+                }
+                DeployAction::CommitBootReload { prepare_seq } => {
+                    let dep = active_deploy.as_mut().unwrap();
+                    if let Some(cseq) = publish_deploy_seqlock(
+                        deploy_shm,
+                        &mut deploy_seqlock,
+                        DEPLOY_OP_COMMIT,
+                        prepare_seq,
+                        dep.version,
+                        dep.app.as_bytes(),
+                        &[],
+                    ) {
+                        dep.phase = DeployPhase::Committing;
+                        dep.phase_seq = cseq;
+                        dep.phase_started_ms = now_ms;
+                        let _ = notify_workers(&mut worker_dead);
+                    } else {
+                        active_deploy = None;
+                    }
+                    did_work = true;
+                }
                 DeployAction::PostFloor { prepare_seq } => {
                     let dep = active_deploy.as_mut().unwrap();
-                    let req_id = INTERNAL_WASM_REQ_BIT | next_internal_req_seq;
-                    next_internal_req_seq = next_internal_req_seq.wrapping_add(1).max(1);
+                    let req_id = alloc_internal_req_id(&mut next_internal_req_seq);
                     let floor_path = format!("/_internal/app-floor/{}", dep.app);
                     let wire = AppFloorWire {
                         version: dep.version,
@@ -456,14 +1134,28 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         dep.phase_seq = aseq;
                         dep.phase_started_ms = now_ms;
                         let _ = notify_workers(&mut worker_dead);
+                    } else {
+                        let dep = active_deploy.take().unwrap();
+                        reply_admin_session(
+                            &mut sessions,
+                            dep.conn_id,
+                            self_node_id,
+                            &mut scratch,
+                            500,
+                            b"deploy sequence exhausted\n",
+                        );
                     }
                     did_work = true;
                 }
                 DeployAction::SendAbort {
                     prepare_seq,
+                    abort_egress_cid,
                     status,
                     msg,
                 } => {
+                    if let Some(ecid) = abort_egress_cid {
+                        abort_session_by_id(&mut sessions, ecid);
+                    }
                     let dep = active_deploy.as_mut().unwrap();
                     if let Some(aseq) = publish_deploy_seqlock(
                         deploy_shm,
@@ -508,34 +1200,52 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             all_ok = false;
                         }
                     }
-                    let (status, msg) = if all_ok && live_ok > 0 {
-                        (
-                            200u16,
-                            format!(
-                                "deployed {} v{} seq={} workers={live_ok}\n",
-                                dep.app, dep.version, dep.deploy_num
-                            ),
-                        )
-                    } else {
-                        (
-                            500u16,
-                            format!(
-                                "deploy commit failed {} v{} (w0={} w1={})\n",
+                    if dep.is_boot_reload {
+                        if all_ok && live_ok > 0 {
+                            uprintln!(
+                                "{TAG}: cold-reboot reloaded '{}' v{} from S3 CAS (verified Ed25519 + AppFloor SHA-256, workers={live_ok})",
+                                dep.app,
+                                dep.version
+                            );
+                        } else {
+                            uprintln!(
+                                "{TAG}: cold-reboot reload commit failed '{}' v{} (w0={} w1={})",
                                 dep.app,
                                 dep.version,
                                 if worker_dead[0] { "dead" } else { ack_code_label(c0) },
                                 if worker_dead[1] { "dead" } else { ack_code_label(c1) },
-                            ),
-                        )
-                    };
-                    reply_admin_session(
-                        &mut sessions,
-                        dep.conn_id,
-                        self_node_id,
-                        &mut scratch,
-                        status,
-                        msg.as_bytes(),
-                    );
+                            );
+                        }
+                    } else {
+                        let (status, msg) = if all_ok && live_ok > 0 {
+                            (
+                                200u16,
+                                format!(
+                                    "deployed {} v{} seq={} workers={live_ok}\n",
+                                    dep.app, dep.version, dep.deploy_num
+                                ),
+                            )
+                        } else {
+                            (
+                                500u16,
+                                format!(
+                                    "deploy commit failed {} v{} (w0={} w1={})\n",
+                                    dep.app,
+                                    dep.version,
+                                    if worker_dead[0] { "dead" } else { ack_code_label(c0) },
+                                    if worker_dead[1] { "dead" } else { ack_code_label(c1) },
+                                ),
+                            )
+                        };
+                        reply_admin_session(
+                            &mut sessions,
+                            dep.conn_id,
+                            self_node_id,
+                            &mut scratch,
+                            status,
+                            msg.as_bytes(),
+                        );
+                    }
                     did_work = true;
                 }
                 DeployAction::FinishAbort => {
@@ -640,6 +1350,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
 
             match rec.op {
                 TLS_NET_OPEN_SERVER_PEER | TLS_NET_OPEN_SERVER_ADMIN => {
+                    if rec.conn_id == 0 || (rec.conn_id & RESERVED_CONN_ID_MASK) != 0 {
+                        push_net_cq_or_queue(
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            TlsNetRec::ctrl(rec.conn_id, TLS_NET_CLOSE, 0),
+                        )?;
+                        continue;
+                    }
                     let role = if rec.op == TLS_NET_OPEN_SERVER_PEER {
                         TlsRole::ServerPeer
                     } else {
@@ -679,6 +1397,14 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                 }
                 TLS_NET_OPEN_CLIENT_PEER => {
+                    if rec.conn_id == 0 || (rec.conn_id & RESERVED_CONN_ID_MASK) != 0 {
+                        push_net_cq_or_queue(
+                            &mut net_cq,
+                            &mut pending_net_cq,
+                            TlsNetRec::ctrl(rec.conn_id, TLS_NET_CLOSE, 0),
+                        )?;
+                        continue;
+                    }
                     let remote_node = rec.arg as u64;
                     // Evict any existing session with the same conn_id OR same ClientPeer remote_node
                     // so a stale peer session can never shadow a fresh reconnect!
@@ -717,7 +1443,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     if let Some(sess) = sessions
                         .iter_mut()
                         .flatten()
-                        .find(|s| s.conn_id == rec.conn_id && matches!(s.role, TlsRole::ClientEgress { .. }))
+                        .find(|s| {
+                            s.conn_id == rec.conn_id
+                                && matches!(
+                                    s.role,
+                                    TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
+                                )
+                        })
                     {
                         sess.awaiting_tcp = false;
                         sess.drive(self_node_id, &mut scratch);
@@ -731,7 +1463,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         .flatten()
                         .find(|s| s.conn_id == rec.conn_id)
                     {
-                        if sess.rx_cipher.len() + len > MAX_CIPHER_BUF {
+                        if sess.rx_cipher.len() + len > MAX_CIPHER_BUF
+                            || sess.rx_cipher.try_reserve(len).is_err()
+                        {
                             sess.closing = true;
                         } else {
                             sess.rx_cipher.extend_from_slice(&rec.data[..len]);
@@ -748,6 +1482,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                         break;
                     }
                 }
+                TLS_NET_TX_ACK => {
+                    if let Some(sess) = sessions
+                        .iter_mut()
+                        .flatten()
+                        .find(|s| s.conn_id == rec.conn_id)
+                    {
+                        sess.tx_credit = sess
+                            .tx_credit
+                            .saturating_add(rec.arg as usize)
+                            .min(INITIAL_TLS_TX_CREDIT);
+                    }
+                }
                 TLS_NET_CLOSED => {
                     if deploy_upload_conn == Some(rec.conn_id) {
                         deploy_upload_conn = None;
@@ -755,23 +1501,61 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     for s in &mut sessions {
                         if s.as_ref().is_some_and(|x| x.conn_id == rec.conn_id)
                             && let Some(mut sess) = s.take()
-                            && let TlsRole::ClientEgress { host_io_id } = sess.role
-                            && !sess.egress_replied
                         {
-                            sess.drive(self_node_id, &mut scratch);
-                            // Only treat EOF as authenticated HTTP termination if TLS 1.3
-                            // `close_notify` (`sess.peer_closed`) was received (RFC 8446 §6.1).
-                            let (st, body) = try_parse_http_response(&sess.rx_plain, sess.peer_closed)
-                                .unwrap_or((0, Vec::new()));
-                            push_egress_done(
-                                &mut wasm_sq,
-                                &mut ipc_buf,
-                                &mut pending_egress_replies,
-                                &mut notify_wasm,
-                                host_io_id,
-                                st,
-                                body,
-                            )?;
+                            match sess.role {
+                                TlsRole::ClientEgress { host_io_id } if !sess.egress_replied => {
+                                    // Clear TX queues so full `tx_cipher` cannot block decrypting buffered RX!
+                                    sess.abort_tx();
+                                    loop {
+                                        let before = sess.rx_cipher.len();
+                                        sess.drive(self_node_id, &mut scratch);
+                                        if sess.rx_cipher.is_empty()
+                                            || sess.rx_cipher.len() >= before
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    // Only treat EOF as authenticated HTTP termination if TLS 1.3
+                                    // `close_notify` (`sess.peer_closed`) was received (RFC 8446 §6.1).
+                                    let (st, body) =
+                                        try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                                            .unwrap_or((0, Vec::new()));
+                                    push_egress_done(
+                                        &mut wasm_sq,
+                                        &mut ipc_buf,
+                                        &mut pending_egress_replies,
+                                        &mut notify_wasm,
+                                        host_io_id,
+                                        st,
+                                        body,
+                                    )?;
+                                }
+                                TlsRole::ClientS3Bundle { op } if !sess.egress_replied => {
+                                    sess.abort_tx();
+                                    loop {
+                                        let before = sess.rx_cipher.len();
+                                        sess.drive(self_node_id, &mut scratch);
+                                        if sess.rx_cipher.is_empty()
+                                            || sess.rx_cipher.len() >= before
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let max_b = if op == S3BundleOp::Get {
+                                        MAX_APP_BUNDLE_BYTES
+                                    } else {
+                                        MAX_EGRESS_BODY_LEN
+                                    };
+                                    let (st, body) = try_take_http_response_in_place(
+                                        &mut sess.rx_plain,
+                                        sess.peer_closed,
+                                        max_b,
+                                    )
+                                    .unwrap_or((0, Vec::new()));
+                                    pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -821,8 +1605,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     && path.bytes().all(|b| (0x21..=0x7E).contains(&b))
                     && let Some(dst) = sessions.iter_mut().find(|s| s.is_none())
                 {
-                    let cid = (1u64 << 63) | next_egress_seq;
-                    next_egress_seq = next_egress_seq.wrapping_add(1).max(1);
+                    let cid = alloc_egress_conn_id(&mut next_egress_seq);
                     let http_req = build_signed_s3_http_request(method, path, req.body);
                     if let Some(sess) = TlsSession::new_client_egress(
                         cid,
@@ -924,19 +1707,18 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                             409,
                                             b"deploy in progress\n",
                                         );
-                                    } else if let Some(prep_seq) = publish_deploy_seqlock(
+                                    } else if let Some((pseq, phase)) = start_bundle_publish(
                                         deploy_shm,
                                         &mut deploy_seqlock,
-                                        DEPLOY_OP_PREPARE,
-                                        0,
+                                        &dep.app,
                                         dep.version,
-                                        dep.app.as_bytes(),
-                                        &bundle,
+                                        dep.object_count,
+                                        bundle,
+                                        !dep.is_boot_reload,
                                     ) {
-                                        drop(bundle);
                                         let _ = notify_workers(&mut worker_dead);
                                         if worker_dead.iter().all(|&d| d) {
-                                            fenced_seq = prep_seq;
+                                            fenced_seq = pseq;
                                             reply_admin_session(
                                                 &mut sessions,
                                                 dep.conn_id,
@@ -946,13 +1728,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                 b"worker unavailable\n",
                                             );
                                         } else {
-                                            dep.phase_seq = prep_seq;
-                                            dep.phase = DeployPhase::Preparing {
-                                                prepare_seq: prep_seq,
-                                                timeout_ms: deploy_prepare_timeout_ms(
-                                                    dep.object_count,
-                                                ),
-                                            };
+                                            dep.phase_seq = pseq;
+                                            dep.phase = phase;
                                             dep.phase_started_ms = now_ms;
                                             active_deploy = Some(dep);
                                         }
@@ -1051,6 +1828,45 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                 }
                 if !handled_deploy
+                    && let BootReloadState::ListingFloors {
+                        req_id, retries, ..
+                    } = boot_reload
+                    && req_id == cqe_req_id
+                {
+                    handled_deploy = true;
+                    if cqe_status == 200
+                        && let Some(iter) = AppFloorListIter::new(resp_body)
+                    {
+                        let mut pending = VecDeque::new();
+                        for (name_bytes, floor) in iter {
+                            if let Ok(name) = core::str::from_utf8(name_bytes)
+                                && !workers_have_app_version(wacks, worker_dead, name, floor.version)
+                            {
+                                pending.push_back((String::from(name), floor, 0u8));
+                            }
+                        }
+                        if pending.is_empty() {
+                            boot_reload = BootReloadState::Done;
+                        } else {
+                            uprintln!(
+                                "{TAG}: cold-reboot auto-reload queued {} app(s) from core-raft AppFloor",
+                                pending.len()
+                            );
+                            boot_reload = BootReloadState::Queue {
+                                pending,
+                                retry_at_ms: now_ms,
+                            };
+                        }
+                    } else if retries < 20 {
+                        boot_reload = BootReloadState::RetryWait {
+                            retry_at_ms: now_ms.saturating_add(250),
+                            retries: retries + 1,
+                        };
+                    } else {
+                        boot_reload = BootReloadState::Done;
+                    }
+                }
+                if !handled_deploy
                     && let Some(pos) = pending_app_inspects
                         .iter()
                         .position(|p| p.req_id == cqe_req_id)
@@ -1116,6 +1932,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
         }
 
         // 3. Drive sessions, enforce handshake/egress timeouts, dispatch plaintext, flush ciphertext.
+        let mut abort_s3_cids: Vec<u64> = Vec::new();
         for slot in &mut sessions {
             let Some(sess) = slot.as_mut() else {
                 continue;
@@ -1124,9 +1941,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             // and stalled/idle post-handshake `:8443` admin sessions.
             if !sess.closing {
                 let elapsed = now_ms.saturating_sub(sess.created_ms);
-                let admin_timeout = if active_deploy
-                    .as_ref()
-                    .is_some_and(|d| d.conn_id == sess.conn_id)
+                let admin_timeout = if deploy_upload_conn == Some(sess.conn_id)
+                    || active_deploy
+                        .as_ref()
+                        .is_some_and(|d| d.conn_id == sess.conn_id)
                 {
                     ADMIN_DEPLOY_SESSION_TIMEOUT_MS
                 } else {
@@ -1136,6 +1954,8 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     || (sess.role == TlsRole::ServerAdmin && elapsed >= admin_timeout)
                     || (matches!(sess.role, TlsRole::ClientEgress { .. })
                         && elapsed >= EGRESS_TIMEOUT_MS)
+                    || (matches!(sess.role, TlsRole::ClientS3Bundle { .. })
+                        && elapsed >= BUNDLE_S3_TIMEOUT_MS)
                 {
                     sess.closing = true;
                 }
@@ -1262,6 +2082,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         ));
                                                     } else if active_deploy.is_some()
                                                         || fence_wait.is_some()
+                                                        || matches!(
+                                                            boot_reload,
+                                                            BootReloadState::FetchingBundle { .. }
+                                                        )
                                                         || !workers_caught_up(
                                                             wacks,
                                                             worker_dead,
@@ -1322,6 +2146,31 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                 if method == b"POST" && path == b"/admin/egress/s3" {
                                                     if let Some((ip, port)) = parse_ipv4_port(body) {
                                                         s3_endpoint = Some((ip, port));
+                                                        match &boot_reload {
+                                                            BootReloadState::FetchingBundle {
+                                                                egress_conn_id,
+                                                                ..
+                                                            } => {
+                                                                abort_s3_cids.push(*egress_conn_id);
+                                                                boot_reload_dirty = false;
+                                                                boot_reload =
+                                                                    BootReloadState::RetryWait {
+                                                                        retry_at_ms: now_ms,
+                                                                        retries: 0,
+                                                                    };
+                                                            }
+                                                            BootReloadState::Deploying { .. } => {
+                                                                boot_reload_dirty = true;
+                                                            }
+                                                            _ => {
+                                                                boot_reload_dirty = false;
+                                                                boot_reload =
+                                                                    BootReloadState::RetryWait {
+                                                                        retry_at_ms: now_ms,
+                                                                        retries: 0,
+                                                                    };
+                                                            }
+                                                        }
                                                         uprintln!(
                                                             "{TAG}: configured S3 egress {}.{}.{}.{}:{port} (SNI={S3_HOST_SNI})",
                                                             ip[0], ip[1], ip[2], ip[3]
@@ -1418,12 +2267,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                             core::str::from_utf8(app_bytes)
                                                                 .unwrap_or("app"),
                                                         );
-                                                        let req_id = INTERNAL_WASM_REQ_BIT
-                                                            | next_internal_req_seq;
-                                                        next_internal_req_seq =
-                                                            next_internal_req_seq
-                                                                .wrapping_add(1)
-                                                                .max(1);
+                                                        let req_id = alloc_internal_req_id(
+                                                            &mut next_internal_req_seq,
+                                                        );
                                                         let floor_path = format!(
                                                             "/_internal/app-floor/{app_str}"
                                                         );
@@ -1462,6 +2308,10 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                         );
                                                     } else if active_deploy.is_some()
                                                         || fence_wait.is_some()
+                                                        || matches!(
+                                                            boot_reload,
+                                                            BootReloadState::FetchingBundle { .. }
+                                                        )
                                                         || !workers_caught_up(
                                                             wacks,
                                                             worker_dead,
@@ -1486,12 +2336,9 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                     core::str::from_utf8(app_bytes)
                                                                         .unwrap_or("app"),
                                                                 );
-                                                                let req_id = INTERNAL_WASM_REQ_BIT
-                                                                    | next_internal_req_seq;
-                                                                next_internal_req_seq =
-                                                                    next_internal_req_seq
-                                                                        .wrapping_add(1)
-                                                                        .max(1);
+                                                                let req_id = alloc_internal_req_id(
+                                                                    &mut next_internal_req_seq,
+                                                                );
                                                                 let floor_path = format!(
                                                                     "/_internal/app-floor/{app_str}"
                                                                 );
@@ -1531,6 +2378,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                                                                     active_deploy =
                                                                         Some(ActiveDeploy {
                                                                             conn_id: sess.conn_id,
+                                                                            is_boot_reload: false,
                                                                             deploy_num,
                                                                             phase_seq: 0,
                                                                             phase: DeployPhase::CheckingFloor {
@@ -1608,59 +2456,113 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                             }
                         }
                     }
-                    Some(AuthedPeer::Egress) => {
-                        if let TlsRole::ClientEgress { host_io_id } = sess.role
-                            && !sess.egress_replied
-                            && let Some((st, body)) =
-                                try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                    Some(AuthedPeer::Egress) => match sess.role {
+                        TlsRole::ClientEgress { host_io_id }
+                            if !sess.egress_replied =>
                         {
-                            sess.egress_replied = true;
-                            sess.close_after_tx = true;
-                            sess.rx_plain.clear();
-                            push_egress_done(
-                                &mut wasm_sq,
-                                &mut ipc_buf,
-                                &mut pending_egress_replies,
-                                &mut notify_wasm,
-                                host_io_id,
-                                st,
-                                body,
-                            )?;
-                            sess.drive(self_node_id, &mut scratch);
-                            did_work = true;
+                            if let Some((st, body)) =
+                                try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                            {
+                                sess.egress_replied = true;
+                                sess.close_after_tx = true;
+                                sess.rx_plain.clear();
+                                push_egress_done(
+                                    &mut wasm_sq,
+                                    &mut ipc_buf,
+                                    &mut pending_egress_replies,
+                                    &mut notify_wasm,
+                                    host_io_id,
+                                    st,
+                                    body,
+                                )?;
+                                sess.drive(self_node_id, &mut scratch);
+                                did_work = true;
+                            }
                         }
-                    }
+                        TlsRole::ClientS3Bundle { op } if !sess.egress_replied => {
+                            let max_b = if op == S3BundleOp::Get {
+                                MAX_APP_BUNDLE_BYTES
+                            } else {
+                                MAX_EGRESS_BODY_LEN
+                            };
+                            if let Some((st, body)) = try_take_http_response_in_place(
+                                &mut sess.rx_plain,
+                                sess.peer_closed,
+                                max_b,
+                            ) {
+                                sess.egress_replied = true;
+                                sess.tx_stream = None;
+                                sess.tx_plain.clear();
+                                sess.close_after_tx = true;
+                                pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
+                                sess.drive(self_node_id, &mut scratch);
+                                did_work = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     None => {}
                 }
             }
 
-            // If an egress session closed/failed before delivering a reply, send status=0 error cleanly.
-            if let TlsRole::ClientEgress { host_io_id } = sess.role
-                && !sess.egress_replied
-                && (sess.closing || sess.peer_closed)
-            {
-                // Only allow close-delimited HTTP completion when TLS `close_notify` arrived.
-                let (st, body) =
-                    try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+            // If an egress or S3 bundle session closed/failed before delivering a reply, complete fail-closed.
+            if !sess.egress_replied && (sess.closing || sess.peer_closed) {
+                match sess.role {
+                    TlsRole::ClientEgress { host_io_id } => {
+                        // Only allow close-delimited HTTP completion when TLS `close_notify` arrived.
+                        let (st, body) =
+                            try_parse_http_response(&sess.rx_plain, sess.peer_closed)
+                                .unwrap_or((0, Vec::new()));
+                        sess.egress_replied = true;
+                        sess.closing = true;
+                        push_egress_done(
+                            &mut wasm_sq,
+                            &mut ipc_buf,
+                            &mut pending_egress_replies,
+                            &mut notify_wasm,
+                            host_io_id,
+                            st,
+                            body,
+                        )?;
+                        did_work = true;
+                    }
+                    TlsRole::ClientS3Bundle { op } => {
+                        let max_b = if op == S3BundleOp::Get {
+                            MAX_APP_BUNDLE_BYTES
+                        } else {
+                            MAX_EGRESS_BODY_LEN
+                        };
+                        let (st, body) = try_take_http_response_in_place(
+                            &mut sess.rx_plain,
+                            sess.peer_closed,
+                            max_b,
+                        )
                         .unwrap_or((0, Vec::new()));
-                sess.egress_replied = true;
-                sess.closing = true;
-                push_egress_done(
-                    &mut wasm_sq,
-                    &mut ipc_buf,
-                    &mut pending_egress_replies,
-                    &mut notify_wasm,
-                    host_io_id,
-                    st,
-                    body,
-                )?;
-                did_work = true;
+                        sess.egress_replied = true;
+                        sess.closing = true;
+                        pending_s3_bundle_done.push_back((sess.conn_id, op, st, body));
+                        did_work = true;
+                    }
+                    _ => {}
+                }
             }
 
-            // Flush encrypted ciphertext chunks to `netd` (`SHM_NET_TLS` CQ).
-            if pending_net_cq.is_empty() {
-                while !sess.tx_cipher.is_empty() {
-                    let take = sess.tx_cipher.len().min(TLS_CHUNK_BYTES);
+            // On forced close (timeout/error/OOM), immediately release any buffered TX/RX so a
+            // stalled peer with `tx_credit == 0` can never wedge `done_closing` or leak `tx_stream`.
+            if sess.closing {
+                sess.abort_tx();
+                sess.rx_plain.clear();
+            }
+
+            // Flush encrypted ciphertext chunks to `netd` (`SHM_NET_TLS` CQ), bounded by per-conn
+            // TCP TX credit (`TLS_NET_TX_ACK`) so multi-MiB TLS streams never overflow `netd`'s stash!
+            if !sess.closing && pending_net_cq.is_empty() {
+                while !sess.tx_cipher.is_empty() && sess.tx_credit > 0 {
+                    let take = sess
+                        .tx_cipher
+                        .len()
+                        .min(TLS_CHUNK_BYTES)
+                        .min(sess.tx_credit);
                     let mut rec = TlsNetRec::ctrl(sess.conn_id, TLS_NET_TX_DATA, 0);
                     rec.len = take as u32;
                     for i in 0..take {
@@ -1668,6 +2570,7 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                     }
                     match net_cq.try_push(rec) {
                         Ok(()) => {
+                            sess.tx_credit -= take;
                             for _ in 0..take {
                                 let _ = sess.tx_cipher.pop_front();
                             }
@@ -1682,12 +2585,13 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 }
             }
 
-            // Once response (including TLS 1.3 close_notify) or TLS error flushed all ciphertext, close.
+            // Once forced-closed OR graceful response (+ TLS 1.3 close_notify) flushed all ciphertext, close.
             let done_closing = (sess.closing
                 || (sess.close_after_tx
                     && sess.tx_plain.is_empty()
-                    && (sess.close_notify_sent || sess.authed.is_none())))
-                && sess.tx_cipher.is_empty()
+                    && sess.tx_stream.is_none()
+                    && (sess.close_notify_sent || sess.authed.is_none())
+                    && sess.tx_cipher.is_empty()))
                 && pending_net_cq.is_empty();
             if done_closing {
                 let close_rec = TlsNetRec::ctrl(sess.conn_id, TLS_NET_CLOSE, 0);
@@ -1707,14 +2611,20 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
                 }
             }
         }
+        for cid in abort_s3_cids {
+            abort_session_by_id(&mut sessions, cid);
+            did_work = true;
+        }
 
         if notify_wasm && let Err(e) = user::notify(TLSD_CAP_WASM_EP) {
             uprintln!("{TAG}: FAIL wasm-sys notify error {e} -- exiting loudly");
             return Err(e);
         }
 
-        // Sleep in `ipc_recv` only when completely idle (zero pending TX, zero active handshakes/egress/deploys).
+        // Sleep in `ipc_recv` only when completely idle (zero pending runnable TX, zero active handshakes/egress/deploys).
         let has_pending_work = active_deploy.is_some()
+            || !matches!(boot_reload, BootReloadState::Idle | BootReloadState::Done)
+            || !pending_s3_bundle_done.is_empty()
             || fence_wait.is_some()
             || deploy_upload_conn.is_some()
             || !pending_app_inspects.is_empty()
@@ -1722,13 +2632,17 @@ fn run(boot_cfg: u64) -> Result<(), SysError> {
             || pending_cluster_cfg.is_some()
             || !pending_egress_replies.is_empty()
             || sessions.iter().flatten().any(|s| {
-                !s.tx_cipher.is_empty()
-                    || !s.tx_plain.is_empty()
+                (!s.tx_cipher.is_empty() && s.tx_credit > 0)
+                    || ((!s.tx_plain.is_empty() || s.tx_stream.is_some())
+                        && s.tx_cipher.len() + 4096 <= MAX_CIPHER_BUF)
                     || s.closing
                     || s.close_after_tx
                     || s.authed.is_none()
                     || s.role == TlsRole::ServerAdmin
-                    || matches!(s.role, TlsRole::ClientEgress { .. })
+                    || matches!(
+                        s.role,
+                        TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
+                    )
             });
         if !did_work {
             if has_pending_work {

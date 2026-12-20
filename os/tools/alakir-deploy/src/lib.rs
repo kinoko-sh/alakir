@@ -1753,8 +1753,8 @@ pub fn https_mtls_request(
 
     let tcp = TcpStream::connect(&addr)
         .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(45)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(45)));
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(75)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(75)));
 
     let mut tls = StreamOwned::new(conn, tcp);
     let mut req = format!(

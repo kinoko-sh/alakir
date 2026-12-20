@@ -33,6 +33,12 @@ const MAX_PENDING_REPLIES: usize = 64;
 const RAFT_HTTP_REPLY_CAP: usize = 768;
 const MAX_REPLY_BATCH_BODY: usize = MAX_ACTOR_IO_LEN - 64;
 const MAX_CONCURRENT_EGRESS: usize = 4;
+// Compile-time guarantee that the worst-case `GET /_internal/app-floors` list (every app slot
+// populated with a max-length 32-byte name) fits inside a single `:9000` `MSG_FLOOR_RESP` frame.
+const _: () = assert!(
+    2 + wal::MAX_APP_FLOORS * (1 + alakir_os_abi::MAX_DEPLOY_APP_NAME_LEN + wal::APP_FLOOR_WIRE_LEN)
+        <= alakir_os_abi::MAX_PEER_MSG_LEN - 13
+);
 const RAFT_TICK_MIN_INTERVAL_MS: u64 = 50;
 const RECOVER_RETRY_DELAY_MS: u64 = 50;
 const REQ_INTERNAL_TIMEOUT_MS: u64 = 2_500;
@@ -109,6 +115,7 @@ enum ReadKind {
     KvGet { key: String },
     LeaseGet { name: String },
     AppFloorGet { app: String },
+    AppFloorList,
 }
 
 struct PendingRead {
@@ -597,6 +604,7 @@ impl CoreRaftActor {
         self.phase = BootPhase::Uninitialized;
         self.raft = None;
         self.state = ClusterState::new();
+        self.app_floors.clear();
         self.last_applied = 0;
         self.hard_state_seq = 0;
         self.snapshot_seq = 0;
@@ -991,6 +999,20 @@ impl CoreRaftActor {
                     self.queue_dest_reply(pr.dest, 404, b"not found\n");
                 }
             }
+            ReadKind::AppFloorList => {
+                let mut out = Vec::with_capacity(
+                    2 + self.app_floors.len()
+                        * (1 + alakir_os_abi::MAX_DEPLOY_APP_NAME_LEN + wal::APP_FLOOR_WIRE_LEN),
+                );
+                let count = self.app_floors.len().min(u16::MAX as usize) as u16;
+                out.extend_from_slice(&count.to_le_bytes());
+                for (name, floor) in &self.app_floors {
+                    out.push(name.len() as u8);
+                    out.extend_from_slice(name.as_bytes());
+                    out.extend_from_slice(&floor.encode());
+                }
+                self.queue_dest_reply(pr.dest, 200, &out);
+            }
         }
     }
 
@@ -1278,6 +1300,49 @@ impl CoreRaftActor {
             None => Some(None),
             Some(q) => parse_cas_query(q).map(Some),
         };
+
+        // Authenticated internal AppFloor listing (`GET /_internal/app-floors`, for verified cold-reboot reload).
+        if path == "/_internal/app-floors" {
+            if query.is_some() {
+                self.queue_reply(req_id, 400, b"unexpected query\n");
+                return;
+            }
+            if method != "GET" {
+                self.queue_reply(req_id, 405, b"method not allowed\n");
+                return;
+            }
+            let is_leader = self
+                .raft
+                .as_ref()
+                .is_some_and(|r| r.role() == RaftRole::Leader);
+            if is_leader {
+                self.start_read_index(req_id, deadline_ms, ReadKind::AppFloorList, batch);
+                return;
+            }
+            let leader = self.raft.as_ref().and_then(RaftNode::leader_id);
+            let self_id = self.node_id;
+            if let (Some(ldr), Some(me)) = (leader, self_id)
+                && ldr != me
+                && self.pending_sends.len() < MAX_PENDING_SENDS
+                && self.pending_floor_forwards.len() < MAX_QUEUED_REQS
+            {
+                let corr_id = self.alloc_floor_corr_id();
+                if let Some(wire) = rpc::encode_floor_req(corr_id, "", None) {
+                    self.pending_floor_forwards.insert(
+                        corr_id,
+                        PendingFloorForward {
+                            req_id,
+                            leader: ldr.0,
+                            deadline_ms,
+                        },
+                    );
+                    self.pending_sends.push_back((ldr.0, wire));
+                    return;
+                }
+            }
+            self.queue_reply(req_id, 503, b"no raft leader\n");
+            return;
+        }
 
         // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>`, strictly
         // reachable over `SHM_TLS_WASM`, never `:8080`). Followers forward over `:9000` mTLS mesh!
@@ -1703,6 +1768,12 @@ impl CoreRaftActor {
                             let deadline_ms =
                                 self.raw_uptime_ms.saturating_add(REQ_INTERNAL_TIMEOUT_MS);
                             match set {
+                                None if app.is_empty() => self.start_read_index_dest(
+                                    dest,
+                                    deadline_ms,
+                                    ReadKind::AppFloorList,
+                                    &mut batch,
+                                ),
                                 None => self.start_read_index_dest(
                                     dest,
                                     deadline_ms,
@@ -2688,6 +2759,13 @@ mod tests {
             Some(e2),
             "AppFloor lost after ALKRCS02 snapshot reboot"
         );
+        // Slice 17b-2: GET /_internal/app-floors returns all durable floors for cold-reboot reload.
+        let (st_l, b_l) = rebooted.http_raw(101, "GET", "/_internal/app-floors", b"");
+        assert_eq!(st_l, 200);
+        let listed: Vec<_> = alakir_os_abi::AppFloorListIter::new(&b_l)
+            .expect("valid app-floors list")
+            .collect();
+        assert_eq!(listed, vec![(b"multi".as_slice(), e2)]);
     }
 
     /// Slice 15: 3-node cluster follower forwards GET/POST `/_internal/app-floor/<app>`
@@ -2747,6 +2825,28 @@ mod tests {
             RaftRole::Follower
         );
 
+        // Send GET /_internal/app-floors to FOLLOWER node 3 BEFORE any apps exist (0 apps -> empty list).
+        nodes[2].step(ActorInput::HttpReq {
+            req_id: 500,
+            method: b"GET",
+            path: b"/_internal/app-floors",
+            body: b"",
+        });
+        pump(&mut nodes);
+        let reply_empty = nodes[2]
+            .raw_replies
+            .iter()
+            .find(|(id, _, _)| *id == 500)
+            .cloned()
+            .expect("follower must reply to forwarded empty GET app-floors");
+        assert_eq!(reply_empty.1, 200);
+        assert_eq!(
+            alakir_os_abi::AppFloorListIter::new(&reply_empty.2)
+                .expect("valid empty list")
+                .count(),
+            0
+        );
+
         // Send POST /_internal/app-floor/multi directly to FOLLOWER node 2!
         let e1 = AppFloorEntry {
             version: 1,
@@ -2785,5 +2885,74 @@ mod tests {
             .expect("follower must reply to forwarded GET app-floor");
         assert_eq!(reply_get.1, 200);
         assert_eq!(AppFloorEntry::decode(&reply_get.2), Some(e1));
+
+        // Send GET /_internal/app-floors to FOLLOWER node 3 -> forwarded to leader!
+        nodes[2].step(ActorInput::HttpReq {
+            req_id: 503,
+            method: b"GET",
+            path: b"/_internal/app-floors",
+            body: b"",
+        });
+        pump(&mut nodes);
+        let reply_list = nodes[2]
+            .raw_replies
+            .iter()
+            .find(|(id, _, _)| *id == 503)
+            .cloned()
+            .expect("follower must reply to forwarded GET app-floors");
+        assert_eq!(reply_list.1, 200);
+        let listed: Vec<_> = alakir_os_abi::AppFloorListIter::new(&reply_list.2)
+            .expect("valid forwarded app-floors list")
+            .collect();
+        assert_eq!(listed, vec![(b"multi".as_slice(), e1)]);
+
+        // Fill all 4 app floor slots with max-length (32-char) names and verify follower-forwarded
+        // `GET /_internal/app-floors` still fits cleanly inside a single `:9000` `MSG_FLOOR_RESP`!
+        let max_names = [
+            "app-aaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+            "app-bbbbbbbbbbbbbbbbbbbbbbbbbbb2",
+            "app-ccccccccccccccccccccccccccc3",
+        ];
+        for (idx, name) in max_names.iter().enumerate() {
+            let entry = AppFloorEntry {
+                version: (idx + 2) as u64,
+                format: alakir_os_abi::APP_FORMAT_AP02,
+                body_sha256: [(idx as u8) + 0xB0; 32],
+            };
+            let req_id = 510 + idx as u64;
+            let path = format!("/_internal/app-floor/{name}");
+            nodes[1].step(ActorInput::HttpReq {
+                req_id,
+                method: b"POST",
+                path: path.as_bytes(),
+                body: &entry.encode(),
+            });
+            pump(&mut nodes);
+            let rep = nodes[1]
+                .raw_replies
+                .iter()
+                .find(|(id, _, _)| *id == req_id)
+                .cloned()
+                .expect("follower must reply to max-len POST app-floor");
+            assert_eq!(rep.1, 200);
+        }
+        nodes[2].step(ActorInput::HttpReq {
+            req_id: 520,
+            method: b"GET",
+            path: b"/_internal/app-floors",
+            body: b"",
+        });
+        pump(&mut nodes);
+        let reply_full = nodes[2]
+            .raw_replies
+            .iter()
+            .find(|(id, _, _)| *id == 520)
+            .cloned()
+            .expect("follower must reply to 4-app max-len GET app-floors");
+        assert_eq!(reply_full.1, 200);
+        let full_list: Vec<_> = alakir_os_abi::AppFloorListIter::new(&reply_full.2)
+            .expect("valid 4-app max-len list")
+            .collect();
+        assert_eq!(full_list.len(), wal::MAX_APP_FLOORS);
     }
 }

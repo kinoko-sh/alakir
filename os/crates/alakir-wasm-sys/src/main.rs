@@ -1505,13 +1505,13 @@ impl Dispatcher {
             return;
         };
 
-        // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>`):
+        // Authenticated internal AppFloor control plane (`/_internal/app-floor/<app>` & `/_internal/app-floors`):
         // ONLY accepted when tagged with `INTERNAL_WASM_REQ_BIT` by `tlsd` itself (external `:8443`
         // `admin.pem` sessions have `conn_id < 1<<62` and MUST NEVER mutate AppFloor directly!).
         if path.starts_with(b"/_internal/") {
-            if (req_id & INTERNAL_WASM_REQ_BIT) == 0
-                || !path.starts_with(b"/_internal/app-floor/")
-            {
+            let valid_internal = path == b"/_internal/app-floors"
+                || path.starts_with(b"/_internal/app-floor/");
+            if (req_id & INTERNAL_WASM_REQ_BIT) == 0 || !valid_internal {
                 self.push_tls_cqe(make_cqe(req_id, 403, b"forbidden\n"));
                 return;
             }

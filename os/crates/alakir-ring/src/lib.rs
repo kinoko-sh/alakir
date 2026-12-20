@@ -76,6 +76,10 @@ pub const TLS_NET_CLOSED: u32 = 6;
 pub const TLS_NET_TX_DATA: u32 = 7;
 pub const TLS_NET_CLOSE: u32 = 8;
 pub const TLS_NET_OPEN_CLIENT_EGRESS: u32 = 9;
+/// Per-connection TX credit replenishment from `netd` -> `tlsd` (`arg = drained_bytes`)
+/// coupling `tlsd`'s ciphertext TX rate to `xarxa`'s actual TCP send window so multi-MiB TLS
+/// uploads never overflow `netd`'s per-slot stash or head-of-line block sibling connections.
+pub const TLS_NET_TX_ACK: u32 = 10;
 
 /// `NetCqe::status` discriminators on `SHM_TLS_WASM` CQ (`wasm-sys` -> `tlsd`).
 /// Values `200..=599` are authenticated Admin mTLS HTTP responses.
@@ -899,6 +903,11 @@ pub const DEPLOY_SHM_APP_NAME_CAP: usize = 32;
 pub const DEPLOY_OP_PREPARE: u32 = 1;
 pub const DEPLOY_OP_COMMIT: u32 = 2;
 pub const DEPLOY_OP_ABORT: u32 = 3;
+/// Stream one chunk (`<= DEPLOY_SHM_MAX_BUNDLE`) of a multi-MiB deploy bundle (`> 248 KiB`,
+/// up to `MAX_APP_BUNDLE_BYTES`). `target_seq` carries `chunk_offset` and `target_version`
+/// carries `total_bundle_len`; once the final chunk is acked, `tlsd` publishes `DEPLOY_OP_PREPARE`
+/// with `bundle_len == 0` and `target_seq == total_bundle_len`.
+pub const DEPLOY_OP_CHUNK: u32 = 4;
 
 /// Per-worker 2PC deploy acknowledgment error codes stored in `WorkerAckShm::ack_code`.
 pub const ACK_OK: u32 = 0;

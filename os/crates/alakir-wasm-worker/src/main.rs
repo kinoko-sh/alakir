@@ -39,19 +39,20 @@ use alakir_app_manifest::{
 use alakir_heap::OsHeap;
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd,
-    CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES,
-    MAX_NET_IPC_CHUNKED_LEN, MAX_USER_ACTOR_IO_LEN, OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB,
-    PULLEY_ABI_HASH, decode_http_wire, decode_http_wire_v2, encode_cmd_err_input,
-    encode_cqe_http_v2, encode_http_input, encode_http_input_v2, is_valid_app_name,
-    is_valid_http_reply, is_valid_http_reply_v2, parse_deploy_bundle,
+    CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN,
+    MAX_APP_BUNDLE_BYTES, MAX_APP_MODULES, MAX_NET_IPC_CHUNKED_LEN, MAX_USER_ACTOR_IO_LEN,
+    OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire,
+    decode_http_wire_v2, encode_cmd_err_input, encode_cqe_http_v2, encode_http_input,
+    encode_http_input_v2, is_valid_app_name, is_valid_http_reply, is_valid_http_reply_v2,
+    parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
-    DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm,
-    MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetWasmChannel,
-    RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
-    WorkerAckShm, volatile_copy_from_shm,
+    DEPLOY_OP_CHUNK, DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP,
+    DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES,
+    NetCqProducer, NetWasmChannel, RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END,
+    RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr, WorkerAckShm, volatile_copy_from_shm,
 };
 use alakir_syscall::{
     NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
@@ -73,9 +74,10 @@ const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
 
 const MAX_USER_APPS: usize = MAX_WORKER_ACK_APPS;
-/// Worker-wide aggregate Wasm memory ceiling (`live apps + staged 2PC deploy <= 16 MiB`)
-/// leaving >= 8 MiB headroom inside EL1's hard 24 MiB `WasmWorker` anonymous page quota.
-const WORKER_MAX_TOTAL_WASM_MEM_KIB: u32 = 16 * 1024;
+/// Worker-wide aggregate memory ceiling (`live Wasm linear mem + 1.5x live .cwasm + staged deploy
+/// peak <= 19 MiB`), leaving >= 5 MiB headroom inside EL1's hard 24 MiB `WasmWorker` anon quota
+/// for Wasmtime `Engine`, static I/O scratch buffers, and allocator metadata.
+const WORKER_MAX_TOTAL_BUDGET_KIB: u32 = 19 * 1024;
 const USER_STEP_FUEL: u64 = 2_000_000;
 const USER_MAX_MEM_KIB: u32 = 512;
 const MAX_USER_CAPS_PER_BATCH: usize = 4;
@@ -130,11 +132,14 @@ impl LiveObject {
     }
 }
 
-fn worker_total_mem_kib(apps: &BTreeMap<String, AppSlot>) -> u32 {
+fn worker_total_budget_kib(apps: &BTreeMap<String, AppSlot>) -> u32 {
     apps.values().fold(0u32, |acc, slot| {
-        slot.objects.iter().fold(acc, |a, o| {
+        let obj_mem = slot.objects.iter().fold(0u32, |a, o| {
             a.saturating_add(o.limits.max_memory_kib)
-        })
+        });
+        // Account for both Wasm linear memory and deserialized Pulley64 `.cwasm` footprint (~1.5x).
+        let cwasm_overhead = slot.cwasm_kib.saturating_mul(3) / 2;
+        acc.saturating_add(obj_mem).saturating_add(cwasm_overhead)
     })
 }
 
@@ -142,6 +147,7 @@ struct AppSlot {
     version: u64,
     format: u8,
     body_sha256: [u8; 32],
+    cwasm_kib: u32,
     modules: Vec<Module>,
     objects: Vec<LiveObject>,
     reqs: u64,
@@ -158,6 +164,15 @@ struct StagedDeploy {
     app_name: String,
     version: u64,
     action: StagedAction,
+}
+
+/// Private reassembly buffer for multi-MiB bundles streamed via `DEPLOY_OP_CHUNK` (`> 248 KiB`,
+/// up to `MAX_APP_BUNDLE_BYTES`). Always allocated with fallible `try_reserve_exact` and dropped
+/// immediately after `DEPLOY_OP_PREPARE` finishes deserializing.
+struct ChunkRx {
+    app: String,
+    total_len: usize,
+    buf: Vec<u8>,
 }
 
 enum ReplyBody {
@@ -359,8 +374,9 @@ fn try_read_deploy_seqlock(
                 );
             }
         }
-        if op == DEPLOY_OP_PREPARE {
-            if !valid_name || bundle_len == 0 || bundle_len > DEPLOY_SHM_MAX_BUNDLE {
+        if op == DEPLOY_OP_PREPARE || op == DEPLOY_OP_CHUNK {
+            let chunk_bad = op == DEPLOY_OP_CHUNK && bundle_len == 0;
+            if !valid_name || chunk_bad || bundle_len > DEPLOY_SHM_MAX_BUNDLE {
                 fence(Ordering::Acquire);
                 let s2 = unsafe { (*shm).seq.load(Ordering::Relaxed) };
                 if s1 != s2 {
@@ -375,11 +391,13 @@ fn try_read_deploy_seqlock(
                     bundle_len: 0,
                 });
             }
-            unsafe {
-                volatile_copy_from_shm(
-                    (&raw const (*shm).bundle).cast::<u8>(),
-                    &mut bundle_buf[..bundle_len],
-                );
+            if bundle_len > 0 {
+                unsafe {
+                    volatile_copy_from_shm(
+                        (&raw const (*shm).bundle).cast::<u8>(),
+                        &mut bundle_buf[..bundle_len],
+                    );
+                }
             }
         }
         fence(Ordering::Acquire);
@@ -497,6 +515,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let engine = build_engine()?;
     let mut apps: BTreeMap<String, AppSlot> = BTreeMap::new();
     let mut staged: Option<StagedDeploy> = None;
+    let mut chunk_rx: Option<ChunkRx> = None;
     let mut last_deploy_seq = 0u64;
     let mut desynced = false;
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
@@ -522,6 +541,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         //    to us (zero stale/revoked version split-brain!).
         if (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit) != 0 {
             drop(staged.take());
+            drop(chunk_rx.take());
             apps.clear();
             rx_chunks.clear();
             publish_app_summaries(ack_ptr, &apps);
@@ -545,6 +565,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             let ack_code = if seq_gap || desynced {
                 desynced = true;
                 staged = None;
+                chunk_rx = None;
                 apps.clear();
                 rx_chunks.clear();
                 publish_app_summaries(ack_ptr, &apps);
@@ -554,11 +575,57 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 ACK_ERR_STALE_SEQ
             } else {
                 match cap.op {
+                    DEPLOY_OP_CHUNK => {
+                        let offset = cap.target_seq as usize;
+                        let total_len = cap.target_version as usize;
+                        let app_bytes = &deploy_name_buf[..cap.app_len];
+                        if cap.app_len == 0
+                            || !is_valid_app_name(app_bytes)
+                            || cap.bundle_len == 0
+                            || cap.bundle_len > DEPLOY_SHM_MAX_BUNDLE
+                            || total_len <= DEPLOY_SHM_MAX_BUNDLE
+                            || total_len > MAX_APP_BUNDLE_BYTES
+                            || offset.checked_add(cap.bundle_len).is_none_or(|e| e > total_len)
+                        {
+                            chunk_rx = None;
+                            ACK_ERR_PARSE
+                        } else if offset == 0 {
+                            staged = None;
+                            chunk_rx = None;
+                            let mut buf = Vec::new();
+                            if buf.try_reserve_exact(total_len).is_err() {
+                                ACK_ERR_BUDGET
+                            } else if let Ok(app_str) = core::str::from_utf8(app_bytes) {
+                                buf.extend_from_slice(&deploy_bundle_buf[..cap.bundle_len]);
+                                chunk_rx = Some(ChunkRx {
+                                    app: String::from(app_str),
+                                    total_len,
+                                    buf,
+                                });
+                                ACK_OK
+                            } else {
+                                ACK_ERR_PARSE
+                            }
+                        } else if let Some(rx) = chunk_rx.as_mut()
+                            && rx.app.as_bytes() == app_bytes
+                            && rx.total_len == total_len
+                            && rx.buf.len() == offset
+                        {
+                            rx.buf.extend_from_slice(&deploy_bundle_buf[..cap.bundle_len]);
+                            ACK_OK
+                        } else {
+                            chunk_rx = None;
+                            ACK_ERR_PARSE
+                        }
+                    }
                     DEPLOY_OP_PREPARE => {
                         staged = None;
-                        if cap.app_len == 0 || cap.bundle_len == 0 {
+                        if cap.app_len == 0 {
+                            chunk_rx = None;
                             ACK_ERR_PARSE
-                        } else {
+                        } else if cap.bundle_len > 0 {
+                            // Fast single-shot path (`<= DEPLOY_SHM_MAX_BUNDLE`).
+                            chunk_rx = None;
                             match prepare_deploy(
                                 worker_id,
                                 cap.seq,
@@ -566,6 +633,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                                 &deploy_pubkey,
                                 &deploy_name_buf[..cap.app_len],
                                 &deploy_bundle_buf[..cap.bundle_len],
+                                None,
                                 &apps,
                             ) {
                                 Ok(st) => {
@@ -574,9 +642,37 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                                 }
                                 Err(code) => code,
                             }
+                        } else if let Some(rx) = chunk_rx.take()
+                            && rx.app.as_bytes() == &deploy_name_buf[..cap.app_len]
+                            && rx.buf.len() == rx.total_len
+                            && (rx.total_len as u64) == cap.target_seq
+                        {
+                            // Chunked multi-MiB path: `rx.buf` is moved in and dropped IMMEDIATELY
+                            // after `Module::deserialize` (before any `GuestInstance::instantiate`)
+                            // so EL1 unmaps the 4 MiB buffer before Wasm linear memories allocate!
+                            match prepare_deploy(
+                                worker_id,
+                                cap.seq,
+                                &engine,
+                                &deploy_pubkey,
+                                &deploy_name_buf[..cap.app_len],
+                                &[],
+                                Some(rx.buf),
+                                &apps,
+                            ) {
+                                Ok(st) => {
+                                    staged = Some(st);
+                                    ACK_OK
+                                }
+                                Err(code) => code,
+                            }
+                        } else {
+                            chunk_rx = None;
+                            ACK_ERR_PARSE
                         }
                     }
                     DEPLOY_OP_COMMIT => {
+                        chunk_rx = None;
                         let target_app = &deploy_name_buf[..cap.app_len];
                         let matches_staged = staged.as_ref().is_some_and(|st| {
                             st.prepare_seq == cap.target_seq
@@ -627,6 +723,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                         }
                     }
                     DEPLOY_OP_ABORT => {
+                        chunk_rx = None;
                         let target_app = &deploy_name_buf[..cap.app_len];
                         let should_drop = cap.target_seq == 0
                             || staged.as_ref().is_some_and(|st| {
@@ -843,7 +940,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             user::yield_now();
             continue;
         }
-        if (unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } & 1) == 1 {
+        if unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } != last_deploy_seq {
             user::yield_now();
             continue;
         }
@@ -871,17 +968,28 @@ fn prepare_deploy(
     engine: &Engine,
     pubkey: &[u8; 32],
     app_bytes: &[u8],
-    local_bundle: &[u8],
+    inline_bundle: &[u8],
+    chunk_buf: Option<Vec<u8>>,
     apps: &BTreeMap<String, AppSlot>,
 ) -> Result<StagedDeploy, u32> {
     if !is_valid_app_name(app_bytes) {
         return Err(ACK_ERR_PARSE);
     }
     let app_name = core::str::from_utf8(app_bytes).map_err(|_| ACK_ERR_PARSE)?;
+    let first8 = chunk_buf.as_deref().unwrap_or(inline_bundle);
 
-    if local_bundle.starts_with(APP_BUNDLE_MAGIC) {
-        prepare_alkrap01(worker_id, prepare_seq, engine, pubkey, app_name, local_bundle, apps)
-    } else if local_bundle.starts_with(b"ALKRWM01") {
+    if first8.starts_with(APP_BUNDLE_MAGIC) {
+        prepare_alkrap01(
+            worker_id,
+            prepare_seq,
+            engine,
+            pubkey,
+            app_name,
+            inline_bundle,
+            chunk_buf,
+            apps,
+        )
+    } else if first8.starts_with(b"ALKRWM01") {
         prepare_alkrwm01(
             worker_id,
             prepare_seq,
@@ -889,7 +997,8 @@ fn prepare_deploy(
             pubkey,
             app_name,
             app_bytes,
-            local_bundle,
+            inline_bundle,
+            chunk_buf,
             apps,
         )
     } else {
@@ -897,107 +1006,130 @@ fn prepare_deploy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_alkrap01(
     worker_id: u64,
     prepare_seq: u64,
     engine: &Engine,
     pubkey: &[u8; 32],
     app_name: &str,
-    local_bundle: &[u8],
+    inline_bundle: &[u8],
+    chunk_buf: Option<Vec<u8>>,
     apps: &BTreeMap<String, AppSlot>,
 ) -> Result<StagedDeploy, u32> {
-    let parsed = parse_app_bundle(local_bundle).map_err(|_| ACK_ERR_PARSE)?;
-    if parsed.manifest.app_name != app_name {
-        return Err(ACK_ERR_PARSE);
-    }
-    if parsed.manifest.pulley_abi_hash != PULLEY_ABI_HASH {
-        uprintln!(
-            "EL0[wasm-worker-{worker_id}]: rejected ALKRAP01 '{app_name}' pulley_abi_hash mismatch"
-        );
-        return Err(ACK_ERR_ABI);
-    }
-    if !verify_app_manifest(pubkey, parsed.sig, parsed.manifest_bytes) {
-        uprintln!("EL0[wasm-worker-{worker_id}]: rejected unsigned/tampered ALKRAP01 '{app_name}'");
-        return Err(ACK_ERR_SIG);
-    }
-    if parsed.manifest.modules.len() != parsed.modules.len()
-        || parsed.modules.len() > MAX_APP_MODULES
-    {
-        return Err(ACK_ERR_PARSE);
-    }
-    for (meta, blob) in parsed.manifest.modules.iter().zip(parsed.modules.iter()) {
-        if sha256_bytes(blob) != meta.cwasm_sha256 {
-            uprintln!("EL0[wasm-worker-{worker_id}]: rejected ALKRAP01 '{app_name}' module SHA-256 mismatch");
+    let chunk_kib = chunk_buf
+        .as_ref()
+        .map_or(0u32, |v| v.capacity().div_ceil(1024) as u32);
+    let (manifest, new_format, body_sha256, new_cwasm_kib, modules) = {
+        let local_bundle = chunk_buf.as_deref().unwrap_or(inline_bundle);
+        let parsed = parse_app_bundle(local_bundle).map_err(|_| ACK_ERR_PARSE)?;
+        if parsed.manifest.app_name != app_name {
+            return Err(ACK_ERR_PARSE);
+        }
+        if parsed.manifest.pulley_abi_hash != PULLEY_ABI_HASH {
+            uprintln!(
+                "EL0[wasm-worker-{worker_id}]: rejected ALKRAP01 '{app_name}' pulley_abi_hash mismatch"
+            );
+            return Err(ACK_ERR_ABI);
+        }
+        if !verify_app_manifest(pubkey, parsed.sig, parsed.manifest_bytes) {
+            uprintln!("EL0[wasm-worker-{worker_id}]: rejected unsigned/tampered ALKRAP01 '{app_name}'");
             return Err(ACK_ERR_SIG);
         }
-    }
-    if validate_manifest(&parsed.manifest).is_err() {
-        return Err(ACK_ERR_LIMITS);
-    }
-
-    let body_sha256 = sha256_bytes(parsed.manifest_bytes);
-    let new_format = if parsed.manifest.format_version == APP_MANIFEST_FORMAT_V2 {
-        APP_FORMAT_AP02
-    } else {
-        APP_FORMAT_AP01
-    };
-    if let Some(existing) = apps.get(app_name) {
-        if new_format < existing.format {
-            uprintln!(
-                "EL0[wasm-worker-{worker_id}]: rejected format downgrade for '{app_name}' ({new_format} < {})",
-                existing.format
-            );
-            return Err(ACK_ERR_DOWNGRADE);
-        }
-        if parsed.manifest.version == existing.version
-            && existing.format == new_format
-            && existing.body_sha256 == body_sha256
+        if parsed.manifest.modules.len() != parsed.modules.len()
+            || parsed.modules.len() > MAX_APP_MODULES
         {
-            return Ok(StagedDeploy {
-                prepare_seq,
-                app_name: String::from(app_name),
-                version: parsed.manifest.version,
-                action: StagedAction::Noop,
-            });
+            return Err(ACK_ERR_PARSE);
         }
-        if parsed.manifest.version <= existing.version {
-            uprintln!(
-                "EL0[wasm-worker-{worker_id}]: rejected downgrade/replay for '{app_name}' (v{} <= v{})",
-                parsed.manifest.version,
-                existing.version
-            );
-            return Err(ACK_ERR_STALE_VER);
+        let mut total_cwasm_bytes = 0usize;
+        for (meta, blob) in parsed.manifest.modules.iter().zip(parsed.modules.iter()) {
+            if sha256_bytes(blob) != meta.cwasm_sha256 {
+                uprintln!("EL0[wasm-worker-{worker_id}]: rejected ALKRAP01 '{app_name}' module SHA-256 mismatch");
+                return Err(ACK_ERR_SIG);
+            }
+            total_cwasm_bytes = total_cwasm_bytes.saturating_add(blob.len());
         }
-    } else if apps.len() >= MAX_USER_APPS {
-        return Err(ACK_ERR_BUDGET);
-    }
+        if validate_manifest(&parsed.manifest).is_err() {
+            return Err(ACK_ERR_LIMITS);
+        }
 
-    // Pre-deserialize per-app AND worker-wide aggregate Wasm memory budget check
-    // (old app + staged deploy coexist during 2PC PREPARE inside EL1's 24 MiB anon quota).
-    let total_mem_kib: u32 = parsed
-        .manifest
-        .objects
-        .iter()
-        .try_fold(0u32, |acc, o| acc.checked_add(o.limits.max_memory_kib))
-        .ok_or(ACK_ERR_BUDGET)?;
-    if total_mem_kib > OS_MAX_APP_TOTAL_MEM_KIB
-        || worker_total_mem_kib(apps)
-            .checked_add(total_mem_kib)
-            .is_none_or(|sum| sum > WORKER_MAX_TOTAL_WASM_MEM_KIB)
-    {
-        return Err(ACK_ERR_BUDGET);
-    }
+        let body_sha256 = sha256_bytes(parsed.manifest_bytes);
+        let new_format = if parsed.manifest.format_version == APP_MANIFEST_FORMAT_V2 {
+            APP_FORMAT_AP02
+        } else {
+            APP_FORMAT_AP01
+        };
+        if let Some(existing) = apps.get(app_name) {
+            if new_format < existing.format {
+                uprintln!(
+                    "EL0[wasm-worker-{worker_id}]: rejected format downgrade for '{app_name}' ({new_format} < {})",
+                    existing.format
+                );
+                return Err(ACK_ERR_DOWNGRADE);
+            }
+            if parsed.manifest.version == existing.version
+                && existing.format == new_format
+                && existing.body_sha256 == body_sha256
+            {
+                return Ok(StagedDeploy {
+                    prepare_seq,
+                    app_name: String::from(app_name),
+                    version: parsed.manifest.version,
+                    action: StagedAction::Noop,
+                });
+            }
+            if parsed.manifest.version <= existing.version {
+                uprintln!(
+                    "EL0[wasm-worker-{worker_id}]: rejected downgrade/replay for '{app_name}' (v{} <= v{})",
+                    parsed.manifest.version,
+                    existing.version
+                );
+                return Err(ACK_ERR_STALE_VER);
+            }
+        } else if apps.len() >= MAX_USER_APPS {
+            return Err(ACK_ERR_BUDGET);
+        }
 
-    // Safety: Every `.cwasm` blob's SHA-256 is bound inside `ManifestBody`, whose Ed25519
-    // signature and `pulley_abi_hash` were just verified on a private heap copy!
-    let mut modules: Vec<Module> = Vec::with_capacity(parsed.modules.len());
-    for blob in &parsed.modules {
-        let m = unsafe { Module::deserialize(engine, blob) }.map_err(|_| {
-            uprintln!("EL0[wasm-worker-{worker_id}]: ALKRAP01 '{app_name}' deserialize failed");
-            ACK_ERR_ABI
-        })?;
-        modules.push(m);
-    }
+        // Pre-deserialize per-app AND worker-wide aggregate budget check covering BOTH peaks:
+        //  1) Deserialize peak: `live_budget + chunk_buf + 1.5x new_cwasm`
+        //  2) Instantiate peak (after `chunk_buf` is unmapped): `live_budget + 1.5x new_cwasm + new_mem`
+        let total_mem_kib: u32 = parsed
+            .manifest
+            .objects
+            .iter()
+            .try_fold(0u32, |acc, o| acc.checked_add(o.limits.max_memory_kib))
+            .ok_or(ACK_ERR_BUDGET)?;
+        let new_cwasm_kib = total_cwasm_bytes.div_ceil(1024) as u32;
+        let new_deser_kib = new_cwasm_kib.saturating_mul(3) / 2;
+        let live_budget = worker_total_budget_kib(apps);
+        let deser_peak = live_budget
+            .checked_add(chunk_kib)
+            .and_then(|v| v.checked_add(new_deser_kib));
+        let inst_peak = live_budget
+            .checked_add(new_deser_kib)
+            .and_then(|v| v.checked_add(total_mem_kib));
+        if total_mem_kib > OS_MAX_APP_TOTAL_MEM_KIB
+            || deser_peak.is_none_or(|sum| sum > WORKER_MAX_TOTAL_BUDGET_KIB)
+            || inst_peak.is_none_or(|sum| sum > WORKER_MAX_TOTAL_BUDGET_KIB)
+        {
+            return Err(ACK_ERR_BUDGET);
+        }
+
+        // Safety: Every `.cwasm` blob's SHA-256 is bound inside `ManifestBody`, whose Ed25519
+        // signature and `pulley_abi_hash` were just verified on a private heap copy!
+        let mut modules: Vec<Module> = Vec::with_capacity(parsed.modules.len());
+        for blob in &parsed.modules {
+            let m = unsafe { Module::deserialize(engine, blob) }.map_err(|_| {
+                uprintln!("EL0[wasm-worker-{worker_id}]: ALKRAP01 '{app_name}' deserialize failed");
+                ACK_ERR_ABI
+            })?;
+            modules.push(m);
+        }
+        (parsed.manifest, new_format, body_sha256, new_cwasm_kib, modules)
+    };
+    // Immediately unmap any multi-MiB chunk reassembly buffer back to EL1 BEFORE instantiating
+    // any guest linear memory!
+    drop(chunk_buf);
 
     // Instantiate EVERY declared object in its own isolated Store and run its healthcheck.
     let obj_max_io = if new_format == APP_FORMAT_AP02 {
@@ -1005,8 +1137,8 @@ fn prepare_alkrap01(
     } else {
         MAX_ACTOR_IO_LEN
     };
-    let mut objects: Vec<LiveObject> = Vec::with_capacity(parsed.manifest.objects.len());
-    for spec in &parsed.manifest.objects {
+    let mut objects: Vec<LiveObject> = Vec::with_capacity(manifest.objects.len());
+    for spec in &manifest.objects {
         let module_idx = usize::from(spec.module_idx);
         let module = modules.get(module_idx).ok_or(ACK_ERR_PARSE)?;
         let (step_name, health_name) = export_names(&spec.export);
@@ -1032,7 +1164,7 @@ fn prepare_alkrap01(
             uprintln!(
                 "EL0[wasm-worker-{worker_id}]: ALKRAP01 '{app_name}.{}' v{} failed healthcheck -- rolled back",
                 spec.name,
-                parsed.manifest.version
+                manifest.version
             );
             return Err(ACK_ERR_HEALTHCHECK);
         }
@@ -1051,11 +1183,12 @@ fn prepare_alkrap01(
     Ok(StagedDeploy {
         prepare_seq,
         app_name: String::from(app_name),
-        version: parsed.manifest.version,
+        version: manifest.version,
         action: StagedAction::Swap(AppSlot {
-            version: parsed.manifest.version,
+            version: manifest.version,
             format: new_format,
             body_sha256,
+            cwasm_kib: new_cwasm_kib,
             modules,
             objects,
             reqs: 0,
@@ -1072,58 +1205,75 @@ fn prepare_alkrwm01(
     pubkey: &[u8; 32],
     app_name: &str,
     app_bytes: &[u8],
-    local_bundle: &[u8],
+    inline_bundle: &[u8],
+    chunk_buf: Option<Vec<u8>>,
     apps: &BTreeMap<String, AppSlot>,
 ) -> Result<StagedDeploy, u32> {
-    let parsed = parse_deploy_bundle(local_bundle).ok_or(ACK_ERR_PARSE)?;
-    let ver = u64::from(parsed.version);
-    if ver == 0 {
-        return Err(ACK_ERR_PARSE);
-    }
-    if !verify_deploy_signature(pubkey, app_bytes, parsed.version, parsed.sig, parsed.cwasm) {
-        uprintln!("EL0[wasm-worker-{worker_id}]: rejected unsigned/tampered ALKRWM01 '{app_name}'");
-        return Err(ACK_ERR_SIG);
-    }
-    let body_sha256 = sha256_bytes(parsed.cwasm);
-
-    if let Some(existing) = apps.get(app_name) {
-        if existing.format > APP_FORMAT_WM01 {
-            uprintln!(
-                "EL0[wasm-worker-{worker_id}]: rejected format downgrade to ALKRWM01 for '{app_name}'"
-            );
-            return Err(ACK_ERR_DOWNGRADE);
+    let chunk_kib = chunk_buf
+        .as_ref()
+        .map_or(0u32, |v| v.capacity().div_ceil(1024) as u32);
+    let (ver, body_sha256, new_cwasm_kib, module) = {
+        let local_bundle = chunk_buf.as_deref().unwrap_or(inline_bundle);
+        let parsed = parse_deploy_bundle(local_bundle).ok_or(ACK_ERR_PARSE)?;
+        let ver = u64::from(parsed.version);
+        if ver == 0 {
+            return Err(ACK_ERR_PARSE);
         }
-        if ver == existing.version && existing.body_sha256 == body_sha256 {
-            return Ok(StagedDeploy {
-                prepare_seq,
-                app_name: String::from(app_name),
-                version: ver,
-                action: StagedAction::Noop,
-            });
+        if !verify_deploy_signature(pubkey, app_bytes, parsed.version, parsed.sig, parsed.cwasm) {
+            uprintln!("EL0[wasm-worker-{worker_id}]: rejected unsigned/tampered ALKRWM01 '{app_name}'");
+            return Err(ACK_ERR_SIG);
         }
-        if ver <= existing.version {
-            uprintln!(
-                "EL0[wasm-worker-{worker_id}]: rejected downgrade/replay for '{app_name}' (v{ver} <= v{})",
-                existing.version
-            );
-            return Err(ACK_ERR_STALE_VER);
+        let body_sha256 = sha256_bytes(parsed.cwasm);
+
+        if let Some(existing) = apps.get(app_name) {
+            if existing.format > APP_FORMAT_WM01 {
+                uprintln!(
+                    "EL0[wasm-worker-{worker_id}]: rejected format downgrade to ALKRWM01 for '{app_name}'"
+                );
+                return Err(ACK_ERR_DOWNGRADE);
+            }
+            if ver == existing.version && existing.body_sha256 == body_sha256 {
+                return Ok(StagedDeploy {
+                    prepare_seq,
+                    app_name: String::from(app_name),
+                    version: ver,
+                    action: StagedAction::Noop,
+                });
+            }
+            if ver <= existing.version {
+                uprintln!(
+                    "EL0[wasm-worker-{worker_id}]: rejected downgrade/replay for '{app_name}' (v{ver} <= v{})",
+                    existing.version
+                );
+                return Err(ACK_ERR_STALE_VER);
+            }
+        } else if apps.len() >= MAX_USER_APPS {
+            return Err(ACK_ERR_BUDGET);
         }
-    } else if apps.len() >= MAX_USER_APPS {
-        return Err(ACK_ERR_BUDGET);
-    }
 
-    if worker_total_mem_kib(apps)
-        .checked_add(USER_MAX_MEM_KIB)
-        .is_none_or(|sum| sum > WORKER_MAX_TOTAL_WASM_MEM_KIB)
-    {
-        return Err(ACK_ERR_BUDGET);
-    }
+        let new_cwasm_kib = parsed.cwasm.len().div_ceil(1024) as u32;
+        let new_deser_kib = new_cwasm_kib.saturating_mul(3) / 2;
+        let live_budget = worker_total_budget_kib(apps);
+        let deser_peak = live_budget
+            .checked_add(chunk_kib)
+            .and_then(|v| v.checked_add(new_deser_kib));
+        let inst_peak = live_budget
+            .checked_add(new_deser_kib)
+            .and_then(|v| v.checked_add(USER_MAX_MEM_KIB));
+        if deser_peak.is_none_or(|sum| sum > WORKER_MAX_TOTAL_BUDGET_KIB)
+            || inst_peak.is_none_or(|sum| sum > WORKER_MAX_TOTAL_BUDGET_KIB)
+        {
+            return Err(ACK_ERR_BUDGET);
+        }
 
-    // Safety: `parsed.cwasm` was cryptographically signed by `deploy.pub`.
-    let module = unsafe { Module::deserialize(engine, parsed.cwasm) }.map_err(|_| {
-        uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' deserialize failed");
-        ACK_ERR_ABI
-    })?;
+        // Safety: `parsed.cwasm` was cryptographically signed by `deploy.pub`.
+        let module = unsafe { Module::deserialize(engine, parsed.cwasm) }.map_err(|_| {
+            uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' deserialize failed");
+            ACK_ERR_ABI
+        })?;
+        (ver, body_sha256, new_cwasm_kib, module)
+    };
+    drop(chunk_buf);
     let limits = ObjectLimits {
         max_fuel: USER_STEP_FUEL,
         max_memory_kib: USER_MAX_MEM_KIB,
@@ -1170,6 +1320,7 @@ fn prepare_alkrwm01(
             version: ver,
             format: APP_FORMAT_WM01,
             body_sha256,
+            cwasm_kib: new_cwasm_kib,
             modules,
             objects,
             reqs: 0,

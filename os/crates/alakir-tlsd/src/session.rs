@@ -7,8 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use alakir_os_abi::{
-    FmtBuf, HttpRespParse, MAX_EGRESS_BODY_LEN, encode_egress_done, find_http_header_end,
-    parse_http_response, write_http_response_head,
+    FmtBuf, HttpRespHeadParse, HttpRespParse, MAX_APP_BUNDLE_BYTES, MAX_EGRESS_BODY_LEN,
+    MAX_HTTP_HEADER_BYTES, encode_egress_done, find_http_header_end, parse_http_response,
+    parse_http_response_head_info, write_http_response_head,
 };
 use alakir_ring::{
     NetSqProducer, Producer, RingErr, TLS_RING_CAP, TlsNetRec,
@@ -27,18 +28,23 @@ use crate::TAG;
 pub(crate) const MAX_TLS_SESSIONS: usize = 16;
 pub(crate) const MAX_ADMIN_SESSIONS: usize = 2; // Cap admin slots so admin traffic can never starve :9000 Raft peers
 pub(crate) const MAX_CIPHER_BUF: usize = 36 * 1024; // >= 2x RFC 8446 max record (16,645 B) + headroom
+/// Initial per-connection TCP TX credit (`< 28 KiB` `netd` `tls_tx` socket buffer), replenished
+/// via `TLS_NET_TX_ACK` as TCP ACKs drain `netd`'s send queue.
+pub(crate) const INITIAL_TLS_TX_CREDIT: usize = 20 * 1024;
 pub(crate) const MAX_PLAIN_BUF: usize = 16 * 1024;
 pub(crate) const MAX_EGRESS_PLAIN_BUF: usize = 28 * 1024; // Fits 24 KiB S3 response body + headers
+pub(crate) const MAX_BUNDLE_S3_PLAIN_BUF: usize = MAX_APP_BUNDLE_BYTES + MAX_HTTP_HEADER_BYTES;
 pub(crate) const MAX_TLS_TX_PLAIN_CHUNK: usize = 3800; // Always fits inside 4 KiB rustls scratch + AEAD tag
 pub(crate) const MAX_ADMIN_HEADER_BYTES: usize = 2048;
 /// Initial pre-header `rx_plain` cap for `ServerAdmin`: fits 1 full 16 KiB TLS 1.3 record + headers
-/// before headers are parsed, preventing pre-header memory amplification on the 4 MiB `tlsd` heap.
+/// before headers are parsed, preventing pre-header memory amplification on the `tlsd` heap.
 pub(crate) const INITIAL_ADMIN_PLAIN_CAP: usize = 18 * 1024;
 pub(crate) const MAX_TX_PLAIN_QUEUE: usize = 8;
 pub(crate) const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const ADMIN_REQ_TIMEOUT_MS: u64 = 10_000;
-pub(crate) const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 40_000;
+pub(crate) const ADMIN_DEPLOY_SESSION_TIMEOUT_MS: u64 = 75_000;
 pub(crate) const EGRESS_TIMEOUT_MS: u64 = 3_500;
+pub(crate) const BUNDLE_S3_TIMEOUT_MS: u64 = 20_000;
 pub(crate) const PEER_FRAME_HDR: usize = 4; // [b'A', b'R', len_lo, len_hi] (sender authenticated via X.509 SAN!)
 
 // S3 SigV4 credentials live strictly inside Ring-3 `tlsd` (zero S3 secrets in `netd`/`wasm-sys`/Wasm).
@@ -74,11 +80,18 @@ pub(crate) fn node_dns_name(node_id: u64) -> Option<&'static str> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum S3BundleOp {
+    Put,
+    Get,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsRole {
     ServerPeer,
     ClientPeer { remote_node: u64 },
     ServerAdmin,
     ClientEgress { host_io_id: u64 },
+    ClientS3Bundle { op: S3BundleOp },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,9 +115,13 @@ pub(crate) struct TlsSession {
     pub(crate) created_ms: u64,
     pub(crate) rx_cipher: Vec<u8>,
     pub(crate) tx_cipher: VecDeque<u8>,
+    pub(crate) tx_credit: usize,
     pub(crate) rx_plain: Vec<u8>,
     pub(crate) rx_plain_cap: usize,
     pub(crate) tx_plain: VecDeque<Vec<u8>>,
+    /// Zero-copy streaming body source for multi-MiB S3 bundle PUTs (`(body, next_off)`).
+    pub(crate) tx_stream: Option<(Vec<u8>, usize)>,
+    pub(crate) s3_rx_reserved: bool,
     pub(crate) admin_headers_checked: bool,
     pub(crate) admin_req_sent: bool,
     pub(crate) egress_replied: bool,
@@ -133,9 +150,12 @@ impl TlsSession {
             created_ms: now_ms,
             rx_cipher: Vec::new(),
             tx_cipher: VecDeque::new(),
+            tx_credit: INITIAL_TLS_TX_CREDIT,
             rx_plain: Vec::new(),
             rx_plain_cap,
             tx_plain,
+            tx_stream: None,
+            s3_rx_reserved: false,
             admin_headers_checked: false,
             admin_req_sent: false,
             egress_replied: false,
@@ -214,6 +234,52 @@ impl TlsSession {
         ))
     }
 
+    pub(crate) fn new_client_s3_bundle(
+        conn_id: u64,
+        op: S3BundleOp,
+        sni: &str,
+        cfg: Arc<ClientConfig>,
+        http_head: Vec<u8>,
+        body_stream: Option<Vec<u8>>,
+        now_ms: u64,
+    ) -> Option<Self> {
+        let server_name = ServerName::try_from(sni).ok()?.to_owned();
+        let conn = UnbufferedClientConnection::new(cfg, server_name).ok()?;
+        let mut tx_plain = VecDeque::new();
+        for chunk in http_head.chunks(MAX_TLS_TX_PLAIN_CHUNK) {
+            tx_plain.push_back(chunk.to_vec());
+        }
+        // Start S3 bundle GET with `INITIAL_ADMIN_PLAIN_CAP` (18 KiB) until response headers are
+        // strictly parsed and `Content-Length` is validated, preventing pre-header OOM amplification.
+        let rx_cap = if op == S3BundleOp::Get {
+            INITIAL_ADMIN_PLAIN_CAP
+        } else {
+            MAX_EGRESS_PLAIN_BUF
+        };
+        let mut sess = Self::new_base(
+            conn_id,
+            TlsRole::ClientS3Bundle { op },
+            TlsConn::Client(conn),
+            true,
+            rx_cap,
+            tx_plain,
+            now_ms,
+        );
+        if let Some(body) = body_stream
+            && !body.is_empty()
+        {
+            sess.tx_stream = Some((body, 0));
+        }
+        Some(sess)
+    }
+
+    /// Immediately drop all pending TX plaintext, streaming body, and ciphertext buffers.
+    pub(crate) fn abort_tx(&mut self) {
+        self.tx_stream = None;
+        self.tx_plain.clear();
+        self.tx_cipher.clear();
+    }
+
     /// Queue an HTTP/1.1 admin response (chunked into <=3800 B TLS records) and mark for close.
     pub(crate) fn queue_admin_reply(&mut self, status: u16, body: &[u8]) {
         let resp = format_http_response(status, body);
@@ -249,7 +315,7 @@ impl TlsSession {
                 self.authed = Some(AuthedPeer::Node(remote_node));
                 true
             }
-            TlsRole::ClientEgress { .. } => {
+            TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. } => {
                 // Client already verified server SAN (`s3.alakir.internal`) against Cluster CA.
                 self.authed = Some(AuthedPeer::Egress);
                 true
@@ -304,10 +370,32 @@ impl TlsSession {
             if self.tx_cipher.len() + scratch.len() > MAX_CIPHER_BUF {
                 return;
             }
+            // Refill at most one <=3800 B TLS chunk from `tx_stream` on demand (zero 4 MiB copy!).
+            if self.authed.is_some()
+                && self.tx_plain.is_empty()
+                && let Some((ref buf, ref mut off)) = self.tx_stream
+            {
+                if *off < buf.len() {
+                    let end = (*off + MAX_TLS_TX_PLAIN_CHUNK).min(buf.len());
+                    let mut chunk = Vec::new();
+                    if chunk.try_reserve_exact(end - *off).is_err() {
+                        self.closing = true;
+                        self.abort_tx();
+                        return;
+                    }
+                    chunk.extend_from_slice(&buf[*off..end]);
+                    self.tx_plain.push_back(chunk);
+                    *off = end;
+                }
+                if *off >= buf.len() {
+                    self.tx_stream = None;
+                }
+            }
             let authed = self.authed.is_some();
             let max_plain_buf = self.rx_plain_cap;
             let want_close_notify = self.close_after_tx
                 && self.tx_plain.is_empty()
+                && self.tx_stream.is_none()
                 && !self.close_notify_sent
                 && authed;
             let step = match &mut self.conn {
@@ -346,11 +434,59 @@ impl TlsSession {
                 }
             }
             if step.close {
-                if !matches!(self.role, TlsRole::ClientEgress { .. }) {
+                if !matches!(
+                    self.role,
+                    TlsRole::ClientEgress { .. } | TlsRole::ClientS3Bundle { .. }
+                ) {
                     self.rx_plain.clear();
                 }
                 self.closing = true;
                 return;
+            }
+            // For multi-MiB S3 bundle GETs, enforce strict 4 KiB header cap BEFORE raising `rx_plain_cap`
+            // from 18 KiB, and pre-reserve exact `hdr_end + Content-Length` on HTTP 200 so `Vec` growth
+            // never doubles 4 MiB -> 8 MiB or panics on OOM.
+            if matches!(
+                self.role,
+                TlsRole::ClientS3Bundle {
+                    op: S3BundleOp::Get
+                }
+            ) && !self.s3_rx_reserved
+                && (find_http_header_end(&self.rx_plain).is_some()
+                    || self.rx_plain.len() > MAX_HTTP_HEADER_BYTES)
+            {
+                match parse_http_response_head_info(&self.rx_plain, MAX_APP_BUNDLE_BYTES) {
+                    HttpRespHeadParse::Head {
+                        status: 200,
+                        hdr_end,
+                        content_len: Some(cl),
+                    } if (1..=MAX_APP_BUNDLE_BYTES).contains(&cl) => {
+                        let need = hdr_end.saturating_add(cl);
+                        let extra = need.saturating_sub(self.rx_plain.len());
+                        if need > MAX_BUNDLE_S3_PLAIN_BUF
+                            || self.rx_plain.try_reserve_exact(extra).is_err()
+                        {
+                            self.rx_plain.clear();
+                            self.closing = true;
+                            return;
+                        }
+                        self.rx_plain_cap = need;
+                        self.s3_rx_reserved = true;
+                    }
+                    HttpRespHeadParse::Head { status, .. } if status != 200 => {
+                        // Allow small error responses (`403`/`404`/`500`) to complete inside 18 KiB
+                        // so `BootReloadState` sees the exact HTTP status code.
+                        self.s3_rx_reserved = true;
+                    }
+                    HttpRespHeadParse::Incomplete
+                        if self.rx_plain.len() <= MAX_HTTP_HEADER_BYTES => {}
+                    _ => {
+                        // Reject 200 without valid non-zero Content-Length, >4 KiB headers, or malformed head.
+                        self.rx_plain.clear();
+                        self.closing = true;
+                        return;
+                    }
+                }
             }
             if step.verify_peer && !self.verify_peer_identity(self_node_id) {
                 uprintln!("{TAG}: rejected peer with unauthorized certificate SAN");
@@ -408,8 +544,13 @@ fn step_tls_records<Data>(
         Ok(ConnectionState::EncodeTlsData(mut enc)) => {
             // Caller already guaranteed `tx_cipher.len() + scratch.len() <= MAX_CIPHER_BUF`.
             if let Ok(n) = enc.encode(scratch) {
-                tx_cipher.extend(&scratch[..n]);
-                out.progressed = true;
+                if tx_cipher.try_reserve(n).is_err() {
+                    out.close = true;
+                    out.stop = true;
+                } else {
+                    tx_cipher.extend(&scratch[..n]);
+                    out.progressed = true;
+                }
             } else {
                 out.close = true;
                 out.stop = true;
@@ -422,9 +563,14 @@ fn step_tls_records<Data>(
                 && tx_cipher.len() + front.len() + 64 <= MAX_CIPHER_BUF
                 && let Ok(n) = app.encrypt(front, scratch)
             {
-                tx_cipher.extend(&scratch[..n]);
-                let _ = tx_plain.pop_front();
-                out.progressed = true;
+                if tx_cipher.try_reserve(n).is_err() {
+                    out.close = true;
+                    out.stop = true;
+                } else {
+                    tx_cipher.extend(&scratch[..n]);
+                    let _ = tx_plain.pop_front();
+                    out.progressed = true;
+                }
             }
             tx.done();
             out.progressed = true;
@@ -436,10 +582,29 @@ fn step_tls_records<Data>(
             while let Some(res) = rd.next_record() {
                 match res {
                     Ok(rec) => {
-                        if rx_plain.len() + rec.payload.len() > max_plain_buf {
+                        let Some(needed) = rx_plain.len().checked_add(rec.payload.len()) else {
                             out.close = true;
                             out.stop = true;
                             break;
+                        };
+                        if needed > max_plain_buf {
+                            out.close = true;
+                            out.stop = true;
+                            break;
+                        }
+                        if needed > rx_plain.capacity() {
+                            let target_cap = needed
+                                .checked_next_power_of_two()
+                                .unwrap_or(max_plain_buf)
+                                .min(max_plain_buf);
+                            if rx_plain
+                                .try_reserve_exact(target_cap.saturating_sub(rx_plain.len()))
+                                .is_err()
+                            {
+                                out.close = true;
+                                out.stop = true;
+                                break;
+                            }
                         }
                         rx_plain.extend_from_slice(rec.payload);
                         out.progressed = true;
@@ -463,9 +628,14 @@ fn step_tls_records<Data>(
                 } else {
                     match wt.encrypt(front, scratch) {
                         Ok(n) => {
-                            tx_cipher.extend(&scratch[..n]);
-                            let _ = tx_plain.pop_front();
-                            out.progressed = true;
+                            if tx_cipher.try_reserve(n).is_err() {
+                                out.close = true;
+                                out.stop = true;
+                            } else {
+                                tx_cipher.extend(&scratch[..n]);
+                                let _ = tx_plain.pop_front();
+                                out.progressed = true;
+                            }
                         }
                         Err(EncryptError::InsufficientSize(_)) => {
                             out.stop = true;
@@ -477,7 +647,9 @@ fn step_tls_records<Data>(
                     }
                 }
             } else if want_close_notify {
-                if let Ok(n) = wt.queue_close_notify(scratch) {
+                if let Ok(n) = wt.queue_close_notify(scratch)
+                    && tx_cipher.try_reserve(n).is_ok()
+                {
                     tx_cipher.extend(&scratch[..n]);
                 }
                 out.sent_close_notify = true;
@@ -559,8 +731,72 @@ pub(crate) fn try_parse_http_response(buf: &[u8], eof: bool) -> Option<(u16, Vec
     }
 }
 
-/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request.
-pub(crate) fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+/// Zero-copy in-place HTTP/1.x response parser for multi-MiB S3 bundle downloads (`max_body = MAX_APP_BUNDLE_BYTES`).
+/// Drains the response header in-place from `rx_plain` so a 4 MiB bundle is never duplicated!
+pub(crate) fn try_take_http_response_in_place(
+    rx_plain: &mut Vec<u8>,
+    eof: bool,
+    max_body: usize,
+) -> Option<(u16, Vec<u8>)> {
+    let (status, hdr_end, cl_opt) = match parse_http_response_head_info(rx_plain, max_body) {
+        HttpRespHeadParse::Head {
+            status,
+            hdr_end,
+            content_len,
+        } => (status, hdr_end, content_len),
+        HttpRespHeadParse::Incomplete => {
+            return if eof && !rx_plain.is_empty() {
+                rx_plain.clear();
+                Some((0, Vec::new()))
+            } else {
+                None
+            };
+        }
+        HttpRespHeadParse::Invalid => {
+            rx_plain.clear();
+            return Some((0, Vec::new()));
+        }
+    };
+    let body_len = rx_plain.len().saturating_sub(hdr_end);
+    if status == 204 || status == 304 {
+        rx_plain.clear();
+        return if body_len == 0 {
+            Some((status, Vec::new()))
+        } else {
+            Some((0, Vec::new()))
+        };
+    }
+    if let Some(cl) = cl_opt {
+        if body_len < cl {
+            return if eof {
+                rx_plain.clear();
+                Some((0, Vec::new()))
+            } else {
+                None
+            };
+        }
+        if body_len > cl {
+            rx_plain.clear();
+            return Some((0, Vec::new()));
+        }
+        let mut body = core::mem::take(rx_plain);
+        body.drain(..hdr_end);
+        return Some((status, body));
+    }
+    if eof {
+        if rx_plain.len().saturating_sub(hdr_end) > max_body {
+            rx_plain.clear();
+            return Some((0, Vec::new()));
+        }
+        let mut body = core::mem::take(rx_plain);
+        body.drain(..hdr_end);
+        return Some((status, body));
+    }
+    None
+}
+
+/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request HEAD ONLY (zero body copy!).
+pub(crate) fn build_signed_s3_http_head(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let (date_stamp, amz_date) = format_amz_datetime(current_unix_secs());
     let (uri, query) = match path.split_once('?') {
         Some((u, q)) => (u, q),
@@ -579,7 +815,7 @@ pub(crate) fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]
         amz_date: &amz_date,
         payload: body,
     });
-    let head = format!(
+    format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {S3_HOST_SNI}\r\n\
          x-amz-date: {}\r\n\
@@ -591,9 +827,15 @@ pub(crate) fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]
         sig.payload_sha256,
         sig.authorization,
         body.len()
-    );
+    )
+    .into_bytes()
+}
+
+/// Format an AWS Signature Version 4 signed HTTP/1.1 S3 request.
+pub(crate) fn build_signed_s3_http_request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
+    let head = build_signed_s3_http_head(method, path, body);
     let mut out = Vec::with_capacity(head.len() + body.len());
-    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(&head);
     out.extend_from_slice(body);
     out
 }

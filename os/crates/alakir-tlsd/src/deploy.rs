@@ -1,6 +1,7 @@
 //! 2-phase seqlock deploy coordinator, Ed25519 bundle admission, worker ack telemetry,
 //! quarantine fencing, and internal `core-raft` AppFloor RPC helpers for `alakir-tlsd`.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -10,14 +11,14 @@ use core::sync::atomic::{Ordering, fence};
 use alakir_app_manifest::{APP_MANIFEST_FORMAT_V2, parse_app_bundle, validate_manifest};
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, AppFloorWire,
-    MAX_APP_BUNDLE_BYTES, MAX_DEPLOY_APP_NAME_LEN, PULLEY_ABI_HASH, encode_http_wire,
-    is_valid_app_name, parse_deploy_bundle,
+    MAX_DEPLOY_APP_NAME_LEN, PULLEY_ABI_HASH, encode_http_wire, is_valid_app_name,
+    parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, AppSlotSnapshot,
-    DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm, MAX_WORKER_ACK_APPS,
-    NetSqProducer, RingErr, WorkerAckShm, volatile_copy_to_shm,
+    DEPLOY_OP_CHUNK, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm,
+    MAX_WORKER_ACK_APPS, NetSqProducer, RingErr, WorkerAckShm, volatile_copy_to_shm,
 };
 use alakir_syscall::{
     SysError, TLSD_CAP_WORKER0_EP, TLSD_CAP_WORKER1_EP, WORKER_COUNT, uprintln, user,
@@ -31,10 +32,7 @@ pub(crate) const DEPLOY_PHASE_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const DEPLOY_QUARANTINE_TIMEOUT_MS: u64 = 30_000;
 
 const _: () = assert!(WORKER_COUNT == 2);
-const _: () = assert!(
-    MAX_APP_BUNDLE_BYTES <= DEPLOY_SHM_MAX_BUNDLE
-        && MAX_DEPLOY_APP_NAME_LEN <= DEPLOY_SHM_APP_NAME_CAP
-);
+const _: () = assert!(MAX_DEPLOY_APP_NAME_LEN <= DEPLOY_SHM_APP_NAME_CAP);
 
 pub(crate) const fn deploy_prepare_timeout_ms(object_count: usize) -> u64 {
     let ms = 10_000u64.saturating_add((object_count as u64).saturating_mul(1_000));
@@ -46,9 +44,20 @@ pub(crate) enum DeployPhase {
         req_id: u64,
         bundle: Vec<u8>,
     },
+    /// Multi-MiB bundle (`> DEPLOY_SHM_MAX_BUNDLE`) streaming 248 KiB `DEPLOY_OP_CHUNK` frames.
+    StreamingChunks {
+        bundle: Vec<u8>,
+        next_offset: usize,
+    },
     Preparing {
         prepare_seq: u64,
         timeout_ms: u64,
+        /// Retained across `PREPARE` ONLY when S3 CAS upload is pending (moved zero-copy to PUT).
+        bundle: Option<Vec<u8>>,
+    },
+    UploadingS3 {
+        prepare_seq: u64,
+        egress_conn_id: u64,
     },
     SettingFloor {
         req_id: u64,
@@ -63,6 +72,7 @@ pub(crate) enum DeployPhase {
 
 pub(crate) struct ActiveDeploy {
     pub(crate) conn_id: u64,
+    pub(crate) is_boot_reload: bool,
     pub(crate) deploy_num: u64,
     pub(crate) phase_seq: u64,
     pub(crate) phase: DeployPhase,
@@ -72,6 +82,111 @@ pub(crate) struct ActiveDeploy {
     pub(crate) body_sha256: [u8; 32],
     pub(crate) object_count: usize,
     pub(crate) phase_started_ms: u64,
+}
+
+/// Verified cold-reboot app auto-reload state machine driven by `tlsd` once S3 egress is configured.
+/// Fetches durable `AppFloor`s from `core-raft`, pulls matching bundles from S3 CAS, independently
+/// re-verifies Ed25519 + `AppFloorWire` `(version, format, body_sha256)`, and runs 2PC into workers.
+pub(crate) enum BootReloadState {
+    Idle,
+    RetryWait {
+        retry_at_ms: u64,
+        retries: u8,
+    },
+    ListingFloors {
+        req_id: u64,
+        started_ms: u64,
+        retries: u8,
+    },
+    Queue {
+        /// `(app_name, floor, transient_s3_retries)`
+        pending: VecDeque<(String, AppFloorWire, u8)>,
+        retry_at_ms: u64,
+    },
+    FetchingBundle {
+        app: String,
+        floor: AppFloorWire,
+        app_retries: u8,
+        egress_conn_id: u64,
+        started_ms: u64,
+        pending: VecDeque<(String, AppFloorWire, u8)>,
+    },
+    Deploying {
+        pending: VecDeque<(String, AppFloorWire, u8)>,
+    },
+    Done,
+}
+
+/// Begin publishing `bundle` into `DeployShm` (single-shot `DEPLOY_OP_PREPARE` when `<= 248 KiB`,
+/// or chunk 0 via `DEPLOY_OP_CHUNK` when `> 248 KiB`). Returns `(phase_seq, next_phase)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_bundle_publish(
+    deploy_shm: *mut DeployShm,
+    deploy_seqlock: &mut u64,
+    app: &str,
+    version: u64,
+    object_count: usize,
+    bundle: Vec<u8>,
+    retain_for_s3: bool,
+) -> Option<(u64, DeployPhase)> {
+    if bundle.len() <= DEPLOY_SHM_MAX_BUNDLE {
+        let prep_seq = publish_deploy_seqlock(
+            deploy_shm,
+            deploy_seqlock,
+            DEPLOY_OP_PREPARE,
+            0,
+            version,
+            app.as_bytes(),
+            &bundle,
+        )?;
+        let retained = retain_for_s3.then_some(bundle);
+        Some((
+            prep_seq,
+            DeployPhase::Preparing {
+                prepare_seq: prep_seq,
+                timeout_ms: deploy_prepare_timeout_ms(object_count),
+                bundle: retained,
+            },
+        ))
+    } else {
+        let first_len = bundle.len().min(DEPLOY_SHM_MAX_BUNDLE);
+        let chunk_seq = publish_deploy_seqlock(
+            deploy_shm,
+            deploy_seqlock,
+            DEPLOY_OP_CHUNK,
+            0,
+            bundle.len() as u64,
+            app.as_bytes(),
+            &bundle[..first_len],
+        )?;
+        Some((
+            chunk_seq,
+            DeployPhase::StreamingChunks {
+                bundle,
+                next_offset: first_len,
+            },
+        ))
+    }
+}
+
+/// Check if all live workers have already loaded `app` at `>= floor.version`.
+pub(crate) fn workers_have_app_version(
+    wacks: [*const WorkerAckShm; WORKER_COUNT],
+    worker_dead: [bool; WORKER_COUNT],
+    app: &str,
+    version: u64,
+) -> bool {
+    let mut live = 0usize;
+    for w in 0..WORKER_COUNT {
+        if worker_dead[w] {
+            continue;
+        }
+        live += 1;
+        if !read_worker_app_slot(wacks[w], app).is_some_and(|s| s.version >= version) {
+            return false;
+        }
+    }
+    live > 0
 }
 
 /// Held after a `DEPLOY_OP_PREPARE` timeout so `DeployShm` is NEVER overwritten while a slow
@@ -277,6 +392,9 @@ pub(crate) fn reply_admin_session(
     status: u16,
     body: &[u8],
 ) {
+    if conn_id == 0 {
+        return;
+    }
     if let Some(sess) = sessions
         .iter_mut()
         .flatten()

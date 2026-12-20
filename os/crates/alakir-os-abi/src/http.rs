@@ -852,56 +852,76 @@ pub enum HttpRespParse<'a> {
     Invalid,
 }
 
-/// Strictly parse an HTTP/1.x response from outbound S3 egress:
+/// Strictly parse an HTTP/1.x response from outbound S3 egress (`max_body = MAX_EGRESS_BODY_LEN`):
 /// - Skips `1xx` interim responses (e.g. `100 Continue`, bounded to 4 blocks).
 /// - Requires HTTP/1.0 or HTTP/1.1 and a 3-digit final status in `200..=599`.
 /// - Rejects `Transfer-Encoding` (chunked framing is unsupported -> fail closed).
-/// - Rejects duplicate/invalid `Content-Length` or `Content-Length > MAX_EGRESS_BODY_LEN`.
+/// - Rejects duplicate/invalid `Content-Length` or `Content-Length > max_body`.
 /// - Rejects EOF-truncated bodies (`body.len() < Content-Length`) instead of returning 200.
-pub fn parse_http_response(mut buf: &[u8], eof: bool) -> HttpRespParse<'_> {
+pub fn parse_http_response(buf: &[u8], eof: bool) -> HttpRespParse<'_> {
+    parse_http_response_with_max_body(buf, eof, MAX_EGRESS_BODY_LEN)
+}
+
+/// Result of inspecting an outbound HTTP/1.x response head before buffering a large body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpRespHeadParse {
+    Incomplete,
+    Head {
+        status: u16,
+        hdr_end: usize,
+        content_len: Option<usize>,
+    },
+    Invalid,
+}
+
+/// Inspect the final (non-1xx) HTTP/1.x response head to extract `(status, hdr_end, content_len)`
+/// before the entire body has arrived.
+pub fn parse_http_response_head_info(buf: &[u8], max_body: usize) -> HttpRespHeadParse {
+    let mut offset = 0usize;
     for _ in 0..4 {
-        let Some(hdr_end) = find_http_header_end(buf) else {
-            return if eof && !buf.is_empty() {
-                HttpRespParse::Invalid
+        let cur = &buf[offset..];
+        let Some(hdr_end) = find_http_header_end(cur) else {
+            return if buf.len() > MAX_HTTP_HEADER_BYTES {
+                HttpRespHeadParse::Invalid
             } else {
-                HttpRespParse::Incomplete
+                HttpRespHeadParse::Incomplete
             };
         };
-        let head = &buf[..hdr_end];
+        let total_end = match offset.checked_add(hdr_end) {
+            Some(e) if e <= MAX_HTTP_HEADER_BYTES => e,
+            _ => return HttpRespHeadParse::Invalid,
+        };
+        let head = &cur[..hdr_end];
         let Some(crlf) = head.windows(2).position(|w| w == b"\r\n") else {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         };
         let status_line = &head[..crlf];
         if status_line.contains(&b'\r') || status_line.contains(&b'\n') {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         }
         let mut parts = status_line.split(|&b| b == b' ');
         let Some(ver) = parts.next() else {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         };
         if ver != b"HTTP/1.1" && ver != b"HTTP/1.0" {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         }
         let Some(code_bytes) = parts.next() else {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         };
         if code_bytes.len() != 3 || !code_bytes.iter().all(u8::is_ascii_digit) {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         }
         let Ok(code_str) = core::str::from_utf8(code_bytes) else {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         };
         let Ok(status) = code_str.parse::<u16>() else {
-            return HttpRespParse::Invalid;
+            return HttpRespHeadParse::Invalid;
         };
 
-        // Skip 1xx interim informational responses (RFC 9110 §15.2, e.g. `100 Continue`).
-        if (100..200).contains(&status) {
-            buf = &buf[hdr_end..];
-            continue;
-        }
-        if !(200..=599).contains(&status) {
-            return HttpRespParse::Invalid;
+        let is_interim = (100..200).contains(&status);
+        if status == 101 || (!is_interim && !(200..=599).contains(&status)) {
+            return HttpRespHeadParse::Invalid;
         }
 
         let mut content_len: Option<usize> = None;
@@ -913,60 +933,102 @@ pub fn parse_http_response(mut buf: &[u8], eof: bool) -> HttpRespParse<'_> {
                 break;
             }
             if line[0] == b' ' || line[0] == b'\t' || line.contains(&b'\r') || line.contains(&b'\n') {
-                return HttpRespParse::Invalid;
+                return HttpRespHeadParse::Invalid;
             }
             let Some(colon) = line.iter().position(|&b| b == b':') else {
-                return HttpRespParse::Invalid;
+                return HttpRespHeadParse::Invalid;
             };
             let name = &line[..colon];
             if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
-                return HttpRespParse::Invalid;
+                return HttpRespHeadParse::Invalid;
             }
             let val = trim_http_ows(&line[colon + 1..]);
+            if !is_valid_http_header_value(val) {
+                return HttpRespHeadParse::Invalid;
+            }
             if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                return HttpRespParse::Invalid;
+                return HttpRespHeadParse::Invalid;
             }
             if name.eq_ignore_ascii_case(b"content-length") {
-                if content_len.is_some() {
-                    return HttpRespParse::Invalid;
+                if is_interim || content_len.is_some() {
+                    return HttpRespHeadParse::Invalid;
                 }
                 let Some(n) = parse_http_content_length(val) else {
-                    return HttpRespParse::Invalid;
+                    return HttpRespHeadParse::Invalid;
                 };
-                if n > MAX_EGRESS_BODY_LEN {
-                    return HttpRespParse::Invalid;
+                if n > max_body || ((status == 204 || status == 304) && n != 0) {
+                    return HttpRespHeadParse::Invalid;
                 }
                 content_len = Some(n);
             }
         }
-
-        let body_slice = &buf[hdr_end..];
-        if status == 204 || status == 304 {
-            return HttpRespParse::Complete { status, body: &[] };
+        if is_interim {
+            offset = total_end;
+            continue;
         }
-        if let Some(cl) = content_len {
-            if body_slice.len() < cl {
-                return if eof {
-                    HttpRespParse::Invalid
-                } else {
-                    HttpRespParse::Incomplete
-                };
-            }
-            return HttpRespParse::Complete {
-                status,
-                body: &body_slice[..cl],
-            };
-        }
-        if eof {
-            if body_slice.len() > MAX_EGRESS_BODY_LEN {
-                return HttpRespParse::Invalid;
-            }
-            return HttpRespParse::Complete {
-                status,
-                body: body_slice,
-            };
-        }
-        return HttpRespParse::Incomplete;
+        return HttpRespHeadParse::Head {
+            status,
+            hdr_end: total_end,
+            content_len,
+        };
     }
-    HttpRespParse::Invalid
+    HttpRespHeadParse::Invalid
+}
+
+/// Strictly parse an HTTP/1.x response with a caller-specified maximum body size
+/// (e.g. `MAX_APP_BUNDLE_BYTES` for `tlsd` S3 CAS bundle cold-reboot downloads).
+pub fn parse_http_response_with_max_body(
+    buf: &[u8],
+    eof: bool,
+    max_body: usize,
+) -> HttpRespParse<'_> {
+    let (status, total_hdr_end, content_len) = match parse_http_response_head_info(buf, max_body) {
+        HttpRespHeadParse::Head {
+            status,
+            hdr_end,
+            content_len,
+        } => (status, hdr_end, content_len),
+        HttpRespHeadParse::Incomplete => {
+            return if eof && !buf.is_empty() {
+                HttpRespParse::Invalid
+            } else {
+                HttpRespParse::Incomplete
+            };
+        }
+        HttpRespHeadParse::Invalid => return HttpRespParse::Invalid,
+    };
+    let body_slice = &buf[total_hdr_end..];
+    if status == 204 || status == 304 {
+        return if body_slice.is_empty() {
+            HttpRespParse::Complete { status, body: &[] }
+        } else {
+            HttpRespParse::Invalid
+        };
+    }
+    if let Some(cl) = content_len {
+        if body_slice.len() < cl {
+            return if eof {
+                HttpRespParse::Invalid
+            } else {
+                HttpRespParse::Incomplete
+            };
+        }
+        if body_slice.len() > cl {
+            return HttpRespParse::Invalid;
+        }
+        return HttpRespParse::Complete {
+            status,
+            body: body_slice,
+        };
+    }
+    if eof {
+        if body_slice.len() > max_body {
+            return HttpRespParse::Invalid;
+        }
+        return HttpRespParse::Complete {
+            status,
+            body: body_slice,
+        };
+    }
+    HttpRespParse::Incomplete
 }

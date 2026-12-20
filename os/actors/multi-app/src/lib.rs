@@ -23,6 +23,23 @@ static IO: GuestIoBufs<270_336> = GuestIoBufs::new();
 static IO: GuestIoBufs<8192> = GuestIoBufs::new();
 export_guest_alloc!(IO);
 
+/// Slice 17b-2 test fixture: deterministic non-zero 320 KiB data section that pushes the compiled
+/// Pulley64 `.cwasm` bundle past `DEPLOY_SHM_MAX_BUNDLE` (248 KiB), exercising multi-chunk
+/// `DEPLOY_OP_CHUNK` transfers and multi-chunk S3 CAS persistence/cold-reboot auto-reload!
+#[cfg(feature = "big-bundle")]
+const fn make_big_pad() -> [u8; 320 * 1024] {
+    let mut buf = [0u8; 320 * 1024];
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] = ((i * 31) ^ 0x5A) as u8;
+        i += 1;
+    }
+    buf
+}
+
+#[cfg(feature = "big-bundle")]
+static BIG_PAD: [u8; 320 * 1024] = make_big_pad();
+
 #[derive(Clone, Copy)]
 struct PendingReq {
     req_id: u64,
@@ -200,6 +217,10 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                         Some(total)
                     });
                 } else if path == b"/hello" || path == b"/" {
+                        #[cfg(feature = "big-bundle")]
+                        let _keep = core::hint::black_box(
+                            BIG_PAD[(req_id as usize) % BIG_PAD.len()],
+                        );
                         let mut msg = FmtBuf::<64>::new();
                         let _ = writeln!(msg, "{who} {VERSION_STR}");
                         let _ = batch.push_reply_http(req_id, 200, msg.as_bytes());

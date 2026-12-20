@@ -282,6 +282,67 @@ mod tests {
         assert_eq!(parse_http_response(bad_st, true), HttpRespParse::Invalid);
         let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok";
         assert_eq!(parse_http_response(dup_cl, true), HttpRespParse::Invalid);
+
+        // Slice 17b-2 hardening: strict 1xx/204/304/header-cap/trailing-byte rules.
+        assert_eq!(
+            parse_http_response_head_info(r100, MAX_APP_BUNDLE_BYTES),
+            HttpRespHeadParse::Head {
+                status: 200,
+                hdr_end: r100.len() - 2,
+                content_len: Some(2),
+            }
+        );
+        // 101 Switching Protocols must be rejected!
+        let r101 = b"HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(r101, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        // 100 Continue with Content-Length or Transfer-Encoding or control bytes must be rejected!
+        let r100_cl = b"HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(r100_cl, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        let r100_te = b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(r100_te, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        let r100_ctl = b"HTTP/1.1 100 Continue\r\nX-Bad: a\x00b\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(r100_ctl, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        // Control byte in final response header value must be rejected!
+        let ctl_val = b"HTTP/1.1 200 OK\r\nX-Val: a\x01b\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(ctl_val, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        // Header block > MAX_HTTP_HEADER_BYTES (4 KiB) without or with \r\n\r\n must be rejected!
+        let mut huge_hdr = alloc::vec![b'X'; MAX_HTTP_HEADER_BYTES + 16];
+        huge_hdr[..17].copy_from_slice(b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(parse_http_response_head_info(&huge_hdr, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        // 204 / 304 with non-zero Content-Length or non-empty body must be rejected!
+        let r204_cl = b"HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(parse_http_response_head_info(r204_cl, MAX_APP_BUNDLE_BYTES), HttpRespHeadParse::Invalid);
+        let r204_body = b"HTTP/1.1 204 No Content\r\n\r\nxx";
+        assert_eq!(parse_http_response(r204_body, true), HttpRespParse::Invalid);
+        let r304_body = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\nx";
+        assert_eq!(parse_http_response(r304_body, true), HttpRespParse::Invalid);
+        // Trailing bytes past Content-Length must be rejected instead of silently truncated!
+        let trailing = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA";
+        assert_eq!(parse_http_response(trailing, false), HttpRespParse::Invalid);
+        assert_eq!(parse_http_response(trailing, true), HttpRespParse::Invalid);
+
+        // Max-length S3 CAS app bundle path (32-byte app name + u64::MAX version) must fit cleanly!
+        let max_app = [b'a'; MAX_DEPLOY_APP_NAME_LEN];
+        let p = format_s3_app_bundle_path(&max_app, u64::MAX, &[0xAB; 32]).expect("max S3 path fits");
+        assert!(p.as_str().starts_with("/alakir-os/apps/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/18446744073709551615-"));
+        assert!(p.as_str().ends_with(".bundle"));
+        assert!(format_s3_app_bundle_path(b"", 1, &[0; 32]).is_none());
+        assert!(format_s3_app_bundle_path(b"demo", 0, &[0; 32]).is_none());
+
+        // AppFloorListIter negative cases: truncated, trailing byte, invalid name, invalid format, >16 count.
+        assert!(AppFloorListIter::new(&[]).is_none());
+        assert!(AppFloorListIter::new(&[0]).is_none());
+        assert_eq!(AppFloorListIter::new(&[0, 0]).unwrap().count(), 0);
+        assert!(AppFloorListIter::new(&[0, 0, 0xFF]).is_none());
+        assert!(AppFloorListIter::new(&17u16.to_le_bytes()).is_none());
+        let mut bad_list = alloc::vec![1u8, 0, 3, b'B', b'A', b'D'];
+        bad_list.extend_from_slice(&AppFloorWire { version: 1, format: APP_FORMAT_AP02, body_sha256: [1; 32] }.encode());
+        assert!(AppFloorListIter::new(&bad_list).is_none());
+        let mut bad_fmt = alloc::vec![1u8, 0, 4, b'd', b'e', b'm', b'o'];
+        let mut fw = AppFloorWire { version: 1, format: APP_FORMAT_AP02, body_sha256: [1; 32] }.encode();
+        fw[8] = 99;
+        bad_fmt.extend_from_slice(&fw);
+        assert!(AppFloorListIter::new(&bad_fmt).is_none());
     }
 
     #[test]
@@ -347,6 +408,13 @@ mod tests {
             let _ = decode_cmd(slice);
             let _ = validate_cmd_batch(slice);
             let _ = parse_http_response(slice, (i & 1) == 1);
+            let _ = parse_http_response_head_info(slice, MAX_APP_BUNDLE_BYTES);
+            let _ = parse_http_response_with_max_body(slice, (i & 1) == 1, MAX_APP_BUNDLE_BYTES);
+            let _ = AppFloorListIter::new(slice);
+            if slice.len() >= 32 {
+                let sha: [u8; 32] = slice[..32].try_into().unwrap();
+                let _ = format_s3_app_bundle_path(&slice[32..], i, &sha);
+            }
         }
 
         // 2. Mutate valid HTTP responses (truncation, single-byte flip, header injection).
@@ -491,6 +559,47 @@ mod tests {
             body_sha256: [0; 32],
         };
         assert_eq!(AppFloorWire::decode(&bad_ver.encode()), None);
+
+        // Slice 17b-2: deterministic S3 CAS bundle path + AppFloorListIter + large HTTP response head info.
+        let s3p = format_s3_app_bundle_path(b"multi", 3, &[0xAB; 32]).unwrap();
+        assert_eq!(
+            s3p.as_str(),
+            "/alakir-os/apps/multi/3-abababababababababababababababababababababababababababababababab.bundle"
+        );
+        assert!(format_s3_app_bundle_path(b"../bad", 1, &[0; 32]).is_none());
+        assert!(format_s3_app_bundle_path(b"multi", 0, &[0; 32]).is_none());
+
+        let mut list_buf = alloc::vec::Vec::new();
+        list_buf.extend_from_slice(&2u16.to_le_bytes());
+        list_buf.push(4);
+        list_buf.extend_from_slice(b"demo");
+        list_buf.extend_from_slice(&floor.encode());
+        list_buf.push(5);
+        list_buf.extend_from_slice(b"multi");
+        list_buf.extend_from_slice(&floor_v2.encode());
+        let entries: alloc::vec::Vec<_> = AppFloorListIter::new(&list_buf).unwrap().collect();
+        assert_eq!(
+            entries,
+            alloc::vec![(b"demo".as_slice(), floor), (b"multi".as_slice(), floor_v2)]
+        );
+        // Trailing byte rejected cleanly.
+        list_buf.push(0);
+        assert!(AppFloorListIter::new(&list_buf).is_none());
+
+        let big_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 400000\r\n\r\nhello";
+        assert_eq!(parse_http_response(big_resp, false), HttpRespParse::Invalid);
+        assert_eq!(
+            parse_http_response_head_info(big_resp, MAX_APP_BUNDLE_BYTES),
+            HttpRespHeadParse::Head {
+                status: 200,
+                hdr_end: 43,
+                content_len: Some(400_000),
+            }
+        );
+        assert_eq!(
+            parse_http_response_with_max_body(big_resp, false, MAX_APP_BUNDLE_BYTES),
+            HttpRespParse::Incomplete
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 v2 = []
 v3-broken = []
 large-io = []
+big-bundle = []
 
 [dependencies]
 alakir-os-abi = { path = "../../crates/alakir-os-abi" }

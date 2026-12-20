@@ -351,7 +351,7 @@ impl fmt::Display for ManifestError {
             Self::UnsortedOrDuplicate => "unsorted or duplicate list entry",
             Self::TooManyItems => "list exceeds hard limit",
             Self::ManifestTooLarge => "manifest exceeds 8 KiB limit",
-            Self::BundleTooLarge => "bundle exceeds 248 KiB limit",
+            Self::BundleTooLarge => "bundle exceeds 4 MiB limit",
             Self::AbiMismatch => "pulley_abi_hash mismatch",
             Self::InvalidAppName => "invalid app name",
             Self::InvalidVersion => "version must be > 0",

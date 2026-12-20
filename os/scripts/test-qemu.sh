@@ -180,11 +180,11 @@ TOML
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml" \
         --key "$PKI_DIR/deploy.key" --version 3 --out "$BASE_TARGET_DIR/multi_v3_broken.alkrap"
 
-    # Slice 17a + 17b-1: `schema = 2` granular CapGate + full HTTP v2 envelope (4 KiB headers,
-    # DELETE/PATCH, 128 KiB chunked echo) bundle (`multi` v3, rolling upgrade from v2 format_version=1!)
+    # Slice 17a + 17b-1 + 17b-2: `schema = 2` granular CapGate + full HTTP v2 envelope + > 320 KiB
+    # multi-chunk bundle (`> DEPLOY_SHM_MAX_BUNDLE` = 248 KiB!) (`multi` v3, rolling upgrade from v2!)
     mkdir -p "$BASE_TARGET_DIR/multi-v3-capv2"
     cargo build --offline --manifest-path actors/multi-app/Cargo.toml \
-        --target wasm32-unknown-unknown --features v2,large-io --release
+        --target wasm32-unknown-unknown --features v2,large-io,big-bundle --release
     cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-capv2/multi_app.wasm"
     cat > "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" <<'TOML'
 schema = 2
@@ -364,6 +364,7 @@ class MockSigV4S3Server:
         self.hmac = hmac
         self.store: dict[str, bytes] = {}
         self.verified_requests = 0
+        self.fail_next_put_status: int | None = None
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         self.ctx.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -409,7 +410,7 @@ class MockSigV4S3Server:
 
     def _handle(self, conn: socket.socket):
         try:
-            conn.settimeout(3.0)
+            conn.settimeout(15.0)
             with self.ctx.wrap_socket(conn, server_side=True) as tls:
                 buf = b""
                 while b"\r\n\r\n" not in buf and len(buf) < 4096:
@@ -429,7 +430,7 @@ class MockSigV4S3Server:
                         headers[k.strip().lower()] = v.strip()
                 cl = int(headers.get("content-length", "0"))
                 while len(rest) < cl:
-                    chunk = tls.recv(4096)
+                    chunk = tls.recv(16384)
                     if not chunk:
                         break
                     rest += chunk
@@ -440,9 +441,15 @@ class MockSigV4S3Server:
                     return
                 self.verified_requests += 1
                 if method == "PUT":
-                    self.store[path] = body
-                    resp_body = b"stored\n"
-                    tls.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                    if self.fail_next_put_status is not None:
+                        st = self.fail_next_put_status
+                        self.fail_next_put_status = None
+                        resp_body = b"injected s3 failure\n"
+                        tls.sendall(f"HTTP/1.1 {st} Internal Server Error\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
+                    else:
+                        self.store[path] = body
+                        resp_body = b"stored\n"
+                        tls.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode() + resp_body)
                 elif method == "GET":
                     if path in self.store:
                         resp_body = self.store[path]
@@ -911,6 +918,12 @@ def run_boot(
             finally:
                 s3_srv.close()
                 rogue_s3.close()
+            # Point S3 egress at persistent `neon_s3` before user-app deploys so BOTH `demo` and `multi`
+            # bundles are durably persisted to S3 CAS for Boot #2 verified cold-reboot auto-reload!
+            assert neon_s3 is not None
+            cfg_body = f"10.0.2.2:{neon_s3.port}".encode("ascii")
+            st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+            assert st == 200 and body == "s3 configured\n", f"neon s3 cfg failed: {st} {body!r}"
 
             # 14. Slice 13: Multi-core EL0 wasm-worker pool + Ed25519-signed dynamic user Wasm deploy!
             st, body = http_req(port, "GET", "/w/demo/hello")
@@ -1231,7 +1244,8 @@ def run_boot(
                 st, ftag = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"FLUSH S3")
                 print(f"    mTLS :8443 FLUSH S3 (TLS 1.3 + SigV4 PUT) -> {st} {ftag.strip()!r}", flush=True)
                 assert st == 200 and ftag.startswith("FLUSHED "), f"s3 flush failed: {st} {ftag!r}"
-                assert neon_s3.verified_requests >= 1 and len(neon_s3.store) == 1, f"expected 1 SigV4 S3 layer: {neon_s3.store.keys()}"
+                neon_layers = [k for k in neon_s3.store if k.startswith("/alakir-os/neon/")]
+                assert neon_s3.verified_requests >= 1 and len(neon_layers) == 1, f"expected 1 SigV4 S3 neon layer: {neon_s3.store.keys()}"
 
                 st, _ = https_mtls_req(admin_port, "POST", "/admin/pg/sql", admin_cert, admin_key, body=b"EVICT CACHE")
                 assert st == 200, f"evict failed: {st}"
@@ -1449,12 +1463,38 @@ def run_boot(
             assert int(am["w0_objs"]) == 2 and int(am["w1_objs"]) == 2, f"both workers must report 2 objects: {am}"
             assert int(am["caps_denied"]) >= 6, f"expected >=6 caps_denied telemetry: {am}"
 
-            # Proof (9) — Slice 17a: Live rolling upgrade `schema=1 (v2)` -> `schema=2 (v3)` granular CapGate!
+            # Proof (9) — Slice 17a + 17b-2:
+            #   (a) Internal `GET /_internal/app-floors` MUST be blocked with 403 on BOTH :8080 and :8443!
+            #   (b) S3 CAS PUT 500 failure MUST abort deploy cleanly (502 + DEPLOY_OP_ABORT + live v2 & AppFloor untouched)!
+            #   (c) Live rolling upgrade `schema=1 (v2)` -> `schema=2 (v3)` with > 320 KiB multi-chunk
+            #       `DeployShm` (`> 248 KiB`) + S3 CAS persistence!
+            st_int_8080, _ = http_req(port, "GET", "/_internal/app-floors")
+            st_int_8443, _ = https_mtls_req(admin_port, "GET", "/_internal/app-floors", admin_cert, admin_key)
+            print(f"    GET /_internal/app-floors -> :8080={st_int_8080} :8443={st_int_8443} (both must be 403)", flush=True)
+            assert st_int_8080 == 403 and st_int_8443 == 403, f"/_internal/app-floors leaked: 8080={st_int_8080} 8443={st_int_8443}"
+
             with open(f"{bundle_dir}/multi_v3_capv2.alkrap", "rb") as f:
                 multi_v3_capv2 = f.read()
+            assert len(multi_v3_capv2) > 248 * 1024, (
+                f"multi_v3_capv2 must exceed 248 KiB DEPLOY_SHM_MAX_BUNDLE to exercise chunked deploy: {len(multi_v3_capv2)}"
+            )
+            neon_s3.fail_next_put_status = 500
+            st_fail, b_fail = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v3_capv2)
+            print(f"    mTLS :8443 multi v3 (injected S3 CAS PUT 500) -> {st_fail} {b_fail.strip()!r}", flush=True)
+            assert st_fail == 502 and "s3 bundle upload failed" in b_fail, f"expected 502 S3 PUT abort: {st_fail} {b_fail!r}"
+            st_chk, info_chk = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
+            assert st_chk == 200 and "floor_version=2 " in info_chk and "w0_ver=2 " in info_chk and "w1_ver=2 " in info_chk, (
+                f"S3 PUT 500 abort must leave floor & workers on v2: {st_chk} {info_chk!r}"
+            )
+            st_live, b_live = http_req(port, "GET", "/w/multi/edge/hello")
+            assert st_live == 200 and b_live == "edge v2\n", f"live multi v2 broken after S3 PUT abort: {st_live} {b_live!r}"
+
             st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v3_capv2)
-            print(f"    mTLS :8443 multi v3 (schema=2 granular CapGate) -> {st} {b.strip()!r}", flush=True)
+            print(f"    mTLS :8443 multi v3 (schema=2 + {len(multi_v3_capv2)}B multi-chunk DeployShm + S3 CAS) -> {st} {b.strip()!r}", flush=True)
             assert st == 200 and "deployed multi v3" in b, f"multi v3 capv2 deploy failed: {st} {b!r}"
+            # Verify BOTH `demo` v2 and `multi` v3 (> 248 KiB) were persisted to S3 CAS!
+            assert any(k.startswith("/alakir-os/apps/demo/2-") for k in neon_s3.store), f"demo v2 missing from S3 CAS: {list(neon_s3.store)}"
+            assert any(k.startswith("/alakir-os/apps/multi/3-") for k in neon_s3.store), f"multi v3 missing from S3 CAS: {list(neon_s3.store)}"
             v2_cap_checks = [
                 ("/w/multi/edge/v2-rev-insert", 200, "v2 rev insert: NotImplemented\n"),
                 ("/w/multi/edge/v2-rev-delete", 200, "v2 rev delete: CapDenied\n"),
@@ -1660,14 +1700,74 @@ def run_boot(
             print(f"    HTTP POST /raft/lease/acquire (reboot gen=12) -> {st} {body.strip()!r}", flush=True)
             assert st == 200 and "lease name=pg-main holder=node-3 fence=3 " in body, f"reboot monotonic fence failed: {st} {body!r}"
 
-            # Boot 2: Verify Mini-Neon survived full OS reboot across BOTH flushed S3 DeltaLayers (`main`)
-            #         AND raw VirtIO-Blk WAL (`dev`) over native PostgreSQL v3 (:5432)!
+            # Boot 2: Verify Mini-Neon AND Slice 17b-2 verified cold-reboot app auto-reload from S3 CAS!
+            # First confirm cold workers have zero apps before S3 is configured.
             assert neon_s3 is not None
+            st_pre, _ = http_req(port, "GET", "/w/multi/edge/hello")
+            assert st_pre == 404, f"expected 404 pre-reload on cold boot, got {st_pre}"
+
+            # Negative S3 CAS tamper proof: corrupt 1 byte of `demo` v2 in S3 CAS while keeping
+            # `multi` v3 (> 320 KiB multi-chunk!) intact -> `tlsd` MUST reject `demo` fail-closed
+            # AND auto-reload `multi` v3 cleanly on S3 configuration!
+            demo_s3_key = next(k for k in neon_s3.store if k.startswith("/alakir-os/apps/demo/2-"))
+            orig_demo_bundle = neon_s3.store[demo_s3_key]
+            tampered_demo = bytearray(orig_demo_bundle)
+            tampered_demo[-1] ^= 0xFF
+            neon_s3.store[demo_s3_key] = bytes(tampered_demo)
+
             admin_cert = f"{pki_dir}/admin.pem"
             admin_key = f"{pki_dir}/admin.key.pem"
             cfg_body = f"10.0.2.2:{neon_s3.port}".encode("ascii")
             st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
             assert st == 200 and body == "s3 configured\n", f"reboot neon s3 cfg failed: {st} {body!r}"
+
+            # Wait up to 15 s for cold-reboot auto-reload of multi v3 (> 320 KiB) from S3 CAS!
+            reloaded_multi = False
+            for _ in range(75):
+                st_m, b_m = http_req(port, "GET", "/w/multi/edge/hello")
+                if st_m == 200 and b_m == "edge v2\n":
+                    reloaded_multi = True
+                    break
+                time.sleep(0.2)
+            print(f"    Boot #2 cold-reboot auto-reload GET /w/multi/edge/hello -> reloaded={reloaded_multi}", flush=True)
+            assert reloaded_multi, "multi v3 (>320 KiB) failed to auto-reload from S3 CAS on cold reboot!"
+            # Verify HTTP v2 headers work immediately after cold-reboot reload!
+            st_h, rh_h, rb_h = http_req_full(
+                port, "GET", "/w/multi/edge/headers", headers={"Authorization": "Bearer boot2-tok"}
+            )
+            assert st_h == 200 and rh_h.get("content-type") == "application/json" and b"boot2-tok" in rb_h, (
+                f"Boot #2 reloaded multi headers failed: {st_h} {rh_h} {rb_h!r}"
+            )
+            # Tampered `demo` v2 MUST STILL be 404 (rejected fail-closed before deserialization)!
+            st_d, _ = http_req(port, "GET", "/w/demo/hello")
+            print(f"    Boot #2 tampered S3 CAS `demo` v2 GET /w/demo/hello -> {st_d} (must be 404)", flush=True)
+            assert st_d == 404, f"tampered S3 CAS bundle must never load! got {st_d}"
+
+            # Valid-Ed25519 wrong-version S3 CAS swap: place validly-signed `demo` v1 bundle at
+            # `demo` v2's S3 CAS key -> MUST still fail closed on `AppFloorWire` version/hash mismatch!
+            with open(f"{bundle_dir}/user_worker_v1.bundle", "rb") as f:
+                valid_demo_v1 = f.read()
+            neon_s3.store[demo_s3_key] = valid_demo_v1
+            st, _ = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+            assert st == 200
+            time.sleep(1.0)
+            st_swap, _ = http_req(port, "GET", "/w/demo/hello")
+            print(f"    Boot #2 valid-Ed25519 wrong-version S3 CAS swap GET /w/demo/hello -> {st_swap} (must be 404)", flush=True)
+            assert st_swap == 404, f"valid-Ed25519 wrong-version S3 CAS swap must fail closed! got {st_swap}"
+
+            # Now restore intact `demo` v2 in S3 CAS and re-trigger reload -> `demo` v2 comes online!
+            neon_s3.store[demo_s3_key] = orig_demo_bundle
+            st, body = https_mtls_req(admin_port, "POST", "/admin/egress/s3", admin_cert, admin_key, body=cfg_body)
+            assert st == 200
+            reloaded_demo = False
+            for _ in range(50):
+                st_d2, b_d2 = http_req(port, "GET", "/w/demo/hello")
+                if st_d2 == 200 and b_d2 == "user-worker v2\n":
+                    reloaded_demo = True
+                    break
+                time.sleep(0.2)
+            print(f"    Boot #2 restored S3 CAS `demo` v2 GET /w/demo/hello -> reloaded={reloaded_demo}", flush=True)
+            assert reloaded_demo, "restored demo v2 failed to auto-reload from S3 CAS!"
 
             pg_main = PgClient(pg_port, database="main")
             try:
@@ -1713,10 +1813,12 @@ def run_boot(
             finally:
                 pg_dev.close()
 
-            # Boot 2: Verify `core-raft` AppFloor survived cold reboot (ALKRCS02) at v3 and STILL blocks v1 replay!
+            # Boot 2: Verify `core-raft` AppFloor survived cold reboot (ALKRCS02) at v3, workers reloaded v3, and v1 replay STILL 409s!
             st, app_info = https_mtls_req(admin_port, "GET", "/admin/apps/multi", admin_cert, admin_key)
             print(f"    mTLS :8443 GET /admin/apps/multi (after reboot) -> {st} {app_info.strip()!r}", flush=True)
-            assert st == 200 and "floor_version=3 " in app_info, f"AppFloor lost after reboot: {st} {app_info!r}"
+            assert st == 200 and "floor_version=3 " in app_info and "w0_ver=3 " in app_info and "w1_ver=3 " in app_info, (
+                f"AppFloor or reloaded workers bad after reboot: {st} {app_info!r}"
+            )
             with open(f"{bundle_dir}/multi_v1.alkrap", "rb") as f:
                 multi_v1 = f.read()
             st, b = https_mtls_req(admin_port, "POST", "/admin/deploy/multi", admin_cert, admin_key, body=multi_v1)
@@ -1797,6 +1899,9 @@ def run_boot(
         assert re.search(r"^U\| EL0\[wasm-sys\]: hot-upgrade to v3 rejected -- rolled back to v2 \(state preserved\)$", out, re.M)
     else:
         assert re.search(r"^U\| EL0\[wasm-sys\]: wasmtime pulley64 ready in ring 3 \(release=v2, seq=1, swaps=1,", out, re.M)
+        assert re.search(r"^U\| EL0\[tlsd\]: rejected tampered/mismatched S3 CAS bundle for 'demo' v2 \(fail-closed\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[tlsd\]: cold-reboot reloaded 'multi' v3 from S3 CAS \(verified Ed25519 \+ AppFloor SHA-256, workers=2\)$", out, re.M)
+        assert re.search(r"^U\| EL0\[tlsd\]: cold-reboot reloaded 'demo' v2 from S3 CAS \(verified Ed25519 \+ AppFloor SHA-256, workers=2\)$", out, re.M)
     assert re.search(r"^U\| EL0\[netd\]: dhcpv4 up ip=", out, re.M)
     assert re.search(r"^U\| EL0\[supervisor\]: netd exited cleanly \(code=0\)", out, re.M)
     m_pass = re.search(
