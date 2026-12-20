@@ -1968,16 +1968,19 @@ crate = "x"
         let err = parse_alakir_toml(with_assets, 1, &[]).unwrap_err();
         assert!(err.contains("NotImplemented"), "got: {err}");
 
-        // Sum(max_memory_kib) > 512 MUST fail!
+        // Sum(max_memory_kib) > OS_MAX_APP_TOTAL_MEM_KIB (8192 KiB) MUST fail!
         let over_mem = r#"
 schema = 1
 app = "bigmem"
 [worker.a]
 crate = "x"
-limits = { max_memory_kib = 320 }
+limits = { max_memory_kib = 4096 }
 [worker.b]
 crate = "x"
-limits = { max_memory_kib = 256 }
+limits = { max_memory_kib = 4096 }
+[worker.c]
+crate = "x"
+limits = { max_memory_kib = 128 }
 "#;
         assert!(parse_alakir_toml(over_mem, 1, &[]).is_err());
     }

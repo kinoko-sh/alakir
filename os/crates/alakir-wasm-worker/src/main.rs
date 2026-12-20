@@ -40,16 +40,18 @@ use alakir_heap::OsHeap;
 use alakir_os_abi::{
     APP_BUNDLE_MAGIC, APP_FORMAT_AP01, APP_FORMAT_AP02, APP_FORMAT_WM01, ActorCmd,
     CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, CmdBatchIter, MAX_ACTOR_IO_LEN, MAX_APP_MODULES,
-    OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB, PULLEY_ABI_HASH, decode_http_wire,
-    encode_cmd_err_input, encode_http_input, is_valid_app_name, is_valid_http_reply,
-    parse_deploy_bundle,
+    MAX_NET_IPC_CHUNKED_LEN, MAX_USER_ACTOR_IO_LEN, OS_DEFAULT_TURNS, OS_MAX_APP_TOTAL_MEM_KIB,
+    PULLEY_ABI_HASH, decode_http_wire, decode_http_wire_v2, encode_cmd_err_input,
+    encode_cqe_http_v2, encode_http_input, encode_http_input_v2, is_valid_app_name,
+    is_valid_http_reply, is_valid_http_reply_v2, parse_deploy_bundle,
 };
 use alakir_ring::{
     ACK_ERR_ABI, ACK_ERR_BUDGET, ACK_ERR_DOWNGRADE, ACK_ERR_HEALTHCHECK, ACK_ERR_LIMITS,
     ACK_ERR_PARSE, ACK_ERR_SIG, ACK_ERR_STALE_SEQ, ACK_ERR_STALE_VER, ACK_OK, DEPLOY_OP_ABORT,
     DEPLOY_OP_COMMIT, DEPLOY_OP_PREPARE, DEPLOY_SHM_APP_NAME_CAP, DEPLOY_SHM_MAX_BUNDLE, DeployShm,
-    MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES, NetWasmChannel, RingErr, WorkerAckShm,
-    volatile_copy_from_shm,
+    MAX_WORKER_ACK_APPS, NET_RING_CAP, NET_SLAB_BYTES, NetCqProducer, NetWasmChannel,
+    RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
+    WorkerAckShm, volatile_copy_from_shm,
 };
 use alakir_syscall::{
     NOTIFY_BADGE, SysError, VirtAddr, WORKER_CAP_EP, WORKER_CAP_SHM_ACK, WORKER_CAP_SHM_DEPLOY,
@@ -71,10 +73,16 @@ const SHM_DEPLOY_VA: VirtAddr = VirtAddr(0x0310_0000);
 const SHM_ACK_VA: VirtAddr = VirtAddr(0x0320_0000);
 
 const MAX_USER_APPS: usize = MAX_WORKER_ACK_APPS;
+/// Worker-wide aggregate Wasm memory ceiling (`live apps + staged 2PC deploy <= 16 MiB`)
+/// leaving >= 8 MiB headroom inside EL1's hard 24 MiB `WasmWorker` anonymous page quota.
+const WORKER_MAX_TOTAL_WASM_MEM_KIB: u32 = 16 * 1024;
 const USER_STEP_FUEL: u64 = 2_000_000;
 const USER_MAX_MEM_KIB: u32 = 512;
 const MAX_USER_CAPS_PER_BATCH: usize = 4;
 const MAX_QUEUED_CMD_ERRS: usize = 16;
+const MAX_RX_CHUNK_STREAMS: usize = 4;
+const MAX_IPC_CHUNKS: u16 = 16;
+const RX_CHUNK_TIMEOUT_MS: u64 = 15_000;
 
 fn export_names(export: &str) -> (String, String) {
     if export.is_empty() {
@@ -97,6 +105,7 @@ struct LiveObject {
     export: String,
     limits: ObjectLimits,
     caps: ObjectCaps,
+    max_io: usize,
     /// `None` if re-instantiation after a trap failed (fails closed with 503; never reuses poisoned Store).
     inst: Option<GuestInstance>,
 }
@@ -106,7 +115,7 @@ impl LiveObject {
         let module = modules.get(self.module_idx).ok_or(SysError::InvalidArg)?;
         let (step_name, health_name) = export_names(&self.export);
         let max_mem = (self.limits.max_memory_kib as usize).saturating_mul(1024);
-        let inst = GuestInstance::instantiate(
+        let inst = GuestInstance::instantiate_with_max_io(
             engine,
             module,
             max_mem,
@@ -114,10 +123,19 @@ impl LiveObject {
             &step_name,
             &health_name,
             false,
+            self.max_io,
         )?;
         self.inst = Some(inst);
         Ok(())
     }
+}
+
+fn worker_total_mem_kib(apps: &BTreeMap<String, AppSlot>) -> u32 {
+    apps.values().fold(0u32, |acc, slot| {
+        slot.objects.iter().fold(acc, |a, o| {
+            a.saturating_add(o.limits.max_memory_kib)
+        })
+    })
 }
 
 struct AppSlot {
@@ -142,18 +160,137 @@ struct StagedDeploy {
     action: StagedAction,
 }
 
+enum ReplyBody {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
+impl ReplyBody {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
 struct WorkerReply {
     req_id: u64,
     status: u16,
-    body: Vec<u8>,
+    is_v2: bool,
+    body: ReplyBody,
+    tx_off: usize,
 }
 
 #[inline]
-fn make_cqe(req_id: u64, status: u16, body: &[u8]) -> WorkerReply {
+fn make_cqe(req_id: u64, status: u16, body: &'static [u8]) -> WorkerReply {
     WorkerReply {
         req_id,
         status,
-        body: body.to_vec(),
+        is_v2: false,
+        body: ReplyBody::Static(body),
+        tx_off: 0,
+    }
+}
+
+fn make_cqe_owned(req_id: u64, status: u16, body: &[u8]) -> WorkerReply {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(body.len()).is_err() {
+        return make_cqe(req_id, 503, b"worker busy\n");
+    }
+    v.extend_from_slice(body);
+    WorkerReply {
+        req_id,
+        status,
+        is_v2: false,
+        body: ReplyBody::Owned(v),
+        tx_off: 0,
+    }
+}
+
+fn make_cqe_v2(req_id: u64, status: u16, headers: &[u8], body: &[u8]) -> Option<WorkerReply> {
+    let total = 2usize.checked_add(headers.len())?.checked_add(body.len())?;
+    if total > MAX_NET_IPC_CHUNKED_LEN {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        return Some(make_cqe(req_id, 503, b"worker busy\n"));
+    }
+    buf.resize(total, 0);
+    let n = encode_cqe_http_v2(&mut buf, headers, body)?;
+    buf.truncate(n);
+    Some(WorkerReply {
+        req_id,
+        status,
+        is_v2: true,
+        body: ReplyBody::Owned(buf),
+        tx_off: 0,
+    })
+}
+
+enum RxChunkState {
+    Accum {
+        seq: u64,
+        started_ms: u64,
+        chunks: u16,
+        buf: Vec<u8>,
+    },
+    Rejected {
+        seq: u64,
+        started_ms: u64,
+    },
+}
+
+impl RxChunkState {
+    fn age_key(&self) -> (u64, u64) {
+        match *self {
+            Self::Accum {
+                seq, started_ms, ..
+            }
+            | Self::Rejected { seq, started_ms } => (started_ms, seq),
+        }
+    }
+}
+
+/// Stream a `WorkerReply` (single-frame `<= 32 KiB` or multi-chunk `> 32 KiB`) into `net_cq`.
+/// Emits `RING_FLAG_CHUNK_START` on chunk 0, `CHUNK_CONT` on middle chunks, and `CHUNK_END` on
+/// the final chunk. Returns `Ok(true)` if completely sent, `Ok(false)` if ring filled mid-stream,
+/// or `Err(())` on corrupt peer ring.
+fn try_pump_reply(net_cq: &mut NetCqProducer, reply: &mut WorkerReply) -> Result<bool, ()> {
+    let base_flag = if reply.is_v2 {
+        RING_FLAG_HTTP_V2 as u16
+    } else {
+        0u16
+    };
+    let bytes = reply.body.as_slice();
+    if reply.tx_off == 0 && bytes.len() <= NET_SLAB_BYTES {
+        match net_cq.try_send_flags(reply.req_id, reply.status, base_flag, bytes) {
+            Ok(()) => Ok(true),
+            Err(RingErr::Full) => Ok(false),
+            Err(RingErr::TooLarge | RingErr::CorruptPeer) => Err(()),
+        }
+    } else {
+        while reply.tx_off < bytes.len() {
+            let rem = bytes.len() - reply.tx_off;
+            let take = rem.min(NET_SLAB_BYTES);
+            let is_end = reply.tx_off + take == bytes.len();
+            let chunk_flag = if reply.tx_off == 0 {
+                RING_FLAG_CHUNK_START as u16
+            } else if is_end {
+                RING_FLAG_CHUNK_END as u16
+            } else {
+                RING_FLAG_CHUNK_CONT as u16
+            };
+            let chunk = &bytes[reply.tx_off..reply.tx_off + take];
+            match net_cq.try_send_flags(reply.req_id, reply.status, base_flag | chunk_flag, chunk) {
+                Ok(()) => reply.tx_off += take,
+                Err(RingErr::Full) => return Ok(false),
+                Err(RingErr::TooLarge | RingErr::CorruptPeer) => return Err(()),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -363,13 +500,15 @@ fn run(worker_id: u64) -> Result<(), SysError> {
     let mut last_deploy_seq = 0u64;
     let mut desynced = false;
     let worker_bit = 1u32.checked_shl(worker_id as u32).unwrap_or(0);
-    let mut in_buf = alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice();
-    let mut out_buf = alloc::vec![0u8; MAX_ACTOR_IO_LEN].into_boxed_slice();
+    let mut in_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN].into_boxed_slice();
+    let mut out_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN].into_boxed_slice();
     let mut ipc_buf = alloc::vec![0u8; NET_SLAB_BYTES].into_boxed_slice();
     // Pre-allocated private deploy staging buffer (heap-allocated via vec! so no 248 KiB stack temporary).
     let mut deploy_name_buf = [0u8; DEPLOY_SHM_APP_NAME_CAP];
     let mut deploy_bundle_buf = alloc::vec![0u8; DEPLOY_SHM_MAX_BUNDLE].into_boxed_slice();
     let mut pending_cqes: VecDeque<WorkerReply> = VecDeque::new();
+    let mut rx_chunks: BTreeMap<u64, RxChunkState> = BTreeMap::new();
+    let mut next_rx_seq = 1u64;
 
     uprintln!(
         "EL0[wasm-worker-{worker_id}]: ready in ring 3 (pulley64, ALKRAP01+ALKRWM01 Ed25519 verified, per-object Store isolation)"
@@ -384,6 +523,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
         if (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit) != 0 {
             drop(staged.take());
             apps.clear();
+            rx_chunks.clear();
             publish_app_summaries(ack_ptr, &apps);
             unsafe {
                 (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -406,6 +546,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 desynced = true;
                 staged = None;
                 apps.clear();
+                rx_chunks.clear();
                 publish_app_summaries(ack_ptr, &apps);
                 unsafe {
                     (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -477,6 +618,7 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                             desynced = true;
                             staged = None;
                             apps.clear();
+                            rx_chunks.clear();
                             publish_app_summaries(ack_ptr, &apps);
                             unsafe {
                                 (*ack_ptr).desynced.store(1, Ordering::Release);
@@ -521,47 +663,44 @@ fn run(worker_id: u64) -> Result<(), SysError> {
             }
         }
 
-        // 2. Drain any queued CQEs back to `netd`.
-        while let Some(cqe) = pending_cqes.pop_front() {
-            match net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
-                Ok(()) => did_work = true,
-                Err(RingErr::Full) => {
+        // 2. Drain any queued CQEs back to `netd` (supports multi-chunk > 32 KiB replies).
+        while let Some(mut cqe) = pending_cqes.pop_front() {
+            let prev_off = cqe.tx_off;
+            match try_pump_reply(&mut net_cq, &mut cqe) {
+                Ok(true) => did_work = true,
+                Ok(false) => {
+                    if cqe.tx_off > prev_off {
+                        did_work = true;
+                    }
                     pending_cqes.push_front(cqe);
                     break;
                 }
-                Err(RingErr::TooLarge) => {
-                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
-                    match net_cq.try_send(fb.req_id, fb.status, &fb.body) {
-                        Ok(()) => did_work = true,
-                        Err(RingErr::Full) => {
-                            pending_cqes.push_front(fb);
-                            break;
-                        }
-                        Err(_) => {
-                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
-                            return Err(SysError::Fault);
-                        }
-                    }
-                }
-                Err(RingErr::CorruptPeer) => {
+                Err(()) => {
                     uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
                     return Err(SysError::Fault);
                 }
             }
         }
 
-        // 3. Process inbound HTTP requests routed to `/w/<app>[/<object>][/<subpath>]`.
-        //    Check `DeployShm` between EVERY request so an unauthenticated `/w/*` flood can
-        //    never delay `DEPLOY_OP_PREPARE` / quarantine behind a 16-request batch!
+        // 3. Reap stale orphaned chunk reassembly streams (> 15 s idle) and process inbound HTTP
+        //    requests routed to `/w/<app>[/<object>][/<subpath>]`.
+        //    Gate SQ consumption on `pending_cqes.is_empty()` so at most ONE large reply (`<= 272 KiB`)
+        //    is ever buffered in `OsHeap` (`netd` always drains CQ first -> deadlock-free).
+        if !rx_chunks.is_empty() {
+            let now_ms = user::clock_ms();
+            rx_chunks.retain(|_, st| {
+                now_ms.saturating_sub(st.age_key().0) <= RX_CHUNK_TIMEOUT_MS
+            });
+        }
         for _ in 0..NET_RING_CAP {
-            if pending_cqes.len() >= NET_RING_CAP
+            if !pending_cqes.is_empty()
                 || unsafe { (*deploy_shm).seq.load(Ordering::Acquire) } != last_deploy_seq
                 || (unsafe { (*deploy_shm).quarantined_mask.load(Ordering::Acquire) } & worker_bit)
                     != 0
             {
                 break;
             }
-            let (req_id, plen) = match net_sq.try_recv(&mut ipc_buf) {
+            let (req_id, sq_flags, plen) = match net_sq.try_recv_flags(&mut ipc_buf) {
                 Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(_) => {
@@ -570,7 +709,109 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                 }
             };
             did_work = true;
-            let cqe = if desynced {
+            let is_start = (sq_flags & RING_FLAG_CHUNK_START) != 0;
+            let is_cont = (sq_flags & RING_FLAG_CHUNK_CONT) != 0;
+            let is_end = (sq_flags & RING_FLAG_CHUNK_END) != 0;
+            let assembled: Option<Vec<u8>> = if is_start {
+                let now_ms = user::clock_ms();
+                let seq = next_rx_seq;
+                next_rx_seq = next_rx_seq.wrapping_add(1).max(1);
+                if !rx_chunks.contains_key(&req_id) && rx_chunks.len() >= MAX_RX_CHUNK_STREAMS {
+                    // Evict strictly by oldest arrival `(started_ms, seq)` — never lowest `req_id`!
+                    if let Some((&oldest_id, _)) = rx_chunks.iter().min_by_key(|(_, st)| st.age_key()) {
+                        rx_chunks.remove(&oldest_id);
+                    }
+                }
+                if plen > MAX_NET_IPC_CHUNKED_LEN {
+                    rx_chunks.insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
+                    pending_cqes.push_back(make_cqe(req_id, 413, b"payload too large\n"));
+                } else {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(plen).is_err() {
+                        rx_chunks.insert(req_id, RxChunkState::Rejected { seq, started_ms: now_ms });
+                        pending_cqes.push_back(make_cqe(req_id, 503, b"worker busy\n"));
+                    } else {
+                        buf.extend_from_slice(&ipc_buf[..plen]);
+                        rx_chunks.insert(
+                            req_id,
+                            RxChunkState::Accum {
+                                seq,
+                                started_ms: now_ms,
+                                chunks: 1,
+                                buf,
+                            },
+                        );
+                    }
+                }
+                continue;
+            } else if is_cont {
+                // ONLY extend an existing `CHUNK_START`-opened stream (never open a new stream on CONT!).
+                if let Some(state) = rx_chunks.get_mut(&req_id) {
+                    let fail_status: Option<(u16, &'static [u8], u64, u64)> = match state {
+                        RxChunkState::Rejected { .. } => None,
+                        RxChunkState::Accum {
+                            seq,
+                            started_ms,
+                            chunks,
+                            buf,
+                        } => {
+                            *chunks = chunks.saturating_add(1);
+                            if *chunks >= MAX_IPC_CHUNKS
+                                || buf.len().saturating_add(plen) > MAX_NET_IPC_CHUNKED_LEN
+                            {
+                                Some((413, b"payload too large\n", *seq, *started_ms))
+                            } else if buf.try_reserve_exact(plen).is_err() {
+                                Some((503, b"worker busy\n", *seq, *started_ms))
+                            } else {
+                                buf.extend_from_slice(&ipc_buf[..plen]);
+                                None
+                            }
+                        }
+                    };
+                    if let Some((status, msg, seq, started_ms)) = fail_status {
+                        *state = RxChunkState::Rejected { seq, started_ms };
+                        pending_cqes.push_back(make_cqe(req_id, status, msg));
+                    }
+                }
+                continue;
+            } else if is_end {
+                match rx_chunks.remove(&req_id) {
+                    Some(RxChunkState::Accum {
+                        chunks, mut buf, ..
+                    }) => {
+                        if chunks >= MAX_IPC_CHUNKS
+                            || buf.len().saturating_add(plen) > MAX_NET_IPC_CHUNKED_LEN
+                        {
+                            pending_cqes.push_back(make_cqe(req_id, 413, b"payload too large\n"));
+                            continue;
+                        }
+                        if buf.try_reserve_exact(plen).is_err() {
+                            pending_cqes.push_back(make_cqe(req_id, 503, b"worker busy\n"));
+                            continue;
+                        }
+                        buf.extend_from_slice(&ipc_buf[..plen]);
+                        Some(buf)
+                    }
+                    Some(RxChunkState::Rejected { .. }) => {
+                        // Already sent one error CQE when the stream was rejected; stay silent.
+                        continue;
+                    }
+                    None => {
+                        pending_cqes.push_back(make_cqe(req_id, 400, b"bad chunk\n"));
+                        continue;
+                    }
+                }
+            } else {
+                // Single-frame request (`<= 32 KiB`): discard any stale partial chunks for `req_id`.
+                rx_chunks.remove(&req_id);
+                None
+            };
+
+            let wire_slice: &[u8] = match &assembled {
+                Some(v) => v.as_slice(),
+                None => &ipc_buf[..plen],
+            };
+            let mut cqe = if desynced {
                 make_cqe(req_id, 503, b"worker desynced\n")
             } else {
                 dispatch_request(
@@ -579,26 +820,16 @@ fn run(worker_id: u64) -> Result<(), SysError> {
                     &mut apps,
                     ack_ptr,
                     req_id,
-                    &ipc_buf[..plen],
+                    wire_slice,
                     &mut in_buf,
                     &mut out_buf,
                 )
             };
-            match net_cq.try_send(cqe.req_id, cqe.status, &cqe.body) {
-                Ok(()) => {}
-                Err(RingErr::Full) => pending_cqes.push_back(cqe),
-                Err(RingErr::TooLarge) => {
-                    let fb = make_cqe(cqe.req_id, 502, b"reply too large\n");
-                    match net_cq.try_send(fb.req_id, fb.status, &fb.body) {
-                        Ok(()) => {}
-                        Err(RingErr::Full) => pending_cqes.push_back(fb),
-                        Err(_) => {
-                            uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
-                            return Err(SysError::Fault);
-                        }
-                    }
-                }
-                Err(RingErr::CorruptPeer) => {
+            drop(assembled);
+            match try_pump_reply(&mut net_cq, &mut cqe) {
+                Ok(true) => {}
+                Ok(false) => pending_cqes.push_back(cqe),
+                Err(()) => {
                     uprintln!("EL0[wasm-worker-{worker_id}]: FAIL netd CQ corrupt");
                     return Err(SysError::Fault);
                 }
@@ -741,14 +972,19 @@ fn prepare_alkrap01(
         return Err(ACK_ERR_BUDGET);
     }
 
-    // Pre-deserialize memory ceiling double-check.
+    // Pre-deserialize per-app AND worker-wide aggregate Wasm memory budget check
+    // (old app + staged deploy coexist during 2PC PREPARE inside EL1's 24 MiB anon quota).
     let total_mem_kib: u32 = parsed
         .manifest
         .objects
         .iter()
         .try_fold(0u32, |acc, o| acc.checked_add(o.limits.max_memory_kib))
         .ok_or(ACK_ERR_BUDGET)?;
-    if total_mem_kib > OS_MAX_APP_TOTAL_MEM_KIB {
+    if total_mem_kib > OS_MAX_APP_TOTAL_MEM_KIB
+        || worker_total_mem_kib(apps)
+            .checked_add(total_mem_kib)
+            .is_none_or(|sum| sum > WORKER_MAX_TOTAL_WASM_MEM_KIB)
+    {
         return Err(ACK_ERR_BUDGET);
     }
 
@@ -764,13 +1000,18 @@ fn prepare_alkrap01(
     }
 
     // Instantiate EVERY declared object in its own isolated Store and run its healthcheck.
+    let obj_max_io = if new_format == APP_FORMAT_AP02 {
+        MAX_USER_ACTOR_IO_LEN
+    } else {
+        MAX_ACTOR_IO_LEN
+    };
     let mut objects: Vec<LiveObject> = Vec::with_capacity(parsed.manifest.objects.len());
     for spec in &parsed.manifest.objects {
         let module_idx = usize::from(spec.module_idx);
         let module = modules.get(module_idx).ok_or(ACK_ERR_PARSE)?;
         let (step_name, health_name) = export_names(&spec.export);
         let max_mem = (spec.limits.max_memory_kib as usize).saturating_mul(1024);
-        let mut inst = GuestInstance::instantiate(
+        let mut inst = GuestInstance::instantiate_with_max_io(
             engine,
             module,
             max_mem,
@@ -778,6 +1019,7 @@ fn prepare_alkrap01(
             &step_name,
             &health_name,
             false,
+            obj_max_io,
         )
         .map_err(|e| {
             uprintln!(
@@ -801,6 +1043,7 @@ fn prepare_alkrap01(
             export: spec.export.clone(),
             limits: spec.limits,
             caps: spec.caps.clone(),
+            max_io: obj_max_io,
             inst: Some(inst),
         });
     }
@@ -869,6 +1112,13 @@ fn prepare_alkrwm01(
         return Err(ACK_ERR_BUDGET);
     }
 
+    if worker_total_mem_kib(apps)
+        .checked_add(USER_MAX_MEM_KIB)
+        .is_none_or(|sum| sum > WORKER_MAX_TOTAL_WASM_MEM_KIB)
+    {
+        return Err(ACK_ERR_BUDGET);
+    }
+
     // Safety: `parsed.cwasm` was cryptographically signed by `deploy.pub`.
     let module = unsafe { Module::deserialize(engine, parsed.cwasm) }.map_err(|_| {
         uprintln!("EL0[wasm-worker-{worker_id}]: deploy '{app_name}' deserialize failed");
@@ -908,6 +1158,7 @@ fn prepare_alkrwm01(
         export: String::new(),
         limits,
         caps: ObjectCaps::default(),
+        max_io: MAX_ACTOR_IO_LEN,
         inst: Some(inst),
     }];
 
@@ -938,9 +1189,14 @@ fn dispatch_request(
     in_buf: &mut [u8],
     out_buf: &mut [u8],
 ) -> WorkerReply {
-    let Some((method, path, body)) = decode_http_wire(wire) else {
-        return make_cqe(req_id, 400, b"bad ipc\n");
-    };
+    let (method, path, headers, body): (&[u8], &[u8], &[u8], &[u8]) =
+        if let Some(v2) = decode_http_wire_v2(wire) {
+            (v2.method, v2.path, v2.headers, v2.body)
+        } else if let Some((m, p, b)) = decode_http_wire(wire) {
+            (m, p, &[], b)
+        } else {
+            return make_cqe(req_id, 400, b"bad ipc\n");
+        };
     let Some((app_bytes, rest_after_app)) = split_worker_route(path) else {
         return make_cqe(req_id, 404, b"bad worker route\n");
     };
@@ -984,8 +1240,16 @@ fn dispatch_request(
             return make_cqe(req_id, 503, b"worker unavailable\n");
         }
 
-        let Some(first_in_len) = encode_http_input(in_buf, req_id, method, subpath, body) else {
-            return make_cqe(req_id, 413, b"payload too large\n");
+        let first_in_len = if slot.format == APP_FORMAT_AP02 {
+            let Some(n) = encode_http_input_v2(in_buf, req_id, method, subpath, headers, body) else {
+                return make_cqe(req_id, 413, b"payload too large\n");
+            };
+            n
+        } else {
+            let Some(n) = encode_http_input(in_buf, req_id, method, subpath, body) else {
+                return make_cqe(req_id, 413, b"payload too large\n");
+            };
+            n
         };
 
         slot.reqs = slot.reqs.saturating_add(1);
@@ -1144,7 +1408,28 @@ fn run_multi_turn(
                         batch_fatal = Some(("BadReply", false));
                         break;
                     }
-                    reply = Some(make_cqe(req_id, status, r_body));
+                    reply = Some(make_cqe_owned(req_id, status, r_body));
+                }
+                ActorCmd::ReplyHttpV2 {
+                    req_id: r_id,
+                    status,
+                    headers: r_hdrs,
+                    body: r_body,
+                } => {
+                    if slot.format != APP_FORMAT_AP02
+                        || reply.is_some()
+                        || !pending_caps.is_empty()
+                        || r_id != req_id
+                        || !is_valid_http_reply_v2(status, r_hdrs, r_body.len())
+                    {
+                        batch_fatal = Some(("BadReply", false));
+                        break;
+                    }
+                    let Some(cqe_v2) = make_cqe_v2(req_id, status, r_hdrs, r_body) else {
+                        batch_fatal = Some(("BadReply", false));
+                        break;
+                    };
+                    reply = Some(cqe_v2);
                 }
                 ActorCmd::UserCap {
                     tag,

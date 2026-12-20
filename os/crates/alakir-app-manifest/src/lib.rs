@@ -367,7 +367,7 @@ impl fmt::Display for ManifestError {
             Self::InvalidModuleIndex => "object module_idx out of bounds",
             Self::WorkerHibernateNonZero => "worker idle_hibernate_ms must be 0",
             Self::LimitsOutOfBounds => "object limits out of bounds",
-            Self::TotalMemoryExceeded => "sum(max_memory_kib) exceeds 512 KiB app ceiling",
+            Self::TotalMemoryExceeded => "sum(max_memory_kib) exceeds app memory ceiling",
             Self::RouteOnNonWorker => "routes are only permitted on worker objects",
             Self::InvalidRoute => "invalid route host or path_prefix",
             Self::CronsNotImplemented => "crons are not implemented yet",

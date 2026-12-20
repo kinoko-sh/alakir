@@ -27,6 +27,15 @@ pub const BLOCK_SIZE: usize = 4096;
 pub const MAX_NET_IPC_REQ_LEN: usize = 32 * 1024;
 pub const MAX_HTTP_BODY_LEN: usize = 16 * 1024;
 pub const MAX_HTTP_REQ_BODY_LEN: usize = 16 * 1024;
+/// Slice 17b-1: Full HTTP v2 envelope limits for user workers (`ALKRAP01` v2 / chunked IPC).
+pub const MAX_HTTP_HEADER_BYTES: usize = 4 * 1024;
+pub const MAX_HTTP_HEADERS: usize = 32;
+pub const MAX_HTTP_HEADER_NAME_LEN: usize = 64;
+pub const MAX_HTTP_HEADER_VAL_LEN: usize = 2048;
+pub const MAX_HTTP_REQ_BODY_LEN_V2: usize = 256 * 1024;
+pub const MAX_HTTP_RESP_BODY_LEN_V2: usize = 256 * 1024;
+pub const MAX_USER_ACTOR_IO_LEN: usize = 272 * 1024;
+pub const MAX_NET_IPC_CHUNKED_LEN: usize = 272 * 1024;
 pub const MAX_PEER_MSG_LEN: usize = 960;
 pub const MAX_EGRESS_PATH_LEN: usize = 256;
 pub const MAX_EGRESS_BODY_LEN: usize = 24 * 1024;
@@ -34,13 +43,20 @@ pub const MAX_PG_BRANCH_LEN: usize = 32;
 pub const MAX_PG_QUERY_LEN: usize = 8 * 1024;
 pub const MAX_ACTOR_IO_LEN: usize = 32 * 1024;
 
-// Compile-time guarantee that every advertised IPC limit fits cleanly inside `MAX_ACTOR_IO_LEN`
-// and `MAX_NET_IPC_REQ_LEN` (no unreachable dead-zone between slab IPC and Wasm guest I/O).
+// Compile-time guarantee that every advertised IPC limit fits cleanly inside `MAX_ACTOR_IO_LEN` /
+// `MAX_USER_ACTOR_IO_LEN` and `MAX_NET_IPC_REQ_LEN` / `MAX_NET_IPC_CHUNKED_LEN`.
 const _: () = assert!(MAX_ACTOR_IO_LEN <= MAX_NET_IPC_REQ_LEN);
 const _: () = assert!(MAX_HTTP_REQ_BODY_LEN + 256 + 64 <= MAX_ACTOR_IO_LEN);
 const _: () = assert!(MAX_HTTP_BODY_LEN + 64 <= MAX_ACTOR_IO_LEN);
 const _: () = assert!(MAX_PG_QUERY_LEN + MAX_PG_BRANCH_LEN + 64 <= MAX_ACTOR_IO_LEN);
 const _: () = assert!(MAX_EGRESS_BODY_LEN + MAX_EGRESS_PATH_LEN + 64 <= MAX_ACTOR_IO_LEN);
+const _: () = assert!(
+    MAX_HTTP_REQ_BODY_LEN_V2 + MAX_HTTP_HEADER_BYTES + 1024 <= MAX_USER_ACTOR_IO_LEN
+);
+const _: () = assert!(
+    MAX_HTTP_RESP_BODY_LEN_V2 + MAX_HTTP_HEADER_BYTES + 1024 <= MAX_USER_ACTOR_IO_LEN
+);
+const _: () = assert!(MAX_USER_ACTOR_IO_LEN <= MAX_NET_IPC_CHUNKED_LEN);
 
 /// Capability handle identifying the configured S3 object-storage egress target (zero raw IPs in Wasm).
 pub const EGRESS_TARGET_S3: u16 = 1;
@@ -318,6 +334,14 @@ mod tests {
             }
             let slice = &scratch[..len];
             let _ = decode_http_wire(slice);
+            let _ = decode_http_wire_v2(slice);
+            let _ = decode_cqe_http_v2(slice);
+            let _ = validate_http_headers_wire(slice, (i & 1) == 1);
+            let _ = HttpHeaderIter::new(slice);
+            let _ = parse_http_request_head_with_max_body(slice, MAX_HTTP_REQ_BODY_LEN_V2);
+            let mut tmp_h = [0u8; 256];
+            let _ = encode_http_headers_from_raw(slice, &mut tmp_h);
+            let _ = write_http_response_head_v2(&mut tmp_h, 200, slice, (i as usize) & 0xFF);
             let _ = decode_egress_wire(slice);
             let _ = decode_input(slice);
             let _ = decode_cmd(slice);
@@ -716,6 +740,229 @@ mod tests {
         assert!(!is_valid_event_type(b"Usage.Recorded"));
         assert!(!is_valid_event_type(b"usage..recorded"));
         assert!(!is_valid_event_type(b"_internal.ev"));
+    }
+
+    #[test]
+    fn http_v2_headers_large_batch_and_splitting_protection() {
+        // 1. DELETE & PATCH allow request bodies up to 256 KiB; GET/HEAD still reject bodies.
+        let del_req = b"DELETE /w/katari/api/v1/account HTTP/1.1\r\nHost: api.katari.app\r\nAuthorization: Bearer tok123\r\nX-Admin-Key: sec\r\nX-Alakir-Spoof: evil\r\nConnection: keep-alive\r\nContent-Length: 14\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(del_req, MAX_HTTP_REQ_BODY_LEN_V2),
+            Ok((&b"DELETE"[..], &b"/w/katari/api/v1/account"[..], 14))
+        );
+        let patch_req = b"PATCH /w/katari/api/v1/sync HTTP/1.1\r\nHost: api.katari.app\r\nContent-Length: 262144\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(patch_req, MAX_HTTP_REQ_BODY_LEN_V2),
+            Ok((&b"PATCH"[..], &b"/w/katari/api/v1/sync"[..], 262144))
+        );
+        let too_big = b"POST /w/katari/api/v1/sync HTTP/1.1\r\nHost: api.katari.app\r\nContent-Length: 262145\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(too_big, MAX_HTTP_REQ_BODY_LEN_V2),
+            Err(413)
+        );
+        let get_body = b"GET /w/katari/api HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(get_body, MAX_HTTP_REQ_BODY_LEN_V2),
+            Err(400)
+        );
+        // Control byte in header value rejected (RFC 9110 §5.5).
+        let ctl_hdr = b"GET /w/a HTTP/1.1\r\nHost: h\r\nX-Bad: a\x00b\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(ctl_hdr, MAX_HTTP_REQ_BODY_LEN_V2),
+            Err(400)
+        );
+
+        // 2. Canonical request header encoding strips hop-by-hop & `x-alakir-*`, lowercases names.
+        let mut hbuf = [0u8; MAX_HTTP_HEADER_BYTES];
+        let hlen = encode_http_headers_from_raw(del_req, &mut hbuf).expect("encode req headers");
+        let hwire = &hbuf[..hlen];
+        assert!(validate_http_headers_wire(hwire, false));
+        assert_eq!(find_http_header(hwire, b"host"), Some(&b"api.katari.app"[..]));
+        assert_eq!(find_http_header(hwire, b"authorization"), Some(&b"Bearer tok123"[..]));
+        assert_eq!(find_http_header(hwire, b"x-admin-key"), Some(&b"sec"[..]));
+        assert_eq!(find_http_header(hwire, b"x-alakir-spoof"), None);
+        assert_eq!(find_http_header(hwire, b"connection"), None);
+
+        // 3. Response header builder forbids framing/hop-by-hop/host/x-alakir-* and CRLF!
+        let mut rh = [0u8; 512];
+        let mut hw = HttpHeaderWriter::new_response(&mut rh);
+        assert!(hw.push(b"Content-Type", b"application/json"));
+        assert!(hw.push(b"Cache-Control", b"no-store"));
+        assert!(!hw.push(b"Content-Length", b"0"));
+        assert!(!hw.push(b"Transfer-Encoding", b"chunked"));
+        assert!(!hw.push(b"Connection", b"keep-alive"));
+        assert!(!hw.push(b"Host", b"evil.com"));
+        assert!(!hw.push(b"X-Alakir-Internal", b"1"));
+        assert!(!hw.push(b"X-Crlf", b"ok\r\nEvil: 1"));
+        let rwire = hw.finish().expect("finish resp headers");
+        assert!(validate_http_headers_wire(rwire, true));
+
+        let mut head_out = [0u8; 1024];
+        let head_len = write_http_response_head_v2(&mut head_out, 200, rwire, 42).unwrap();
+        let head_str = core::str::from_utf8(&head_out[..head_len]).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_str.contains("content-type: application/json\r\n"));
+        assert!(head_str.contains("cache-control: no-store\r\n"));
+        assert!(!head_str.contains("Content-Type: text/plain"));
+        assert!(head_str.ends_with("Content-Length: 42\r\nConnection: close\r\n\r\n"));
+
+        // 4. 200 KiB HTTP v2 wire + input + CmdBatch (`0xFFFF` u32 escape) roundtrip!
+        let big_body = alloc::vec![0x5Au8; 200 * 1024];
+        let mut wire_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
+        let wlen = encode_http_wire_v2(&mut wire_buf, b"POST", b"/w/k/api/sync", hwire, &big_body)
+            .expect("encode wire v2 200KiB");
+        let dec_w = decode_http_wire_v2(&wire_buf[..wlen]).expect("decode wire v2 200KiB");
+        assert_eq!(dec_w.method, b"POST");
+        assert_eq!(dec_w.path, b"/w/k/api/sync");
+        assert_eq!(dec_w.headers, hwire);
+        assert_eq!(dec_w.body.len(), 200 * 1024);
+
+        let mut in_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
+        let ilen = encode_http_input_v2(&mut in_buf, 77, b"POST", b"/sync", hwire, &big_body)
+            .expect("encode input v2 200KiB");
+        let inp = decode_input(&in_buf[..ilen]).expect("decode input v2 200KiB");
+        let view = inp.as_http_req().expect("as_http_req");
+        assert!(view.is_v2);
+        assert_eq!(view.req_id, 77);
+        assert_eq!(view.headers, hwire);
+        assert_eq!(view.body.len(), 200 * 1024);
+
+        let mut out_buf = alloc::vec![0u8; MAX_USER_ACTOR_IO_LEN];
+        let mut bw = CmdBatchWriter::new(&mut out_buf);
+        assert!(bw.push_reply_http_v2(77, 200, rwire, &big_body));
+        let blen = bw.finish().expect("finish large batch");
+        // Verify `0xFFFF` sentinel was used for > 64 KiB command!
+        assert_eq!(u16::from_le_bytes([out_buf[2], out_buf[3]]), u16::MAX);
+        let cmds: alloc::vec::Vec<_> = CmdBatchIter::new(&out_buf[..blen]).unwrap().collect();
+        assert_eq!(cmds.len(), 1);
+        match cmds[0] {
+            ActorCmd::ReplyHttpV2 {
+                req_id,
+                status,
+                headers,
+                body,
+            } => {
+                assert_eq!(req_id, 77);
+                assert_eq!(status, 200);
+                assert_eq!(headers, rwire);
+                assert_eq!(body.len(), 200 * 1024);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        // Reject non-minimal `0xFFFF` escape when length < 65535!
+        let mut bogus = [0u8; 32];
+        bogus[0..2].copy_from_slice(&1u16.to_le_bytes());
+        bogus[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        bogus[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert!(validate_cmd_batch(&bogus).is_none());
+
+        // CQE v2 roundtrip + rejects poisoned headers.
+        let mut cqe_buf = alloc::vec![0u8; 2 + rwire.len() + big_body.len()];
+        let clen = encode_cqe_http_v2(&mut cqe_buf, rwire, &big_body).unwrap();
+        let (ch, cb) = decode_cqe_http_v2(&cqe_buf[..clen]).unwrap();
+        assert_eq!(ch, rwire);
+        assert_eq!(cb.len(), 200 * 1024);
+
+        // 5. Hardening checks (C1/H2/H4/M1/M3):
+        //    - Underscore header smuggling (`X_Alakir_Spoof`, `X-Alakir`) & `Connection:`-nominated hop-by-hop stripping.
+        let smuggle_req = b"GET /w/a HTTP/1.1\r\nHost: api.example.com:8443\r\nX_Alakir_Spoof: 1\r\nX-Alakir: 1\r\nProxy-Authorization: secret\r\nConnection: close, X-Hop-Secret, host\r\nX-Hop-Secret: leak\r\nX-Safe: ok\r\n\r\n";
+        assert_eq!(
+            parse_http_request_head_with_max_body(smuggle_req, MAX_HTTP_REQ_BODY_LEN_V2),
+            Ok((&b"GET"[..], &b"/w/a"[..], 0))
+        );
+        let hlen2 = encode_http_headers_from_raw(smuggle_req, &mut hbuf).expect("encode smuggle req");
+        let hwire2 = &hbuf[..hlen2];
+        assert_eq!(find_http_header(hwire2, b"x_alakir_spoof"), None);
+        assert_eq!(find_http_header(hwire2, b"x-alakir"), None);
+        assert_eq!(find_http_header(hwire2, b"proxy-authorization"), None);
+        assert_eq!(find_http_header(hwire2, b"x-hop-secret"), None);
+        assert_eq!(find_http_header(hwire2, b"host"), Some(&b"api.example.com:8443"[..]));
+        assert_eq!(find_http_header(hwire2, b"x-safe"), Some(&b"ok"[..]));
+
+        //    - Trailing bytes after `\r\n\r\n` and bad `Host` values rejected.
+        assert_eq!(
+            parse_http_request_head_with_max_body(
+                b"GET /w/a HTTP/1.1\r\nHost: ok\r\n\r\nextra",
+                MAX_HTTP_REQ_BODY_LEN_V2
+            ),
+            Err(400)
+        );
+        for bad_host in [
+            b"GET / HTTP/1.1\r\nHost: bad host\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: user@host\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: host/path\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: host:99999\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: [::1]:0\r\n\r\n".as_slice(),
+        ] {
+            assert_eq!(parse_http_request_head(bad_host), Err(400));
+        }
+        assert!(parse_http_request_head(b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n").is_ok());
+
+        //    - Non-canonical `count == 0`, duplicate `content-type`/`location`, leading/trailing OWS, `204`/`304` rules.
+        assert!(!validate_http_headers_wire(&[0, 0], false));
+        assert!(!validate_http_headers_wire(&[0, 0], true));
+        assert!(HttpHeaderIter::new(&[0, 0]).is_none());
+        let mut rh2 = [0u8; 256];
+        let mut hw2 = HttpHeaderWriter::new_response(&mut rh2);
+        assert!(hw2.push(b"content-type", b"application/json"));
+        assert!(!hw2.push(b"content-type", b"text/html"));
+        assert!(hw2.push(b"location", b"/next"));
+        assert!(!hw2.push(b"location", b"/evil"));
+        assert!(!hw2.push(b"x-ows", b" leading"));
+        assert!(!hw2.push(b"x-ows", b"trailing "));
+        assert!(!hw2.push(b"X_Alakir_Resp", b"1"));
+        assert!(!hw2.push(b"x-alakir", b"1"));
+        assert!(!is_valid_http_reply_v2(204, &[], 1));
+        assert!(is_valid_http_reply_v2(204, &[], 0));
+        assert!(!is_valid_http_reply_v2(304, &[], 1));
+        assert!(is_valid_http_reply_v2(304, &[], 0));
+        let h204_len = write_http_response_head_v2(&mut head_out, 204, &[], 0).unwrap();
+        assert_eq!(
+            &head_out[..h204_len],
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        );
+
+        //    - Exact `0xFFFF` escape boundary tests (`65534`, `65535`, `65536`, overflow rollback).
+        for exact_cmd_len in [65534usize, 65535, 65536] {
+            let blen_body = exact_cmd_len - 17;
+            let payload = alloc::vec![0x33u8; blen_body];
+            let mut bbuf = alloc::vec![0u8; exact_cmd_len + 16];
+            let mut bw = CmdBatchWriter::new(&mut bbuf);
+            assert!(bw.push_reply_http_v2(11, 200, &[], &payload));
+            let total = bw.finish().unwrap();
+            let raw_prefix = u16::from_le_bytes([bbuf[2], bbuf[3]]);
+            if exact_cmd_len < 65535 {
+                assert_eq!(raw_prefix, exact_cmd_len as u16);
+            } else {
+                assert_eq!(raw_prefix, u16::MAX);
+                assert_eq!(
+                    u32::from_le_bytes([bbuf[4], bbuf[5], bbuf[6], bbuf[7]]) as usize,
+                    exact_cmd_len
+                );
+            }
+            let decoded: alloc::vec::Vec<_> = CmdBatchIter::new(&bbuf[..total]).unwrap().collect();
+            assert_eq!(decoded.len(), 1);
+            match decoded[0] {
+                ActorCmd::ReplyHttpV2 { body, .. } => assert_eq!(body.len(), blen_body),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // Overflow rollback on large `push_reply_http_v2` preserves earlier commands cleanly!
+        let mut tight = alloc::vec![0u8; 65535 + 4];
+        let mut bw = CmdBatchWriter::new(&mut tight);
+        assert!(bw.push_reply_http(1, 200, b"ok"));
+        let too_large_body = alloc::vec![0x44u8; 65535];
+        assert!(!bw.push_reply_http_v2(2, 200, &[], &too_large_body));
+        let n = bw.finish().unwrap();
+        let cmds: alloc::vec::Vec<_> = CmdBatchIter::new(&tight[..n]).unwrap().collect();
+        assert_eq!(
+            cmds,
+            alloc::vec![ActorCmd::ReplyHttp {
+                req_id: 1,
+                status: 200,
+                body: b"ok"
+            }]
+        );
     }
 
     #[test]

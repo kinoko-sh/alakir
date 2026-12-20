@@ -5,8 +5,10 @@
 
 use crate::{
     BLOCK_SIZE, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, MAX_EGRESS_BODY_LEN,
-    MAX_EGRESS_PATH_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PEER_MSG_LEN, MAX_PG_BRANCH_LEN,
-    MAX_PG_QUERY_LEN, MAX_USER_CMD_PAYLOAD_LEN, MAX_USER_CMD_TARGET_LEN,
+    MAX_EGRESS_PATH_LEN, MAX_HTTP_HEADER_BYTES, MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_REQ_BODY_LEN_V2,
+    MAX_HTTP_RESP_BODY_LEN_V2, MAX_PEER_MSG_LEN, MAX_PG_BRANCH_LEN, MAX_PG_QUERY_LEN,
+    MAX_USER_ACTOR_IO_LEN, MAX_USER_CMD_PAYLOAD_LEN, MAX_USER_CMD_TARGET_LEN,
+    validate_http_headers_wire,
 };
 
 /// Tags for `ActorInput` encoded into Wasm linear memory (and `NetSqe::data[0]`).
@@ -19,6 +21,7 @@ pub const TAG_IN_CLUSTER_CFG: u8 = 6;
 pub const TAG_IN_PEER_MSG: u8 = 7;
 pub const TAG_IN_EGRESS_DONE: u8 = 8;
 pub const TAG_IN_PG_QUERY: u8 = 9;
+pub const TAG_IN_HTTP_REQ_V2: u8 = 10;
 pub const TAG_IN_CMD_ERR: u8 = 16;
 
 /// Tags for `ActorCmd` entries inside a step's output batch.
@@ -28,6 +31,7 @@ pub const TAG_CMD_BLK_FLUSH: u8 = 3;
 pub const TAG_CMD_REPLY_HTTP: u8 = 4;
 pub const TAG_CMD_SEND_PEER: u8 = 5;
 pub const TAG_CMD_EGRESS_HTTP: u8 = 6;
+pub const TAG_CMD_REPLY_HTTP_V2: u8 = 7;
 pub const TAG_CMD_CALL_DO: u8 = 16;
 pub const TAG_CMD_CAST_DO: u8 = 17;
 pub const TAG_CMD_QUERY_DB: u8 = 18;
@@ -59,6 +63,13 @@ pub enum ActorInput<'a> {
         req_id: u64,
         method: &'a [u8],
         path: &'a [u8],
+        body: &'a [u8],
+    },
+    HttpReqV2 {
+        req_id: u64,
+        method: &'a [u8],
+        path: &'a [u8],
+        headers: &'a [u8],
         body: &'a [u8],
     },
     BlockReadDone {
@@ -101,6 +112,55 @@ pub enum ActorInput<'a> {
     },
 }
 
+/// Unified borrowed HTTP request view returned by [`ActorInput::as_http_req`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpReqView<'a> {
+    pub req_id: u64,
+    pub method: &'a [u8],
+    pub path: &'a [u8],
+    pub headers: &'a [u8],
+    pub body: &'a [u8],
+    pub is_v2: bool,
+}
+
+impl<'a> ActorInput<'a> {
+    /// Extract a uniform HTTP request view from either `HttpReq` (legacy v1, empty headers)
+    /// or `HttpReqV2` (full headers + up to 256 KiB body).
+    #[inline]
+    pub const fn as_http_req(&self) -> Option<HttpReqView<'a>> {
+        match *self {
+            Self::HttpReq {
+                req_id,
+                method,
+                path,
+                body,
+            } => Some(HttpReqView {
+                req_id,
+                method,
+                path,
+                headers: &[],
+                body,
+                is_v2: false,
+            }),
+            Self::HttpReqV2 {
+                req_id,
+                method,
+                path,
+                headers,
+                body,
+            } => Some(HttpReqView {
+                req_id,
+                method,
+                path,
+                headers,
+                body,
+                is_v2: true,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Decoded command emitted by a Wasm actor's `alakir_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorCmd<'a> {
@@ -119,6 +179,12 @@ pub enum ActorCmd<'a> {
     ReplyHttp {
         req_id: u64,
         status: u16,
+        body: &'a [u8],
+    },
+    ReplyHttpV2 {
+        req_id: u64,
+        status: u16,
+        headers: &'a [u8],
         body: &'a [u8],
     },
     SendPeer {
@@ -146,6 +212,15 @@ pub struct DecodedEgress<'a> {
     pub target_id: u16,
     pub method: &'a [u8],
     pub path: &'a [u8],
+    pub body: &'a [u8],
+}
+
+/// Decoded HTTP v2 request carried over `NetWasmChannel` (`TAG_IN_HTTP_REQ_V2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedHttpReqV2<'a> {
+    pub method: &'a [u8],
+    pub path: &'a [u8],
+    pub headers: &'a [u8],
     pub body: &'a [u8],
 }
 
@@ -179,6 +254,11 @@ impl<'a> WireWriter<'a> {
 
     #[inline]
     fn u16(&mut self, v: u16) -> Option<()> {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) -> Option<()> {
         self.bytes(&v.to_le_bytes())
     }
 
@@ -237,6 +317,12 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    fn u32(&mut self) -> Option<u32> {
+        let s = self.bytes(4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
     fn u64(&mut self) -> Option<u64> {
         let s = self.bytes(8)?;
         Some(u64::from_le_bytes(s.try_into().ok()?))
@@ -289,6 +375,98 @@ pub fn decode_http_wire(buf: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let body = r.bytes(blen)?;
     r.finish_exact()?;
     Some((method, path, body))
+}
+
+/// Wire encoding used by `netd` -> `wasm-worker` over `NetWasmChannel` for full HTTP v2 envelopes
+/// (up to 4 KiB canonical headers + 256 KiB request body):
+/// `[TAG_IN_HTTP_REQ_V2(10) | mlen:u16 | plen:u16 | hlen:u16 | blen:u32 | method | path | headers | body]`.
+pub fn encode_http_wire_v2(
+    buf: &mut [u8],
+    method: &[u8],
+    path: &[u8],
+    headers: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if headers.len() > MAX_HTTP_HEADER_BYTES
+        || body.len() > MAX_HTTP_REQ_BODY_LEN_V2
+        || !validate_http_headers_wire(headers, false)
+    {
+        return None;
+    }
+    let mlen = u16::try_from(method.len()).ok()?;
+    let plen = u16::try_from(path.len()).ok()?;
+    let hlen = u16::try_from(headers.len()).ok()?;
+    let blen = u32::try_from(body.len()).ok()?;
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_HTTP_REQ_V2)?;
+    w.u16(mlen)?;
+    w.u16(plen)?;
+    w.u16(hlen)?;
+    w.u32(blen)?;
+    w.bytes(method)?;
+    w.bytes(path)?;
+    w.bytes(headers)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
+pub fn decode_http_wire_v2(buf: &[u8]) -> Option<DecodedHttpReqV2<'_>> {
+    let mut r = WireReader::new(buf);
+    if r.u8()? != TAG_IN_HTTP_REQ_V2 {
+        return None;
+    }
+    let mlen = r.u16()? as usize;
+    let plen = r.u16()? as usize;
+    let hlen = r.u16()? as usize;
+    let blen = r.u32()? as usize;
+    if hlen > MAX_HTTP_HEADER_BYTES || blen > MAX_HTTP_REQ_BODY_LEN_V2 {
+        return None;
+    }
+    let method = r.bytes(mlen)?;
+    let path = r.bytes(plen)?;
+    let headers = r.bytes(hlen)?;
+    let body = r.bytes(blen)?;
+    r.finish_exact()?;
+    if !validate_http_headers_wire(headers, false) {
+        return None;
+    }
+    Some(DecodedHttpReqV2 {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+/// Encode `NetCqe` HTTP v2 payload (`[hlen:u16 | headers | body]`) carried with `RING_FLAG_HTTP_V2`.
+pub fn encode_cqe_http_v2(buf: &mut [u8], headers: &[u8], body: &[u8]) -> Option<usize> {
+    if headers.len() > MAX_HTTP_HEADER_BYTES
+        || body.len() > MAX_HTTP_RESP_BODY_LEN_V2
+        || !validate_http_headers_wire(headers, true)
+    {
+        return None;
+    }
+    let hlen = u16::try_from(headers.len()).ok()?;
+    let mut w = WireWriter::new(buf);
+    w.u16(hlen)?;
+    w.bytes(headers)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
+/// Decode `NetCqe` HTTP v2 payload (`[hlen:u16 | headers | body]`), validating all response headers.
+pub fn decode_cqe_http_v2(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut r = WireReader::new(buf);
+    let hlen = r.u16()? as usize;
+    if hlen > MAX_HTTP_HEADER_BYTES {
+        return None;
+    }
+    let headers = r.bytes(hlen)?;
+    let body = &buf[r.pos..];
+    if body.len() > MAX_HTTP_RESP_BODY_LEN_V2 || !validate_http_headers_wire(headers, true) {
+        return None;
+    }
+    Some((headers, body))
 }
 
 /// Wire encoding used by `netd` inside `NetSqe::data` for Postgres v3 Simple Query (`:5432`):
@@ -393,6 +571,39 @@ pub fn encode_http_input(
     w.u16(blen)?;
     w.bytes(method)?;
     w.bytes(path)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
+/// Encode `ActorInput::HttpReqV2` (`[TAG=10 | req_id:u64 | mlen:u16 | plen:u16 | hlen:u16 | blen:u32 | m | p | h | b]`).
+pub fn encode_http_input_v2(
+    buf: &mut [u8],
+    req_id: u64,
+    method: &[u8],
+    path: &[u8],
+    headers: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if headers.len() > MAX_HTTP_HEADER_BYTES
+        || body.len() > MAX_HTTP_REQ_BODY_LEN_V2
+        || !validate_http_headers_wire(headers, false)
+    {
+        return None;
+    }
+    let mlen = u16::try_from(method.len()).ok()?;
+    let plen = u16::try_from(path.len()).ok()?;
+    let hlen = u16::try_from(headers.len()).ok()?;
+    let blen = u32::try_from(body.len()).ok()?;
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_IN_HTTP_REQ_V2)?;
+    w.u64(req_id)?;
+    w.u16(mlen)?;
+    w.u16(plen)?;
+    w.u16(hlen)?;
+    w.u32(blen)?;
+    w.bytes(method)?;
+    w.bytes(path)?;
+    w.bytes(headers)?;
     w.bytes(body)?;
     Some(w.finish())
 }
@@ -513,6 +724,30 @@ pub fn decode_input(buf: &[u8]) -> Option<ActorInput<'_>> {
                 method: r.bytes(mlen)?,
                 path: r.bytes(plen)?,
                 body: r.bytes(blen)?,
+            }
+        }
+        TAG_IN_HTTP_REQ_V2 => {
+            let req_id = r.u64()?;
+            let mlen = r.u16()? as usize;
+            let plen = r.u16()? as usize;
+            let hlen = r.u16()? as usize;
+            let blen = r.u32()? as usize;
+            if hlen > MAX_HTTP_HEADER_BYTES || blen > MAX_HTTP_REQ_BODY_LEN_V2 {
+                return None;
+            }
+            let method = r.bytes(mlen)?;
+            let path = r.bytes(plen)?;
+            let headers = r.bytes(hlen)?;
+            let body = r.bytes(blen)?;
+            if !validate_http_headers_wire(headers, false) {
+                return None;
+            }
+            ActorInput::HttpReqV2 {
+                req_id,
+                method,
+                path,
+                headers,
+                body,
             }
         }
         TAG_IN_BLK_READ_DONE => ActorInput::BlockReadDone {
@@ -636,6 +871,32 @@ pub fn encode_cmd_reply_http(
     Some(w.finish())
 }
 
+pub fn encode_cmd_reply_http_v2(
+    buf: &mut [u8],
+    req_id: u64,
+    status: u16,
+    headers: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    if headers.len() > MAX_HTTP_HEADER_BYTES
+        || body.len() > MAX_HTTP_RESP_BODY_LEN_V2
+        || !validate_http_headers_wire(headers, true)
+    {
+        return None;
+    }
+    let hlen = u16::try_from(headers.len()).ok()?;
+    let blen = u32::try_from(body.len()).ok()?;
+    let mut w = WireWriter::new(buf);
+    w.u8(TAG_CMD_REPLY_HTTP_V2)?;
+    w.u64(req_id)?;
+    w.u16(status)?;
+    w.u16(hlen)?;
+    w.u32(blen)?;
+    w.bytes(headers)?;
+    w.bytes(body)?;
+    Some(w.finish())
+}
+
 pub fn encode_cmd_send_peer(buf: &mut [u8], to: u64, payload: &[u8]) -> Option<usize> {
     if payload.len() > MAX_PEER_MSG_LEN {
         return None;
@@ -727,6 +988,26 @@ pub fn decode_cmd(buf: &[u8]) -> Option<ActorCmd<'_>> {
                 body: r.bytes(blen)?,
             }
         }
+        TAG_CMD_REPLY_HTTP_V2 => {
+            let req_id = r.u64()?;
+            let status = r.u16()?;
+            let hlen = r.u16()? as usize;
+            let blen = r.u32()? as usize;
+            if hlen > MAX_HTTP_HEADER_BYTES || blen > MAX_HTTP_RESP_BODY_LEN_V2 {
+                return None;
+            }
+            let headers = r.bytes(hlen)?;
+            let body = r.bytes(blen)?;
+            if !validate_http_headers_wire(headers, true) {
+                return None;
+            }
+            ActorCmd::ReplyHttpV2 {
+                req_id,
+                status,
+                headers,
+                body,
+            }
+        }
         TAG_CMD_SEND_PEER => {
             let to = r.u64()?;
             let plen = r.u16()? as usize;
@@ -806,6 +1087,8 @@ impl<'a> CmdBatchWriter<'a> {
 
     /// Transactionally append one command; returns `false` without corrupting prior commands
     /// if the command does not fit in the remaining buffer.
+    /// Commands `< 65535` bytes use a 2-byte LE length prefix; commands `>= 65535` bytes
+    /// (up to `MAX_USER_ACTOR_IO_LEN`) use the canonical `0xFFFF` escape + 4-byte LE length.
     pub fn push_with(&mut self, f: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         if self.overflowed {
             return false;
@@ -819,19 +1102,36 @@ impl<'a> CmdBatchWriter<'a> {
         let Some(written) = f(&mut self.buf[start..]) else {
             return false;
         };
-        if written > self.buf.len() - start {
+        if written > self.buf.len() - start || written > MAX_USER_ACTOR_IO_LEN {
             return false;
         }
-        let Ok(len_u16) = u16::try_from(written) else {
-            return false;
-        };
         let Some(next_count) = self.count.checked_add(1) else {
             return false;
         };
-        self.buf[self.pos..start].copy_from_slice(&len_u16.to_le_bytes());
-        self.pos = start + written;
-        self.count = next_count;
-        true
+        if written < usize::from(u16::MAX) {
+            let len_u16 = written as u16;
+            self.buf[self.pos..start].copy_from_slice(&len_u16.to_le_bytes());
+            self.pos = start + written;
+            self.count = next_count;
+            true
+        } else {
+            // Shift payload right by 4 bytes to insert the canonical `[0xFFFF | len: u32 LE]` header.
+            let Some(ext_start) = self.pos.checked_add(6) else {
+                return false;
+            };
+            let Some(ext_end) = ext_start.checked_add(written) else {
+                return false;
+            };
+            if ext_end > self.buf.len() {
+                return false;
+            }
+            self.buf.copy_within(start..start + written, ext_start);
+            self.buf[self.pos..self.pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+            self.buf[self.pos + 2..ext_start].copy_from_slice(&(written as u32).to_le_bytes());
+            self.pos = ext_end;
+            self.count = next_count;
+            true
+        }
     }
 
     #[must_use]
@@ -852,6 +1152,59 @@ impl<'a> CmdBatchWriter<'a> {
     #[must_use]
     pub fn push_reply_http(&mut self, req_id: u64, status: u16, body: &[u8]) -> bool {
         self.push_with(|b| encode_cmd_reply_http(b, req_id, status, body))
+    }
+
+    #[must_use]
+    pub fn push_reply_http_v2(
+        &mut self,
+        req_id: u64,
+        status: u16,
+        headers: &[u8],
+        body: &[u8],
+    ) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        // Fast direct-write path when the exact ReplyHttpV2 length (`17 + hlen + blen`) is >= 65535:
+        // avoids a 266 KiB `copy_within` inside Wasm linear memory.
+        let Some(exact_len) = 17usize
+            .checked_add(headers.len())
+            .and_then(|n| n.checked_add(body.len()))
+        else {
+            return false;
+        };
+        if exact_len >= usize::from(u16::MAX) {
+            if exact_len > MAX_USER_ACTOR_IO_LEN {
+                return false;
+            }
+            let Some(ext_start) = self.pos.checked_add(6) else {
+                return false;
+            };
+            let Some(ext_end) = ext_start.checked_add(exact_len) else {
+                return false;
+            };
+            if ext_end > self.buf.len() {
+                return false;
+            }
+            let Some(next_count) = self.count.checked_add(1) else {
+                return false;
+            };
+            let Some(written) =
+                encode_cmd_reply_http_v2(&mut self.buf[ext_start..ext_end], req_id, status, headers, body)
+            else {
+                return false;
+            };
+            if written != exact_len {
+                return false;
+            }
+            self.buf[self.pos..self.pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+            self.buf[self.pos + 2..ext_start].copy_from_slice(&(written as u32).to_le_bytes());
+            self.pos = ext_end;
+            self.count = next_count;
+            true
+        } else {
+            self.push_with(|b| encode_cmd_reply_http_v2(b, req_id, status, headers, body))
+        }
     }
 
     #[must_use]
@@ -900,17 +1253,57 @@ impl<'a> CmdBatchWriter<'a> {
     }
 }
 
+/// Parse the byte range `(cmd_range, next_pos)` of a single framed command entry starting at `pos`
+/// inside a command batch buffer. Handles both 2-byte (`< 65535`) and canonical `0xFFFF + u32 LE`
+/// (`65535..=MAX_USER_ACTOR_IO_LEN`) length prefixes with checked arithmetic.
+pub fn next_cmd_batch_range(
+    buf: &[u8],
+    pos: usize,
+) -> Option<(core::ops::Range<usize>, usize)> {
+    let len_end = pos.checked_add(2)?;
+    if len_end > buf.len() {
+        return None;
+    }
+    let raw_len = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+    let (start, clen) = if raw_len == u16::MAX {
+        let ext_end = len_end.checked_add(4)?;
+        if ext_end > buf.len() {
+            return None;
+        }
+        let ext = u32::from_le_bytes([
+            buf[len_end],
+            buf[len_end + 1],
+            buf[len_end + 2],
+            buf[len_end + 3],
+        ]) as usize;
+        if ext < usize::from(u16::MAX) || ext > MAX_USER_ACTOR_IO_LEN {
+            return None;
+        }
+        (ext_end, ext)
+    } else {
+        (len_end, raw_len as usize)
+    };
+    let end = start.checked_add(clen)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((start..end, end))
+}
+
 /// Validate an entire command batch buffer (exact framing, exact total length, every entry decodes)
 /// before iterating commands.
 pub fn validate_cmd_batch(buf: &[u8]) -> Option<u16> {
-    let mut r = WireReader::new(buf);
-    let count = r.u16()?;
-    for _ in 0..count {
-        let clen = r.u16()? as usize;
-        decode_cmd(r.bytes(clen)?)?;
+    if buf.len() < 2 {
+        return None;
     }
-    r.finish_exact()?;
-    Some(count)
+    let count = u16::from_le_bytes([buf[0], buf[1]]);
+    let mut pos = 2usize;
+    for _ in 0..count {
+        let (range, next_pos) = next_cmd_batch_range(buf, pos)?;
+        decode_cmd(&buf[range])?;
+        pos = next_pos;
+    }
+    (pos == buf.len()).then_some(count)
 }
 
 /// Zero-allocation iterator over a pre-validated command batch.
@@ -938,11 +1331,9 @@ impl<'a> Iterator for CmdBatchIter<'a> {
         if self.remaining == 0 {
             return None;
         }
-        let clen = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]) as usize;
-        let start = self.pos + 2;
-        let end = start + clen;
-        self.pos = end;
+        let (range, next_pos) = next_cmd_batch_range(self.buf, self.pos)?;
+        self.pos = next_pos;
         self.remaining -= 1;
-        decode_cmd(&self.buf[start..end])
+        decode_cmd(&self.buf[range])
     }
 }

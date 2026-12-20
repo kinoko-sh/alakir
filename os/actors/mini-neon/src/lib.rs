@@ -2578,7 +2578,8 @@ impl MiniNeonActor {
             }
             ActorInput::ClusterCfg { .. }
             | ActorInput::PeerMsg { .. }
-            | ActorInput::CmdErr { .. } => {}
+            | ActorInput::CmdErr { .. }
+            | ActorInput::HttpReqV2 { .. } => {}
         }
 
         batch.finish().unwrap_or(0)
@@ -2686,7 +2687,9 @@ mod tests {
                                 String::from_utf8(path.to_vec()).unwrap(),
                             ));
                         }
-                        ActorCmd::SendPeer { .. } | ActorCmd::UserCap { .. } => {
+                        ActorCmd::SendPeer { .. }
+                        | ActorCmd::UserCap { .. }
+                        | ActorCmd::ReplyHttpV2 { .. } => {
                             panic!("unexpected cmd")
                         }
                     }

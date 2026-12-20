@@ -180,9 +180,12 @@ TOML
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-broken/alakir.toml" \
         --key "$PKI_DIR/deploy.key" --version 3 --out "$BASE_TARGET_DIR/multi_v3_broken.alkrap"
 
-    # Slice 17a: `schema = 2` granular fail-closed CapGate bundle (`multi` v3, rolling upgrade from v2 format_version=1!)
+    # Slice 17a + 17b-1: `schema = 2` granular CapGate + full HTTP v2 envelope (4 KiB headers,
+    # DELETE/PATCH, 128 KiB chunked echo) bundle (`multi` v3, rolling upgrade from v2 format_version=1!)
     mkdir -p "$BASE_TARGET_DIR/multi-v3-capv2"
-    cp "$BASE_TARGET_DIR/multi-v2/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-capv2/multi_app.wasm"
+    cargo build --offline --manifest-path actors/multi-app/Cargo.toml \
+        --target wasm32-unknown-unknown --features v2,large-io --release
+    cp "$BASE_TARGET_DIR/wasm32-unknown-unknown/release/multi_app.wasm" "$BASE_TARGET_DIR/multi-v3-capv2/multi_app.wasm"
     cat > "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" <<'TOML'
 schema = 2
 app = "multi"
@@ -194,7 +197,7 @@ idle_suspend_ms = 60_000
 [worker.edge]
 wasm = "multi_app.wasm"
 export = "edge"
-limits = { max_fuel = 2_000_000, max_memory_kib = 192, max_turns = 4, reply_timeout_ms = 2_000 }
+limits = { max_fuel = 4_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 3_500 }
 caps.secrets = ["JWT_SECRET"]
 caps.db = [
   { db = "main", table = "revenue_events", ops = ["select", "insert"] },
@@ -209,12 +212,12 @@ caps.egress = [
 [worker.restricted]
 wasm = "multi_app.wasm"
 export = "restricted"
-limits = { max_fuel = 2_000_000, max_memory_kib = 192, max_turns = 4, reply_timeout_ms = 2_000 }
+limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
 
 [do.billing]
 wasm = "multi_app.wasm"
 export = "restricted"
-limits = { max_fuel = 2_000_000, max_memory_kib = 128, max_turns = 4, reply_timeout_ms = 2_000 }
+limits = { max_fuel = 2_000_000, max_memory_kib = 2048, max_turns = 4, reply_timeout_ms = 2_000 }
 TOML
     "$ALAKIR_DEPLOY_BIN" check --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml"
     "$ALAKIR_DEPLOY_BIN" build --manifest "$BASE_TARGET_DIR/multi-v3-capv2/alakir.toml" \
@@ -266,6 +269,24 @@ def http_req(
         resp = conn.getresponse()
         resp_body = resp.read().decode("utf-8", errors="replace")
         return resp.status, resp_body
+    finally:
+        conn.close()
+
+def http_req_full(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        resp_body = resp.read()
+        return resp.status, resp_hdrs, resp_body
     finally:
         conn.close()
 
@@ -627,10 +648,10 @@ def run_boot(
                 with socket.create_connection(("127.0.0.1", port), timeout=5):
                     pass
 
-            # 2. >1 KiB header must return 431 and free the slot.
-            st, _ = http_req(port, "GET", "/", headers={"X-Pad": "A" * 1100})
-            print(f"    HTTP oversize header -> {st}", flush=True)
-            assert st == 431, f"expected 431 on >1 KiB header, got {st}"
+            # 2. >4 KiB header (`MAX_HTTP_HEADER_BYTES`) must return 431 and free the slot.
+            st, _ = http_req(port, "GET", "/", headers={"X-Pad": "A" * 4200})
+            print(f"    HTTP oversize header (>4 KiB) -> {st}", flush=True)
+            assert st == 431, f"expected 431 on >4 KiB header, got {st}"
 
             # 3. Malformed HTTP requests (bad version, Content-Length, whitespace before :, TE, bare LF) -> 400.
             for label, payload in [
@@ -1457,6 +1478,149 @@ def run_boot(
                 st, b = http_req(port, "GET", cpath)
                 print(f"    HTTP GET {cpath} -> {st} {b.strip()!r}", flush=True)
                 assert st == exp_st and b == exp_b, f"{cpath}: expected ({exp_st}, {exp_b!r}), got ({st}, {b!r})"
+            # Proof (10) — Slice 17b-1: Full HTTP v2 envelope (headers, DELETE, PATCH, HEAD zero-body,
+            #              204 No Content, underscore X_Alakir_* + Connection-nominated stripping,
+            #              256 KiB 9-chunk > 8-slab backpressure echo, duplicate Content-Type &
+            #              Content-Length smuggling rejection, 3-way concurrency, and mid-upload RST recovery)!
+            st, rh, rb = http_req_full(
+                port,
+                "GET",
+                "/w/multi/edge/headers",
+                headers={
+                    "Host": "api.katari.test",
+                    "Authorization": "Bearer jwt-slice-17b",
+                    "X-Admin-Key": "adm-99",
+                    "X-Alakir-Spoof": "evil",
+                    "X_Alakir_Spoof": "evil-underscore",
+                    "Connection": "close, X-Hop-Secret",
+                    "X-Hop-Secret": "must-strip",
+                },
+            )
+            print(f"    HTTP v2 GET /w/multi/edge/headers -> {st} ct={rh.get('content-type')!r} body={rb.decode()!r}", flush=True)
+            assert st == 200, f"headers probe failed: {st} {rb!r}"
+            assert rh.get("content-type") == "application/json", f"bad content-type: {rh}"
+            assert rh.get("cache-control") == "no-store", f"bad cache-control: {rh}"
+            assert rh.get("x-app-trace") == "trace-17b", f"bad x-app-trace: {rh}"
+            expected_hdr_json = (
+                b'{"auth":"Bearer jwt-slice-17b","admin":"adm-99","host":"api.katari.test",'
+                b'"spoof":false,"uspoof":false,"hop":false}'
+            )
+            assert rb == expected_hdr_json, f"unexpected headers JSON: {rb!r}"
+
+            # HEAD must preserve Content-Length in headers while transmitting ZERO body bytes on the wire!
+            st, rh, rb = http_req_full(
+                port,
+                "HEAD",
+                "/w/multi/edge/headers",
+                headers={"Host": "api.katari.test", "Authorization": "Bearer head-tok"},
+            )
+            print(f"    HTTP v2 HEAD /w/multi/edge/headers -> {st} cl={rh.get('content-length')!r} wire_body={len(rb)}", flush=True)
+            assert st == 200 and int(rh.get("content-length", "0")) > 0 and rb == b"", (
+                f"HEAD must emit 0 wire body bytes: st={st} rh={rh} rb={rb!r}"
+            )
+
+            # 204 No Content via ReplyHttpV2 (custom header preserved, no Content-Length, 0 body bytes).
+            st, rh, rb = http_req_full(port, "GET", "/w/multi/edge/no-content")
+            print(f"    HTTP v2 GET /w/multi/edge/no-content -> {st} trace={rh.get('x-app-trace')!r} body={len(rb)}", flush=True)
+            assert st == 204 and rh.get("x-app-trace") == "204-ok" and "content-length" not in rh and rb == b"", (
+                f"204 No Content failed: st={st} rh={rh} rb={rb!r}"
+            )
+
+            st, rh, rb = http_req_full(
+                port,
+                "DELETE",
+                "/w/multi/edge/account",
+                headers={"Authorization": "Bearer del-tok", "Content-Type": "application/json"},
+                body=b'{"reason":"user_request"}',
+            )
+            print(f"    HTTP v2 DELETE /w/multi/edge/account -> {st} {rb.decode()!r}", flush=True)
+            assert st == 200 and rh.get("content-type") == "application/json", f"DELETE failed: {st} {rh}"
+            assert rb == b'{"deleted":true,"auth":"Bearer del-tok","bytes":25}', f"DELETE body: {rb!r}"
+
+            st, rh, rb = http_req_full(
+                port,
+                "PATCH",
+                "/w/multi/edge/item",
+                headers={"Content-Type": "application/json"},
+                body=b'{"delta":42}',
+            )
+            print(f"    HTTP v2 PATCH /w/multi/edge/item -> {st} {rb.decode()!r}", flush=True)
+            assert st == 200 and rb == b'{"patched":true,"bytes":12}', f"PATCH failed: {st} {rb!r}"
+
+            # 256 KiB (262,144 B = 9 x 32 KiB chunks > NET_SLAB_COUNT = 8!) full bidirectional echo!
+            big_payload = bytes(((i * 37) ^ 0x5A) & 0xFF for i in range(262_144))
+            st, rh, rb = http_req_full(
+                port,
+                "POST",
+                "/w/multi/edge/echo-large",
+                headers={"Content-Type": "application/octet-stream"},
+                body=big_payload,
+                timeout=20.0,
+            )
+            print(
+                f"    HTTP v2 POST /w/multi/edge/echo-large (256 KiB / 9 chunks > 8 slabs) -> {st} len={len(rb)} x-echo-len={rh.get('x-echo-len')!r}",
+                flush=True,
+            )
+            assert st == 200, f"256 KiB echo failed: {st} {rb[:128]!r}"
+            assert rh.get("content-type") == "application/octet-stream", f"bad ct: {rh}"
+            assert rh.get("x-echo-len") == "262144", f"bad x-echo-len: {rh}"
+            assert rb == big_payload, f"256 KiB echo mismatch: got {len(rb)}B"
+
+            # 3-way concurrent large 256 KiB requests: exercises bounded `LARGE_HTTP_SLOTS = 2`
+            # (all complete cleanly with 200 or 503, zero stuck sockets or slot leaks!).
+            b_big = threading.Barrier(3)
+            def _run_big():
+                b_big.wait(timeout=10.0)
+                return http_req_full(
+                    port,
+                    "POST",
+                    "/w/multi/edge/echo-large",
+                    headers={"Content-Type": "application/octet-stream"},
+                    body=big_payload,
+                    timeout=20.0,
+                )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                big_res = [f.result() for f in [ex.submit(_run_big) for _ in range(3)]]
+            big_statuses = sorted(st for st, _, _ in big_res)
+            print(f"    HTTP v2 3x parallel 256 KiB echo -> statuses={big_statuses}", flush=True)
+            assert all(st in (200, 503) for st in big_statuses) and big_statuses.count(200) >= 2, (
+                f"3x parallel 256 KiB bad statuses: {big_statuses}"
+            )
+            for st_i, _, rb_i in big_res:
+                if st_i == 200:
+                    assert rb_i == big_payload, f"concurrent 256 KiB mismatch: len={len(rb_i)}"
+
+            # Mid-upload client TCP RST recovery: send 40 KiB of a 256 KiB POST (allocating a `large_slot`),
+            # abruptly RST the socket, then confirm a follow-up 256 KiB echo still succeeds (zero slot leak!).
+            for _ in range(2):
+                s_rst = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                s_rst.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s_rst.sendall(
+                    b"POST /w/multi/edge/echo-large HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 262144\r\n\r\n" + (b"R" * 40_000)
+                )
+                s_rst.close()
+            st, rh, rb = http_req_full(
+                port,
+                "POST",
+                "/w/multi/edge/echo-large",
+                headers={"Content-Type": "application/octet-stream"},
+                body=big_payload,
+                timeout=20.0,
+            )
+            print(f"    HTTP v2 post-RST 256 KiB recovery echo -> {st} len={len(rb)}", flush=True)
+            assert st == 200 and rb == big_payload, f"post-RST 256 KiB echo failed: {st} len={len(rb)}"
+
+            # Guest attempting to smuggle `content-length: 0` or duplicate `content-type` via ReplyHttpV2
+            # MUST abort with 500 & recover cleanly!
+            for bad_v2_path in ("/w/multi/edge/bad-resp-hdr", "/w/multi/edge/dup-ct"):
+                st, b = http_req(port, "GET", bad_v2_path)
+                print(f"    HTTP v2 GET {bad_v2_path} (smuggle attempt) -> {st} {b.strip()!r}", flush=True)
+                assert st == 500, f"{bad_v2_path} must 500, got {st} {b!r}"
+                st, b = http_req(port, "GET", "/w/multi/edge/hello")
+                assert st == 200 and b == "edge v2\n", f"edge must recover after {bad_v2_path}: {st} {b!r}"
+
             # Dual-review H1: `schema = 2 (v3, AP02)` -> `schema = 1 (v4, AP01)` format downgrade MUST return 409!
             with open(f"{bundle_dir}/multi_v4_schema1_downgrade.alkrap", "rb") as f:
                 multi_v4_schema1 = f.read()

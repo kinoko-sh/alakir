@@ -1199,7 +1199,7 @@ impl Dispatcher {
                         // Transient egress saturation is handled fail-closed in Pass 2 by delivering
                         // `EgressDone(status=0)` instead of resetting stateful actors.
                     }
-                    ActorCmd::UserCap { .. } => {
+                    ActorCmd::UserCap { .. } | ActorCmd::ReplyHttpV2 { .. } => {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }
@@ -1212,15 +1212,15 @@ impl Dispatcher {
             let count = u16::from_le_bytes([self.scratch.out_buf[0], self.scratch.out_buf[1]]);
             let mut pos = 2usize;
             for _ in 0..count {
-                let clen = u16::from_le_bytes([
-                    self.scratch.out_buf[pos],
-                    self.scratch.out_buf[pos + 1],
-                ]) as usize;
-                let start = pos + 2;
-                let end = start + clen;
-                pos = end;
+                let Some((range, next_pos)) =
+                    alakir_os_abi::next_cmd_batch_range(&self.scratch.out_buf[..out_len], pos)
+                else {
+                    self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
+                    return;
+                };
+                pos = next_pos;
 
-                let cmd = match alakir_os_abi::decode_cmd(&self.scratch.out_buf[start..end]) {
+                let cmd = match alakir_os_abi::decode_cmd(&self.scratch.out_buf[range]) {
                     Some(c) => c,
                     None => {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
@@ -1318,7 +1318,7 @@ impl Dispatcher {
                         );
                         self.push_tls_cqe(cqe);
                     }
-                    ActorCmd::UserCap { .. } => {
+                    ActorCmd::UserCap { .. } | ActorCmd::ReplyHttpV2 { .. } => {
                         self.abort_and_begin_reset(actor, "BadCmd", b"bad actor cmd\n");
                         return;
                     }

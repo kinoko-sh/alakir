@@ -9,9 +9,10 @@ Bridge AlakirOS from demo workers to running real production pure-Wasm backends 
    - Route **every** user compute object (`Worker`, `Do`, `Workflow`) through **one single sealed chokepoint** (`CapGate::authorize`) in `no_std` `alakir-app-manifest`.
    - Enforce unbypassability at compile time via a sealed affine (non-`Clone`) type-state token (`AuthorizedCap<'a>`): backend IPC dispatchers in `alakir-wasm-worker` consume **only `AuthorizedCap<'a>`**, never raw `(tag, op, target, payload)`.
    - Preserve full expand-and-contract compatibility with `format_version = 1` (`schema = 1`, `APP_FORMAT_AP01 = 2`) bundles while monotonically locking upgraded apps to `APP_FORMAT_AP02 = 3` in `AppFloorWire`, `core-raft`, `tlsd`, and `wasm-worker` so `schema = 2 -> schema = 1` downgrades are rejected with `409`.
-2. **Slice `17b` (Next Sub-Slice) — Full HTTP Envelope & Multi-MiB App Bundles:**
-   - HTTP request/response headers (`Authorization`, `X-Admin-Key`, `Content-Type`, `Host`, etc.), `DELETE` method, 4 KiB header cap, and chunked/streaming bodies up to 256 KiB.
-   - Lift `248 KiB` bundle and `512 KiB` RAM ceilings (chunked deploy / S3 CAS + `OsHeap` worker quotas) and auto-reload deployed apps from S3 CAS on cold reboot.
+2. **Slice `17b-1` (Implemented & Hardened) — Full HTTP v2 Envelope:**
+   - HTTP request/response headers (`Authorization`, `X-Admin-Key`, `Content-Type`, `Host`, `Cache-Control`, etc.), `DELETE`/`PATCH` request bodies, RFC 9110 `HEAD` zero-body framing, `204`/`304` rules, 4 KiB header cap (`<= 32` headers), `X-Alakir*` / `X_Alakir*` underscore-folded & `Connection:`-nominated hop-by-hop stripping on inbound requests, response-splitting / duplicate `Content-Type` or `Location` / framing-header (`Content-Length`/`Transfer-Encoding`/`Host`/`X-Alakir*`) rejection on `ReplyHttpV2`, `0xFFFF` u32 `CmdBatch` length escape (shared `next_cmd_batch_range`), progressive 256 KiB chunked streaming over `NetWasmChannel` (`RING_FLAG_HTTP_V2 | RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END`, strict `CHUNK_START`-only stream opening, oldest-arrival eviction, 15 s orphan reap, `<= 16` chunk cap), deterministic 16 MiB worker-wide aggregate Wasm memory budget + fallible `try_reserve_exact` OOM protection, and `OS_MAX_OBJECT_MEM_KIB = 4096` / `OS_MAX_APP_TOTAL_MEM_KIB = 8192`.
+3. **Slice `17b-2` (Next Sub-Slice) — Multi-MiB Deploy Bundles & Cold-Reboot S3 CAS App Reload:**
+   - Chunked `DeployShm` transfer lifting `MAX_APP_TOTAL_CWASM_BYTES` to 4 MiB without enlarging `DeployShm`, plus durable S3 CAS bundle storage and Ed25519 + `AppFloor.body_sha256` verified cold-reboot app auto-reload in `tlsd`.
 
 ---
 

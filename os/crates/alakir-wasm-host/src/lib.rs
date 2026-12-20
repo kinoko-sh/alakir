@@ -22,16 +22,19 @@ use wasmtime::{Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimits
 /// Prevents zero-fuel DoS where a hostile guest with 1 remaining fuel forces multi-KiB host memcpys.
 pub const COPY_FUEL_BYTES_PER_UNIT: usize = 16;
 
+/// Compute the maximum single-step I/O buffer size allowed for an instance with `max_memory_bytes`,
+/// capped strictly at `min(cap, max_memory_bytes / 4)`.
+#[inline]
+pub const fn max_io_bytes_for_memory_capped(max_memory_bytes: usize, cap: usize) -> usize {
+    let quarter = max_memory_bytes / 4;
+    if quarter < cap { quarter } else { cap }
+}
+
 /// Compute the maximum single-step I/O buffer size allowed for an instance with `max_memory_bytes`:
 /// capped strictly at `min(MAX_ACTOR_IO_LEN, max_memory_bytes / 4)`.
 #[inline]
 pub const fn max_io_bytes_for_memory(max_memory_bytes: usize) -> usize {
-    let quarter = max_memory_bytes / 4;
-    if quarter < MAX_ACTOR_IO_LEN {
-        quarter
-    } else {
-        MAX_ACTOR_IO_LEN
-    }
+    max_io_bytes_for_memory_capped(max_memory_bytes, MAX_ACTOR_IO_LEN)
 }
 
 /// Fuel cost charged for copying `bytes` across the host<->guest boundary.
@@ -127,7 +130,7 @@ pub struct GuestInstance {
 
 impl GuestInstance {
     /// Instantiate a zero-import Wasm module with strict `StoreLimits`, fuel budget, and
-    /// named `step_export` / `health_export` functions (user workers & multi-object apps).
+    /// named `step_export` / `health_export` functions (default `MAX_ACTOR_IO_LEN` cap).
     pub fn instantiate(
         engine: &Engine,
         module: &Module,
@@ -136,6 +139,31 @@ impl GuestInstance {
         step_export: &str,
         health_export: &str,
         require_snapshots: bool,
+    ) -> Result<Self, SysError> {
+        Self::instantiate_with_max_io(
+            engine,
+            module,
+            max_memory_bytes,
+            init_fuel,
+            step_export,
+            health_export,
+            require_snapshots,
+            MAX_ACTOR_IO_LEN,
+        )
+    }
+
+    /// Instantiate a zero-import Wasm module with an explicit upper single-step I/O ceiling
+    /// `max_io_cap` (still strictly bounded by `max_memory_bytes / 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn instantiate_with_max_io(
+        engine: &Engine,
+        module: &Module,
+        max_memory_bytes: usize,
+        init_fuel: u64,
+        step_export: &str,
+        health_export: &str,
+        require_snapshots: bool,
+        max_io_cap: usize,
     ) -> Result<Self, SysError> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(max_memory_bytes)
@@ -183,7 +211,7 @@ impl GuestInstance {
         Ok(Self {
             store,
             memory,
-            max_io_bytes: max_io_bytes_for_memory(max_memory_bytes),
+            max_io_bytes: max_io_bytes_for_memory_capped(max_memory_bytes, max_io_cap),
             alloc_fn,
             io_free_fn,
             step_fn,

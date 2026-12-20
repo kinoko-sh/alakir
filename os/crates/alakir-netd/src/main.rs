@@ -8,15 +8,19 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alakir_os_abi::{
-    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN, MAX_PG_BRANCH_LEN, encode_http_wire,
-    encode_pg_wire, find_http_header_end, is_valid_app_name, is_valid_http_reply,
-    parse_http_request_head, write_http_response_head,
+    FmtBuf, MAX_HTTP_BODY_LEN, MAX_HTTP_HEADER_BYTES, MAX_HTTP_REQ_BODY_LEN,
+    MAX_HTTP_REQ_BODY_LEN_V2, MAX_HTTP_RESP_BODY_LEN_V2, MAX_NET_IPC_CHUNKED_LEN,
+    MAX_PG_BRANCH_LEN, decode_cqe_http_v2, encode_http_headers_from_raw, encode_http_wire,
+    encode_http_wire_v2, encode_pg_wire, find_http_header_end, is_valid_app_name,
+    is_valid_http_reply, parse_http_request_head_with_max_body, write_http_response_head,
+    write_http_response_head_v2,
 };
 use alakir_ring::{
-    NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer, RingErr,
+    NET_RING_CAP, NET_SLAB_BYTES, NetSqProducer, NetTlsChannel, NetWasmChannel, Producer,
+    RING_FLAG_CHUNK_CONT, RING_FLAG_CHUNK_END, RING_FLAG_CHUNK_START, RING_FLAG_HTTP_V2, RingErr,
     TLS_CHUNK_BYTES, TLS_NET_CLOSE, TLS_NET_CLOSED, TLS_NET_OPEN_CLIENT_EGRESS,
-    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER, TLS_NET_RX_DATA,
-    TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
+    TLS_NET_OPEN_CLIENT_PEER, TLS_NET_OPEN_SERVER_ADMIN, TLS_NET_OPEN_SERVER_PEER,
+    TLS_NET_RX_DATA, TLS_NET_TX_DATA, TLS_RING_CAP, TlsNetRec,
 };
 use alakir_syscall::{
     ANON_PROT_RW, MappedMmio, NETD_CAP_MMIO, NETD_CAP_SHM_TLS, NETD_CAP_SHM_WASM,
@@ -79,13 +83,19 @@ const PEER_IDLE_TIMEOUT_MS: u64 = 10_000;
 const TX_STASH_MAX_STALL_MS: u64 = 1_500;
 const TLS_TX_STASH_CAP: usize = 2048;
 const CONN_IDLE_TIMEOUT_MS: u64 = 4_000;
+const CONN_HARD_TIMEOUT_MS: u64 = 15_000;
 const ADMIN_TLS_TIMEOUT_MS: u64 = 45_000;
 const EGRESS_TLS_TIMEOUT_MS: u64 = 6_000;
 const CONN_CLOSE_GRACE_MS: u64 = 1_000;
-const MAX_HTTP_HEADER_BYTES: usize = 1024;
 const HTTP_REQ_BUF_LEN: usize = MAX_HTTP_HEADER_BYTES + MAX_HTTP_REQ_BODY_LEN;
 const HTTP_RESP_BUF_LEN: usize = MAX_HTTP_BODY_LEN + 256;
+const HTTP_RESP_HEAD_CAP: usize = MAX_HTTP_HEADER_BYTES + 512;
+const LARGE_HTTP_SLOTS: usize = 2;
+const LARGE_HTTP_BUF_LEN: usize = MAX_NET_IPC_CHUNKED_LEN;
+const MAX_IPC_CHUNKS: u16 = 16;
 const _: () = assert!(128 + MAX_HTTP_BODY_LEN <= HTTP_RESP_BUF_LEN);
+const _: () = assert!(HTTP_RESP_HEAD_CAP + MAX_HTTP_REQ_BODY_LEN_V2 <= LARGE_HTTP_BUF_LEN);
+const _: () = assert!(HTTP_RESP_HEAD_CAP + MAX_HTTP_RESP_BODY_LEN_V2 <= LARGE_HTTP_BUF_LEN);
 const _: () = assert!(WORKER_COUNT == 2);
 
 #[repr(C, align(4096))]
@@ -410,12 +420,16 @@ struct NetBufs {
     tls_tx: [[u8; 28672]; MAX_TLS_SOCKS],
 }
 
-/// Pre-allocated heapless `.bss` staging buffers for HTTP/PG requests, responses, and 32 KiB IPC
-/// slabs (zero `alloc`, zero `SYS_MAP_ANON`, and zero large arrays on the 128 KiB EL0 stack).
+/// Pre-allocated heapless `.bss` staging buffers for HTTP/PG requests, responses, large 256 KiB
+/// HTTP v2 payloads, and 32 KiB IPC slabs (zero `alloc`, zero `SYS_MAP_ANON`, zero large arrays
+/// on the 128 KiB EL0 stack).
 struct NetScratch {
     conn_req_bufs: [[u8; HTTP_REQ_BUF_LEN]; MAX_CONNS],
+    large_http_bufs: [[u8; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
     pg_rx_bufs: [[u8; PG_BUF_LEN]; MAX_PG_CONNS],
     ipc_buf: [u8; NET_SLAB_BYTES],
+    hdr_wire_buf: [u8; MAX_HTTP_HEADER_BYTES],
+    resp_head_buf: [u8; HTTP_RESP_HEAD_CAP],
     resp_buf: FmtBuf<HTTP_RESP_BUF_LEN>,
 }
 
@@ -430,12 +444,15 @@ static NET_BUFS: TakeOnce<NetBufs> = TakeOnce::new(NetBufs {
 });
 static NET_SCRATCH: TakeOnce<NetScratch> = TakeOnce::new(NetScratch {
     conn_req_bufs: [[0; HTTP_REQ_BUF_LEN]; MAX_CONNS],
+    large_http_bufs: [[0; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
     pg_rx_bufs: [[0; PG_BUF_LEN]; MAX_PG_CONNS],
     ipc_buf: [0; NET_SLAB_BYTES],
+    hdr_wire_buf: [0; MAX_HTTP_HEADER_BYTES],
+    resp_head_buf: [0; HTTP_RESP_HEAD_CAP],
     resp_buf: FmtBuf::new(),
 });
 
-// Keep static `.bss` well below the 4 MiB ELF window (`MMIO_VA = 0x0050_0000`).
+// Keep static `.bss` well below the ELF window (`MMIO_VA = 0x0100_0000`, 12 MiB available).
 const _: () = assert!(
     core::mem::size_of::<NetBufs>() + core::mem::size_of::<NetScratch>() < 2 * 1024 * 1024
 );
@@ -546,10 +563,23 @@ struct ConnSlot {
     generation: u32,
     in_flight_req_id: Option<u64>,
     in_flight_target: Option<ReqTarget>,
+    req_is_head: bool,
     req_buf: &'static mut [u8; HTTP_REQ_BUF_LEN],
     req_len: usize,
+    large_slot: Option<usize>,
+    sq_tx_off: usize,
+    sq_tx_len: usize,
+    cq_receiving_chunks: bool,
+    cq_rx_len: usize,
+    cq_chunks: u16,
+    cq_status: u16,
+    cq_is_v2: bool,
+    tx_in_large: bool,
+    tx_off: usize,
+    tx_len: usize,
     replied: bool,
     deadline_ms: u64,
+    hard_deadline_ms: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,45 +618,395 @@ impl Drop for PciResetGuard {
     }
 }
 
-fn write_static_response(status: u16, body: &str) -> FmtBuf<256> {
+fn write_static_response_ex(status: u16, body: &str, is_head: bool) -> FmtBuf<256> {
     let mut resp = FmtBuf::<256>::new();
     let _ = write_http_response_head(&mut resp, status, body.len());
-    let _ = resp.push_bytes(body.as_bytes());
+    if !is_head {
+        let _ = resp.push_bytes(body.as_bytes());
+    }
     resp
+}
+
+fn write_static_response(status: u16, body: &str) -> FmtBuf<256> {
+    write_static_response_ex(status, body, false)
 }
 
 fn format_cqe_response<'a>(
     resp: &'a mut FmtBuf<HTTP_RESP_BUF_LEN>,
     status: u16,
     body: &[u8],
+    is_head: bool,
 ) -> &'a [u8] {
     resp.clear();
     if is_valid_http_reply(status, body.len())
         && write_http_response_head(resp, status, body.len())
-        && resp.push_bytes(body)
+        && (is_head || resp.push_bytes(body))
     {
         return resp.as_bytes();
     }
     resp.clear();
     let msg = b"bad gateway\n";
     let _ = write_http_response_head(resp, 502, msg.len());
-    let _ = resp.push_bytes(msg);
+    if !is_head {
+        let _ = resp.push_bytes(msg);
+    }
     resp.as_bytes()
+}
+
+fn alloc_large_slot(large_used: &mut [bool; LARGE_HTTP_SLOTS]) -> Option<usize> {
+    for (idx, used) in large_used.iter_mut().enumerate() {
+        if !*used {
+            *used = true;
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn release_large_slot(conn: &mut ConnSlot, large_used: &mut [bool; LARGE_HTTP_SLOTS]) {
+    if let Some(s) = conn.large_slot.take() {
+        large_used[s] = false;
+    }
+    conn.tx_in_large = false;
+    conn.sq_tx_off = 0;
+    conn.sq_tx_len = 0;
+    conn.cq_receiving_chunks = false;
+    conn.cq_rx_len = 0;
+    conn.cq_chunks = 0;
 }
 
 fn send_http_and_close(
     sock: &mut xarxa::tcp::TcpSocket<'_, '_>,
     conn: &mut ConnSlot,
+    large_used: &mut [bool; LARGE_HTTP_SLOTS],
     bytes: &[u8],
     now_ms: u64,
 ) {
-    if sock.send_slice(bytes) == Ok(bytes.len()) {
-        sock.close();
-    } else {
-        sock.abort();
+    release_large_slot(conn, large_used);
+    match sock.send_slice(bytes) {
+        Ok(n) if n == bytes.len() => {
+            sock.close();
+            conn.tx_off = 0;
+            conn.tx_len = 0;
+        }
+        Ok(n) if bytes.len() - n <= conn.req_buf.len() => {
+            let rem = bytes.len() - n;
+            conn.req_buf[..rem].copy_from_slice(&bytes[n..]);
+            conn.tx_in_large = false;
+            conn.tx_off = 0;
+            conn.tx_len = rem;
+        }
+        _ => {
+            sock.abort();
+            conn.tx_off = 0;
+            conn.tx_len = 0;
+        }
     }
     conn.replied = true;
     conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+}
+
+fn start_staged_http_tx(
+    sock: &mut xarxa::tcp::TcpSocket<'_, '_>,
+    conn: &mut ConnSlot,
+    large_http_bufs: &[[u8; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
+    large_used: &mut [bool; LARGE_HTTP_SLOTS],
+    now_ms: u64,
+) {
+    conn.replied = true;
+    conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+    pump_staged_http_tx(sock, conn, large_http_bufs, large_used, now_ms);
+}
+
+fn pump_staged_http_tx(
+    sock: &mut xarxa::tcp::TcpSocket<'_, '_>,
+    conn: &mut ConnSlot,
+    large_http_bufs: &[[u8; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
+    large_used: &mut [bool; LARGE_HTTP_SLOTS],
+    now_ms: u64,
+) {
+    if conn.tx_off >= conn.tx_len {
+        return;
+    }
+    let slice: &[u8] = if conn.tx_in_large {
+        let Some(s) = conn.large_slot else {
+            sock.abort();
+            conn.tx_off = 0;
+            conn.tx_len = 0;
+            return;
+        };
+        &large_http_bufs[s][conn.tx_off..conn.tx_len]
+    } else {
+        &conn.req_buf[conn.tx_off..conn.tx_len]
+    };
+    match sock.send_slice(slice) {
+        Ok(n) => {
+            conn.tx_off += n;
+            if n > 0 {
+                conn.deadline_ms = now_ms
+                    .saturating_add(CONN_IDLE_TIMEOUT_MS)
+                    .min(conn.hard_deadline_ms);
+            }
+            if conn.tx_off >= conn.tx_len {
+                conn.tx_off = 0;
+                conn.tx_len = 0;
+                if conn.tx_in_large {
+                    release_large_slot(conn, large_used);
+                }
+                sock.close();
+                conn.deadline_ms = now_ms.saturating_add(CONN_CLOSE_GRACE_MS);
+            }
+        }
+        Err(_) => {
+            release_large_slot(conn, large_used);
+            conn.tx_off = 0;
+            conn.tx_len = 0;
+            sock.abort();
+        }
+    }
+}
+
+/// Format a completed `wasm-worker` CQE (v1 raw body or v2 `[hlen:u16 | headers | body]`) into
+/// `conn.req_buf` (small fast path) or `large_http_bufs[slot]` and start progressive TCP TX.
+#[allow(clippy::too_many_arguments)]
+fn stage_worker_http_reply(
+    sock: &mut xarxa::tcp::TcpSocket<'_, '_>,
+    conn: &mut ConnSlot,
+    large_http_bufs: &mut [[u8; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
+    large_used: &mut [bool; LARGE_HTTP_SLOTS],
+    resp_head_buf: &mut [u8; HTTP_RESP_HEAD_CAP],
+    status: u16,
+    is_v2: bool,
+    payload_in_large: bool,
+    payload_slice_small: &[u8],
+    payload_len: usize,
+    now_ms: u64,
+) {
+    let is_head = conn.req_is_head;
+    let fail_502 = |sock: &mut xarxa::tcp::TcpSocket<'_, '_>,
+                    conn: &mut ConnSlot,
+                    large_used: &mut [bool; LARGE_HTTP_SLOTS]| {
+        let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+        send_http_and_close(sock, conn, large_used, resp.as_bytes(), now_ms);
+    };
+
+    if payload_in_large {
+        let Some(s) = conn.large_slot else {
+            fail_502(sock, conn, large_used);
+            return;
+        };
+        let (head_len, body_off, body_len) = if is_v2 {
+            let Some((hdrs, body)) = decode_cqe_http_v2(&large_http_bufs[s][..payload_len]) else {
+                fail_502(sock, conn, large_used);
+                return;
+            };
+            let b_off = 2 + hdrs.len();
+            let b_len = body.len();
+            let Some(hl) = write_http_response_head_v2(resp_head_buf, status, hdrs, b_len) else {
+                fail_502(sock, conn, large_used);
+                return;
+            };
+            (hl, b_off, b_len)
+        } else {
+            if !is_valid_http_reply(status, payload_len) {
+                fail_502(sock, conn, large_used);
+                return;
+            }
+            let mut f = FmtBuf::<256>::new();
+            if !write_http_response_head(&mut f, status, payload_len) {
+                fail_502(sock, conn, large_used);
+                return;
+            }
+            let hl = f.as_bytes().len();
+            resp_head_buf[..hl].copy_from_slice(f.as_bytes());
+            (hl, 0, payload_len)
+        };
+        let tx_body_len = if is_head { 0 } else { body_len };
+        let Some(total) = head_len.checked_add(tx_body_len) else {
+            fail_502(sock, conn, large_used);
+            return;
+        };
+        if total > LARGE_HTTP_BUF_LEN {
+            fail_502(sock, conn, large_used);
+            return;
+        }
+        if tx_body_len > 0 {
+            large_http_bufs[s].copy_within(body_off..body_off + tx_body_len, head_len);
+        }
+        large_http_bufs[s][..head_len].copy_from_slice(&resp_head_buf[..head_len]);
+        conn.cq_receiving_chunks = false;
+        conn.cq_rx_len = 0;
+        conn.cq_chunks = 0;
+        conn.tx_in_large = true;
+        conn.tx_off = 0;
+        conn.tx_len = total;
+        start_staged_http_tx(sock, conn, large_http_bufs, large_used, now_ms);
+        return;
+    }
+
+    let raw = &payload_slice_small[..payload_len];
+    let (head_len, body): (usize, &[u8]) = if is_v2 {
+        let Some((hdrs, body)) = decode_cqe_http_v2(raw) else {
+            fail_502(sock, conn, large_used);
+            return;
+        };
+        let Some(hl) = write_http_response_head_v2(resp_head_buf, status, hdrs, body.len()) else {
+            fail_502(sock, conn, large_used);
+            return;
+        };
+        (hl, body)
+    } else {
+        if !is_valid_http_reply(status, raw.len()) {
+            fail_502(sock, conn, large_used);
+            return;
+        }
+        let mut f = FmtBuf::<256>::new();
+        if !write_http_response_head(&mut f, status, raw.len()) {
+            fail_502(sock, conn, large_used);
+            return;
+        }
+        let hl = f.as_bytes().len();
+        resp_head_buf[..hl].copy_from_slice(f.as_bytes());
+        (hl, raw)
+    };
+
+    let tx_body: &[u8] = if is_head { &[] } else { body };
+    let Some(total) = head_len.checked_add(tx_body.len()) else {
+        fail_502(sock, conn, large_used);
+        return;
+    };
+    if total <= conn.req_buf.len() {
+        release_large_slot(conn, large_used);
+        conn.req_buf[..head_len].copy_from_slice(&resp_head_buf[..head_len]);
+        conn.req_buf[head_len..total].copy_from_slice(tx_body);
+        conn.tx_in_large = false;
+        conn.tx_off = 0;
+        conn.tx_len = total;
+        start_staged_http_tx(sock, conn, large_http_bufs, large_used, now_ms);
+    } else if total <= LARGE_HTTP_BUF_LEN {
+        let slot = match conn.large_slot {
+            Some(s) => s,
+            None => match alloc_large_slot(large_used) {
+                Some(s) => {
+                    conn.large_slot = Some(s);
+                    s
+                }
+                None => {
+                    let resp = write_static_response_ex(503, "busy\n", is_head);
+                    send_http_and_close(sock, conn, large_used, resp.as_bytes(), now_ms);
+                    return;
+                }
+            },
+        };
+        large_http_bufs[slot][..head_len].copy_from_slice(&resp_head_buf[..head_len]);
+        large_http_bufs[slot][head_len..total].copy_from_slice(tx_body);
+        conn.tx_in_large = true;
+        conn.tx_off = 0;
+        conn.tx_len = total;
+        start_staged_http_tx(sock, conn, large_http_bufs, large_used, now_ms);
+    } else {
+        fail_502(sock, conn, large_used);
+    }
+}
+
+/// Derive per-worker in-flight request counts directly from active `ConnSlot`s so counter drift,
+/// leaks on timeout/reset, or spoofed-CQE underflows are structurally impossible.
+fn count_worker_inflight(conns: &[ConnSlot]) -> [usize; WORKER_COUNT] {
+    let mut counts = [0usize; WORKER_COUNT];
+    for c in conns {
+        if c.active
+            && let Some(ReqTarget::Worker(w)) = c.in_flight_target
+            && w < WORKER_COUNT
+        {
+            counts[w] += 1;
+        }
+    }
+    counts
+}
+
+fn pick_healthy_worker(
+    worker_inflight: &[usize; WORKER_COUNT],
+    worker_dead: &[bool; WORKER_COUNT],
+    worker_rr: &mut usize,
+) -> Option<[usize; 2]> {
+    let first = match (worker_dead[0], worker_dead[1]) {
+        (true, true) => return None,
+        (true, false) => 1,
+        (false, true) => 0,
+        (false, false) => {
+            if worker_inflight[0] < worker_inflight[1] {
+                0
+            } else if worker_inflight[1] < worker_inflight[0] {
+                1
+            } else {
+                let pick = *worker_rr % WORKER_COUNT;
+                *worker_rr = worker_rr.wrapping_add(1);
+                pick
+            }
+        }
+    };
+    Some([first, 1 - first])
+}
+
+/// Pump remaining chunks of a `> 32 KiB` HTTP v2 request from `large_http_bufs[slot]` into
+/// `worker_sq[w]`. Emits `RING_FLAG_CHUNK_START` on chunk 0, `RING_FLAG_CHUNK_CONT` on middle
+/// chunks, and `RING_FLAG_CHUNK_END` on the final chunk (releasing `large_slot` once complete).
+#[allow(clippy::too_many_arguments)]
+fn pump_chunked_worker_sq(
+    conn: &mut ConnSlot,
+    large_http_bufs: &[[u8; LARGE_HTTP_BUF_LEN]; LARGE_HTTP_SLOTS],
+    large_used: &mut [bool; LARGE_HTTP_SLOTS],
+    worker_sq: &mut [NetSqProducer; WORKER_COUNT],
+    worker_dead: &mut [bool; WORKER_COUNT],
+) -> bool {
+    if conn.sq_tx_off >= conn.sq_tx_len {
+        return true;
+    }
+    let (Some(req_id), Some(ReqTarget::Worker(w)), Some(slot)) =
+        (conn.in_flight_req_id, conn.in_flight_target, conn.large_slot)
+    else {
+        return false;
+    };
+    if worker_dead[w] {
+        return false;
+    }
+    let eps = [NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP];
+    let mut sent_any = false;
+    while conn.sq_tx_off < conn.sq_tx_len {
+        let rem = conn.sq_tx_len - conn.sq_tx_off;
+        let take = rem.min(NET_SLAB_BYTES);
+        let is_end = conn.sq_tx_off + take == conn.sq_tx_len;
+        let flags = if conn.sq_tx_off == 0 {
+            RING_FLAG_CHUNK_START
+        } else if is_end {
+            RING_FLAG_CHUNK_END
+        } else {
+            RING_FLAG_CHUNK_CONT
+        };
+        let chunk = &large_http_bufs[slot][conn.sq_tx_off..conn.sq_tx_off + take];
+        match worker_sq[w].try_send_flags(req_id, flags, chunk) {
+            Ok(()) => {
+                conn.sq_tx_off += take;
+                sent_any = true;
+                if is_end {
+                    release_large_slot(conn, large_used);
+                    break;
+                }
+            }
+            Err(RingErr::Full) => break,
+            Err(RingErr::TooLarge | RingErr::CorruptPeer) => {
+                uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} SQ ring (chunked)");
+                worker_dead[w] = true;
+                return false;
+            }
+        }
+    }
+    if sent_any && let Err(e) = user::notify(eps[w]) {
+        uprintln!("{TAG}: quarantining dead wasm-worker-{w} on notify ({e})");
+        worker_dead[w] = true;
+        return false;
+    }
+    true
 }
 
 fn abort_tls_slot(
@@ -677,16 +1057,18 @@ enum SubmitOutcome {
     Immediate(u16, &'static str),
 }
 
-/// Non-blocking enqueue of a parsed HTTP request onto either `SHM_NET_WASM` (`wasm-sys`)
-/// or least-loaded round-robin `SHM_NET_WORKER{0,1}` (`wasm-worker-{0,1}` for `/w/*`).
+/// Non-blocking enqueue of a parsed HTTP request onto either `SHM_NET_WASM` (`wasm-sys`, v1)
+/// or least-loaded round-robin `SHM_NET_WORKER{0,1}` (`wasm-worker-{0,1}` for `/w/*`, full HTTP v2).
 /// Dead/corrupt user workers are quarantined cleanly (never crashing `netd` or node ingress!).
 #[allow(clippy::too_many_arguments)]
 fn enqueue_http_request(
+    raw_head: &[u8],
     method: &[u8],
     path: &[u8],
     body: &[u8],
     req_id: u64,
     ipc_buf: &mut [u8; NET_SLAB_BYTES],
+    hdr_wire_buf: &mut [u8; MAX_HTTP_HEADER_BYTES],
     net_sq: &mut NetSqProducer,
     worker_sq: &mut [NetSqProducer; WORKER_COUNT],
     worker_inflight: &mut [usize; WORKER_COUNT],
@@ -701,30 +1083,19 @@ fn enqueue_http_request(
         return Ok(SubmitOutcome::Immediate(200, "bye\n"));
     }
 
-    let Some(frame_len) = encode_http_wire(ipc_buf, method, path, body) else {
-        return Ok(SubmitOutcome::Immediate(431, ""));
-    };
-    let wire = &ipc_buf[..frame_len];
-
     if path.starts_with(b"/w/") {
-        // Least-loaded healthy worker selection with round-robin tie-breaker.
-        let first = match (worker_dead[0], worker_dead[1]) {
-            (true, true) => return Ok(SubmitOutcome::Immediate(503, "workers unavailable\n")),
-            (true, false) => 1,
-            (false, true) => 0,
-            (false, false) => {
-                if worker_inflight[0] < worker_inflight[1] {
-                    0
-                } else if worker_inflight[1] < worker_inflight[0] {
-                    1
-                } else {
-                    let pick = *worker_rr % WORKER_COUNT;
-                    *worker_rr = worker_rr.wrapping_add(1);
-                    pick
-                }
-            }
+        let Some(hdr_len) = encode_http_headers_from_raw(raw_head, hdr_wire_buf) else {
+            return Ok(SubmitOutcome::Immediate(431, "headers too large\n"));
         };
-        let order = [first, 1 - first];
+        let Some(frame_len) =
+            encode_http_wire_v2(ipc_buf, method, path, &hdr_wire_buf[..hdr_len], body)
+        else {
+            return Ok(SubmitOutcome::Immediate(413, "payload too large\n"));
+        };
+        let wire = &ipc_buf[..frame_len];
+        let Some(order) = pick_healthy_worker(worker_inflight, worker_dead, worker_rr) else {
+            return Ok(SubmitOutcome::Immediate(503, "workers unavailable\n"));
+        };
         let eps = [NETD_CAP_WORKER0_EP, NETD_CAP_WORKER1_EP];
         for w in order {
             if worker_dead[w] {
@@ -739,16 +1110,16 @@ fn enqueue_http_request(
                     Err(e) => {
                         uprintln!("{TAG}: quarantining dead wasm-worker-{w} on notify ({e})");
                         worker_dead[w] = true;
-                        worker_inflight[w] = 0;
                         continue;
                     }
                 },
                 Err(RingErr::Full) => continue,
-                Err(RingErr::TooLarge) => return Ok(SubmitOutcome::Immediate(413, "payload too large\n")),
+                Err(RingErr::TooLarge) => {
+                    return Ok(SubmitOutcome::Immediate(413, "payload too large\n"));
+                }
                 Err(RingErr::CorruptPeer) => {
                     uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} SQ ring");
                     worker_dead[w] = true;
-                    worker_inflight[w] = 0;
                     continue;
                 }
             }
@@ -756,6 +1127,10 @@ fn enqueue_http_request(
         return Ok(SubmitOutcome::Immediate(503, "busy\n"));
     }
 
+    let Some(frame_len) = encode_http_wire(ipc_buf, method, path, body) else {
+        return Ok(SubmitOutcome::Immediate(431, ""));
+    };
+    let wire = &ipc_buf[..frame_len];
     match net_sq.try_send(req_id, wire) {
         Ok(()) => {
             user::notify(NETD_CAP_WASM_EP)?;
@@ -787,19 +1162,18 @@ fn run() -> Result<(), SysError> {
     let (w1_sq, w1_cq) = unsafe { NetWasmChannel::split_client(w1_chan) };
     let mut worker_sq = [w0_sq, w1_sq];
     let mut worker_cq = [w0_cq, w1_cq];
-    let mut worker_inflight = [0usize; WORKER_COUNT];
     let mut worker_dead = [false; WORKER_COUNT];
     let mut worker_rr = 0usize;
 
     // Full 32-slot hygiene check: netd has ZERO Root, ZERO #blk, ZERO SHM_TLS_WASM (slots 9..32 empty),
-    // and ZERO anonymous heap quota (strictly heapless).
+    // and ZERO anonymous heap quota (strictly heapless). Probe VAs stay well outside ELF+`.bss` & MMIO!
     user::verify_cap_hygiene(
         TAG,
         9,
         false,
-        VirtAddr(0x0051_0000),
+        VirtAddr(0x0120_0000),
         VirtAddr(0x0340_0000),
-        VirtAddr(0x0070_0000),
+        VirtAddr(0x0130_0000),
     )?;
     user::expect_err(
         user::map_anon(VirtAddr(0), 1, ANON_PROT_RW),
@@ -893,11 +1267,26 @@ fn run() -> Result<(), SysError> {
         generation: 0,
         in_flight_req_id: None,
         in_flight_target: None,
+        req_is_head: false,
         req_buf: conn_req_iter.next().unwrap(),
         req_len: 0,
+        large_slot: None,
+        sq_tx_off: 0,
+        sq_tx_len: 0,
+        cq_receiving_chunks: false,
+        cq_rx_len: 0,
+        cq_chunks: 0,
+        cq_status: 0,
+        cq_is_v2: false,
+        tx_in_large: false,
+        tx_off: 0,
+        tx_len: 0,
         replied: false,
         deadline_ms: 0,
+        hard_deadline_ms: 0,
     });
+    let large_http_bufs = &mut scratch.large_http_bufs;
+    let mut large_used = [false; LARGE_HTTP_SLOTS];
 
     let mut pg_handles = [None; MAX_PG_CONNS];
     for (slot, (rx, tx)) in pg_handles
@@ -926,6 +1315,8 @@ fn run() -> Result<(), SysError> {
         deadline_ms: 0,
     });
     let ipc_buf = &mut scratch.ipc_buf;
+    let hdr_wire_buf = &mut scratch.hdr_wire_buf;
+    let resp_head_buf = &mut scratch.resp_head_buf;
     let resp_buf = &mut scratch.resp_buf;
 
     let mut tls_handles = [None; MAX_TLS_SOCKS];
@@ -1007,13 +1398,18 @@ fn run() -> Result<(), SysError> {
                 };
                 let mut sock = stack.tcp_socket(conn.handle);
                 if sock.accept(token).is_ok() {
-                    sock.set_timeout(Some(Duration::from_secs(4)));
+                    sock.set_timeout(Some(Duration::from_secs(10)));
                     conn.active = true;
                     conn.in_flight_req_id = None;
                     conn.in_flight_target = None;
+                    conn.req_is_head = false;
                     conn.req_len = 0;
+                    release_large_slot(conn, &mut large_used);
+                    conn.tx_off = 0;
+                    conn.tx_len = 0;
                     conn.replied = false;
                     conn.deadline_ms = now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
+                    conn.hard_deadline_ms = now_ms.saturating_add(CONN_HARD_TIMEOUT_MS);
                 }
             }
 
@@ -1519,9 +1915,9 @@ fn run() -> Result<(), SysError> {
             {
                 conn.in_flight_req_id = None;
                 conn.in_flight_target = None;
-                let resp = format_cqe_response(resp_buf, cqe_status, &ipc_buf[..plen]);
+                let resp = format_cqe_response(resp_buf, cqe_status, &ipc_buf[..plen], conn.req_is_head);
                 let mut sock = stack.tcp_socket(conn.handle);
-                send_http_and_close(&mut sock, conn, resp, now_ms);
+                send_http_and_close(&mut sock, conn, &mut large_used, resp, now_ms);
             }
         }
         for (w, wcq) in worker_cq.iter_mut().enumerate() {
@@ -1529,28 +1925,210 @@ fn run() -> Result<(), SysError> {
                 continue;
             }
             for _ in 0..NET_RING_CAP {
-                let (cqe_req_id, cqe_status, plen) = match wcq.try_recv(ipc_buf) {
+                let (cqe_req_id, cqe_status, cqe_flags, plen) = match wcq.try_recv_flags(ipc_buf) {
                     Ok(Some(v)) => v,
                     Ok(None) => break,
                     Err(_) => {
                         uprintln!("{TAG}: quarantining corrupt wasm-worker-{w} CQ ring");
                         worker_dead[w] = true;
-                        worker_inflight[w] = 0;
                         break;
                     }
                 };
-                worker_inflight[w] = worker_inflight[w].saturating_sub(1);
+                let cf = u32::from(cqe_flags);
+                let is_start = (cf & RING_FLAG_CHUNK_START) != 0;
+                let is_cont = (cf & RING_FLAG_CHUNK_CONT) != 0;
+                let is_end = (cf & RING_FLAG_CHUNK_END) != 0;
+                let is_v2 = (cf & RING_FLAG_HTTP_V2) != 0;
                 let idx = (cqe_req_id >> 32) as usize;
                 if let Some(conn) = conns.get_mut(idx)
                     && conn.active
                     && conn.in_flight_req_id == Some(cqe_req_id)
                     && conn.in_flight_target == Some(ReqTarget::Worker(w))
                 {
-                    conn.in_flight_req_id = None;
-                    conn.in_flight_target = None;
-                    let resp = format_cqe_response(resp_buf, cqe_status, &ipc_buf[..plen]);
                     let mut sock = stack.tcp_socket(conn.handle);
-                    send_http_and_close(&mut sock, conn, resp, now_ms);
+                    let is_head = conn.req_is_head;
+                    // Guard `large_http_bufs` ownership if an early CQE arrives while SQ is still streaming!
+                    if conn.sq_tx_off < conn.sq_tx_len {
+                        if is_start || is_cont || is_end {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                            continue;
+                        }
+                        // Single-frame early error CQE (`ipc_buf` only): cancel remaining SQ & release slot first.
+                        release_large_slot(conn, &mut large_used);
+                    }
+                    if !is_start && !is_cont && !is_end {
+                        // Fast path: complete single-frame reply (<= 32 KiB).
+                        if conn.cq_receiving_chunks {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        } else {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            stage_worker_http_reply(
+                                &mut sock,
+                                conn,
+                                large_http_bufs,
+                                &mut large_used,
+                                resp_head_buf,
+                                cqe_status,
+                                is_v2,
+                                false,
+                                ipc_buf,
+                                plen,
+                                now_ms,
+                            );
+                        }
+                    } else if is_start {
+                        // Chunk 0 of a multi-chunk reply: reject duplicate START fail-closed.
+                        if conn.cq_receiving_chunks || plen > LARGE_HTTP_BUF_LEN {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        } else {
+                            let s = match conn.large_slot {
+                                Some(s) => Some(s),
+                                None => alloc_large_slot(&mut large_used),
+                            };
+                            if let Some(s) = s {
+                                conn.large_slot = Some(s);
+                                conn.cq_receiving_chunks = true;
+                                conn.cq_rx_len = plen;
+                                conn.cq_chunks = 1;
+                                conn.cq_status = cqe_status;
+                                conn.cq_is_v2 = is_v2;
+                                large_http_bufs[s][..plen].copy_from_slice(&ipc_buf[..plen]);
+                                conn.deadline_ms = now_ms
+                                    .saturating_add(CONN_IDLE_TIMEOUT_MS)
+                                    .min(conn.hard_deadline_ms);
+                            } else {
+                                conn.in_flight_req_id = None;
+                                conn.in_flight_target = None;
+                                let resp = write_static_response_ex(503, "busy\n", is_head);
+                                send_http_and_close(
+                                    &mut sock,
+                                    conn,
+                                    &mut large_used,
+                                    resp.as_bytes(),
+                                    now_ms,
+                                );
+                            }
+                        }
+                    } else if is_cont {
+                        // Middle chunk: requires an active `CHUNK_START` stream & bounded chunk count.
+                        if !conn.cq_receiving_chunks
+                            || conn.cq_status != cqe_status
+                            || conn.cq_is_v2 != is_v2
+                            || conn.cq_chunks >= MAX_IPC_CHUNKS
+                        {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        } else if let Some(s) = conn.large_slot
+                            && conn
+                                .cq_rx_len
+                                .checked_add(plen)
+                                .is_some_and(|e| e <= LARGE_HTTP_BUF_LEN)
+                        {
+                            large_http_bufs[s][conn.cq_rx_len..conn.cq_rx_len + plen]
+                                .copy_from_slice(&ipc_buf[..plen]);
+                            conn.cq_rx_len += plen;
+                            conn.cq_chunks += 1;
+                            conn.deadline_ms = now_ms
+                                .saturating_add(CONN_IDLE_TIMEOUT_MS)
+                                .min(conn.hard_deadline_ms);
+                        } else {
+                            conn.in_flight_req_id = None;
+                            conn.in_flight_target = None;
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        }
+                    } else {
+                        // `is_end`: finalize multi-chunk reply.
+                        conn.in_flight_req_id = None;
+                        conn.in_flight_target = None;
+                        if !conn.cq_receiving_chunks
+                            || conn.cq_status != cqe_status
+                            || conn.cq_is_v2 != is_v2
+                            || conn.cq_chunks >= MAX_IPC_CHUNKS
+                        {
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        } else if let Some(s) = conn.large_slot
+                            && conn
+                                .cq_rx_len
+                                .checked_add(plen)
+                                .is_some_and(|e| e <= LARGE_HTTP_BUF_LEN)
+                        {
+                            large_http_bufs[s][conn.cq_rx_len..conn.cq_rx_len + plen]
+                                .copy_from_slice(&ipc_buf[..plen]);
+                            let total_payload = conn.cq_rx_len + plen;
+                            stage_worker_http_reply(
+                                &mut sock,
+                                conn,
+                                large_http_bufs,
+                                &mut large_used,
+                                resp_head_buf,
+                                cqe_status,
+                                is_v2,
+                                true,
+                                &[],
+                                total_payload,
+                                now_ms,
+                            );
+                        } else {
+                            let resp = write_static_response_ex(502, "bad gateway\n", is_head);
+                            send_http_and_close(
+                                &mut sock,
+                                conn,
+                                &mut large_used,
+                                resp.as_bytes(),
+                                now_ms,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1563,109 +2141,458 @@ fn run() -> Result<(), SysError> {
             {
                 conn.in_flight_req_id = None;
                 conn.in_flight_target = None;
-                let resp = write_static_response(502, "worker unavailable\n");
+                let resp = write_static_response_ex(502, "worker unavailable\n", conn.req_is_head);
                 let mut sock = stack.tcp_socket(conn.handle);
-                send_http_and_close(&mut sock, conn, resp.as_bytes(), now_ms);
+                send_http_and_close(&mut sock, conn, &mut large_used, resp.as_bytes(), now_ms);
             }
         }
 
+        // Derive live per-worker in-flight counts from ground-truth `conns` every iteration.
+        let mut worker_inflight = count_worker_inflight(&conns);
         for (conn_idx, conn) in conns.iter_mut().enumerate() {
             if !conn.active {
                 continue;
             }
             let mut sock = stack.tcp_socket(conn.handle);
 
+            // Pump progressive HTTP TX for any active replied connection.
+            if conn.replied && conn.tx_off < conn.tx_len {
+                pump_staged_http_tx(&mut sock, conn, large_http_bufs, &mut large_used, now_ms);
+            }
+
+            // Pump any remaining chunks of an in-flight large (> 32 KiB) SQ request to `wasm-worker`.
             if !conn.replied
-                && conn.in_flight_req_id.is_none()
-                && sock.can_recv()
-                && conn.req_len < conn.req_buf.len()
-                && let Ok(n) = sock.recv_slice(&mut conn.req_buf[conn.req_len..])
+                && conn.sq_tx_off < conn.sq_tx_len
+                && !pump_chunked_worker_sq(
+                    conn,
+                    large_http_bufs,
+                    &mut large_used,
+                    &mut worker_sq,
+                    &mut worker_dead,
+                )
             {
-                conn.req_len += n;
+                conn.in_flight_req_id = None;
+                conn.in_flight_target = None;
+                let resp = write_static_response_ex(502, "worker unavailable\n", conn.req_is_head);
+                send_http_and_close(&mut sock, conn, &mut large_used, resp.as_bytes(), now_ms);
+            }
+
+            if !conn.replied && conn.in_flight_req_id.is_none() && sock.can_recv() {
+                if let Some(s) = conn.large_slot {
+                    if conn.req_len < large_http_bufs[s].len()
+                        && let Ok(n) = sock.recv_slice(&mut large_http_bufs[s][conn.req_len..])
+                        && n > 0
+                    {
+                        conn.req_len += n;
+                        conn.deadline_ms = now_ms
+                            .saturating_add(CONN_IDLE_TIMEOUT_MS)
+                            .min(conn.hard_deadline_ms);
+                    }
+                } else if conn.req_len < conn.req_buf.len()
+                    && let Ok(n) = sock.recv_slice(&mut conn.req_buf[conn.req_len..])
+                    && n > 0
+                {
+                    conn.req_len += n;
+                    conn.deadline_ms = now_ms
+                        .saturating_add(CONN_IDLE_TIMEOUT_MS)
+                        .min(conn.hard_deadline_ms);
+                }
             }
 
             if !conn.replied {
                 if conn.in_flight_req_id.is_some() {
-                    if now_ms >= conn.deadline_ms {
+                    if now_ms >= conn.deadline_ms || now_ms >= conn.hard_deadline_ms {
                         conn.in_flight_req_id = None;
                         conn.in_flight_target = None;
-                        let resp = write_static_response(504, "gateway timeout\n");
-                        send_http_and_close(&mut sock, conn, resp.as_bytes(), now_ms);
+                        let resp =
+                            write_static_response_ex(504, "gateway timeout\n", conn.req_is_head);
+                        send_http_and_close(
+                            &mut sock,
+                            conn,
+                            &mut large_used,
+                            resp.as_bytes(),
+                            now_ms,
+                        );
                     }
-                } else if let Some(header_end) = find_http_header_end(&conn.req_buf[..conn.req_len]) {
-                    if header_end > MAX_HTTP_HEADER_BYTES {
-                        let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        send_http_and_close(&mut sock, conn, msg, now_ms);
-                    } else {
-                        match parse_http_request_head(&conn.req_buf[..header_end]) {
-                            Err(status) => {
-                                let msg = if status == 413 {
-                                    "payload too large\n"
-                                } else {
-                                    "bad request"
-                                };
-                                let resp = write_static_response(status, msg);
-                                send_http_and_close(&mut sock, conn, resp.as_bytes(), now_ms);
-                            }
-                            Ok((method, path, content_len)) => {
-                                let total_needed = header_end + content_len;
-                                if conn.req_len >= total_needed {
-                                    conn.generation = conn.generation.wrapping_add(1).max(1);
-                                    let req_id =
-                                        ((conn_idx as u64) << 32) | (conn.generation as u64);
-                                    let body = &conn.req_buf[header_end..total_needed];
-                                    let outcome = match enqueue_http_request(
-                                        method,
-                                        path,
-                                        body,
-                                        req_id,
-                                        ipc_buf,
-                                        &mut net_sq,
-                                        &mut worker_sq,
-                                        &mut worker_inflight,
-                                        &mut worker_dead,
-                                        &mut worker_rr,
-                                        now_ms,
-                                        &mut shutdown_deadline_ms,
-                                    ) {
-                                        Ok(o) => o,
-                                        Err(e) => {
-                                            uprintln!("{TAG}: wasm/worker async ring fatal {e} -- exiting loudly");
-                                            return Err(e);
-                                        }
+                } else {
+                    let cur_rx: &[u8] = match conn.large_slot {
+                        Some(s) => &large_http_bufs[s][..conn.req_len],
+                        None => &conn.req_buf[..conn.req_len],
+                    };
+                    if let Some(header_end) = find_http_header_end(cur_rx) {
+                        if header_end > MAX_HTTP_HEADER_BYTES {
+                            let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            send_http_and_close(&mut sock, conn, &mut large_used, msg, now_ms);
+                        } else {
+                            let parsed_head = match parse_http_request_head_with_max_body(
+                                &cur_rx[..header_end],
+                                MAX_HTTP_REQ_BODY_LEN_V2,
+                            ) {
+                                Err(status) => Err(status),
+                                Ok((method, path, content_len)) => {
+                                    let m_len = method.len();
+                                    let p_len = path.len();
+                                    if m_len > 16 || p_len > resp_head_buf.len() {
+                                        Err(431)
+                                    } else {
+                                        let mut m_copy = [0u8; 16];
+                                        m_copy[..m_len].copy_from_slice(method);
+                                        resp_head_buf[..p_len].copy_from_slice(path);
+                                        Ok((m_copy, m_len, p_len, content_len))
+                                    }
+                                }
+                            };
+                            match parsed_head {
+                                Err(status) => {
+                                    let msg = if status == 413 {
+                                        "payload too large\n"
+                                    } else if status == 431 {
+                                        "headers too large\n"
+                                    } else {
+                                        "bad request"
                                     };
-                                    match outcome {
-                                        SubmitOutcome::Enqueued(req_id, target) => {
-                                            conn.in_flight_req_id = Some(req_id);
-                                            conn.in_flight_target = Some(target);
-                                            conn.deadline_ms =
-                                                now_ms.saturating_add(CONN_IDLE_TIMEOUT_MS);
-                                        }
-                                        SubmitOutcome::Immediate(status, body) => {
-                                            let resp = write_static_response(status, body);
+                                    let resp = write_static_response(status, msg);
+                                    send_http_and_close(
+                                        &mut sock,
+                                        conn,
+                                        &mut large_used,
+                                        resp.as_bytes(),
+                                        now_ms,
+                                    );
+                                }
+                                Ok((m_copy, m_len, p_len, content_len)) => {
+                                    let method = &m_copy[..m_len];
+                                    let path = &resp_head_buf[..p_len];
+                                    conn.req_is_head = method == b"HEAD";
+                                    let is_head = conn.req_is_head;
+                                    let is_user_worker = path.starts_with(b"/w/");
+                                    if !is_user_worker && content_len > MAX_HTTP_REQ_BODY_LEN {
+                                        let resp = write_static_response_ex(
+                                            413,
+                                            "payload too large\n",
+                                            is_head,
+                                        );
+                                        send_http_and_close(
+                                            &mut sock,
+                                            conn,
+                                            &mut large_used,
+                                            resp.as_bytes(),
+                                            now_ms,
+                                        );
+                                    } else {
+                                        let total_needed = header_end + content_len;
+                                        if total_needed > LARGE_HTTP_BUF_LEN {
+                                            let resp = write_static_response_ex(
+                                                413,
+                                                "payload too large\n",
+                                                is_head,
+                                            );
                                             send_http_and_close(
                                                 &mut sock,
                                                 conn,
+                                                &mut large_used,
                                                 resp.as_bytes(),
                                                 now_ms,
                                             );
+                                        } else if conn.large_slot.is_none()
+                                            && total_needed > conn.req_buf.len()
+                                            && conn.req_len >= conn.req_buf.len()
+                                        {
+                                            // Defer `large_slot` allocation until the 20 KiB `req_buf` is
+                                            // actually full so an 80-byte Slowloris header cannot pin a slot!
+                                            if let Some(s) = alloc_large_slot(&mut large_used) {
+                                                large_http_bufs[s][..conn.req_len]
+                                                    .copy_from_slice(&conn.req_buf[..conn.req_len]);
+                                                conn.large_slot = Some(s);
+                                            } else {
+                                                let resp =
+                                                    write_static_response_ex(503, "busy\n", is_head);
+                                                send_http_and_close(
+                                                    &mut sock,
+                                                    conn,
+                                                    &mut large_used,
+                                                    resp.as_bytes(),
+                                                    now_ms,
+                                                );
+                                            }
+                                        }
+                                        if !conn.replied && conn.req_len >= total_needed {
+                                            conn.generation = conn.generation.wrapping_add(1).max(1);
+                                            let req_id = ((conn_idx as u64) << 32)
+                                                | (conn.generation as u64);
+                                            // Determine if this `/w/*` request needs chunked (> 32 KiB) SQ streaming.
+                                            let needs_chunked_sq = if is_user_worker {
+                                                let rx_slice: &[u8] = match conn.large_slot {
+                                                    Some(s) => &large_http_bufs[s][..total_needed],
+                                                    None => &conn.req_buf[..total_needed],
+                                                };
+                                                if let Some(hdr_len) = encode_http_headers_from_raw(
+                                                    &rx_slice[..header_end],
+                                                    hdr_wire_buf,
+                                                ) {
+                                                    let wire_len = 11
+                                                        + m_len
+                                                        + p_len
+                                                        + hdr_len
+                                                        + content_len;
+                                                    if wire_len > NET_SLAB_BYTES {
+                                                        Some((hdr_len, wire_len))
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    let resp = write_static_response_ex(
+                                                        431,
+                                                        "headers too large\n",
+                                                        is_head,
+                                                    );
+                                                    send_http_and_close(
+                                                        &mut sock,
+                                                        conn,
+                                                        &mut large_used,
+                                                        resp.as_bytes(),
+                                                        now_ms,
+                                                    );
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            };
+
+                                            if !conn.replied {
+                                                if let Some((hdr_len, wire_len)) = needs_chunked_sq {
+                                                    // Large (> 32 KiB) `/w/*` request: assemble canonical `TAG_IN_HTTP_REQ_V2`
+                                                    // frame in-place inside `large_http_bufs[slot]` and stream chunks!
+                                                    if wire_len > LARGE_HTTP_BUF_LEN {
+                                                        let resp = write_static_response_ex(
+                                                            413,
+                                                            "payload too large\n",
+                                                            is_head,
+                                                        );
+                                                        send_http_and_close(
+                                                            &mut sock,
+                                                            conn,
+                                                            &mut large_used,
+                                                            resp.as_bytes(),
+                                                            now_ms,
+                                                        );
+                                                    } else if let Some(order) = pick_healthy_worker(
+                                                        &worker_inflight,
+                                                        &worker_dead,
+                                                        &mut worker_rr,
+                                                    ) {
+                                                        // Ensure request sits in a `large_slot`.
+                                                        let slot_opt = match conn.large_slot {
+                                                            Some(s) => Some(s),
+                                                            None => {
+                                                                if let Some(s) = alloc_large_slot(
+                                                                    &mut large_used,
+                                                                ) {
+                                                                    large_http_bufs[s]
+                                                                        [..total_needed]
+                                                                        .copy_from_slice(
+                                                                            &conn.req_buf
+                                                                                [..total_needed],
+                                                                        );
+                                                                    conn.large_slot = Some(s);
+                                                                    Some(s)
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            }
+                                                        };
+                                                        if let Some(s) = slot_opt {
+                                                            let wire_head_len =
+                                                                11 + m_len + p_len + hdr_len;
+                                                            large_http_bufs[s].copy_within(
+                                                                header_end..total_needed,
+                                                                wire_head_len,
+                                                            );
+                                                            let dst = &mut large_http_bufs[s];
+                                                            dst[0] =
+                                                                alakir_os_abi::TAG_IN_HTTP_REQ_V2;
+                                                            dst[1..3].copy_from_slice(
+                                                                &(m_len as u16).to_le_bytes(),
+                                                            );
+                                                            dst[3..5].copy_from_slice(
+                                                                &(p_len as u16).to_le_bytes(),
+                                                            );
+                                                            dst[5..7].copy_from_slice(
+                                                                &(hdr_len as u16).to_le_bytes(),
+                                                            );
+                                                            dst[7..11].copy_from_slice(
+                                                                &(content_len as u32).to_le_bytes(),
+                                                            );
+                                                            let mut o = 11;
+                                                            dst[o..o + m_len]
+                                                                .copy_from_slice(method);
+                                                            o += m_len;
+                                                            dst[o..o + p_len].copy_from_slice(path);
+                                                            o += p_len;
+                                                            dst[o..o + hdr_len].copy_from_slice(
+                                                                &hdr_wire_buf[..hdr_len],
+                                                            );
+
+                                                            let mut started = false;
+                                                            for w in order {
+                                                                if worker_dead[w] {
+                                                                    continue;
+                                                                }
+                                                                conn.in_flight_req_id =
+                                                                    Some(req_id);
+                                                                conn.in_flight_target =
+                                                                    Some(ReqTarget::Worker(w));
+                                                                conn.sq_tx_off = 0;
+                                                                conn.sq_tx_len = wire_len;
+                                                                conn.deadline_ms = now_ms
+                                                                    .saturating_add(
+                                                                        CONN_IDLE_TIMEOUT_MS,
+                                                                    )
+                                                                    .min(conn.hard_deadline_ms);
+                                                                if pump_chunked_worker_sq(
+                                                                    conn,
+                                                                    large_http_bufs,
+                                                                    &mut large_used,
+                                                                    &mut worker_sq,
+                                                                    &mut worker_dead,
+                                                                ) {
+                                                                    worker_inflight[w] =
+                                                                        worker_inflight[w]
+                                                                            .saturating_add(1);
+                                                                    started = true;
+                                                                    break;
+                                                                }
+                                                                if conn.sq_tx_off > 0 {
+                                                                    // Chunk 0 already left on dead worker; do not duplicate.
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if !started {
+                                                                conn.in_flight_req_id = None;
+                                                                conn.in_flight_target = None;
+                                                                let resp = write_static_response_ex(
+                                                                    502,
+                                                                    "worker unavailable\n",
+                                                                    is_head,
+                                                                );
+                                                                send_http_and_close(
+                                                                    &mut sock,
+                                                                    conn,
+                                                                    &mut large_used,
+                                                                    resp.as_bytes(),
+                                                                    now_ms,
+                                                                );
+                                                            }
+                                                        } else {
+                                                            let resp = write_static_response_ex(
+                                                                503, "busy\n", is_head,
+                                                            );
+                                                            send_http_and_close(
+                                                                &mut sock,
+                                                                conn,
+                                                                &mut large_used,
+                                                                resp.as_bytes(),
+                                                                now_ms,
+                                                            );
+                                                        }
+                                                    } else {
+                                                        let resp = write_static_response_ex(
+                                                            503,
+                                                            "workers unavailable\n",
+                                                            is_head,
+                                                        );
+                                                        send_http_and_close(
+                                                            &mut sock,
+                                                            conn,
+                                                            &mut large_used,
+                                                            resp.as_bytes(),
+                                                            now_ms,
+                                                        );
+                                                    }
+                                                } else {
+                                                    let rx_slice: &[u8] = match conn.large_slot {
+                                                        Some(s) => {
+                                                            &large_http_bufs[s][..total_needed]
+                                                        }
+                                                        None => &conn.req_buf[..total_needed],
+                                                    };
+                                                    let raw_head = &rx_slice[..header_end];
+                                                    let body = &rx_slice[header_end..total_needed];
+                                                    let outcome = match enqueue_http_request(
+                                                        raw_head,
+                                                        method,
+                                                        path,
+                                                        body,
+                                                        req_id,
+                                                        ipc_buf,
+                                                        hdr_wire_buf,
+                                                        &mut net_sq,
+                                                        &mut worker_sq,
+                                                        &mut worker_inflight,
+                                                        &mut worker_dead,
+                                                        &mut worker_rr,
+                                                        now_ms,
+                                                        &mut shutdown_deadline_ms,
+                                                    ) {
+                                                        Ok(o) => o,
+                                                        Err(e) => {
+                                                            uprintln!("{TAG}: wasm/worker async ring fatal {e} -- exiting loudly");
+                                                            return Err(e);
+                                                        }
+                                                    };
+                                                    release_large_slot(conn, &mut large_used);
+                                                    match outcome {
+                                                        SubmitOutcome::Enqueued(req_id, target) => {
+                                                            conn.in_flight_req_id = Some(req_id);
+                                                            conn.in_flight_target = Some(target);
+                                                            conn.deadline_ms = now_ms
+                                                                .saturating_add(
+                                                                    CONN_IDLE_TIMEOUT_MS,
+                                                                )
+                                                                .min(conn.hard_deadline_ms);
+                                                        }
+                                                        SubmitOutcome::Immediate(status, body) => {
+                                                            let resp = write_static_response_ex(
+                                                                status, body, is_head,
+                                                            );
+                                                            send_http_and_close(
+                                                                &mut sock,
+                                                                conn,
+                                                                &mut large_used,
+                                                                resp.as_bytes(),
+                                                                now_ms,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if !conn.replied
+                                            && (sock.state() == TcpState::CloseWait
+                                                || now_ms >= conn.deadline_ms
+                                                || now_ms >= conn.hard_deadline_ms)
+                                        {
+                                            release_large_slot(conn, &mut large_used);
+                                            sock.abort();
                                         }
                                     }
-                                } else if sock.state() == TcpState::CloseWait
-                                    || now_ms >= conn.deadline_ms
-                                {
-                                    sock.abort();
                                 }
                             }
                         }
+                    } else if conn.req_len >= MAX_HTTP_HEADER_BYTES {
+                        let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send_http_and_close(&mut sock, conn, &mut large_used, msg, now_ms);
+                    } else if sock.state() == TcpState::CloseWait
+                        || now_ms >= conn.deadline_ms
+                        || now_ms >= conn.hard_deadline_ms
+                    {
+                        release_large_slot(conn, &mut large_used);
+                        sock.abort();
                     }
-                } else if conn.req_len >= MAX_HTTP_HEADER_BYTES {
-                    let msg = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    send_http_and_close(&mut sock, conn, msg, now_ms);
-                } else if sock.state() == TcpState::CloseWait || now_ms >= conn.deadline_ms {
-                    sock.abort();
                 }
-            } else if now_ms >= conn.deadline_ms {
+            } else if now_ms >= conn.deadline_ms
+                || (conn.tx_off < conn.tx_len && now_ms >= conn.hard_deadline_ms)
+            {
+                release_large_slot(conn, &mut large_used);
                 sock.abort();
             }
 
@@ -1673,9 +2600,12 @@ fn run() -> Result<(), SysError> {
                 sock.abort();
             }
             if !sock.is_open() {
+                release_large_slot(conn, &mut large_used);
                 conn.active = false;
                 conn.in_flight_req_id = None;
                 conn.in_flight_target = None;
+                conn.tx_off = 0;
+                conn.tx_len = 0;
             }
         }
 

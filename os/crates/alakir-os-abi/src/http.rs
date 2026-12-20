@@ -3,7 +3,10 @@
 
 use core::fmt::{self, Write};
 
-use crate::{MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_REQ_BODY_LEN};
+use crate::{
+    MAX_EGRESS_BODY_LEN, MAX_HTTP_BODY_LEN, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_NAME_LEN,
+    MAX_HTTP_HEADER_VAL_LEN, MAX_HTTP_HEADERS, MAX_HTTP_REQ_BODY_LEN, MAX_HTTP_RESP_BODY_LEN_V2,
+};
 
 /// Locate `\r\n\r\n` terminating an HTTP/1.x header block.
 pub fn find_http_header_end(buf: &[u8]) -> Option<usize> {
@@ -68,9 +71,16 @@ pub fn parse_http_content_length(val: &[u8]) -> Option<usize> {
 pub const fn http_reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -95,6 +105,575 @@ pub const fn is_valid_http_reply(status: u16, body_len: usize) -> bool {
         && status <= 599
         && body_len <= MAX_HTTP_BODY_LEN
         && !((status == 204 || status == 304) && body_len > 0)
+}
+
+/// Validate a guest HTTP v2 reply `(status, headers_wire, body_len)` against RFC 9110 &
+/// `MAX_HTTP_RESP_BODY_LEN_V2` (256 KiB), rejecting CRLF/framing/hop-by-hop/host headers.
+#[inline]
+pub fn is_valid_http_reply_v2(status: u16, headers_wire: &[u8], body_len: usize) -> bool {
+    (200..=599).contains(&status)
+        && body_len <= MAX_HTTP_RESP_BODY_LEN_V2
+        && !((status == 204 || status == 304) && body_len > 0)
+        && validate_http_headers_wire(headers_wire, true)
+}
+
+/// Returns `true` if `val` contains only RFC 9110 §5.5 field-vchar / SP / HTAB bytes
+/// (zero CR, LF, NUL, or control characters — prevents header/response splitting).
+#[inline]
+pub fn is_valid_http_header_value(val: &[u8]) -> bool {
+    val.len() <= MAX_HTTP_HEADER_VAL_LEN
+        && val
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b) || b == b'\t')
+}
+
+/// Returns `true` if `val` is a canonical outbound response header value (RFC 9110 §5.5,
+/// with zero leading or trailing OWS so serialized `name: value\r\n` stays unambiguous).
+#[inline]
+pub fn is_valid_http_resp_header_value(val: &[u8]) -> bool {
+    is_valid_http_header_value(val)
+        && !matches!(val.first(), Some(b' ' | b'\t'))
+        && !matches!(val.last(), Some(b' ' | b'\t'))
+}
+
+/// Returns `true` if `val` matches RFC 9110 §7.2 `Host = uri-host [ ":" port ]`
+/// (rejecting spaces, `@`, `/`, `\`, `?`, `#`, `"`, empty host, or invalid ports).
+pub fn is_valid_http_host_value(val: &[u8]) -> bool {
+    if val.is_empty() || val.len() > 255 {
+        return false;
+    }
+    let (host, port_opt) = if val[0] == b'[' {
+        let Some(close) = val.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        let inner = &val[1..close];
+        if inner.is_empty()
+            || !inner
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        let rest = &val[close + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(p) = rest.strip_prefix(b":") else {
+            return false;
+        };
+        return is_valid_port_digits(p);
+    } else if let Some(colon) = val.iter().position(|&b| b == b':') {
+        (&val[..colon], Some(&val[colon + 1..]))
+    } else {
+        (val, None)
+    };
+    if host.is_empty()
+        || !host
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return false;
+    }
+    if let Some(port) = port_opt {
+        return is_valid_port_digits(port);
+    }
+    true
+}
+
+fn is_valid_port_digits(port: &[u8]) -> bool {
+    if port.is_empty() || port.len() > 5 || !port.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut acc = 0u32;
+    for &b in port {
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    (1..=65535).contains(&acc)
+}
+
+/// Returns `true` if `name` is a strict lowercase ASCII RFC 9110 token (`1..=64`).
+#[inline]
+pub fn is_valid_lowercase_header_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HTTP_HEADER_NAME_LEN
+        && name
+            .iter()
+            .all(|&b| is_http_token_byte(b) && !b.is_ascii_uppercase())
+}
+
+/// Returns `true` if `name_lower` matches reserved internal `x-alakir` or `x-alakir-*`,
+/// folding `_` to `-` to prevent CGI/proxy underscore header smuggling (`X_Alakir_*`).
+#[inline]
+fn is_alakir_internal_header(name_lower: &[u8]) -> bool {
+    const PREFIX: &[u8; 8] = b"x-alakir";
+    if name_lower.len() < PREFIX.len() {
+        return false;
+    }
+    for i in 0..PREFIX.len() {
+        let b = if name_lower[i] == b'_' {
+            b'-'
+        } else {
+            name_lower[i]
+        };
+        if b != PREFIX[i] {
+            return false;
+        }
+    }
+    name_lower.len() == PREFIX.len() || matches!(name_lower[PREFIX.len()], b'-' | b'_')
+}
+
+/// Inbound request headers safe to forward from `netd` to user Wasm workers.
+/// Strips hop-by-hop framing headers and spoofable internal `x-alakir*` / `x_alakir*` headers.
+#[inline]
+pub fn is_allowed_req_header_name(name_lower: &[u8]) -> bool {
+    if !is_valid_lowercase_header_name(name_lower) || is_alakir_internal_header(name_lower) {
+        return false;
+    }
+    !matches!(
+        name_lower,
+        b"connection"
+            | b"keep-alive"
+            | b"proxy-connection"
+            | b"proxy-authenticate"
+            | b"proxy-authorization"
+            | b"transfer-encoding"
+            | b"upgrade"
+            | b"te"
+            | b"trailer"
+            | b"trailers"
+    )
+}
+
+/// Outbound response headers a user Wasm worker is permitted to emit in `ReplyHttpV2`.
+/// Forbids framing, hop-by-hop, `host`, and internal `x-alakir*` / `x_alakir*` headers (fail-closed!).
+#[inline]
+pub fn is_allowed_resp_header_name(name_lower: &[u8]) -> bool {
+    if !is_valid_lowercase_header_name(name_lower) || is_alakir_internal_header(name_lower) {
+        return false;
+    }
+    !matches!(
+        name_lower,
+        b"content-length"
+            | b"transfer-encoding"
+            | b"connection"
+            | b"keep-alive"
+            | b"proxy-connection"
+            | b"proxy-authenticate"
+            | b"proxy-authorization"
+            | b"upgrade"
+            | b"te"
+            | b"trailer"
+            | b"trailers"
+            | b"host"
+    )
+}
+
+/// Validate a canonical binary header block (`[count:u16 | (nlen:u16 | vlen:u16 | name | val)*]`).
+/// Enforces exact byte length, canonical empty encoding (`&[]`, never `count == 0`),
+/// `count <= MAX_HTTP_HEADERS`, `raw.len() <= MAX_HTTP_HEADER_BYTES`, lowercase token names,
+/// zero CRLF/control bytes, singleton `content-type`/`location` on responses, and allowlists.
+pub fn validate_http_headers_wire(raw: &[u8], is_response: bool) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    if raw.len() < 2 || raw.len() > MAX_HTTP_HEADER_BYTES {
+        return false;
+    }
+    let count = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    if count == 0 || count > MAX_HTTP_HEADERS {
+        return false;
+    }
+    let mut pos = 2usize;
+    let mut seen_content_type = false;
+    let mut seen_location = false;
+    for _ in 0..count {
+        let Some(hdr_end) = pos.checked_add(4) else {
+            return false;
+        };
+        if hdr_end > raw.len() {
+            return false;
+        }
+        let nlen = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+        let vlen = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
+        pos = hdr_end;
+        let Some(n_end) = pos.checked_add(nlen) else {
+            return false;
+        };
+        let Some(v_end) = n_end.checked_add(vlen) else {
+            return false;
+        };
+        if v_end > raw.len() {
+            return false;
+        }
+        let name = &raw[pos..n_end];
+        let val = &raw[n_end..v_end];
+        if is_response {
+            if !is_allowed_resp_header_name(name) || !is_valid_http_resp_header_value(val) {
+                return false;
+            }
+            if name == b"content-type" {
+                if seen_content_type {
+                    return false;
+                }
+                seen_content_type = true;
+            } else if name == b"location" {
+                if seen_location {
+                    return false;
+                }
+                seen_location = true;
+            }
+        } else if !is_allowed_req_header_name(name) || !is_valid_http_header_value(val) {
+            return false;
+        }
+        pos = v_end;
+    }
+    pos == raw.len()
+}
+
+/// Zero-`alloc` iterator over a framed binary HTTP header block (`(lowercase_name, value)`).
+/// Validates framing eagerly in [`HttpHeaderIter::new`] so iteration never silently truncates.
+pub struct HttpHeaderIter<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    remaining: u16,
+}
+
+impl<'a> HttpHeaderIter<'a> {
+    pub fn new(raw: &'a [u8]) -> Option<Self> {
+        if raw.is_empty() {
+            return Some(Self {
+                raw,
+                pos: 0,
+                remaining: 0,
+            });
+        }
+        if raw.len() < 2 || raw.len() > MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+        let count = u16::from_le_bytes([raw[0], raw[1]]);
+        if count == 0 || (count as usize) > MAX_HTTP_HEADERS {
+            return None;
+        }
+        let mut scan = 2usize;
+        for _ in 0..count {
+            let hdr_end = scan.checked_add(4)?;
+            if hdr_end > raw.len() {
+                return None;
+            }
+            let nlen = u16::from_le_bytes([raw[scan], raw[scan + 1]]) as usize;
+            let vlen = u16::from_le_bytes([raw[scan + 2], raw[scan + 3]]) as usize;
+            scan = hdr_end.checked_add(nlen)?.checked_add(vlen)?;
+            if scan > raw.len() {
+                return None;
+            }
+        }
+        if scan != raw.len() {
+            return None;
+        }
+        Some(Self {
+            raw,
+            pos: 2,
+            remaining: count,
+        })
+    }
+}
+
+impl<'a> Iterator for HttpHeaderIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let hdr_end = self.pos.checked_add(4)?;
+        if hdr_end > self.raw.len() {
+            self.remaining = 0;
+            return None;
+        }
+        let nlen = u16::from_le_bytes([self.raw[self.pos], self.raw[self.pos + 1]]) as usize;
+        let vlen = u16::from_le_bytes([self.raw[self.pos + 2], self.raw[self.pos + 3]]) as usize;
+        let n_end = hdr_end.checked_add(nlen)?;
+        let v_end = n_end.checked_add(vlen)?;
+        if v_end > self.raw.len() {
+            self.remaining = 0;
+            return None;
+        }
+        let name = &self.raw[hdr_end..n_end];
+        let val = &self.raw[n_end..v_end];
+        self.pos = v_end;
+        self.remaining -= 1;
+        Some((name, val))
+    }
+}
+
+/// Lookup the first header value matching `name_lower` inside a binary HTTP header block.
+pub fn find_http_header<'a>(headers_wire: &'a [u8], name_lower: &[u8]) -> Option<&'a [u8]> {
+    let iter = HttpHeaderIter::new(headers_wire)?;
+    for (k, v) in iter {
+        if k == name_lower {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Zero-`alloc` builder for guest response headers (`ReplyHttpV2`) or request headers.
+pub struct HttpHeaderWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+    count: u16,
+    is_response: bool,
+    seen_content_type: bool,
+    seen_location: bool,
+    overflowed: bool,
+}
+
+impl<'a> HttpHeaderWriter<'a> {
+    pub fn new_response(buf: &'a mut [u8]) -> Self {
+        Self::new_inner(buf, true)
+    }
+
+    pub fn new_request(buf: &'a mut [u8]) -> Self {
+        Self::new_inner(buf, false)
+    }
+
+    fn new_inner(buf: &'a mut [u8], is_response: bool) -> Self {
+        let cap = buf.len().min(MAX_HTTP_HEADER_BYTES);
+        let overflowed = cap < 2;
+        if !overflowed {
+            buf[0] = 0;
+            buf[1] = 0;
+        }
+        Self {
+            buf: &mut buf[..cap],
+            pos: 2,
+            count: 0,
+            is_response,
+            seen_content_type: false,
+            seen_location: false,
+            overflowed,
+        }
+    }
+
+    /// Push one `(name, value)` pair, lowercasing `name` in-place. Returns `false` if invalid or full.
+    #[must_use]
+    pub fn push(&mut self, name: &[u8], val: &[u8]) -> bool {
+        let val_ok = if self.is_response {
+            is_valid_http_resp_header_value(val)
+        } else {
+            is_valid_http_header_value(val)
+        };
+        if self.overflowed
+            || (self.count as usize) >= MAX_HTTP_HEADERS
+            || name.is_empty()
+            || name.len() > MAX_HTTP_HEADER_NAME_LEN
+            || !val_ok
+        {
+            return false;
+        }
+        let mut lower = [0u8; MAX_HTTP_HEADER_NAME_LEN];
+        for (i, &b) in name.iter().enumerate() {
+            lower[i] = b.to_ascii_lowercase();
+        }
+        let name_lower = &lower[..name.len()];
+        let allowed = if self.is_response {
+            is_allowed_resp_header_name(name_lower)
+        } else {
+            is_allowed_req_header_name(name_lower)
+        };
+        if !allowed {
+            return false;
+        }
+        if self.is_response
+            && ((name_lower == b"content-type" && self.seen_content_type)
+                || (name_lower == b"location" && self.seen_location))
+        {
+            return false;
+        }
+        let Some(need) = 4usize
+            .checked_add(name_lower.len())
+            .and_then(|n| n.checked_add(val.len()))
+        else {
+            return false;
+        };
+        let Some(end) = self.pos.checked_add(need) else {
+            return false;
+        };
+        if end > self.buf.len() {
+            return false;
+        }
+        let nlen = name_lower.len() as u16;
+        let vlen = val.len() as u16;
+        self.buf[self.pos..self.pos + 2].copy_from_slice(&nlen.to_le_bytes());
+        self.buf[self.pos + 2..self.pos + 4].copy_from_slice(&vlen.to_le_bytes());
+        let n_start = self.pos + 4;
+        let v_start = n_start + name_lower.len();
+        self.buf[n_start..v_start].copy_from_slice(name_lower);
+        self.buf[v_start..end].copy_from_slice(val);
+        self.pos = end;
+        self.count += 1;
+        if self.is_response {
+            if name_lower == b"content-type" {
+                self.seen_content_type = true;
+            } else if name_lower == b"location" {
+                self.seen_location = true;
+            }
+        }
+        true
+    }
+
+    pub fn finish(self) -> Option<&'a [u8]> {
+        if self.overflowed {
+            return None;
+        }
+        if self.count == 0 {
+            return Some(&[]);
+        }
+        self.buf[0..2].copy_from_slice(&self.count.to_le_bytes());
+        Some(&self.buf[..self.pos])
+    }
+}
+
+/// Serialize allowed headers from an already-validated HTTP/1.x request head (`raw_head` ending
+/// with `\r\n\r\n`) into canonical binary header wire bytes inside `dst`.
+/// Skips hop-by-hop headers (including RFC 9110 §7.6.1 `Connection:`-nominated header names,
+/// except `host`) and internal `x-alakir*` / `x_alakir*` headers; fails closed if `dst` overflows
+/// or header count exceeds `MAX_HTTP_HEADERS`.
+pub fn encode_http_headers_from_raw(raw_head: &[u8], dst: &mut [u8]) -> Option<usize> {
+    const MAX_CONN_TOKENS: usize = 16;
+    let crlf = raw_head.windows(2).position(|w| w == b"\r\n")?;
+    let header_block = &raw_head[crlf + 2..];
+
+    // Pass 1: collect any `Connection:`-nominated hop-by-hop header names (RFC 9110 §7.6.1).
+    let mut conn_tokens = [[0u8; MAX_HTTP_HEADER_NAME_LEN]; MAX_CONN_TOKENS];
+    let mut conn_lens = [0usize; MAX_CONN_TOKENS];
+    let mut conn_count = 0usize;
+    let mut scan = header_block;
+    let mut saw_end = false;
+    while let Some(pos) = scan.windows(2).position(|w| w == b"\r\n") {
+        let line = &scan[..pos];
+        scan = &scan[pos + 2..];
+        if line.is_empty() {
+            if !scan.is_empty() {
+                return None;
+            }
+            saw_end = true;
+            break;
+        }
+        let colon = line.iter().position(|&b| b == b':')?;
+        let name = &line[..colon];
+        if name.eq_ignore_ascii_case(b"connection") {
+            let val = &line[colon + 1..];
+            for tok in val.split(|&b| b == b',') {
+                let t = trim_http_ows(tok);
+                if t.is_empty() {
+                    continue;
+                }
+                if t.len() > MAX_HTTP_HEADER_NAME_LEN
+                    || !t.iter().all(|&b| is_http_token_byte(b))
+                {
+                    return None;
+                }
+                if t.eq_ignore_ascii_case(b"close")
+                    || t.eq_ignore_ascii_case(b"keep-alive")
+                    || t.eq_ignore_ascii_case(b"host")
+                {
+                    continue;
+                }
+                if conn_count >= MAX_CONN_TOKENS {
+                    return None;
+                }
+                for (i, &b) in t.iter().enumerate() {
+                    conn_tokens[conn_count][i] = b.to_ascii_lowercase();
+                }
+                conn_lens[conn_count] = t.len();
+                conn_count += 1;
+            }
+        }
+    }
+    if !saw_end {
+        return None;
+    }
+
+    // Pass 2: encode allowed headers into canonical binary wire format.
+    let mut rest = header_block;
+    let mut writer = HttpHeaderWriter::new_request(dst);
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..pos];
+        rest = &rest[pos + 2..];
+        if line.is_empty() {
+            return Some(writer.finish()?.len());
+        }
+        let colon = line.iter().position(|&b| b == b':')?;
+        let name = &line[..colon];
+        let val = trim_http_ows(&line[colon + 1..]);
+        if name.is_empty() || name.len() > MAX_HTTP_HEADER_NAME_LEN {
+            return None;
+        }
+        let mut lower = [0u8; MAX_HTTP_HEADER_NAME_LEN];
+        for (i, &b) in name.iter().enumerate() {
+            lower[i] = b.to_ascii_lowercase();
+        }
+        let name_lower = &lower[..name.len()];
+        let is_conn_nominated = (0..conn_count)
+            .any(|i| &conn_tokens[i][..conn_lens[i]] == name_lower);
+        if is_conn_nominated || !is_allowed_req_header_name(name_lower) {
+            continue;
+        }
+        if !writer.push(name_lower, val) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Format an HTTP/1.1 response head (`status` + validated guest `headers_wire` + authoritative
+/// `Content-Length` & `Connection: close`) into `dst`, returning bytes written.
+pub fn write_http_response_head_v2(
+    dst: &mut [u8],
+    status: u16,
+    headers_wire: &[u8],
+    body_len: usize,
+) -> Option<usize> {
+    if !is_valid_http_reply_v2(status, headers_wire, body_len) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let push = |buf: &mut [u8], p: &mut usize, s: &[u8]| -> Option<()> {
+        let end = p.checked_add(s.len())?;
+        if end > buf.len() {
+            return None;
+        }
+        buf[*p..end].copy_from_slice(s);
+        *p = end;
+        Some(())
+    };
+    let mut line_buf = FmtBuf::<128>::new();
+    write!(line_buf, "HTTP/1.1 {} {}\r\n", status, http_reason_phrase(status)).ok()?;
+    push(dst, &mut pos, line_buf.as_bytes())?;
+
+    let mut has_content_type = false;
+    for (k, v) in HttpHeaderIter::new(headers_wire)? {
+        if k == b"content-type" {
+            has_content_type = true;
+        }
+        push(dst, &mut pos, k)?;
+        push(dst, &mut pos, b": ")?;
+        push(dst, &mut pos, v)?;
+        push(dst, &mut pos, b"\r\n")?;
+    }
+
+    if status == 204 || status == 304 {
+        push(dst, &mut pos, b"Connection: close\r\n\r\n")?;
+    } else {
+        if !has_content_type {
+            push(dst, &mut pos, b"Content-Type: text/plain\r\n")?;
+        }
+        line_buf.clear();
+        write!(line_buf, "Content-Length: {}\r\nConnection: close\r\n\r\n", body_len).ok()?;
+        push(dst, &mut pos, line_buf.as_bytes())?;
+    }
+    Some(pos)
 }
 
 /// Format an HTTP/1.1 response header (`Connection: close`) into `dst`.
@@ -124,8 +703,8 @@ pub fn write_http_response_head<const N: usize>(
 }
 
 /// Strictly validate RFC 9112 §5.1 headers and parse request line (`\r\n` delimiters, exact
-/// `HTTP/1.0` or `HTTP/1.1`, mandatory single `Host` on HTTP/1.1, no `Transfer-Encoding`, no
-/// duplicate `Content-Length`, body allowed only on `POST`/`PUT` up to `MAX_HTTP_REQ_BODY_LEN`).
+/// `HTTP/1.0` or `HTTP/1.1`, mandatory single valid `Host` on HTTP/1.1, no `Transfer-Encoding`, no
+/// duplicate `Content-Length`, body allowed on `POST`/`PUT`/`PATCH`/`DELETE` up to `MAX_HTTP_REQ_BODY_LEN`).
 pub fn parse_http_request_head(head: &[u8]) -> Result<(&[u8], &[u8], usize), u16> {
     parse_http_request_head_with_max_body(head, MAX_HTTP_REQ_BODY_LEN)
 }
@@ -156,7 +735,7 @@ pub fn parse_http_request_head_with_max_body(
     }
 
     let is_http11 = version == b"HTTP/1.1";
-    let allow_body = method == b"POST" || method == b"PUT";
+    let allow_body = matches!(method, b"POST" | b"PUT" | b"PATCH" | b"DELETE");
     let mut content_len: Option<usize> = None;
     let mut seen_host = false;
     let mut rest = headers_raw;
@@ -164,7 +743,7 @@ pub fn parse_http_request_head_with_max_body(
         let line = &rest[..pos];
         rest = &rest[pos + 2..];
         if line.is_empty() {
-            if is_http11 && !seen_host {
+            if !rest.is_empty() || (is_http11 && !seen_host) {
                 return Err(400);
             }
             return Ok((method, path, content_len.unwrap_or(0)));
@@ -180,8 +759,11 @@ pub fn parse_http_request_head_with_max_body(
             return Err(400);
         }
         let val = trim_http_ows(&line[colon + 1..]);
+        if !is_valid_http_header_value(val) {
+            return Err(400);
+        }
         if name.eq_ignore_ascii_case(b"host") {
-            if seen_host || val.is_empty() {
+            if seen_host || !is_valid_http_host_value(val) {
                 return Err(400);
             }
             seen_host = true;

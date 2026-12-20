@@ -10,12 +10,16 @@ use alakir_os_abi::guest::{GuestIoBufs, WasmCell};
 use alakir_os_abi::{
     ActorInput, CAP_DB_RO, CAP_DB_RW, CMD_ERR_CAP_DENIED, CMD_ERR_NOT_IMPLEMENTED, DB_OP_DELETE,
     DB_OP_INSERT, DB_OP_SELECT, DO_MODE_RO, DO_MODE_RW, EGRESS_METHOD_GET, EGRESS_METHOD_POST,
-    FmtBuf, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB, TAG_CMD_READ_SECRET,
-    TAG_CMD_USER_EGRESS, export_guest_alloc, wasm_trap_panic_handler,
+    FmtBuf, HttpHeaderWriter, SECRET_OP_READ, TAG_CMD_CALL_DO, TAG_CMD_QUERY_DB,
+    TAG_CMD_READ_SECRET, TAG_CMD_REPLY_HTTP_V2, TAG_CMD_USER_EGRESS, export_guest_alloc,
+    find_http_header, wasm_trap_panic_handler,
 };
 
 wasm_trap_panic_handler!();
 
+#[cfg(feature = "large-io")]
+static IO: GuestIoBufs<270_336> = GuestIoBufs::new();
+#[cfg(not(feature = "large-io"))]
 static IO: GuestIoBufs<8192> = GuestIoBufs::new();
 export_guest_alloc!(IO);
 
@@ -58,18 +62,144 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
     unsafe {
         IO.step(ptr, len, |event, batch| {
             let st = &mut *STATE.get();
-            match event {
-                ActorInput::HttpReq {
-                    req_id,
-                    method,
-                    path,
-                    ..
-                } => {
-                    st.pending = None;
-                    let who = if is_edge { "edge" } else { "restricted" };
-                    if method != b"GET" {
-                        let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
-                    } else if path == b"/hello" || path == b"/" {
+            if let Some(req) = event.as_http_req() {
+                let req_id = req.req_id;
+                let method = req.method;
+                let path = req.path;
+                let headers = req.headers;
+                let body = req.body;
+                st.pending = None;
+                let who = if is_edge { "edge" } else { "restricted" };
+                if method == b"DELETE" && path == b"/account" {
+                    let auth = find_http_header(headers, b"authorization")
+                        .and_then(|v| core::str::from_utf8(v).ok())
+                        .unwrap_or("");
+                    let mut hbuf = [0u8; 256];
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"content-type", b"application/json");
+                    let _ = hw.push(b"cache-control", b"no-store");
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    let mut msg = FmtBuf::<256>::new();
+                    let _ = write!(
+                        msg,
+                        "{{\"deleted\":true,\"auth\":\"{auth}\",\"bytes\":{}}}",
+                        body.len()
+                    );
+                    let _ = batch.push_reply_http_v2(req_id, 200, hwire, msg.as_bytes());
+                } else if method == b"PATCH" && path == b"/item" {
+                    let mut hbuf = [0u8; 128];
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"content-type", b"application/json");
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    let mut msg = FmtBuf::<128>::new();
+                    let _ = write!(msg, "{{\"patched\":true,\"bytes\":{}}}", body.len());
+                    let _ = batch.push_reply_http_v2(req_id, 200, hwire, msg.as_bytes());
+                } else if method == b"POST" && path == b"/echo-large" {
+                    let mut hbuf = [0u8; 256];
+                    let mut len_str = FmtBuf::<32>::new();
+                    let _ = write!(len_str, "{}", body.len());
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"content-type", b"application/octet-stream");
+                    let _ = hw.push(b"x-echo-len", len_str.as_bytes());
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    let _ = batch.push_reply_http_v2(req_id, 200, hwire, body);
+                } else if method != b"GET" && method != b"HEAD" {
+                    let _ = batch.push_reply_http(req_id, 405, b"method not allowed\n");
+                } else if path == b"/headers" {
+                    let auth = find_http_header(headers, b"authorization")
+                        .and_then(|v| core::str::from_utf8(v).ok())
+                        .unwrap_or("");
+                    let admin = find_http_header(headers, b"x-admin-key")
+                        .and_then(|v| core::str::from_utf8(v).ok())
+                        .unwrap_or("");
+                    let host = find_http_header(headers, b"host")
+                        .and_then(|v| core::str::from_utf8(v).ok())
+                        .unwrap_or("");
+                    let spoof = find_http_header(headers, b"x-alakir-spoof").is_some();
+                    let uspoof = find_http_header(headers, b"x_alakir_spoof").is_some();
+                    let hop = find_http_header(headers, b"x-hop-secret").is_some();
+                    let mut hbuf = [0u8; 256];
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"content-type", b"application/json");
+                    let _ = hw.push(b"cache-control", b"no-store");
+                    let _ = hw.push(b"x-app-trace", b"trace-17b");
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    let mut msg = FmtBuf::<512>::new();
+                    let _ = write!(
+                        msg,
+                        "{{\"auth\":\"{auth}\",\"admin\":\"{admin}\",\"host\":\"{host}\",\"spoof\":{spoof},\"uspoof\":{uspoof},\"hop\":{hop}}}"
+                    );
+                    let _ = batch.push_reply_http_v2(req_id, 200, hwire, msg.as_bytes());
+                } else if path == b"/no-content" {
+                    let mut hbuf = [0u8; 128];
+                    let mut hw = HttpHeaderWriter::new_response(&mut hbuf);
+                    let _ = hw.push(b"x-app-trace", b"204-ok");
+                    let hwire = hw.finish().unwrap_or(&[]);
+                    let _ = batch.push_reply_http_v2(req_id, 204, hwire, b"");
+                } else if path == b"/dup-ct" {
+                    // Deliberately emit raw `ReplyHttpV2` with duplicate `content-type` headers
+                    // to verify `wasm-worker` aborts with 500 and resets the Store!
+                    let _ = batch.push_with(|b| {
+                        let n1 = b"content-type";
+                        let v1 = b"application/json";
+                        let v2 = b"text/html";
+                        let hlen = 2 + (4 + n1.len() + v1.len()) + (4 + n1.len() + v2.len());
+                        let total = 1 + 8 + 2 + 2 + 4 + hlen + 2;
+                        if b.len() < total {
+                            return None;
+                        }
+                        b[0] = TAG_CMD_REPLY_HTTP_V2;
+                        b[1..9].copy_from_slice(&req_id.to_le_bytes());
+                        b[9..11].copy_from_slice(&200u16.to_le_bytes());
+                        b[11..13].copy_from_slice(&(hlen as u16).to_le_bytes());
+                        b[13..17].copy_from_slice(&2u32.to_le_bytes());
+                        let mut o = 17;
+                        b[o..o + 2].copy_from_slice(&2u16.to_le_bytes());
+                        o += 2;
+                        for v in [v1.as_slice(), v2.as_slice()] {
+                            b[o..o + 2].copy_from_slice(&(n1.len() as u16).to_le_bytes());
+                            o += 2;
+                            b[o..o + 2].copy_from_slice(&(v.len() as u16).to_le_bytes());
+                            o += 2;
+                            b[o..o + n1.len()].copy_from_slice(n1);
+                            o += n1.len();
+                            b[o..o + v.len()].copy_from_slice(v);
+                            o += v.len();
+                        }
+                        b[o..o + 2].copy_from_slice(b"ok");
+                        Some(total)
+                    });
+                } else if path == b"/bad-resp-hdr" {
+                    // Deliberately emit a raw `ReplyHttpV2` smuggling forbidden `content-length: 0`
+                    // to verify `wasm-worker` aborts with 500 and resets the Store!
+                    let _ = batch.push_with(|b| {
+                        let name = b"content-length";
+                        let val = b"0";
+                        let hlen = 2 + 4 + name.len() + val.len();
+                        let total = 1 + 8 + 2 + 2 + 4 + hlen + 2;
+                        if b.len() < total {
+                            return None;
+                        }
+                        b[0] = TAG_CMD_REPLY_HTTP_V2;
+                        b[1..9].copy_from_slice(&req_id.to_le_bytes());
+                        b[9..11].copy_from_slice(&200u16.to_le_bytes());
+                        b[11..13].copy_from_slice(&(hlen as u16).to_le_bytes());
+                        b[13..17].copy_from_slice(&2u32.to_le_bytes());
+                        let mut o = 17;
+                        b[o..o + 2].copy_from_slice(&1u16.to_le_bytes());
+                        o += 2;
+                        b[o..o + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                        o += 2;
+                        b[o..o + 2].copy_from_slice(&(val.len() as u16).to_le_bytes());
+                        o += 2;
+                        b[o..o + name.len()].copy_from_slice(name);
+                        o += name.len();
+                        b[o..o + val.len()].copy_from_slice(val);
+                        o += val.len();
+                        b[o..o + 2].copy_from_slice(b"ok");
+                        Some(total)
+                    });
+                } else if path == b"/hello" || path == b"/" {
                         let mut msg = FmtBuf::<64>::new();
                         let _ = writeln!(msg, "{who} {VERSION_STR}");
                         let _ = batch.push_reply_http(req_id, 200, msg.as_bytes());
@@ -236,25 +366,21 @@ fn step_common(ptr: u32, len: u32, is_edge: bool) -> u64 {
                             label,
                         });
                         let _ = batch.push_user_cap(tag, io_id, op, target, payload);
-                    } else {
-                        let _ = batch.push_reply_http(req_id, 404, b"not found\n");
-                    }
+                } else {
+                    let _ = batch.push_reply_http(req_id, 404, b"not found\n");
                 }
-                ActorInput::CmdErr { io_id, code } => {
-                    if let Some(p) = st.pending.take()
-                        && p.io_id == io_id
-                    {
-                        let code_str = match code {
-                            CMD_ERR_CAP_DENIED => "CapDenied",
-                            CMD_ERR_NOT_IMPLEMENTED => "NotImplemented",
-                            _ => "Unknown",
-                        };
-                        let mut msg = FmtBuf::<96>::new();
-                        let _ = writeln!(msg, "{}: {code_str}", p.label);
-                        let _ = batch.push_reply_http(p.req_id, 200, msg.as_bytes());
-                    }
-                }
-                _ => {}
+            } else if let ActorInput::CmdErr { io_id, code } = event
+                && let Some(p) = st.pending.take()
+                && p.io_id == io_id
+            {
+                let code_str = match code {
+                    CMD_ERR_CAP_DENIED => "CapDenied",
+                    CMD_ERR_NOT_IMPLEMENTED => "NotImplemented",
+                    _ => "Unknown",
+                };
+                let mut msg = FmtBuf::<96>::new();
+                let _ = writeln!(msg, "{}: {code_str}", p.label);
+                let _ = batch.push_reply_http(p.req_id, 200, msg.as_bytes());
             }
         })
     }

@@ -23,7 +23,43 @@ pub const NET_SLAB_COUNT: usize = 8;
 
 /// `NetSqe::flags` / `NetCqe::flags` bit indicating the payload lives in the channel's
 /// out-of-line `SlabPool` and `data[0..8]` holds a `(slot: u16, gen: u32)` descriptor.
-pub const RING_FLAG_SLAB: u32 = 1;
+pub const RING_FLAG_SLAB: u32 = 1 << 0;
+/// `NetCqe::flags` bit indicating the completion payload carries HTTP v2 response headers
+/// (`[hlen:u16 | headers_wire | body]`) instead of raw plain-text body bytes.
+pub const RING_FLAG_HTTP_V2: u32 = 1 << 1;
+/// `NetSqe::flags` / `NetCqe::flags` bit indicating a middle (non-first, non-final) chunk of a
+/// multi-chunk message (`> NET_SLAB_BYTES`, up to `MAX_NET_IPC_CHUNKED_LEN`) belonging to `req_id`.
+pub const RING_FLAG_CHUNK_CONT: u32 = 1 << 2;
+/// `NetSqe::flags` / `NetCqe::flags` bit indicating the final chunk of a multi-chunk message
+/// belonging to `req_id`. Mutually exclusive with `RING_FLAG_CHUNK_START` and `RING_FLAG_CHUNK_CONT`.
+pub const RING_FLAG_CHUNK_END: u32 = 1 << 3;
+/// `NetSqe::flags` / `NetCqe::flags` bit indicating the FIRST chunk of a multi-chunk message
+/// belonging to `req_id`. Only `CHUNK_START` may open a reassembly stream on the receiver.
+pub const RING_FLAG_CHUNK_START: u32 = 1 << 4;
+/// Mask of all chunk-framing bits (`START`, `CONT`, `END` — at most ONE may be set per frame).
+pub const RING_FLAG_CHUNK_MASK: u32 =
+    RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END;
+/// Mask of all valid `NetSqe::flags` bits (`RING_FLAG_HTTP_V2` is CQ-only).
+pub const RING_FLAG_SQ_VALID_MASK: u32 = RING_FLAG_SLAB | RING_FLAG_CHUNK_MASK;
+/// Mask of all valid `NetCqe::flags` bits.
+pub const RING_FLAG_CQ_VALID_MASK: u32 =
+    RING_FLAG_SLAB | RING_FLAG_HTTP_V2 | RING_FLAG_CHUNK_MASK;
+/// Backwards-compatible alias covering all valid ring flag bits.
+pub const RING_FLAG_VALID_MASK: u32 = RING_FLAG_CQ_VALID_MASK;
+
+#[inline]
+const fn is_valid_frame_flags(flags: u32, valid_mask: u32, payload_len: usize) -> bool {
+    if (flags & !valid_mask) != 0 {
+        return false;
+    }
+    if (flags & RING_FLAG_CHUNK_MASK).count_ones() > 1 {
+        return false;
+    }
+    if (flags & (RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_CONT)) != 0 && payload_len == 0 {
+        return false;
+    }
+    true
+}
 
 pub const TLS_RING_CAP: usize = 16;
 pub const TLS_CHUNK_BYTES: usize = 1024;
@@ -443,9 +479,25 @@ impl NetSqProducer {
 
     /// Send a request payload (`<= 1 KiB` inline fast path, `<= 32 KiB` via slab pool).
     pub fn try_send(&mut self, req_id: u64, payload: &[u8]) -> Result<(), RingErr> {
+        self.try_send_flags(req_id, 0, payload)
+    }
+
+    /// Send a request payload with explicit framing flags (`CHUNK_START` / `CHUNK_CONT` / `CHUNK_END`).
+    pub fn try_send_flags(
+        &mut self,
+        req_id: u64,
+        extra_flags: u32,
+        payload: &[u8],
+    ) -> Result<(), RingErr> {
+        if (extra_flags & RING_FLAG_SLAB) != 0
+            || !is_valid_frame_flags(extra_flags, RING_FLAG_SQ_VALID_MASK, payload.len())
+        {
+            return Err(RingErr::CorruptPeer);
+        }
         if payload.len() <= NET_PAYLOAD_BYTES {
             let mut sqe = NetSqe::zeroed(req_id);
             sqe.len = payload.len() as u32;
+            sqe.flags = extra_flags;
             sqe.data[..payload.len()].copy_from_slice(payload);
             self.sq.try_push(sqe)
         } else if payload.len() <= NET_SLAB_BYTES {
@@ -454,7 +506,7 @@ impl NetSqProducer {
                 let desc = slabs.try_write(payload)?;
                 let mut sqe = NetSqe::zeroed(req_id);
                 sqe.len = desc.len;
-                sqe.flags = RING_FLAG_SLAB;
+                sqe.flags = RING_FLAG_SLAB | extra_flags;
                 encode_slab_desc(&mut sqe.data, desc);
                 Ok(sqe)
             })
@@ -465,12 +517,31 @@ impl NetSqProducer {
 }
 
 impl NetCqConsumer {
-    /// Receive one completion into `dst`, returning `Ok(Some((req_id, status, len)))`.
+    /// Receive one completion into `dst` (requiring zero extra flags), returning `Ok(Some((req_id, status, len)))`.
     pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<Option<(u64, u16, usize)>, RingErr> {
+        let Some((req_id, status, flags, len)) = self.try_recv_flags(dst)? else {
+            return Ok(None);
+        };
+        if flags != 0 {
+            return Err(RingErr::CorruptPeer);
+        }
+        Ok(Some((req_id, status, len)))
+    }
+
+    /// Receive one completion into `dst`, returning `Ok(Some((req_id, status, extra_flags, len)))`.
+    pub fn try_recv_flags(
+        &mut self,
+        dst: &mut [u8],
+    ) -> Result<Option<(u64, u16, u16, usize)>, RingErr> {
         let Some(cqe) = self.cq.try_pop()? else {
             return Ok(None);
         };
-        if cqe.flags == 0 {
+        let raw_flags = u32::from(cqe.flags);
+        if !is_valid_frame_flags(raw_flags, RING_FLAG_CQ_VALID_MASK, cqe.len as usize) {
+            return Err(RingErr::CorruptPeer);
+        }
+        let extra = (raw_flags & !RING_FLAG_SLAB) as u16;
+        if (raw_flags & RING_FLAG_SLAB) == 0 {
             let len = cqe.len as usize;
             if len > NET_PAYLOAD_BYTES {
                 return Err(RingErr::CorruptPeer);
@@ -479,24 +550,38 @@ impl NetCqConsumer {
                 return Err(RingErr::TooLarge);
             }
             dst[..len].copy_from_slice(&cqe.data[..len]);
-            Ok(Some((cqe.req_id, cqe.status, len)))
-        } else if u32::from(cqe.flags) == RING_FLAG_SLAB {
+            Ok(Some((cqe.req_id, cqe.status, extra, len)))
+        } else {
             let desc = decode_slab_desc(&cqe.data, cqe.len);
             let len = self.slabs.read_and_release(desc, dst)?;
-            Ok(Some((cqe.req_id, cqe.status, len)))
-        } else {
-            Err(RingErr::CorruptPeer)
+            Ok(Some((cqe.req_id, cqe.status, extra, len)))
         }
     }
 }
 
 impl NetSqConsumer {
-    /// Receive one request into `dst`, returning `Ok(Some((req_id, len)))`.
+    /// Receive one request into `dst` (requiring zero extra flags), returning `Ok(Some((req_id, len)))`.
     pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<Option<(u64, usize)>, RingErr> {
+        let Some((req_id, flags, len)) = self.try_recv_flags(dst)? else {
+            return Ok(None);
+        };
+        if flags != 0 {
+            return Err(RingErr::CorruptPeer);
+        }
+        Ok(Some((req_id, len)))
+    }
+
+    /// Receive one request into `dst`, returning `Ok(Some((req_id, extra_flags, len)))`.
+    pub fn try_recv_flags(&mut self, dst: &mut [u8]) -> Result<Option<(u64, u32, usize)>, RingErr> {
         let Some(sqe) = self.sq.try_pop()? else {
             return Ok(None);
         };
-        if sqe.flags == 0 {
+        let raw_flags = sqe.flags;
+        if !is_valid_frame_flags(raw_flags, RING_FLAG_SQ_VALID_MASK, sqe.len as usize) {
+            return Err(RingErr::CorruptPeer);
+        }
+        let extra = raw_flags & !RING_FLAG_SLAB;
+        if (raw_flags & RING_FLAG_SLAB) == 0 {
             let len = sqe.len as usize;
             if len > NET_PAYLOAD_BYTES {
                 return Err(RingErr::CorruptPeer);
@@ -505,13 +590,11 @@ impl NetSqConsumer {
                 return Err(RingErr::TooLarge);
             }
             dst[..len].copy_from_slice(&sqe.data[..len]);
-            Ok(Some((sqe.req_id, len)))
-        } else if sqe.flags == RING_FLAG_SLAB {
+            Ok(Some((sqe.req_id, extra, len)))
+        } else {
             let desc = decode_slab_desc(&sqe.data, sqe.len);
             let len = self.slabs.read_and_release(desc, dst)?;
-            Ok(Some((sqe.req_id, len)))
-        } else {
-            Err(RingErr::CorruptPeer)
+            Ok(Some((sqe.req_id, extra, len)))
         }
     }
 }
@@ -524,8 +607,27 @@ impl NetCqProducer {
 
     /// Send a completion payload (`<= 1 KiB` inline fast path, `<= 32 KiB` via slab pool).
     pub fn try_send(&mut self, req_id: u64, status: u16, payload: &[u8]) -> Result<(), RingErr> {
+        self.try_send_flags(req_id, status, 0, payload)
+    }
+
+    /// Send a completion payload with explicit framing flags (`HTTP_V2`, `CHUNK_START`, `CHUNK_CONT`, `CHUNK_END`).
+    pub fn try_send_flags(
+        &mut self,
+        req_id: u64,
+        status: u16,
+        extra_flags: u16,
+        payload: &[u8],
+    ) -> Result<(), RingErr> {
+        let ef = u32::from(extra_flags);
+        if (ef & RING_FLAG_SLAB) != 0
+            || !is_valid_frame_flags(ef, RING_FLAG_CQ_VALID_MASK, payload.len())
+        {
+            return Err(RingErr::CorruptPeer);
+        }
         if payload.len() <= NET_PAYLOAD_BYTES {
-            self.cq.try_push(NetCqe::from_slice(req_id, status, payload))
+            let mut cqe = NetCqe::from_slice(req_id, status, payload);
+            cqe.flags = extra_flags;
+            self.cq.try_push(cqe)
         } else if payload.len() <= NET_SLAB_BYTES {
             let slabs = &mut self.slabs;
             self.cq.try_push_with(|| {
@@ -533,7 +635,7 @@ impl NetCqProducer {
                 let mut cqe = NetCqe {
                     req_id,
                     status,
-                    flags: RING_FLAG_SLAB as u16,
+                    flags: (RING_FLAG_SLAB as u16) | extra_flags,
                     len: desc.len,
                     data: [0; NET_PAYLOAD_BYTES],
                 };
@@ -1502,5 +1604,170 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn chunked_256k_http_v2_framing_and_corrupt_flags() {
+        let ch = zeroed_net_wasm_channel();
+        let ptr = &*ch as *const NetWasmChannel;
+        let (mut cli_sq, mut cli_cq) = unsafe { NetWasmChannel::split_client(ptr) };
+        let (mut srv_sq, mut srv_cq) = unsafe { NetWasmChannel::split_server(ptr) };
+
+        // Producer-side rejection: mutually exclusive chunk bits, unknown bits, CQ-only HTTP_V2 on SQ,
+        // and zero-length START/CONT frames.
+        for bad_sq in [
+            RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_CONT,
+            RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_END,
+            RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END,
+            RING_FLAG_HTTP_V2,
+            RING_FLAG_SLAB,
+            1 << 7,
+        ] {
+            assert_eq!(cli_sq.try_send_flags(1, bad_sq, b"x"), Err(RingErr::CorruptPeer));
+        }
+        assert_eq!(cli_sq.try_send_flags(1, RING_FLAG_CHUNK_START, b""), Err(RingErr::CorruptPeer));
+        assert_eq!(cli_sq.try_send_flags(1, RING_FLAG_CHUNK_CONT, b""), Err(RingErr::CorruptPeer));
+        assert_eq!(
+            srv_cq.try_send_flags(1, 200, (RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_END) as u16, b"x"),
+            Err(RingErr::CorruptPeer)
+        );
+        assert_eq!(
+            srv_cq.try_send_flags(1, 200, (RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END) as u16, b"x"),
+            Err(RingErr::CorruptPeer)
+        );
+        assert_eq!(
+            srv_cq.try_send_flags(1, 200, RING_FLAG_CHUNK_START as u16, b""),
+            Err(RingErr::CorruptPeer)
+        );
+
+        // Stream a 260 KiB payload across 9 chunks (`> NET_SLAB_COUNT = 8`!) in both directions.
+        let total = 260 * 1024;
+        let payload: std::vec::Vec<u8> = (0..total).map(|i| ((i * 31) ^ 0xA5) as u8).collect();
+        let mut sq_off = 0usize;
+        let mut srv_reasm = std::vec::Vec::new();
+        let mut tmp = std::vec![0u8; NET_SLAB_BYTES];
+        let mut saw_sq_start = false;
+        while sq_off < total {
+            let take = (total - sq_off).min(NET_SLAB_BYTES);
+            let is_end = sq_off + take == total;
+            let fl = if sq_off == 0 {
+                RING_FLAG_CHUNK_START
+            } else if is_end {
+                RING_FLAG_CHUNK_END
+            } else {
+                RING_FLAG_CHUNK_CONT
+            };
+            match cli_sq.try_send_flags(42, fl, &payload[sq_off..sq_off + take]) {
+                Ok(()) => sq_off += take,
+                Err(RingErr::Full) => {}
+                Err(e) => panic!("unexpected sq send err: {e:?}"),
+            }
+            while let Some((rid, rfl, n)) = srv_sq.try_recv_flags(&mut tmp).unwrap() {
+                assert_eq!(rid, 42);
+                if srv_reasm.is_empty() {
+                    assert_eq!(rfl, RING_FLAG_CHUNK_START);
+                    saw_sq_start = true;
+                }
+                srv_reasm.extend_from_slice(&tmp[..n]);
+                if (rfl & RING_FLAG_CHUNK_END) != 0 {
+                    assert_eq!(srv_reasm.len(), total);
+                }
+            }
+        }
+        while let Some((rid, _rfl, n)) = srv_sq.try_recv_flags(&mut tmp).unwrap() {
+            assert_eq!(rid, 42);
+            srv_reasm.extend_from_slice(&tmp[..n]);
+        }
+        assert!(saw_sq_start);
+        assert_eq!(srv_reasm, payload);
+
+        // Stream 260 KiB HTTP v2 response back on CQ!
+        let mut cq_off = 0usize;
+        let mut cli_reasm = std::vec::Vec::new();
+        let mut saw_cq_start = false;
+        while cq_off < total {
+            let take = (total - cq_off).min(NET_SLAB_BYTES);
+            let is_end = cq_off + take == total;
+            let fl = (RING_FLAG_HTTP_V2
+                | if cq_off == 0 {
+                    RING_FLAG_CHUNK_START
+                } else if is_end {
+                    RING_FLAG_CHUNK_END
+                } else {
+                    RING_FLAG_CHUNK_CONT
+                }) as u16;
+            match srv_cq.try_send_flags(42, 200, fl, &payload[cq_off..cq_off + take]) {
+                Ok(()) => cq_off += take,
+                Err(RingErr::Full) => {}
+                Err(e) => panic!("unexpected cq send err: {e:?}"),
+            }
+            while let Some((rid, st, rfl, n)) = cli_cq.try_recv_flags(&mut tmp).unwrap() {
+                assert_eq!((rid, st), (42, 200));
+                assert_ne!(u32::from(rfl) & RING_FLAG_HTTP_V2, 0);
+                if cli_reasm.is_empty() {
+                    assert_ne!(u32::from(rfl) & RING_FLAG_CHUNK_START, 0);
+                    saw_cq_start = true;
+                }
+                cli_reasm.extend_from_slice(&tmp[..n]);
+            }
+        }
+        while let Some((rid, st, rfl, n)) = cli_cq.try_recv_flags(&mut tmp).unwrap() {
+            assert_eq!((rid, st), (42, 200));
+            assert_ne!(u32::from(rfl) & RING_FLAG_HTTP_V2, 0);
+            cli_reasm.extend_from_slice(&tmp[..n]);
+        }
+        assert!(saw_cq_start);
+        assert_eq!(cli_reasm, payload);
+
+        // `try_recv` (legacy single-frame) MUST reject extra flags (e.g. HTTP_V2 or CHUNK_START)!
+        srv_cq
+            .try_send_flags(99, 200, RING_FLAG_HTTP_V2 as u16, b"v2")
+            .unwrap();
+        assert_eq!(cli_cq.try_recv(&mut tmp), Err(RingErr::CorruptPeer));
+        cli_sq
+            .try_send_flags(99, RING_FLAG_CHUNK_START, b"s")
+            .unwrap();
+        assert_eq!(srv_sq.try_recv(&mut tmp), Err(RingErr::CorruptPeer));
+
+        // Consumer-side forged shared-memory flags (compromised peer mutating ring slots directly).
+        for &(bad_sq_flags, bad_len) in &[
+            (RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_CONT, 4u32),
+            (RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END, 4u32),
+            (RING_FLAG_HTTP_V2, 4u32),
+            (1 << 9, 4u32),
+            (RING_FLAG_CHUNK_START, 0u32),
+            (RING_FLAG_CHUNK_CONT, 0u32),
+        ] {
+            let fch = zeroed_net_wasm_channel();
+            let fptr = &*fch as *const NetWasmChannel;
+            let (mut fsrv_sq, _) = unsafe { NetWasmChannel::split_server(fptr) };
+            let mut forged = NetSqe::zeroed(7);
+            forged.flags = bad_sq_flags;
+            forged.len = bad_len;
+            unsafe {
+                ptr::write_volatile(fch.sq.slots[0].get(), forged);
+            }
+            fch.sq.tail.store(1, Ordering::Release);
+            assert_eq!(fsrv_sq.try_recv_flags(&mut tmp), Err(RingErr::CorruptPeer));
+        }
+        for &(bad_cq_flags, bad_len) in &[
+            ((RING_FLAG_CHUNK_START | RING_FLAG_CHUNK_END) as u16, 4u32),
+            ((RING_FLAG_CHUNK_CONT | RING_FLAG_CHUNK_END) as u16, 4u32),
+            ((1 << 10) as u16, 4u32),
+            (RING_FLAG_CHUNK_START as u16, 0u32),
+            (RING_FLAG_CHUNK_CONT as u16, 0u32),
+        ] {
+            let fch = zeroed_net_wasm_channel();
+            let fptr = &*fch as *const NetWasmChannel;
+            let (_, mut fcli_cq) = unsafe { NetWasmChannel::split_client(fptr) };
+            let mut forged = NetCqe::from_slice(7, 200, b"abcd");
+            forged.flags = bad_cq_flags;
+            forged.len = bad_len;
+            unsafe {
+                ptr::write_volatile(fch.cq.slots[0].get(), forged);
+            }
+            fch.cq.tail.store(1, Ordering::Release);
+            assert_eq!(fcli_cq.try_recv_flags(&mut tmp), Err(RingErr::CorruptPeer));
+        }
     }
 }

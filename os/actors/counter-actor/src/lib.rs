@@ -372,7 +372,8 @@ fn handle_input(state: &mut ActorState, input: ActorInput<'_>, out: &mut [u8]) -
         | ActorInput::PeerMsg { .. }
         | ActorInput::EgressDone { .. }
         | ActorInput::PgQuery { .. }
-        | ActorInput::CmdErr { .. } => {}
+        | ActorInput::CmdErr { .. }
+        | ActorInput::HttpReqV2 { .. } => {}
     }
 
     StepOut::BatchLen(batch.finish().unwrap_or(0))
