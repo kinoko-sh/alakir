@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (gitignored) and set your current public IPv4 (/32):
+#   curl -s https://ifconfig.me; echo
+cluster_name        = "alakir"
+cluster_size        = 3
+location            = "fsn1"
+server_type         = "cax21"
+peer_port           = 9000
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+admin_cidrs         = ["YOUR.PUBLIC.IP.HERE/32"]
+public_ingress      = true

@@ -35,33 +35,42 @@ VERIFY_ONLY=0
 NO_VERIFY=0
 FORCE=0
 WAIT_SECS=150
+TOFU_DIR=""
+AUTO_RESCUE=0
+HCLOUD_SSH_KEY_ID=""
+PARALLEL_FLASH=0
+HCLOUD_NODE_IDS=""
 S3_CONFIG_FILE=""
 S3_FROM_ENV=0
 
 usage() {
     cat <<'EOF'
-Usage: deploy-hetzner-cluster.sh --ips IP1[,IP2,IP3] [options]
+Usage: deploy-hetzner-cluster.sh (--ips IP1[,IP2,IP3] | --tofu-dir DIR) [options]
 
 Options:
-  --ips IP1[,IP2,IP3]   1 IP (single-node) or 3 comma-separated IPs (3-node mTLS Raft cluster)
-  --macs M1,M2,M3       Optional unified single-image mode (auto-match node_id by hardware MAC)
-  --peer-port PORT      Raft mTLS peer mesh TCP port (default: 9000)
-  --size-mib N          GPT disk image size in MiB (default: 256)
-  --esp-mib N           FAT32 ESP partition size in MiB (default: 48)
-  --out-dir DIR         Output directory for built images & PKI (default: os/target/hetzner-cluster)
-  --pki-dir DIR         Cluster PKI directory (default: <out-dir>/pki)
-  --disk DEV            Target block device on remote rescue host (default: /dev/sda)
-  --ssh-user USER       Remote SSH user (default: root)
-  --ssh-key PATH        Optional SSH private key (-i PATH)
-  --skip-build          Skip Cargo build & image packaging; flash existing images in --out-dir
-  --build-only          Only build images; do not SSH/flash or verify
-  --verify-only         Skip build & flash; only verify live quorum + mTLS :8443 on --ips
-  --no-verify           Skip post-reboot live quorum & mTLS verification
-  --wait-secs N         Seconds to wait for nodes & Raft quorum after reboot (default: 150)
-  --s3-config FILE      Push Cloud S3 / HOS config file over mTLS :8443 POST /admin/egress/s3
-  --s3-env              Push Cloud S3 / HOS config from ALAKIR_S3_{ENDPOINT,BUCKET,REGION,ACCESS_KEY,SECRET_KEY}
-  --force               Allow flashing even if remote host does not report Hetzner Rescue System
-  -h, --help            Show this help message
+  --ips IP1[,IP2,IP3]       1 IP (single-node) or 3 comma-separated IPs (3-node mTLS Raft cluster)
+  --tofu-dir DIR            Read cluster_ips, node_ids, and ssh_key_id from `tofu -chdir=DIR output -json`
+  --auto-rescue             Use HCLOUD_TOKEN to enable Rescue System + reset all nodes & wait for SSH automatically
+  --hcloud-ssh-key-id ID    Optional Hetzner SSH key ID for --auto-rescue (auto-detected from --tofu-dir or API)
+  --parallel                Flash all nodes concurrently via SSH (auto-enabled with --auto-rescue)
+  --macs M1,M2,M3           Optional unified single-image mode (auto-match node_id by hardware MAC)
+  --peer-port PORT          Raft mTLS peer mesh TCP port (default: 9000)
+  --size-mib N              GPT disk image size in MiB (default: 256)
+  --esp-mib N               FAT32 ESP partition size in MiB (default: 48)
+  --out-dir DIR             Output directory for built images & PKI (default: os/target/hetzner-cluster)
+  --pki-dir DIR             Cluster PKI directory (default: <out-dir>/pki)
+  --disk DEV                Target block device on remote rescue host (default: /dev/sda)
+  --ssh-user USER           Remote SSH user (default: root)
+  --ssh-key PATH            Optional SSH private key (-i PATH)
+  --skip-build              Skip Cargo build & image packaging; flash existing images in --out-dir
+  --build-only              Only build images; do not SSH/flash or verify
+  --verify-only             Skip build & flash; only verify live quorum + mTLS :8443 on --ips
+  --no-verify               Skip post-reboot live quorum & mTLS verification
+  --wait-secs N             Seconds to wait for nodes & Raft quorum after reboot (default: 150)
+  --s3-config FILE          Push Cloud S3 / HOS config file over mTLS :8443 POST /admin/egress/s3
+  --s3-env                  Push Cloud S3 / HOS config from ALAKIR_S3_{ENDPOINT,BUCKET,REGION,ACCESS_KEY,SECRET_KEY}
+  --force                   Allow flashing even if remote host does not report Hetzner Rescue System
+  -h, --help                Show this help message
 EOF
 }
 
@@ -75,6 +84,10 @@ need_arg() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --ips) need_arg "$1" $#; IPS="$2"; shift 2 ;;
+        --tofu-dir) need_arg "$1" $#; TOFU_DIR="$2"; shift 2 ;;
+        --auto-rescue) AUTO_RESCUE=1; PARALLEL_FLASH=1; shift 1 ;;
+        --hcloud-ssh-key-id) need_arg "$1" $#; HCLOUD_SSH_KEY_ID="$2"; shift 2 ;;
+        --parallel) PARALLEL_FLASH=1; shift 1 ;;
         --macs) need_arg "$1" $#; MACS="$2"; shift 2 ;;
         --peer-port) need_arg "$1" $#; PEER_PORT="$2"; shift 2 ;;
         --size-mib) need_arg "$1" $#; SIZE_MIB="$2"; shift 2 ;;
@@ -97,14 +110,68 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$TOFU_DIR" ]; then
+    if [ ! -d "$TOFU_DIR" ]; then
+        echo "error: --tofu-dir directory not found: $TOFU_DIR" >&2
+        exit 2
+    fi
+    TOFU_BIN=""
+    if command -v tofu >/dev/null 2>&1; then
+        TOFU_BIN="tofu"
+    elif command -v terraform >/dev/null 2>&1; then
+        TOFU_BIN="terraform"
+    else
+        echo "error: --tofu-dir requires 'tofu' or 'terraform' in PATH" >&2
+        exit 2
+    fi
+    tofu_json="$("$TOFU_BIN" -chdir="$TOFU_DIR" output -json)"
+    readarray_out="$(python3 - "$tofu_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+ips = data.get("cluster_ips", {}).get("value", "")
+ids = data.get("node_ids", {}).get("value", [])
+key_id = data.get("ssh_key_id", {}).get("value", "")
+print(ips)
+print(",".join(str(x) for x in ids) if isinstance(ids, list) else "")
+print(str(key_id) if key_id is not None else "")
+PY
+)"
+    tofu_ips="$(printf '%s\n' "$readarray_out" | sed -n '1p')"
+    tofu_ids="$(printf '%s\n' "$readarray_out" | sed -n '2p')"
+    tofu_key="$(printf '%s\n' "$readarray_out" | sed -n '3p')"
+    if [ -z "$IPS" ]; then
+        IPS="$tofu_ips"
+    fi
+    if [ -z "$HCLOUD_NODE_IDS" ]; then
+        HCLOUD_NODE_IDS="$tofu_ids"
+    fi
+    if [ -z "$HCLOUD_SSH_KEY_ID" ] && [ -n "$tofu_key" ]; then
+        HCLOUD_SSH_KEY_ID="$tofu_key"
+    fi
+fi
+
 if [ -z "$IPS" ]; then
-    echo "error: --ips IP1[,IP2,IP3] is required" >&2
+    echo "error: --ips IP1[,IP2,IP3] or --tofu-dir DIR is required" >&2
     usage >&2
     exit 2
 fi
 
 if [ "$BUILD_ONLY" -eq 1 ] && [ "$VERIFY_ONLY" -eq 1 ]; then
     echo "error: --build-only and --verify-only are mutually exclusive" >&2
+    exit 2
+fi
+if [ "$AUTO_RESCUE" -eq 1 ]; then
+    if [ "$BUILD_ONLY" -eq 1 ] || [ "$VERIFY_ONLY" -eq 1 ]; then
+        echo "error: --auto-rescue cannot be combined with --build-only or --verify-only" >&2
+        exit 2
+    fi
+    if [ -z "${HCLOUD_TOKEN:-}" ]; then
+        echo "error: --auto-rescue requires HCLOUD_TOKEN environment variable" >&2
+        exit 2
+    fi
+fi
+if [ -n "$HCLOUD_SSH_KEY_ID" ] && ! [[ "$HCLOUD_SSH_KEY_ID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: invalid --hcloud-ssh-key-id: $HCLOUD_SSH_KEY_ID" >&2
     exit 2
 fi
 if [ -n "$S3_CONFIG_FILE" ] && [ "$S3_FROM_ENV" -eq 1 ]; then
@@ -339,7 +406,7 @@ if [ "$BUILD_ONLY" -eq 1 ]; then
 fi
 
 # ==============================================================================
-# 2. Flash each server via SSH (single connection per node, rescue safety check)
+# 2. Optional Zero-Click Hetzner Auto-Rescue + SSH Flash (parallel or sequential)
 # ==============================================================================
 if [ "$VERIFY_ONLY" -eq 0 ]; then
     ssh_opts=(
@@ -348,6 +415,9 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
         -o ConnectTimeout=15
         -o ServerAliveInterval=10
     )
+    if [ "$AUTO_RESCUE" -eq 1 ] || [ "$PARALLEL_FLASH" -eq 1 ]; then
+        ssh_opts+=(-o BatchMode=yes)
+    fi
     if [ -n "$SSH_KEY" ]; then
         if [ ! -f "$SSH_KEY" ]; then
             echo "error: SSH key not found: $SSH_KEY" >&2
@@ -356,10 +426,8 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
         ssh_opts+=(-i "$SSH_KEY")
     fi
 
-    echo ""
-    echo "==> Deploying AlakirOS to ${NODE_COUNT} server(s) (disk=$DISK, ssh=${SSH_USER}@<ip>, ephemeral rescue host keys)..."
+    # Verify all images exist BEFORE putting any live server into Rescue System!
     for idx in $(seq 1 "$NODE_COUNT"); do
-        ip="${IP_ARR[$((idx - 1))]}"
         if [ -n "$MACS" ]; then
             img="$OUT_DIR/alakir-cluster.img"
         else
@@ -369,20 +437,214 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
             echo "error: missing image $img (run without --skip-build first)" >&2
             exit 1
         fi
-
-        if [ "$FORCE" -eq 1 ]; then
-            rescue_guard="true"
-        else
-            rescue_guard='[ "$(hostname)" = "rescue" ] || [ -f /etc/hetzner-build ] || grep -qi rescue /proc/cmdline || { echo "REFUSING TO WIPE: remote host $(hostname) does not appear to be in Rescue System (pass --force to override)" >&2; exit 42; }'
-        fi
-
-        remote_cmd="set -euo pipefail; ${rescue_guard}; test -b ${DISK} || { echo 'error: block device ${DISK} not found' >&2; exit 43; }; gunzip | dd of=${DISK} bs=4M conv=fsync status=progress && sync && sgdisk -e ${DISK} && sync && echo 'FLASH_OK_REBOOTING' && { nohup sh -c 'sleep 1 && reboot' >/dev/null 2>&1 </dev/null & }"
-
-        echo ""
-        echo "==> [${idx}/${NODE_COUNT}] Flashing node ${idx} (${ip}) <- $(basename "$img")..."
-        gzip -1 -c "$img" | ssh "${ssh_opts[@]}" "${SSH_USER}@${ip}" "$remote_cmd"
-        echo "    Node ${idx} (${ip}) flashed & rebooting into native AlakirOS!"
     done
+
+    if [ "$AUTO_RESCUE" -eq 1 ]; then
+        echo ""
+        echo "==> Enabling Hetzner Rescue System & resetting ${NODE_COUNT} server(s) via Hetzner Cloud API..."
+        python3 - "$IPS" "$HCLOUD_NODE_IDS" "$HCLOUD_SSH_KEY_ID" "$SSH_USER" "$SSH_KEY" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ips = sys.argv[1].split(",")
+hint_ids = [x for x in sys.argv[2].split(",") if x]
+key_id_arg = sys.argv[3]
+ssh_user = sys.argv[4]
+ssh_key = sys.argv[5]
+token = os.environ.get("HCLOUD_TOKEN", "").strip()
+if not token:
+    raise SystemExit("error: HCLOUD_TOKEN is empty")
+
+API = "https://api.hetzner.cloud/v1"
+
+def hcloud_req(method: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        f"{API}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"error: Hetzner API {method} {path} failed ({e.code}): {detail}")
+
+def wait_action(action_id: int, label: str):
+    deadline = time.time() + 120.0
+    while time.time() < deadline:
+        st = hcloud_req("GET", f"/actions/{action_id}")["action"]
+        if st["status"] == "success":
+            return
+        if st["status"] == "error":
+            raise SystemExit(f"error: Hetzner action {label} ({action_id}) failed: {st.get('error')}")
+        time.sleep(1.0)
+    raise SystemExit(f"error: timed out waiting for Hetzner action {label} ({action_id})")
+
+# 1. Resolve SSH key ID (explicit/--tofu-dir, or single key in project).
+if key_id_arg:
+    ssh_key_id = int(key_id_arg)
+else:
+    keys = hcloud_req("GET", "/ssh_keys?per_page=50").get("ssh_keys", [])
+    if len(keys) == 1:
+        ssh_key_id = int(keys[0]["id"])
+        print(f"    Using sole Hetzner SSH key '{keys[0]['name']}' (id={ssh_key_id})", flush=True)
+    else:
+        names = ", ".join(f"{k['id']}:{k['name']}" for k in keys)
+        raise SystemExit(
+            f"error: --auto-rescue needs --hcloud-ssh-key-id (or --tofu-dir); found {len(keys)} SSH keys in project ({names})"
+        )
+
+# 2. Map every target IPv4 to its Hetzner server ID (paginated, strict 1:1 match).
+by_ip: dict[str, tuple[int, str]] = {}
+page = 1
+while True:
+    res = hcloud_req("GET", f"/servers?per_page=50&page={page}")
+    for srv in res.get("servers", []):
+        ip = (srv.get("public_net") or {}).get("ipv4", {}).get("ip")
+        if ip:
+            by_ip[ip] = (int(srv["id"]), srv["name"])
+    nxt = (res.get("meta") or {}).get("pagination", {}).get("next_page")
+    if not nxt:
+        break
+    page = int(nxt)
+
+targets: list[tuple[int, str, str]] = []
+for idx, ip in enumerate(ips):
+    if ip not in by_ip:
+        raise SystemExit(f"error: target IP {ip} not found among Hetzner Cloud servers")
+    sid, name = by_ip[ip]
+    if idx < len(hint_ids) and str(sid) != hint_ids[idx]:
+        raise SystemExit(f"error: tofu node_id {hint_ids[idx]} does not match live server id {sid} for IP {ip}")
+    targets.append((sid, name, ip))
+
+# 3. Enable Rescue System (linux64 + SSH key) on all target servers, then hard-reset them.
+rescue_actions = []
+for sid, name, ip in targets:
+    print(f"    Enabling Rescue System on {name} (id={sid}, ip={ip})...", flush=True)
+    r = hcloud_req("POST", f"/servers/{sid}/actions/enable_rescue", {"type": "linux64", "ssh_keys": [ssh_key_id]})
+    rescue_actions.append((int(r["action"]["id"]), f"enable_rescue:{name}"))
+for aid, lbl in rescue_actions:
+    wait_action(aid, lbl)
+
+reset_actions = []
+for sid, name, ip in targets:
+    print(f"    Resetting {name} ({ip}) into Rescue System...", flush=True)
+    r = hcloud_req("POST", f"/servers/{sid}/actions/reset")
+    reset_actions.append((int(r["action"]["id"]), f"reset:{name}"))
+for aid, lbl in reset_actions:
+    wait_action(aid, lbl)
+
+# 4. Wait until ALL servers answer Rescue SSH with BatchMode=yes and report Rescue System!
+print("    Waiting for Rescue System SSH on all nodes...", flush=True)
+ssh_base = [
+    "ssh",
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+]
+if ssh_key:
+    ssh_base += ["-i", ssh_key]
+
+ready: set[str] = set()
+deadline = time.time() + 180.0
+time.sleep(8.0)
+while len(ready) < len(targets) and time.time() < deadline:
+    for _, name, ip in targets:
+        if ip in ready:
+            continue
+        try:
+            cp = subprocess.run(
+                ssh_base + [
+                    f"{ssh_user}@{ip}",
+                    '{ [ "$(hostname)" = "rescue" ] || [ -f /etc/hetzner-build ] || grep -qi rescue /proc/cmdline; } && echo RESCUE_READY',
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            if cp.returncode == 0 and "RESCUE_READY" in cp.stdout:
+                ready.add(ip)
+                print(f"    Rescue SSH ready: {name} ({ip}) [{len(ready)}/{len(targets)}]", flush=True)
+        except subprocess.TimeoutExpired:
+            pass
+    if len(ready) < len(targets):
+        time.sleep(3.0)
+
+if len(ready) < len(targets):
+    missing = [f"{n}({ip})" for _, n, ip in targets if ip not in ready]
+    raise SystemExit(f"error: timed out waiting for Rescue SSH on: {', '.join(missing)}")
+PY
+    fi
+
+    if [ "$FORCE" -eq 1 ]; then
+        rescue_guard="true"
+    else
+        rescue_guard='[ "$(hostname)" = "rescue" ] || [ -f /etc/hetzner-build ] || grep -qi rescue /proc/cmdline || { echo "REFUSING TO WIPE: remote host $(hostname) does not appear to be in Rescue System (pass --force to override)" >&2; exit 42; }'
+    fi
+    remote_cmd="set -euo pipefail; ${rescue_guard}; test -b ${DISK} || { echo 'error: block device ${DISK} not found' >&2; exit 43; }; gunzip | dd of=${DISK} bs=4M conv=fsync status=progress && sync && sgdisk -e ${DISK} && sync && echo 'FLASH_OK_REBOOTING' && { nohup sh -c 'sleep 1 && reboot' >/dev/null 2>&1 </dev/null & }"
+
+    echo ""
+    if [ "$PARALLEL_FLASH" -eq 1 ] && [ "$NODE_COUNT" -gt 1 ]; then
+        echo "==> Flashing ${NODE_COUNT} server(s) IN PARALLEL (disk=$DISK, ssh=${SSH_USER}@<ip>, passwordless key auth)..."
+        flash_tmp="$(mktemp -d)"
+        pids=()
+        for idx in $(seq 1 "$NODE_COUNT"); do
+            ip="${IP_ARR[$((idx - 1))]}"
+            if [ -n "$MACS" ]; then
+                img="$OUT_DIR/alakir-cluster.img"
+            else
+                img="$OUT_DIR/alakir-node${idx}.img"
+            fi
+            (
+                gzip -1 -c "$img" | ssh "${ssh_opts[@]}" "${SSH_USER}@${ip}" "$remote_cmd"
+            ) >"$flash_tmp/node${idx}.log" 2>&1 &
+            pids+=($!)
+        done
+        flash_fail=0
+        for idx in $(seq 1 "$NODE_COUNT"); do
+            ip="${IP_ARR[$((idx - 1))]}"
+            pid="${pids[$((idx - 1))]}"
+            if wait "$pid"; then
+                echo "    [${idx}/${NODE_COUNT}] Node ${idx} (${ip}) flashed & rebooting into native AlakirOS!"
+            else
+                echo "    FAIL [${idx}/${NODE_COUNT}] Node ${idx} (${ip}) flash failed:" >&2
+                cat "$flash_tmp/node${idx}.log" >&2
+                flash_fail=1
+            fi
+        done
+        rm -rf "$flash_tmp"
+        if [ "$flash_fail" -ne 0 ]; then
+            exit 1
+        fi
+    else
+        echo "==> Deploying AlakirOS to ${NODE_COUNT} server(s) (disk=$DISK, ssh=${SSH_USER}@<ip>, ephemeral rescue host keys)..."
+        for idx in $(seq 1 "$NODE_COUNT"); do
+            ip="${IP_ARR[$((idx - 1))]}"
+            if [ -n "$MACS" ]; then
+                img="$OUT_DIR/alakir-cluster.img"
+            else
+                img="$OUT_DIR/alakir-node${idx}.img"
+            fi
+            echo ""
+            echo "==> [${idx}/${NODE_COUNT}] Flashing node ${idx} (${ip}) <- $(basename "$img")..."
+            gzip -1 -c "$img" | ssh "${ssh_opts[@]}" "${SSH_USER}@${ip}" "$remote_cmd"
+            echo "    Node ${idx} (${ip}) flashed & rebooting into native AlakirOS!"
+        done
+    fi
 fi
 
 if [ "$NO_VERIFY" -eq 1 ]; then
