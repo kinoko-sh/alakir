@@ -1102,8 +1102,14 @@ fn serve_identity_headers_only_from_loopback_plain_http() {
     let kept = tailscale_serve_identity(&headers, loopback, false);
     let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["tailscale-user-login", "tailscale-user-name"]);
-    assert!(tailscale_serve_identity(&headers, loopback, true).is_empty(), "never over TLS");
-    assert!(tailscale_serve_identity(&headers, remote, false).is_empty(), "never from the network");
+    assert!(
+        tailscale_serve_identity(&headers, loopback, true).is_empty(),
+        "never over TLS"
+    );
+    assert!(
+        tailscale_serve_identity(&headers, remote, false).is_empty(),
+        "never from the network"
+    );
 }
 
 #[tokio::test]
@@ -1115,8 +1121,20 @@ async fn restarted_daemon_readvertises_approved_services() {
     let mut first = reconciler(api.clone(), cli.clone());
     first.reconcile(&route_hosts).await;
     let mut restarted = reconciler(api.clone(), cli.clone());
-    let before = cli.calls().iter().filter(|c| *c == "advertise svc:graph").count();
+    let before = cli
+        .calls()
+        .iter()
+        .filter(|c| *c == "advertise svc:graph")
+        .count();
     restarted.reconcile(&route_hosts).await;
-    let after = cli.calls().iter().filter(|c| *c == "advertise svc:graph").count();
-    assert_eq!(after, before + 1, "a fresh process advertises once even if already approved");
+    let after = cli
+        .calls()
+        .iter()
+        .filter(|c| *c == "advertise svc:graph")
+        .count();
+    assert_eq!(
+        after,
+        before + 1,
+        "a fresh process advertises once even if already approved"
+    );
 }

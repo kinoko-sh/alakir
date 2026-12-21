@@ -807,13 +807,17 @@ pub fn tailscale_serve_identity(
     if is_https || !remote.ip().is_loopback() {
         return Vec::new();
     }
-    ["tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic"]
-        .into_iter()
-        .filter_map(|n| {
-            let v = headers.get(n)?.clone();
-            Some((HeaderName::from_static(n), v))
-        })
-        .collect()
+    [
+        "tailscale-user-login",
+        "tailscale-user-name",
+        "tailscale-user-profile-pic",
+    ]
+    .into_iter()
+    .filter_map(|n| {
+        let v = headers.get(n)?.clone();
+        Some((HeaderName::from_static(n), v))
+    })
+    .collect()
 }
 
 /// Strip client-supplied trusted-proxy identity, forwarding, and internal Alakir headers on
