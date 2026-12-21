@@ -15,7 +15,7 @@ Alakir ships first-class **Identity & Zero-Trust Edge Auth** built directly into
 ## Built-in UI vs Admin CLI
 
 - **End-user Login, Passkey & Invite UI (built in):** Every protected host automatically serves a CSP-locked UI at `/__alakir_auth/login` and `/__alakir_auth/invite?token=...` with Passkey registration/sign-in and any configured OIDC providers.
-- **Admin management:** Realms, invites, users, roles, and revocations are managed via `alakir auth ...`, the `/v1/auth/*` Control API, or declaratively in `flake.nix`. (A dedicated `/system/auth` tab in `/ui` is planned as a follow-up.)
+- **Admin UI (`/system/auth` in `/ui`):** Create/edit realms, toggle `_cluster` `/ui` enforcement, mint & copy one-time invite URLs, edit user roles, disable/enable users, rotate signing keys, and trigger `revoke-all` — plus signed-in user badge, Sign In / Sign Out, and automatic 5-minute silent cookie refresh in the web console. Everything is also scriptable via `alakir auth ...`, `/v1/auth/*`, and declarative `flake.nix`.
 
 ---
 

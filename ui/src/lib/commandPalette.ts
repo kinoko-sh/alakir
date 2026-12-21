@@ -554,6 +554,15 @@ export function buildPaletteIndex({
       target: { to: '/system/alerts' },
     },
     {
+      id: 'sys:auth',
+      section: 'System',
+      title: 'Edge Auth',
+      subtitle: 'realms, passkey invites, users, roles & revocation',
+      badge: 'auth',
+      keywords: 'system auth passkey oidc realms users invites sessions revoke',
+      target: { to: '/system/auth' },
+    },
+    {
       id: 'sys:cost',
       section: 'System',
       title: 'Cost (AWS S3)',

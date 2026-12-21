@@ -1,12 +1,20 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
-import { getAuthToken, setAuthToken } from '../api/client';
-import { useAlerts, useClusterState, useCosts, useDoShards, useMetrics, useSandboxes } from '../api/queries';
+import { edgeLoginUrl, getAuthToken, logoutEdgeSession, setAuthToken } from '../api/client';
+import {
+  useAlerts,
+  useAuthMe,
+  useClusterState,
+  useCosts,
+  useDoShards,
+  useMetrics,
+  useSandboxes,
+} from '../api/queries';
 import { buildAppGroups, buildApps } from '../lib/apps';
 import { fmtUsd } from '../lib/format';
 import { MetricsHistoryProvider } from '../lib/metricsHistory';
-import { BrandLogo, Modal, useToast } from './Primitives';
+import { Badge, BrandLogo, Modal, useToast } from './Primitives';
 import { CommandPalette } from './CommandPalette';
 
 interface TopbarSlot {
@@ -45,13 +53,39 @@ export function Shell() {
   const costsQuery = useCosts();
   const sandboxesQuery = useSandboxes(true, 5000);
   const alertsQuery = useAlerts(true, 10_000);
+  const authMeQuery = useAuthMe();
+  const me = authMeQuery.data ?? null;
 
   const [showInternal, setShowInternal] = useState<boolean>(readShowInternal);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [authOpen, setAuthOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [sysMenuOpen, setSysMenuOpen] = useState(false);
+  const sysMenuRef = useRef<HTMLDivElement>(null);
   const [tokenDraft, setTokenDraft] = useState(getAuthToken);
   const [topbar, setTopbar] = useState<TopbarSlot>({ crumb: 'Apps' });
+
+  useEffect(() => {
+    setSysMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!sysMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (sysMenuRef.current && !sysMenuRef.current.contains(e.target as Node)) {
+        setSysMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSysMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sysMenuOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -92,10 +126,25 @@ export function Shell() {
     (sandboxesQuery.data?.sessions?.length ?? 0) +
     Object.values(sandboxesQuery.data?.nodes ?? {}).reduce((a, n) => a + n.active_execs, 0);
   const activeAlerts = alertsQuery.data?.active?.length ?? 0;
+  const authRealmCount = Object.keys(stateQuery.data?.state.auth_realms ?? {}).length;
   const estMonthlyUsd =
     costsQuery.data?.cluster_total.estimated_monthly_total_usd ??
     metricsQuery.data?.s3_cost?.estimated_monthly_total_usd ??
     0;
+
+  const systemItems: Array<{ to: string; label: string; meta: ReactNode; alert?: boolean }> = [
+    { to: '/system/ci', label: 'CI Pipelines', meta: 'nix' },
+    { to: '/system/sandboxes', label: 'Sandboxes', meta: activeSandboxes },
+    { to: '/system/telemetry', label: 'Logs & Traces', meta: 'otel' },
+    { to: '/system/streams', label: 'Streams', meta: streamCount },
+    { to: '/system/cluster', label: 'Cluster & Nodes', meta: `${readyNodes}/${nodes.length}` },
+    { to: '/system/kv', label: 'KV & Leases', meta: kvCount },
+    { to: '/system/storage', label: 'Storage & Shards', meta: shardsQuery.data?.length ?? 0 },
+    { to: '/system/alerts', label: 'Alerts', meta: activeAlerts, alert: activeAlerts > 0 },
+    { to: '/system/auth', label: 'Edge Auth', meta: authRealmCount },
+    { to: '/system/cost', label: 'Cost (AWS S3)', meta: `${fmtUsd(estMonthlyUsd)}/mo` },
+  ];
+  const activeSystemItem = systemItems.find((item) => pathname.includes(item.to)) ?? null;
 
   const toggleInternal = () => {
     const next = !showInternal;
@@ -134,13 +183,24 @@ export function Shell() {
               <button
                 type="button"
                 className="env-tag"
+                title={
+                  me
+                    ? `Signed in as ${me.email} (${me.method}) — click for session & token`
+                    : 'Click to sign in or configure API token'
+                }
                 style={{ color: isConnected ? 'var(--ok)' : authError ? 'var(--bad)' : 'var(--mut)' }}
                 onClick={() => {
                   setTokenDraft(getAuthToken());
                   setAuthOpen(true);
                 }}
               >
-                {isConnected ? 'connected' : authError ? 'auth?' : 'token'}
+                {me
+                  ? me.email.split('@')[0].slice(0, 14)
+                  : isConnected
+                    ? 'connected'
+                    : authError
+                      ? 'sign in'
+                      : 'token'}
               </button>
             </div>
 
@@ -243,82 +303,48 @@ export function Shell() {
                 );
               })}
 
-              <div className="nav-spacer" />
-
-              <div className="sys-block">
-                <div className="nav-sec">System (Operator)</div>
-                <Link
-                  to="/system/ci"
-                  className={`nav-item${pathname.includes('/system/ci') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">CI Pipelines</span>
-                  <span className="nav-meta">nix</span>
-                </Link>
-                <Link
-                  to="/system/sandboxes"
-                  className={`nav-item${pathname.includes('/system/sandboxes') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Sandboxes</span>
-                  <span className="nav-meta">{activeSandboxes}</span>
-                </Link>
-                <Link
-                  to="/system/telemetry"
-                  className={`nav-item${pathname.includes('/system/telemetry') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Logs &amp; Traces</span>
-                  <span className="nav-meta">otel</span>
-                </Link>
-                <Link
-                  to="/system/streams"
-                  className={`nav-item${pathname.includes('/system/streams') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Streams</span>
-                  <span className="nav-meta">{streamCount}</span>
-                </Link>
-                <Link
-                  to="/system/cluster"
-                  className={`nav-item${pathname.includes('/system/cluster') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Cluster &amp; Nodes</span>
-                  <span className="nav-meta">
-                    {readyNodes}/{nodes.length}
-                  </span>
-                </Link>
-                <Link
-                  to="/system/kv"
-                  className={`nav-item${pathname.includes('/system/kv') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">KV &amp; Leases</span>
-                  <span className="nav-meta">{kvCount}</span>
-                </Link>
-                <Link
-                  to="/system/storage"
-                  className={`nav-item${pathname.includes('/system/storage') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Storage &amp; Shards</span>
-                  <span className="nav-meta">{shardsQuery.data?.length ?? 0}</span>
-                </Link>
-                <Link
-                  to="/system/alerts"
-                  className={`nav-item${pathname.includes('/system/alerts') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Alerts</span>
-                  <span
-                    className="nav-meta"
-                    style={activeAlerts > 0 ? { color: 'var(--bad)', fontWeight: 600 } : undefined}
-                  >
-                    {activeAlerts}
-                  </span>
-                </Link>
-                <Link
-                  to="/system/cost"
-                  className={`nav-item${pathname.includes('/system/cost') ? ' active' : ''}`}
-                >
-                  <span className="nav-left">Cost (AWS S3)</span>
-                  <span className="nav-meta">{fmtUsd(estMonthlyUsd)}/mo</span>
-                </Link>
-              </div>
             </nav>
+
+            <div className="sys-menu" ref={sysMenuRef}>
+              {sysMenuOpen && (
+                <div className="sys-popover" role="menu" aria-label="System">
+                  <div className="nav-sec">System (Operator)</div>
+                  {systemItems.map((item) => (
+                    <Link
+                      key={item.to}
+                      to={item.to}
+                      role="menuitem"
+                      className={`nav-item${pathname.includes(item.to) ? ' active' : ''}`}
+                      onClick={() => setSysMenuOpen(false)}
+                    >
+                      <span className="nav-left">{item.label}</span>
+                      <span className={`nav-meta${item.alert ? ' alert' : ''}`}>{item.meta}</span>
+                    </Link>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className={`nav-item sys-trigger${activeSystemItem ? ' active' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={sysMenuOpen}
+                onClick={() => setSysMenuOpen((v) => !v)}
+              >
+                <span className="nav-left">
+                  <span className="nav-name">
+                    {activeSystemItem ? `System · ${activeSystemItem.label}` : 'System'}
+                  </span>
+                </span>
+                <span className="sys-trigger-right">
+                  {activeAlerts > 0 && (
+                    <span className="nav-meta alert">
+                      {activeAlerts} {activeAlerts === 1 ? 'alert' : 'alerts'}
+                    </span>
+                  )}
+                  <span className="nav-chev">{sysMenuOpen ? '▾' : '▴'}</span>
+                </span>
+              </button>
+            </div>
 
             <div className="sidebar-foot">
               {isConnected ? (
@@ -360,16 +386,21 @@ export function Shell() {
               {authError && (
                 <div className="err-banner">
                   <span>{authError}</span>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => {
-                      setTokenDraft(getAuthToken());
-                      setAuthOpen(true);
-                    }}
-                  >
-                    Set Auth Token
-                  </button>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <a href={edgeLoginUrl()} className="btn btn-xs btn-ink">
+                      Sign In
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setTokenDraft(getAuthToken());
+                        setAuthOpen(true);
+                      }}
+                    >
+                      Set Auth Token
+                    </button>
+                  </div>
                 </div>
               )}
               <Outlet />
@@ -387,12 +418,12 @@ export function Shell() {
 
         {authOpen && (
           <Modal
-            title="Cluster API Bearer Token"
+            title="Authentication & Session"
             onClose={() => setAuthOpen(false)}
             footer={
               <>
                 <button type="button" className="btn" onClick={() => setAuthOpen(false)}>
-                  Cancel
+                  Close
                 </button>
                 <button type="button" className="btn btn-ink" onClick={saveToken}>
                   Save Token
@@ -400,13 +431,75 @@ export function Shell() {
               </>
             }
           >
+            <div className="field" style={{ marginBottom: 16 }}>
+              <label>Edge Auth Session (Passkey / OIDC)</label>
+              {me ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    border: '1px solid var(--line)',
+                    background: 'var(--bg-2)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="mono" style={{ fontWeight: 600 }}>
+                      {me.email}
+                    </span>
+                    <Badge tone="ok">{me.method}</Badge>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span className="mut" style={{ fontSize: 12 }}>
+                      realm: <span className="mono">{me.realm}</span>
+                    </span>
+                    {me.roles.map((r) => (
+                      <Badge key={r} tone="type">
+                        {r}
+                      </Badge>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                    <Link
+                      to="/system/auth"
+                      className="btn btn-xs"
+                      onClick={() => setAuthOpen(false)}
+                    >
+                      Manage Realms &amp; Users
+                    </Link>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{ color: 'var(--bad)' }}
+                      onClick={() => void logoutEdgeSession()}
+                    >
+                      Sign Out
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <a href={edgeLoginUrl()} className="btn btn-ink">
+                    Sign in with Passkey / OIDC
+                  </a>
+                  <span className="mut" style={{ fontSize: 12 }}>
+                    Uses short-lived cookie with automatic 14-day refresh
+                  </span>
+                </div>
+              )}
+            </div>
+
             <div className="field">
-              <label htmlFor="alakir-token-input">Bearer Token (stored in localStorage)</label>
+              <label htmlFor="alakir-token-input">
+                Break-Glass API Bearer Token (optional, stored in localStorage)
+              </label>
               <input
                 id="alakir-token-input"
                 type="password"
                 value={tokenDraft}
-                placeholder="Leave blank if API auth is disabled"
+                placeholder="Leave blank when using Edge Auth cookie session"
                 onChange={(e) => setTokenDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') saveToken();
