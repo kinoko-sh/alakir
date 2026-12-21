@@ -435,6 +435,7 @@ async fn test_ingress_proxy_strips_spoofed_identity_headers() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
     let addrs = spawn_ingress(&cfg, snap_rx, resolver, sd_rx).await.unwrap();
 
@@ -681,6 +682,7 @@ async fn edge_auth_enforces_tokens_strips_spoofed_headers_and_cookies_and_blocks
         redirect_https: false,
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
     let addrs = spawn_ingress_with_auth(
         &cfg,

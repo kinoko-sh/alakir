@@ -61,6 +61,7 @@ async fn test_telemetry_ingress_traceparent_otlp_proto_and_daemon_tracing() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
     let handle = spawn_daemon_with_ingress(
         &dir.0,

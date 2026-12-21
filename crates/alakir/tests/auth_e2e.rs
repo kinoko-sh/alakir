@@ -71,6 +71,7 @@ async fn auth_store_invite_session_refresh_revocation_and_db_shielding_e2e() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
     let handle = spawn_daemon_with_ingress(
         &dir.0,
@@ -393,6 +394,7 @@ async fn passkey_invite_registration_login_and_ui_e2e() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
     let handle = spawn_daemon_with_ingress(
         &dir.0,
@@ -1032,6 +1034,7 @@ async fn oidc_pkce_jwks_flow_and_no_email_autolink_ato_e2e() {
             redirect_https: false,
             cert_issuer: None,
             temporal_addr: None,
+            tailscale: None,
         },
         snap_rx,
         Arc::new(ClusterCertResolver::new()),
@@ -1147,6 +1150,7 @@ async fn app_deploy_auth_realms_and_cluster_ui_cookie_csrf_e2e() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: Some(Arc::new(SelfSignedIssuer)),
         temporal_addr: None,
+        tailscale: None,
     };
     let handle = spawn_daemon_with_ingress(
         &dir.0,
@@ -1500,6 +1504,7 @@ async fn three_node_auth_db_ha_and_cross_node_forwarding_e2e() {
         backend_host_override: Some("127.0.0.1".into()),
         cert_issuer: None,
         temporal_addr: None,
+        tailscale: None,
     };
 
     let h1 = spawn_daemon_with_ingress(

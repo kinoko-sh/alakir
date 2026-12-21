@@ -596,6 +596,7 @@ async fn spawn_daemon_inner(
                             continue;
                         };
                         let tx = api_tx_accept.clone();
+                        let peer_is_loopback = peer_addr.ip().is_loopback();
                         let nc = nc_accept.clone();
                         let st_eng = streams_accept.clone();
                         let tel_hub = tel_accept.clone();
@@ -689,6 +690,8 @@ async fn spawn_daemon_inner(
                                                 expected,
                                             )
                                             && !has_trusted_cluster_cookie
+                                            && !(peer_is_loopback
+                                                && head.headers.contains_key("tailscale-user-login"))
                                         {
                                             Err(Some(HttpResponse::error(
                                                 401,
@@ -712,7 +715,10 @@ async fn spawn_daemon_inner(
                                             )
                                             .await
                                             {
-                                                Ok(Ok(req)) => Ok(req),
+                                                Ok(Ok(mut req)) => {
+                                                    req.peer_is_loopback = peer_is_loopback;
+                                                    Ok(req)
+                                                }
                                                 Ok(Err(e)) => {
                                                     let msg = e.to_string();
                                                     let status = if msg.contains("exceeds limit") {
@@ -987,6 +993,47 @@ async fn spawn_daemon_inner(
     )
     .await?;
 
+    // Opt-in native Tailscale Services reconciler + loopback `Tailscale-User-Login` auth gate.
+    // Runs in its own task and never participates in Raft commits, scheduling, or deploy responses.
+    let mut tailscale_auth: Option<Arc<crate::tailscale::TailscaleAuthGate>> = None;
+    if let Some(mut ts_cfg) = ingress_cfg.tailscale.clone() {
+        let gate = Arc::new(crate::tailscale::TailscaleAuthGate::new(
+            ts_cfg.owners.clone(),
+        ));
+        tailscale_auth = Some(gate.clone());
+
+        // Populate self-service target (`svc:alakir` -> actual control API addr) when requested.
+        if let Some(ref mut self_svc) = ts_cfg.self_service
+            && self_svc.target.is_empty()
+            && let Ok(resolved) =
+                crate::tailscale::SelfServiceTarget::new(&self_svc.service_name, api_addr)
+        {
+            *self_svc = resolved;
+        }
+
+        match ingress_addrs.http_addr {
+            Some(addr) => match crate::tailscale::loopback_ingress_addr(&addr.to_string()) {
+                Ok(loopback) => {
+                    ts_cfg.ingress = loopback;
+                    tokio::spawn(crate::tailscale::run_reconciler(
+                        ts_cfg,
+                        Some(gate),
+                        ingress_tx.subscribe(),
+                        shutdown_rx.clone(),
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("alakir: --tailscale-ingress disabled: {err}");
+                }
+            },
+            None => {
+                eprintln!(
+                    "alakir: --tailscale-ingress requires an active HTTP ingress listener; disabled"
+                );
+            }
+        }
+    }
+
     // Spawn embedded Temporal gRPC HTTP/2 frontend if configured.
     let temporal_addr = if let Some(addr_str) = ingress_cfg.temporal_addr.as_deref() {
         let bind_addr: SocketAddr = addr_str.parse().map_err(|e| {
@@ -1132,6 +1179,7 @@ async fn spawn_daemon_inner(
         )),
         alert_eval_inflight: Arc::new(AtomicBool::new(false)),
         neon_s3_sync_inflight: Arc::new(AtomicBool::new(false)),
+        tailscale_auth,
     };
 
     let task = tokio::spawn(run_loop(
@@ -1242,6 +1290,7 @@ struct DaemonCtx {
     actual_api_addr: String,
     api_port: u16,
     temporal_addr: Option<SocketAddr>,
+    tailscale_auth: Option<Arc<crate::tailscale::TailscaleAuthGate>>,
     cluster_ca: Option<ClusterCa>,
     secret_key: SecretKey,
     wg_privkey: String,
@@ -3195,15 +3244,40 @@ impl DaemonCtx {
             req.method == "POST" && segs.as_slice() == ["v1", "ci", "webhooks", "github"];
         let requires_auth = (segs.first() == Some(&"v1") && !is_join && !is_gh_webhook)
             || segs.first() == Some(&"nix-cache");
+        let ts_identity = self
+            .tailscale_auth
+            .as_ref()
+            .and_then(|gate| gate.authorize_request(&req));
         if requires_auth
             && let Some(expected) = &self.node_cfg.api_token
             && !ct_token_matches(req.auth_token.as_deref(), expected)
             && !(segs.first() == Some(&"v1") && self.is_valid_cluster_cookie_api_req(&req))
+            && ts_identity.is_none()
         {
             let _ = reply.send(HttpResponse::error(
                 401,
-                "unauthorized: missing or invalid bearer token",
+                "unauthorized: missing or invalid bearer token (or unauthorized Tailscale user)",
             ));
+            return;
+        }
+
+        if req.method == "GET" && segs.as_slice() == ["v1", "auth", "me"] {
+            let body = if let Some(id) = &ts_identity {
+                serde_json::json!({
+                    "authenticated": true,
+                    "method": "tailscale",
+                    "login": id.login,
+                    "name": id.name,
+                })
+            } else {
+                serde_json::json!({
+                    "authenticated": true,
+                    "method": "token",
+                    "login": serde_json::Value::Null,
+                    "name": serde_json::Value::Null,
+                })
+            };
+            let _ = reply.send(HttpResponse::json(200, &body));
             return;
         }
 
@@ -6811,7 +6885,9 @@ async fn run_loop(
                             .labels
                             .get(alakir_core::auth::AUTH_FEATURE_LABEL)
                             .map(String::as_str)
-                            != Some("true"))
+                            != Some("true")
+                        // Republish capacity after a VM resize; registration-time capacity is otherwise frozen.
+                        || me.capacity != detect_host_capacity())
                 {
                     let mut labels = me.labels;
                     labels.insert("_api_addr".into(), ctx.actual_api_addr.clone());
@@ -6822,7 +6898,7 @@ async fn run_loop(
                     );
                     ctx.submit_command(Command::UpdateNodeCapacity {
                         id: ctx.node_cfg.node_id,
-                        capacity: me.capacity,
+                        capacity: detect_host_capacity(),
                         labels,
                     });
                 }
