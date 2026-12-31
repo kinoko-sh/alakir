@@ -1,0 +1,47 @@
+# Crate names marked planned are provisional. Assumptions resolve to the
+# provider's checks by ID. An open property has no supporting check yet.
+
+[s3]
+kind = "external"
+model = "S3.qnt"
+assumes = []
+[s3.provides]
+read = { claim = "GET returns the stored value or NotFound", checks = ["readsOK"] }
+list = { claim = "One page lists exactly the keys in a prefix", checks = ["listingsOK"] }
+create = { claim = "Conditional PUT preserves existing values and unrelated keys", checks = ["writesOK", "firstWriterWins"] }
+
+[alakir-immutable-namespace]
+kind = "planned"
+model = "ImmutableNamespace.qnt"
+assumes = ["s3.read", "s3.create", "s3.list"]
+[alakir-immutable-namespace.provides]
+write = { claim = "Immutable writes accept identical retries and reject conflicts", checks = ["writesOK"] }
+isolation = { claim = "Installing a key leaves other buckets unchanged", checks = ["isolated"] }
+list = { claim = "Prefix listing agrees with namespace reads", checks = ["listingsOK"] }
+
+[alakir-supervisor]
+kind = "crate"
+assumes = []
+[alakir-supervisor.provides]
+prefix = { claim = "Each group gets an initially empty, never-reused prefix writable only through its checkpoint API", open = true }
+
+[alakir-checkpoints]
+kind = "planned"
+model = "Checkpoints.qnt"
+assumes = ["alakir-immutable-namespace.write", "alakir-immutable-namespace.list", "alakir-supervisor.prefix"]
+[alakir-checkpoints.provides]
+order = { claim = "Published indices form a contiguous prefix per group", checks = ["contiguous"] }
+publish = { claim = "Retries succeed, gaps and conflicts preserve history and other groups", checks = ["publicationOK"] }
+bounds = { claim = "The model rejects positions 0 and 4 outside its three slots", checks = ["boundsOK"] }
+history = { claim = "Published indices stay published", checks = ["monotonic"] }
+
+# Standalone abstraction. It models its own objects and checkpoint map.
+[alakir-wal]
+kind = "planned"
+model = "durability/Durability.qnt"
+assumes = []
+[alakir-wal.provides]
+copies = { claim = "Lost nodes hold no copies and objects have known digests", checks = ["typeOK"] }
+references = { claim = "Checkpoint references resolve to the expected segments in order", checks = ["referencesOK", "contiguous"] }
+reclaim = { claim = "Each segment remains readable after at most one disk loss", checks = ["oneLossSafe"] }
+history = { claim = "Checkpointed history stays readable", checks = ["stableHistory"] }

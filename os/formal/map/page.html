@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AlakirOS · Verification map</title>
+<style>%%map.css%%</style></head>
+<body>
+<header>
+<div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5345ca"/><path d="M6 22 18 29 30 22M6 17 18 24 30 17" stroke="white" opacity=".8" fill="none" stroke-width="2.1"/><path d="m6 12 12-7 12 7-12 7z" fill="#fff"/></svg>AlakirOS</div>
+<h1>Verification map</h1>
+<button id="search" aria-label="Search components and contracts"><i data-icon="search"></i> <span>Find a component</span><kbd>/</kbd></button>
+<button id="guide" title="How to read this map" aria-label="How to read this map"><i data-icon="help"></i></button>
+</header>
+<main>
+<section id="workspace">
+<nav><div class="switch" aria-label="View"><button id="graph"><i data-icon="nodes"></i>Graph</button><button id="tree"><i data-icon="list"></i>Claims</button></div>
+<button id="focus"><i data-icon="focus"></i>Focus</button>
+<button id="proofs"><i data-icon="book"></i>Evidence <b>3</b></button></nav>
+<div id="canvas" tabindex="0" aria-label="Dependencies. Arrows point from provider to consumer. Drag to pan."><div id="world"></div></div>
+<div id="listing" hidden></div>
+<footer><div class="legend"><span><em class="dot"></em>Open</span><span><em class="dot dur"></em>TLC</span><span><em class="dot ipc"></em>Verus</span><span><em class="dot lean"></em>Lean</span></div>
+<div class="zoom"><button id="minus" aria-label="Zoom out">−</button><button id="scale" title="Fit graph"></button><button id="plus" aria-label="Zoom in">+</button><button id="fit" title="Fit graph" aria-label="Fit graph"><i data-icon="fit"></i></button></div>
+</footer>
+</section>
+<aside id="panel" aria-label="Selected component"></aside>
+</main>
+<dialog id="dialog"><div id="content"></div></dialog>
+<script>
+const sources=%%sources%%;
+%%contracts.js%%
+%%app.js%%
+</script></body></html>

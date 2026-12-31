@@ -1,0 +1,9 @@
+[package]
+name = "verus_test"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+version.workspace = true
+
+[dependencies]

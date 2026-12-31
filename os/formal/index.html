@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AlakirOS · Verification map</title>
+<style>*{box-sizing:border-box}
+:root{--ink:#1c2338;--dim:#606a80;--line:#dfe3ec;--accent:#5745ce;--wash:#efedff;--paper:#f7f8fc;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+body{margin:0;color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:white}
+button,input{font:inherit;color:inherit}button{cursor:pointer;background:white;border:1px solid var(--line);border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 12px;font-weight:550;transition:background .12s}
+button:hover{background:#f3f2ff;color:var(--accent)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #857af4;outline-offset:2px}
+[hidden]{display:none!important}
+svg{display:block;flex-shrink:0}i{display:inline-flex}em{font-style:normal}
+header,nav,footer,.brand,.switch,.zoom,.legend,.legend span,.top,.line,.row,.pill,.chip,.label{display:flex;align-items:center}
+header{height:68px;border-bottom:1px solid var(--line);padding:0 24px;gap:14px}
+.brand{font-size:20px;letter-spacing:-.7px;font-weight:700;gap:10px}
+h1{font-size:16px;font-weight:500;letter-spacing:-.25px;color:var(--dim);margin:0;border-left:1px solid var(--line);padding-left:16px}
+#search{margin-left:auto;font-size:13px;font-weight:400;color:var(--dim);gap:10px;width:242px;background:var(--paper);padding:7px 10px}
+kbd{font:12px var(--mono);margin-left:auto;padding:1px 5px;background:white;border:1px solid var(--line);border-radius:4px}
+#guide,.close{border:none;padding:7px;color:var(--dim)}
+main{display:grid;grid-template-columns:minmax(0,1fr) clamp(365px,31vw,480px);height:calc(100dvh - 68px)}
+#workspace{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--paper)}
+nav,footer{justify-content:space-between;padding:15px 20px;gap:10px;flex-shrink:0}
+nav button,footer button{font-size:13px;height:36px}
+.switch,.zoom{background:white;border:1px solid var(--line);border-radius:10px;padding:3px;box-shadow:0 2px 4px #17255306}
+.switch button,.zoom button{background:transparent;border:none;height:30px}
+button[aria-pressed=true]{color:var(--accent);background:var(--wash);border-color:#cbc5ff}
+#proofs{margin-left:auto}#proofs b{font:600 12px var(--mono);background:var(--wash);color:var(--accent);padding:2px 6px;border-radius:5px}
+#canvas{position:relative;overflow:hidden;flex:1;touch-action:none;cursor:grab;background-image:radial-gradient(#dce0ec .8px,transparent 1px);background-size:18px 18px;user-select:none;outline-offset:-4px}
+#canvas.drag{cursor:grabbing}
+#world{position:absolute;transform-origin:0 0}
+#edges{position:absolute;overflow:visible}
+.node{position:absolute;justify-content:flex-start;padding:0 12px;gap:10px;font-size:15px;letter-spacing:-.25px;white-space:nowrap;box-shadow:0 2px 4px #202d4810;border:1.25px solid #cfd6e4;border-radius:10px}
+.node svg{color:#748098}
+.node.active{background:var(--accent);border-color:#4836ac;color:#fff;box-shadow:0 0 0 4px #dcd7ff,0 5px 12px #362a9c24}
+.active svg{color:#fff}.node.near{border-color:#9c91ed}.near svg{color:var(--accent)}
+.node .dot{margin-left:auto;flex-shrink:0}.node .dot+.dot{margin-left:-5px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;border:1.5px solid #aeb6c5;background:white}
+.dur{--tone:#1264ac;--bg:#e6f3ff;--ball:#358fe0}
+.ipc{--tone:#08795b;--bg:#def7ee;--ball:#0bab80}
+.lean{--tone:#9b4e11;--bg:#fff0d9;--ball:#e29931}
+.dot:is(.dur,.ipc,.lean){background:var(--ball);border-color:var(--ball)}
+.active .dot{border-color:white}.active .dot:not(.dur,.ipc,.lean){background:transparent}
+.legend{gap:16px;color:var(--dim);font-size:12px}.legend span{gap:6px}
+.zoom button{padding:0;width:30px;font-size:18px}.zoom #scale{font:12px var(--mono);width:50px}.zoom #fit{border-left:1px solid var(--line);margin-left:4px;border-radius:0 6px 6px 0}
+#panel,#listing{overflow:auto;scrollbar-width:thin}
+#panel{border-left:1px solid var(--line);padding:26px clamp(19px,2vw,32px) 36px}
+.top{justify-content:space-between;gap:12px}
+.label,.eyebrow{font:600 11px/1.5 var(--mono);text-transform:uppercase;letter-spacing:1.1px;color:var(--dim);gap:7px}
+.label svg{color:var(--accent)}h2{font-size:27px;line-height:1.2;letter-spacing:-.9px;margin:12px 0 6px}
+h3{font-size:16px;margin:0 0 11px;letter-spacing:-.3px}
+p{margin:6px 0 12px}p.sub,.hint{color:var(--dim);font-size:13px}
+.pill{display:inline-flex;gap:6px;font-size:12px;font-weight:600;white-space:nowrap;line-height:1.5;color:var(--tone,var(--dim));background:var(--bg,#f0f2f7);padding:3px 8px;border-radius:6px}
+#panel section{padding-top:18px;margin-top:18px;border-top:1px solid var(--line)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0 13px}.chip{font-size:12px;padding:4px 8px;gap:6px;border-radius:6px;background:var(--paper)}
+.card{border:1px solid var(--line);border-radius:12px;margin:12px 0;padding:14px;line-height:1.45}
+.card.checked{border-color:#d4cff7;background:#faf9ff}
+.line{align-items:flex-start;gap:10px;margin-top:12px}
+.line b{font:600 12px/22px var(--mono);width:26px;flex-shrink:0;text-align:center;border-radius:5px;background:#edf0f5;color:#465773}
+.line.g b{background:#e8e4ff;color:#4f3bc1}
+.cta{width:100%;margin-top:14px;background:var(--accent);border-color:transparent;color:white;font-size:13px}.cta:hover{background:#4233b2;color:white}
+.note{padding:11px 14px;background:var(--wash);border-radius:8px;font-size:13px}
+#listing{padding:0 24px 24px;flex:1}
+#listing h2{margin-bottom:18px;font-size:23px}
+details{border:1px solid var(--line);border-radius:10px;background:white;margin:10px 0}
+summary{padding:14px 16px;cursor:pointer;font-weight:600}
+.row{width:100%;text-align:left;justify-content:flex-start;gap:14px;padding:12px 16px;border:0;border-top:1px solid #edf0f5;border-radius:0;font-weight:400;background:transparent}
+.row>span:first-child{flex:1}.row small{display:block;color:var(--dim);font-size:12px}.row.selected{background:#f2efff}
+dialog{border:none;border-radius:16px;padding:0;width:min(760px,94vw);max-height:90dvh;box-shadow:0 15px 60px #10152942;color:var(--ink)}
+dialog::backdrop{background:#18223c66;backdrop-filter:blur(3px)}
+#content{padding:24px}#content h2{font-size:23px;margin:6px 0 12px}#content h3{margin:20px 0 7px}
+#content .row{padding-left:4px}#content input{width:100%;border:1px solid #cacfe0;padding:10px;border-radius:8px;margin:14px 0}
+pre{font:13px/1.65 var(--mono);padding:16px;margin:0;overflow:auto;background:#182035;color:#e5e9ff;border-radius:0 0 9px 9px;tab-size:4;max-height:50vh}
+pre span{color:#94dfc7}summary{overflow-wrap:anywhere}code{font:13px var(--mono);overflow-wrap:anywhere}
+ol{padding-left:22px}li{margin:6px 0}.trace{background:#fff5e7;padding:12px;border-radius:8px}
+@media(max-width:1000px){main{grid-template-columns:minmax(0,1fr) 335px}footer,nav{padding:10px}.legend{gap:8px}.node{font-size:16px}}
+@media(max-width:820px){
+header{height:55px;padding:0 12px;gap:9px}.brand{font-size:17px}.brand svg{width:29px}h1{font-size:13px;padding-left:9px}#search{width:auto;padding:7px}#search span,kbd{display:none}
+main{display:block;height:auto}#workspace{height:clamp(455px,73dvh,740px)}#panel{border-left:none;border-top:1px solid var(--line);padding:20px}
+nav{gap:5px}nav button{padding:6px 8px}nav svg{display:none}.zoom button{width:25px}.zoom #scale{width:39px}
+.legend{font-size:11px}.legend span{gap:3px}#listing{padding:0 10px 12px}
+#content{padding:16px}.row{font-size:13px;gap:6px}.switch button{height:28px}
+}
+.trace .top{margin-bottom:5px}.trace button{padding:3px 10px}.trace button:disabled{opacity:.4;cursor:default}
+.disks{display:flex;gap:8px;margin:9px 0}.disks span{padding:5px 9px;border-radius:6px;background:#ffffffc9;font:12px var(--mono)}
+#content>.top{position:sticky;top:0;background:white;z-index:2;padding:6px 0}
+#content{padding-top:12px}
+@media(max-width:600px){#workspace{height:470px}#panel{min-height:85dvh}.node{font-size:15px}}
+.crumb{font-size:12px;color:var(--accent);font-weight:550}
+#canvas.compact{overflow:auto;touch-action:pan-y;cursor:auto}
+.compact #world{position:static;padding:18px 12px;text-align:center}
+.compact .chips{justify-content:center;gap:8px}.compact .chip{background:white;padding:7px 10px;font-size:13px}
+.pin{display:inline-flex;align-items:center;gap:7px;color:white;background:var(--accent);padding:10px 24px;border-radius:9px;margin:6px auto 16px;font-weight:600}
+#workspace:has(.compact:not([hidden])) .zoom{display:none}
+</style></head>
+<body>
+<header>
+<div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#5345ca"/><path d="M6 22 18 29 30 22M6 17 18 24 30 17" stroke="white" opacity=".8" fill="none" stroke-width="2.1"/><path d="m6 12 12-7 12 7-12 7z" fill="#fff"/></svg>AlakirOS</div>
+<h1>Verification map</h1>
+<button id="search" aria-label="Search components and contracts"><i data-icon="search"></i> <span>Find a component</span><kbd>/</kbd></button>
+<button id="guide" title="How to read this map" aria-label="How to read this map"><i data-icon="help"></i></button>
+</header>
+<main>
+<section id="workspace">
+<nav><div class="switch" aria-label="View"><button id="graph"><i data-icon="nodes"></i>Graph</button><button id="tree"><i data-icon="list"></i>Claims</button></div>
+<button id="focus"><i data-icon="focus"></i>Focus</button>
+<button id="proofs"><i data-icon="book"></i>Evidence <b>3</b></button></nav>
+<div id="canvas" tabindex="0" aria-label="Dependencies. Arrows point from provider to consumer. Drag to pan."><div id="world"></div></div>
+<div id="listing" hidden></div>
+<footer><div class="legend"><span><em class="dot"></em>Open</span><span><em class="dot dur"></em>TLC</span><span><em class="dot ipc"></em>Verus</span><span><em class="dot lean"></em>Lean</span></div>
+<div class="zoom"><button id="minus" aria-label="Zoom out">−</button><button id="scale" title="Fit graph"></button><button id="plus" aria-label="Zoom in">+</button><button id="fit" title="Fit graph" aria-label="Fit graph"><i data-icon="fit"></i></button></div>
+</footer>
+</section>
+<aside id="panel" aria-label="Selected component"></aside>
+</main>
+<dialog id="dialog"><div id="content"></div></dialog>
+<script>
+const sources={"Durability.qnt": "// OS-DUR-001 | Durability > WAL > Publication and reclamation\nmodule Durability {\n  pure val nodes = Set(\"A\", \"B\", \"C\")\n  pure val segments = Set(1, 2)\n  // Known to publishers and the checker. Recovery must discover these keys.\n  pure val digest = Map(1 -> \"d1\", 2 -> \"d2\")\n\n  var copies: int -> Set[str]\n  var lost: Set[str]\n  var objects: Set[str]\n  var checkpoints: int -> str\n\n  // Two commits, no repair. A disk with segment 2 also starts with segment 1.\n  action init = {\n    nondet second = nodes.powerset().filter(s => s.size() >= 2).oneOf()\n    nondet first = nodes.powerset().filter(s => second.subseteq(s)).oneOf()\n    all {\n      copies' = Map(1 -> first, 2 -> second),\n      lost' = Set(),\n      objects' = Set(),\n      checkpoints' = Map(),\n    }\n  }\n\n  action upload(i: int): bool = all {\n    copies.get(i) != Set(),\n    not(objects.contains(digest.get(i))),\n    objects' = objects.union(Set(digest.get(i))),\n    copies' = copies, lost' = lost, checkpoints' = checkpoints,\n  }\n\n  def withCheckpoint(i: int): int -> str = checkpoints.put(i, digest.get(i))\n\n  action publish(i: int): bool = all {\n    copies.get(i) != Set(),\n    objects.contains(digest.get(i)),\n    not(checkpoints.keys().contains(i)),\n    checkpoints' = withCheckpoint(i),\n    copies' = copies, lost' = lost, objects' = objects,\n  }\n\n  def readable(i: int): bool =\n    if (checkpoints.keys().contains(i)) objects.contains(checkpoints.get(i))\n    else false\n\n  def checkpointed(i: int): bool = 1.to(i).forall(k => readable(k))\n\n  def withoutCopy(n: str, i: int): int -> Set[str] =\n    copies.setBy(i, s => s.exclude(Set(n)))\n\n  action dropCopy(n: str, i: int, early: bool): bool = all {\n    copies.get(i).contains(n),\n    checkpointed(i) or (early and objects.contains(digest.get(i))),\n    copies' = withoutCopy(n, i),\n    lost' = lost, objects' = objects, checkpoints' = checkpoints,\n  }\n\n  action reclaim(n: str, i: int): bool = dropCopy(n, i, false)\n\n  action loseDisk(n: str): bool = all {\n    not(lost.contains(n)),\n    lost' = lost.union(Set(n)),\n    copies' = segments.mapBy(i => copies.get(i).exclude(Set(n))),\n    objects' = objects, checkpoints' = checkpoints,\n  }\n\n  action advance(early: bool): bool = any {\n    { nondet i = segments.oneOf()\n      any { upload(i), publish(i) } },\n    { nondet n = nodes.oneOf()\n      any { loseDisk(n), { nondet j = segments.oneOf()\n                           dropCopy(n, j, early) } } },\n    all { lost == nodes, copies' = copies, lost' = lost,\n          objects' = objects, checkpoints' = checkpoints },\n  }\n  action step = advance(false)\n  action uploadOnly = advance(true)\n\n  val typeOK = and {\n    lost.subseteq(nodes),\n    copies.keys() == segments,\n    segments.forall(i => copies.get(i).subseteq(nodes.exclude(lost))),\n    objects.subseteq(segments.map(i => digest.get(i))),\n    checkpoints.keys().subseteq(segments),\n  }\n  val referencesOK = checkpoints.keys().forall(i =>\n    checkpoints.get(i) == digest.get(i) and readable(i))\n  val oneLossSafe = lost.size() \u003c= 1 implies\n    segments.forall(i => copies.get(i) != Set() or readable(i))\n  temporal stableHistory = segments.forall(i =>\n    always(checkpointed(i) implies always(checkpointed(i))))\n}\n", "Durability.cfg": "INIT init\nNEXT step\nINVARIANT typeOK referencesOK oneLossSafe\nPROPERTY stableHistory\n", "UploadOnly.cfg": "INIT init\nNEXT uploadOnly\nINVARIANT typeOK referencesOK oneLossSafe\nPROPERTY stableHistory\n", "block_endpoint.rs": "//! Run from the repository root with Verus (see docs/os/30-verification.md).\nuse vstd::prelude::*;\n\ninclude!(\"../crates/alakir-syscall/src/badges.rs\");\n#[path = \"../crates/alakir-kernel/src/proc/ipc/endpoint.rs\"]\nmod endpoint;\n\nuse endpoint::grant_badge;\n\nverus! {\n\n// The supervisor grants both senders from the original receive-capable\n// endpoint. The original badge is deliberately arbitrary.\nfn block_endpoint(original: u64) {\n    let client = grant_badge(original, true, CLIENT_BLK_BADGE.0, MAX_GRANT_BADGE);\n    let system = grant_badge(original, true, WASM_BLK_BADGE.0, MAX_GRANT_BADGE);\n    assert(client == Some(CLIENT_BLK_BADGE.0));\n    assert(system == Some(WASM_BLK_BADGE.0));\n    assert(system != client);\n    assert(CLIENT_BLK_BADGE.0 != 0);\n    assert(WASM_BLK_BADGE.0 != 0);\n    assert(WASM_BLK_BADGE.0 & CLIENT_BLK_BADGE.0 == 0) by (compute);\n    assert(MAX_GRANT_BADGE \u003c NOTIFY_BADGE.0) by (compute);\n}\n\n}\n", "endpoint.rs": "//! Verify separately with `verus --crate-type lib path/to/endpoint.rs`.\n//! The kernel supplies the inclusive badge limit and checks grant authority.\n\n#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n\n/// Only a source with receive rights permits choosing a new badge.\n#[cfg_attr(verus_keep_ghost, verus_spec(result =>\n    ensures\n        !can_recv ==> result == Some(current),\n        can_recv && requested \u003c= max ==> result == Some(requested),\n        can_recv && requested > max ==> result == None,\n))]\npub fn grant_badge(current: u64, can_recv: bool, requested: u64, max: u64) -> Option\u003cu64> {\n    if can_recv {\n        if requested > max {\n            return None;\n        }\n        Some(requested)\n    } else {\n        Some(current)\n    }\n}\n", "badges.rs": "/// Maximum grantable `Endpoint` badge value (`0..=(1 \u003c\u003c 62) - 1`).\n/// Bit 62 is reserved for `NOTIFY_BADGE` (unforgeable by `ipc_call`), bit 63 for `SysError`.\npub const MAX_GRANT_BADGE: u64 = 0x3fff_ffff_ffff_ffff;\npub const NOTIFY_BADGE: Badge = Badge(1u64 \u003c\u003c 62);\n\n#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]\npub struct Badge(pub u64);\n\n/// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.\n/// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.\npub const CLIENT_BLK_BADGE: Badge = Badge(1);\npub const WASM_BLK_BADGE: Badge = Badge(2);\npub const NETD_WASM_BADGE: Badge = Badge(1 \u003c\u003c 0);\npub const BLKD_WASM_BADGE: Badge = Badge(1 \u003c\u003c 1);\npub const TLSD_WASM_BADGE: Badge = Badge(1 \u003c\u003c 2);\npub const WORKER0_WASM_BADGE: Badge = Badge(1 \u003c\u003c 3);\npub const WORKER1_WASM_BADGE: Badge = Badge(1 \u003c\u003c 4);\npub const NETD_TLSD_BADGE: Badge = Badge(1 \u003c\u003c 0);\npub const WASM_TLSD_BADGE: Badge = Badge(1 \u003c\u003c 1);\npub const WORKER_TLSD_BADGE: Badge = Badge(1 \u003c\u003c 2);\npub const INGRESS_TLSD_BADGE: Badge = Badge(1 \u003c\u003c 3);\npub const NETD_WORKER_BADGE: Badge = Badge(1 \u003c\u003c 0);\npub const TLSD_WORKER_BADGE: Badge = Badge(1 \u003c\u003c 1);\npub const WASM_WORKER_BADGE: Badge = Badge(1 \u003c\u003c 2);\npub const INGRESS_WORKER_BADGE: Badge = Badge(1 \u003c\u003c 3);\npub const NETD_INGRESS_BADGE: Badge = Badge(1 \u003c\u003c 0);\npub const TLSD_INGRESS_BADGE: Badge = Badge(1 \u003c\u003c 1);\npub const WORKER0_INGRESS_BADGE: Badge = Badge(1 \u003c\u003c 2);\npub const WORKER1_INGRESS_BADGE: Badge = Badge(1 \u003c\u003c 3);\npub const WASM_NETD_BADGE: Badge = Badge(1 \u003c\u003c 0);\npub const TLSD_NETD_BADGE: Badge = Badge(1 \u003c\u003c 1);\npub const INGRESS_NETD_BADGE: Badge = Badge(1 \u003c\u003c 2);\npub const WORKER0_NETD_BADGE: Badge = Badge(1 \u003c\u003c 3);\npub const WORKER1_NETD_BADGE: Badge = Badge(1 \u003c\u003c 4);\n", "Endpoint.lean": "-- From the repository root, run\n-- lean +leanprover/lean4:v4.36.0 os/formal/Endpoint.lean\nnamespace AlakirOS\n\n-- Project the two endpoint constructors in alakir-kernel/src/proc/ipc.rs.\n-- Assume root authorization, a live target and an empty destination slot.\n-- Both constructors include SEND. Only newEndpoint includes RECV.\n-- Nat abstracts unsigned values. No arithmetic wraps in these transitions.\nstructure Endpoint where\n  owner : Nat\n  generation : Nat\n  badge : Nat\n  recv : Bool\n  deriving Repr, DecidableEq\n\ndef notifyBadge : Nat := 2 ^ 62\n\ndef newEndpoint (pid gen : Nat) : Endpoint :=\n  \u27e8pid, gen, 0, true\u27e9\n\n-- Model only the resulting destination cap. None means invalid badge.\ndef grant (src : Endpoint) (requested : Nat) : Option Endpoint :=\n  if src.recv then\n    if requested \u003c notifyBadge then\n      some { src with badge := requested, recv := false }\n    else none\n  else some src\n\n-- Predict these results before running Lean.\n#eval grant (newEndpoint 3 7) notifyBadge\n#eval grant \u27e83, 7, 42, false\u27e9 notifyBadge\n\n-- A tempting specification fails. A successful grant need not mean\n-- that the requested badge was in range.\nexample : \u2203 src dst b, grant src b = some dst \u2227 b \u2265 notifyBadge := by\n  exact \u27e8\u27e83, 7, 42, false\u27e9, \u27e83, 7, 42, false\u27e9, notifyBadge, rfl, Nat.le_refl _\u27e9\n\n-- One transition. Why does this proof need the hypothesis 'safe'?\ntheorem grant_preserves (src dst : Endpoint) (b : Nat)\n    (safe : src.badge \u003c notifyBadge) (ok : grant src b = some dst) :\n    dst.badge \u003c notifyBadge := by\n  unfold grant at ok\n  split at ok\n  \u00b7 split at ok\n    \u00b7 rename_i valid\n      cases ok\n      exact valid\n    \u00b7 contradiction\n  \u00b7 cases ok\n    exact safe\n\n-- All finite derivations, including re-grants. This overapproximates\n-- which grants can happen by omitting the surrounding process checks.\ninductive Derived : Endpoint \u2192 Prop where\n  | create (pid gen : Nat) : Derived (newEndpoint pid gen)\n  | give {src dst : Endpoint} (b : Nat) :\n      Derived src \u2192 grant src b = some dst \u2192 Derived dst\n\ntheorem badge_range {ep : Endpoint} (h : Derived ep) :\n    ep.badge \u003c notifyBadge := by\n  induction h with\n  | create => change 0 \u003c notifyBadge; decide\n  | give b _ ok ih => exact grant_preserves _ _ b ih ok\n\n#print axioms badge_range\n\n-- Your turn. Uncomment and replace the placeholder with your proof.\n-- Can you prove this without assuming that src is Derived?\n-- theorem grant_send_only (src dst : Endpoint) (b : Nat)\n--     (ok : grant src b = some dst) : dst.recv = false := by\n--   unfold grant at ok\n--   split at ok\n--   \u00b7 sorry\n--   \u00b7 sorry\n\nend AlakirOS\n", "Durability": "TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)\nProgress(9) at 2026-12-21 15:26:25: 1,932 states generated, 479 distinct states found, 0 states left on queue.\nModel checking completed. No error has been found.\n1932 states generated, 479 distinct states found, 0 states left on queue.", "UploadOnly": "TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)\nError: Invariant oneLossSafe is violated.\nState 1: \u003cInitial predicate>\n/\\ checkpoints = \u003c\u003c>>\n/\\ objects = {}\n/\\ copies = \u003c\u003c{\"A\", \"B\"}, {\"A\", \"B\"}>>\n/\\ lost = {}\nState 2: \u003cupload(1) line 48, col 3 to line 53, col 34 of module Durability>\n/\\ checkpoints = \u003c\u003c>>\n/\\ objects = {\"d1\"}\n/\\ copies = \u003c\u003c{\"A\", \"B\"}, {\"A\", \"B\"}>>\n/\\ lost = {}\nState 3: \u003closeDisk(\"A\") line 94, col 3 to line 98, col 34 of module Durability>\n/\\ checkpoints = \u003c\u003c>>\n/\\ objects = {\"d1\"}\n/\\ copies = \u003c\u003c{\"B\"}, {\"B\"}>>\n/\\ lost = {\"A\"}\nState 4: \u003cdropCopy(\"B\",1,TRUE) line 161, col 3 to line 166, col 34 of module Durability>\n/\\ checkpoints = \u003c\u003c>>\n/\\ objects = {\"d1\"}\n/\\ copies = \u003c\u003c{}, {\"B\"}>>\n/\\ lost = {\"A\"}\n226 states generated, 136 distinct states found, 96 states left on queue.", "Verus": "verification results:: 34 verified, 0 errors", "Lean": "none\nsome { owner := 3, generation := 7, badge := 42, recv := false }\n'AlakirOS.badge_range' does not depend on any axioms"};
+// Each row describes a design contract. Dependencies point to providers.
+// Keep each assumption next to the guarantee it enables.
+const nodes = {
+  apps: ['Applications',1,0,'durable workers do neon kafka','Workloads','grid',
+    ['Declared capabilities and service contracts hold for each operation.','A workload can compose services within its declared authority.'],
+    ['The application defines reconciliation for each irreversible effect.','Recovery follows that policy when an effect has an unknown outcome.']],
+  durable: ['Durable execution',2,0,'do','Workloads','repeat',
+    ['An object persists intent before dispatch and records completion.','Restart resumes from durable history and preserves unresolved intents.'],
+    ['An external provider honors a stable idempotency key throughout the retry window.','Retries within that window can avoid duplicating a provider-side effect.']],
+  workers: ['Workers',0,1,'wasm effects','Workloads','code',
+    ['A validated manifest binds each caller to its grants.','The host dispatches only effects authorized for that caller.'],
+    ['The host supplies bounded fuel, memory and turn budgets.','A worker that exhausts its budget cannot continue that invocation indefinitely.']],
+  do: ['Durable Objects',1,1,'workers neon','Workloads','box',
+    ['A key has a serialized commit order and Mini-Neon atomically checks the expected version.','Two updates based on the same object version cannot both commit.'],
+    ['State is committed before success is reported.','A fresh worker can load the acknowledged object version or a later one.']],
+  neon: ['Mini-Neon',2,1,'logs leases cas','Data services','db',
+    ['A fenced writer commits WAL before acknowledgment.','Replay reconstructs the acknowledged transaction prefix in LSN order.'],
+    ['Layer objects and their published timeline index cover the reclaimed prefix.','Reads can reconstruct retained pages after local cache loss.']],
+  kafka: ['Kafka / streams',3,1,'logs leases cas','Data services','stream',
+    ['A partition uses conditional append and rejects stale writer epochs.','Committed offsets define a single ordered partition history.'],
+    ['The published index and immutable segments remain available during retention.','Consumers can replay from a retained offset after a restart.']],
+  wasm: ['Wasm execution',0,2,'effects budget','Execution','code',
+    ['Modules are validated and nondeterministic inputs come from the host.','Identical state, inputs and execution settings yield reproducible turns.'],
+    ['The engine enforces memory and fuel limits.','A trap is confined to the affected execution context.']],
+  leases: ['Leases',1,2,'rsm clock','Coordination','key',
+    ['Ownership transitions are ordered and generations never wrap.','A new owner receives a strictly greater fencing token.'],
+    ['The protected service records the latest epoch atomically with writes.','Once a newer epoch is installed, an older owner cannot commit a write.']],
+  logs: ['Replicated logs',2,2,'rsm cas','Coordination','list',
+    ['A state machine atomically checks the expected tail and advances it.','Conflicting nonempty appends at the same tail cannot both succeed.'],
+    ['Referenced batches remain durable for the retention period.','Reads of retained offsets return the same committed records.']],
+  effects: ['Effect runtime',0,3,'ipc budget','Execution','bolt',
+    ['Requests carry distinct live identities and generations.','Late replies cannot complete a different invocation.'],
+    ['Timeouts can occur after dispatch without confirmation.','An ambiguous outcome remains unknown until reconciled.']],
+  clock: ['Clock',3,4,'kernel','Coordination','clock',
+    ['The platform provides a stable monotonic counter with known frequency.','Local elapsed time cannot go backwards within one boot.']],
+  rsm: ['Replicated SM',2,3,'raft','Consensus','layers',
+    ['Replicas start with equivalent state and apply deterministic transitions.','Applying the same committed prefix yields equivalent state.'],
+    ['Snapshots bind state to a committed index.','Restoring a snapshot and replaying the suffix equals full replay.']],
+  budget: ['Resource budgets',0,4,'kernel','Execution','meter',
+    ['All allocations reserve capacity and each release is accounted for once.','Outstanding reservations never exceed the pool capacity.'],
+    ['Critical work has reserved capacity and fair scheduling.','User load alone cannot consume the resources reserved for critical work.']],
+  raft: ['Raft',2,4,'wal tls','Consensus','nodes',
+    ['Members persist votes and entries, authenticate peers and follow quorum rules.','No two committed histories disagree at the same index.'],
+    ['A connected majority remains healthy and communication eventually stabilizes.','An eligible leader can eventually make progress.']],
+  supervisor: ['Supervisor',0,5,'topology kernel','Infrastructure','grid',
+    ['Lifecycle operations are restricted to declared process roles.','Starting a service cannot add authority outside its role.'],
+    ['Device and IPC state are quiesced before reuse.','Restart creates a fresh incarnation without accepting stale completions.']],
+  wal: ['WAL',1,5,'blk cas','Storage','list',
+    ['The device honors flush ordering and the local disk survives.','Recovery preserves the flushed prefix and stable consensus metadata.'],
+    ['Two committed segments start on a quorum. Objects and index keys are immutable and visible. At most one disk is lost.','Reclaiming only checkpointed prefixes preserves each payload. Late publication cannot shrink the recoverable prefix.','dur'],
+    ['Recovery lists immutable keys across multiple pages.','Discovery handles pagination and concurrent publication without skipping a required segment.']],
+  cas: ['CAS',2,5,'cache object','Storage','box',
+    ['The object store confirms persistence and digest checks hold.','A successful put identifies durable immutable content.'],
+    ['No valid local copy exists and the authority confirms absence.','Get may return NotFound. A failed lookup alone yields unavailability.']],
+  object: ['Object storage',3,5,'tls','Storage','cloud',
+    ['The provider honors the configured durability and retention agreement.','Confirmed objects survive local node loss.'],
+    ['Recovery has independent bootstrap credentials and an authoritative archive locator.','A blank cluster can locate the published checkpoint without live Raft.']],
+  topology: ['Static topology',0,6,'kernel','Infrastructure','grid',
+    ['Role identities, device assignments and slot declarations validate.','Installed rights match declared edges and device ownership is exclusive.'],
+    ['Restart resolves capabilities against fresh process generations.','A stale edge cannot silently target a new incarnation.']],
+  blk: ['blkd',1,6,'ipc','Infrastructure','disk',
+    ['Device access is exclusive and DMA buffers stay valid through completion.','Block operations stay inside the assigned region.'],
+    ['The device implements the advertised flush contract.','A successful barrier covers all preceding accepted writes.']],
+  cache: ['CAS cache',2,6,'blk','Storage','db',
+    ['The requested digest is known and validated on read.','A hit returns matching content. Corrupt bytes can be discarded.'],
+    ['The authoritative copy is independently durable.','Evicting every entry cannot erase committed content.']],
+  tls: ['tlsd',3,6,'net clock','Infrastructure','shield',
+    ['Trust roots, credentials, entropy and required time inputs are valid.','Accepted channels enforce the configured peer identity policy.']],
+  ipc: ['IPC',1,7,'kernel','Infrastructure','arrows',
+    ['The supervisor uses the receive-capable source and the two declared block badges.','The resulting client and system badges are distinct, nonzero and bit-disjoint.','ipc'],
+    ['Endpoints originate at creation or through a modeled grant.','Every derived endpoint badge stays below the notification marker.','lean'],
+    ['The kernel validates slot, rights, owner and generation at delivery.','A receiver obtains the badge of the capability used for the call.']],
+  net: ['netd',3,7,'ipc','Infrastructure','globe',
+    ['Socket buffers and connection counts are bounded.','A stalled connection consumes only its assigned capacity.']],
+  kernel: ['Microkernel',1,8,'hardware','Foundation','chip',
+    ['The boot image and CPU privilege boundaries are trusted.','Processes access only their permitted CPU mappings.'],
+    ['The scheduler enforces single ownership of running contexts.','A process cannot execute simultaneously on two cores.']],
+  hardware: ['Hardware',2,8,'','Foundation','chip',
+    ['The supported platform implements its specified CPU and device behavior.','Privilege levels, memory ordering, device access and timers have defined semantics.']]
+};
+
+const $=id=>document.getElementById(id);
+const shapes={
+  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  repeat:'M20 9a8 8 0 1 0 0 6 M20 4v5h-5 M12 7v5l3 2',
+  code:'M7 6l-6 6 6 6m10-12 6 6-6 6M14 4l-4 16',
+  box:'M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5M12 12v10',
+  db:'M3 6a9 4 0 1 1 18 0 9 4 0 1 1-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0',
+  stream:'M2 7q4-4 10 0t10 0M2 12q4-4 10 0t10 0M2 17q4-4 10 0t10 0',
+  key:'M13 13a6 6 0 1 0-2-2L2 20v2h5v-3h3z M17 7h.1',
+  list:'M4 5h2M4 12h2M4 19h2M10 5h10M10 12h10M10 19h10',
+  bolt:'M14 2 4 14h7l-1 8 10-13h-7z',
+  clock:'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M12 6v6l4 2',
+  layers:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  meter:'M3 18a10 10 0 1 1 18 0zM12 14l5-6M6 12h1m5-5v1',
+  nodes:'M9 2h6v5H9zM2 17h6v5H2zM16 17h6v5h-6zM12 7v5M5 17v-5h14v5',
+  cloud:'M6 19a5 5 0 0 1-1-10 7 7 0 0 1 14 2 4 4 0 0 1-1 8z',
+  disk:'M3 14l3-10h12l3 10v6H3zM3 14h18M16 17h2',
+  shield:'M12 2l8 3v7q0 6-8 10-8-4-8-10V5zM8 12l3 3 5-6',
+  arrows:'M2 8h19l-4-4M22 16H3l4 4',
+  globe:'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M2 12h20M12 2q-9 10 0 20 9-10 0-20',
+  chip:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
+  search:'M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M15 15l6 6',
+  help:'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M9 9a3 3 0 1 1 4 3q-1 0-1 2M12 17h.1',
+  focus:'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0',
+  book:'M12 6Q8 3 2 4v15q6-1 10 2 4-3 10-2V4q-6-1-10 2v15',
+  fit:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6',close:'M5 5l14 14M5 19 19 5'
+};
+const icon=(name,size=17)=>'<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+shapes[name]+'"/></svg>';
+document.querySelectorAll('i[data-icon]').forEach(i=>i.innerHTML=icon(i.dataset.icon));
+const escapeText=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const evidence={
+ dur:{type:'TLC',id:'OS-DUR-001',node:'wal',title:'When is WAL reclamation safe?',
+  steps:['Start with two committed WAL segments on at least two of three disks. Raft commitment is assumed.','Upload saves bytes in CAS. Publish makes their digest discoverable after a restart.','Reclaim through index i only when every segment through i has a readable reference. Publishing 2 before 1 leaves a gap.'],
+  limit:'This finite model covers two segments with immutable keys and complete visibility. It leaves out elections, repairs, replay and same-key conflicts.',
+  files:['Durability.qnt','Durability.cfg','UploadOnly.cfg','Durability','UploadOnly']},
+ ipc:{type:'Verus',id:'OS-IPC-001',node:'ipc',title:'Can the two block badges collide?',
+  steps:['The supervisor derives both sender capabilities from a receive-capable source. The proof passes an arbitrary original badge.','The production helper returns the requested badge when it fits. The two declared values are 1 and 2.','Verus checks that both grants succeed, their bits do not overlap, and the maximum stays below the reserved marker.'],
+  limit:'This checks Rust selection logic and constants. It assumes the supervisor supplies those inputs. Installation, delivery and driver policy are outside this proof.',
+  files:['block_endpoint.rs','endpoint.rs','badges.rs','Verus']},
+ lean:{type:'Lean',id:'Exploratory model',node:'ipc',title:'Can a derived badge enter the reserved range?',
+  steps:['Creation starts at badge zero. A receive-capable grant checks the requested badge. A send-only grant preserves the old one.','The single-step lemma requires a safe source. Induction supplies that hypothesis at every step in a finite derivation.','The theorem only bounds the resulting badge. A send-only grant can ignore an out-of-range request.'],
+  limit:'This is a proof about an abstract Lean model using natural numbers. Correspondence with the kernel has not been proved.',
+  files:['Endpoint.lean','Lean']}
+};
+const all=Object.entries(nodes).map(([id,[name,col,row,deps,group,art,...pairs]])=>({
+ id,name,col,row,deps:deps?deps.split(' '):[],group,art,pairs,checked:pairs.map(p=>p[2]).filter(Boolean)
+}));
+const byId=Object.fromEntries(all.map(n=>[n.id,n]));
+for(const n of all)n.users=all.filter(x=>x.deps.includes(n.id)).map(x=>x.id);
+const pill=k=>'<span class="pill '+(k||'')+'"><em class="dot '+(k||'')+'"></em>'+(k?evidence[k].type:'Open')+'</span>';
+const btn=(id,label)=>'<button class="chip" data-node="'+id+'">'+(label||byId[id].name)+'</button>';
+const chips=ids=>'<div class="chips">'+ids.map(id=>btn(id)).join('')+'</div>';
+let current=byId.wal, mode='graph', focused=false;
+const canvas=$('canvas'),world=$('world'),panel=$('panel'),dialog=$('dialog');
+function contract(){
+ const n=current;
+ panel.innerHTML='<div class="top"><div class="label">'+icon(n.art,19)+n.group+'</div><span class="eyebrow">'+n.pairs.length+' pair'+(n.pairs.length>1?'s':'')+'</span></div><h2>'+n.name+'</h2>'+
+ '<p class="sub">'+({wal:'Write-ahead log · local persistence and archival',rsm:'Replicated state machine',ipc:'Inter-process communication',cas:'Content-addressed storage',do:'Per-key durable state'}[n.id]||'Proposed component contract')+'</p>'+
+ (n.id==='wal'?'<div class="crumb">Durability &nbsp;›&nbsp; Single disk loss &nbsp;›&nbsp; Reclamation</div>':'')+
+ '<section><h3>Assumptions & guarantees</h3><div class="sub hint">A = what we need &nbsp;·&nbsp; G = what follows</div>'+
+ n.pairs.map(([a,g,k],i)=>({k,html:'<div class="card '+(k?'checked':'')+'"><div class="top"><span class="eyebrow">'+(k?evidence[k].id:'Pair 0'+(i+1))+'</span>'+pill(k)+'</div><div class="line"><b>A'+(i+1)+'</b><span>'+a+'</span></div><div class="line g"><b>G'+(i+1)+'</b><span>'+g+'</span></div>'+
+ (k?'<button class="cta" data-proof="'+k+'">'+icon('book')+(k==='dur'?'Explore model & trace':'Read proof & explanation')+'</button>':'')+'</div>'})).sort((a,b)=>Number(!!b.k)-Number(!!a.k)).map(x=>x.html).join('')+'</section>'+
+ '<section><h3>Connections</h3>'+(n.deps.length?'<div class="hint">Depends on</div>'+chips(n.deps):'')+(n.users.length?'<div class="hint">Used by</div>'+chips(n.users):'')+'</section>';
+ panel.scrollTop=0;
+}
+function show(title,body){
+ $('content').innerHTML='<div class="top">'+title+'<button class="close" aria-label="Close" id="close">'+icon('close',20)+'</button></div>'+body;
+ $('close').onclick=()=>dialog.close();if(!dialog.open)dialog.showModal();dialog.scrollTop=0;
+}
+function trace(){
+ const states=sources.UploadOnly.split(/^State /m).slice(1);
+ let i=0;
+ function step(){
+  const state=states[i];
+  const field=name=>state.split(name+' = ')[1].split('\n')[0];
+  const index=Number(states.at(-1).match(/dropCopy\("[ABC]",\s*(\d+),/)[1]);
+  const copies=field('copies').match(/\{[^}]*\}/g)[index-1];
+  $('trace').innerHTML='<div class="top"><strong>Counterexample · '+(i+1)+' / '+states.length+'</strong><div><button id="prev" aria-label="Previous state" '+(!i?'disabled':'')+'>←</button> <button id="next" aria-label="Next state" '+(i===states.length-1?'disabled':'')+'>→</button></div></div>'+
+  '<b>'+escapeText(state.split('<')[1].split('>')[0].split(' line')[0])+'</b>'+
+  '<div class="disks">'+['A','B','C'].map(d=>'<span>'+d+' · '+(copies.includes(d)?'copy':field('lost').includes(d)?'lost':'empty')+'</span>').join('')+'</div>'+
+  'Segment '+index+' · Objects '+escapeText(field('objects'))+' · Checkpoints '+escapeText(field('checkpoints'))+(i===states.length-1?'<p>The object survived. No disk has its digest, and publication never happened.</p>':'');
+  $('prev').onclick=()=>{i--;step()};$('next').onclick=()=>{i++;step()};
+ }
+ step();
+}
+function proof(k){
+ const e=evidence[k];
+ show('<div class="label">'+pill(k)+e.id+'</div>','<h2>'+e.title+'</h2><ol>'+e.steps.map(s=>'<li>'+s+'</li>').join('')+'</ol>'+
+ (k==='dur'?'<div class="trace" id="trace"></div>':'')+
+ '<h3>Where the check stops</h3><p>'+e.limit+'</p><h3>Source & recorded output</h3>'+
+ e.files.map((file,i)=>'<details '+(!i?'open':'')+'><summary><code>'+file+(file.includes('.')?'':' · output')+'</code></summary><pre tabindex="0">'+escapeText(sources[file]).split('\n').map(l=>/^\s*(\/\/|\\\*|--)/.test(l)?'<span>'+l+'</span>':l).join('\n')+'</pre></details>').join(''));
+ if(k==='dur')trace();
+}
+const w=196,h=46,dx=238,dy=84;
+let scale=1,tx=0,ty=0,W,H,drag=null;
+function transform(){
+ world.style.transform='translate('+tx+'px,'+ty+'px) scale('+scale+')';
+ $('scale').textContent=Math.round(scale*100)+'%';
+}
+function fit(){
+ if(canvas.classList.contains('compact'))return;
+ scale=Math.min(1.35,(canvas.clientWidth-18)/W,(canvas.clientHeight-12)/H);
+ if(canvas.clientWidth<600) scale=Math.max(.74,scale);
+ tx=(canvas.clientWidth-W*scale)/2;ty=(canvas.clientHeight-H*scale)/2;transform();
+}
+function zoom(f){
+ const old=scale;scale=Math.min(2.6,Math.max(.32,scale*f));
+ tx+=(canvas.clientWidth/2-tx)*(1-scale/old);
+ ty+=(canvas.clientHeight/2-ty)*(1-scale/old);transform();
+}
+function path(a,b){
+ const x=a.x,y=a.y,X=b.x,Y=b.y;
+ if(y===Y){
+  const sign=Math.sign(X-x);
+  return 'M'+(x+sign*w/2)+' '+y+'H'+(X-sign*(w/2+2));
+ }
+ const reverse=y<Y;
+ const start=y+(reverse?h/2:-h/2),end=Y+(reverse?-h/2-2:h/2+2);
+ if(reverse&&Y-y<=dy+1)return 'M'+x+' '+start+'C'+x+' '+(start+25)+' '+X+' '+(end-25)+' '+X+' '+end;
+ if(Math.abs(y-Y)<=dy+1) return 'M'+x+' '+start+'C'+x+' '+(start-25)+' '+X+' '+(end+25)+' '+X+' '+end;
+ const lane=x+(X>x||x===X&&x<dx?dx/2:-dx/2);
+ return 'M'+x+' '+start+'V'+(y-dy/2)+'H'+lane+'V'+(Y+dy/2)+'H'+X+'V'+end;
+}
+function graph(){
+ const n=current, points={}, neighbors=[...n.users,...n.deps];
+ const compact=focused&&canvas.clientWidth<600;
+ canvas.classList.toggle('compact',compact);
+ if(compact){
+   const lane=(name,ids)=>ids.length?'<div class="eyebrow">'+name+'</div>'+chips(ids):'';
+   world.style.transform='none';
+   world.innerHTML=lane('Used by ↑',n.users)+'<div class="pin">'+icon(n.art)+' '+n.name+'</div>'+lane('↑ Depends on',n.deps);
+   canvas.scrollTop=0;return;
+ }
+ if(focused){
+  const sets=[n.users,[n.id],n.deps].filter(s=>s.length);
+  const cols=Math.max(...sets.map(s=>s.length));
+  W=cols*dx;H=sets.length*dy;
+  sets.forEach((s,r)=>s.forEach((id,c)=>points[id]={x:W/2+(c-(s.length-1)/2)*dx,y:dy*(r+.5)}));
+ }else{
+  W=4*dx;H=8*dy+h+22;
+  all.forEach(o=>points[o.id]={x:dx*(o.col+.5),y:dy*o.row+h/2+11});
+ }
+ const edges=[];
+ for(const node of all){
+  if(!points[node.id])continue;
+  for(const dep of node.deps){
+   if(!points[dep])continue;
+   const hit=n.id===node.id||n.id===dep;
+   if(focused&&!hit)continue;
+   edges.push({hit,line:path(points[dep],points[node.id])});
+  }
+ }
+ const colors=['#bec6d8','#6855dc'];
+ world.innerHTML='<svg id="edges" width="'+W+'" height="'+H+'" aria-hidden="true"><defs>'+colors.map((c,i)=>'<marker id="a'+i+'" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L7 3.5 0 7Z" fill="'+c+'"/></marker>').join('')+'</defs>'+
+ edges.sort((a,b)=>a.hit-b.hit).map(e=>'<path d="'+e.line+'" stroke="'+colors[+e.hit]+'" fill="none" stroke-width="'+(e.hit?2.5:1.55)+'" stroke-linejoin="round" marker-end="url(#a'+(+e.hit)+')"/>').join('')+'</svg>'+
+ Object.entries(points).map(([id,{x,y}])=>{
+  const t=byId[id];
+  return '<button class="node '+(id===n.id?'active':neighbors.includes(id)?'near':'')+'" data-node="'+id+'" aria-pressed="'+(id===n.id)+'" style="left:'+(x-w/2)+'px;top:'+(y-h/2)+'px;width:'+w+'px;height:'+h+'px">'+icon(t.art,19)+t.name+(t.checked.length?t.checked:['']).map(k=>'<em class="dot '+k+'"></em>').join('')+'</button>';
+ }).join('');
+}
+const row=(node,sub,main,k,openProof=false)=>'<button class="row '+(current.id===node?'selected':'')+'" '+(openProof?'data-proof="'+k+'"':'data-node="'+node+'"')+'><span><small>'+sub+'</small>'+main+'</span>'+pill(k)+'</button>';
+function list(){
+ const groups={
+ 'Durability':['wal','raft','rsm','cas','object','cache','blk','logs','neon','kafka'],
+ 'Isolation & authority':['ipc','topology','kernel','hardware','supervisor','tls','workers'],
+ 'Progress & resource bounds':['budget','clock','leases','net','wasm'],
+ 'Execution & external effects':['effects','do','durable','apps']};
+ $('listing').innerHTML=mode==='proofs'?'<h2>Evidence</h2><p class="sub">A result applies only to its stated claim.</p><details open><summary>Recorded checks</summary>'+
+ Object.entries(evidence).map(([k,e])=>row(e.node,e.id+' · '+byId[e.node].name,e.title,k,true)).join('')+'</details>':
+ '<h2>Claim tree</h2><p class="sub">Choose a guarantee to see the assumptions it depends on.</p>'+
+ Object.entries(groups).map(([g,ids])=>'<details '+(ids.includes(current.id)?'open':'')+'><summary>'+g+'</summary>'+
+ ids.map(id=>byId[id].pairs.map(([,goal,k],i)=>row(id,byId[id].name+' · G'+(i+1),goal,k).replace('data-node','data-pair="'+i+'" data-node')).join('')).join('')+'</details>').join('');
+}
+function render(reset=true){
+ for(const id of ['graph','tree','proofs'])$(id).setAttribute('aria-pressed',mode===id);
+ $('focus').setAttribute('aria-pressed',focused);
+ $('focus').hidden=mode!=='graph';
+ canvas.hidden=mode!=='graph';$('listing').hidden=mode==='graph';
+ document.querySelector('footer').hidden=mode!=='graph';
+ if(mode==='graph'){graph();if(reset)fit()}else{list();$('listing').scrollTop=0}
+ contract();
+}
+function select(id,pair){
+ const same=id===current.id;
+ current=byId[id];if(!same)history.pushState(null,'','#'+id);
+ if(mode==='tree'&&pair!==undefined){
+  contract();
+  document.querySelectorAll('#listing .row').forEach(el=>el.classList.toggle('selected',el.dataset.node===id&&el.dataset.pair===pair));
+  const card=[...panel.querySelectorAll('.card')].find(el=>el.querySelector('b').textContent==='A'+(+pair+1));
+  if(card){card.style.borderColor='#7865e2';panel.scrollTop=card.offsetTop-panel.offsetTop-130;}
+ }else{
+  const reset=focused||mode!=='graph'||!same&&innerWidth<600;mode='graph';render(reset);
+ }
+ if(matchMedia('(max-width:820px)').matches)panel.scrollIntoView({block:'start'});
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');
+ if(!b)return;
+ if(b.dataset.node){dialog.close();select(b.dataset.node,b.dataset.pair)}
+ if(b.dataset.proof){
+  const k=b.dataset.proof;
+  if(current.id!==evidence[k].node)select(evidence[k].node);
+  proof(k);
+ }
+});
+for(const id of ['graph','tree','proofs'])$(id).onclick=()=>{mode=id;render()};
+$('focus').onclick=()=>{focused=!focused;render()};
+$('plus').onclick=()=>zoom(1.18);$('minus').onclick=()=>zoom(1/1.18);
+$('fit').onclick=$('scale').onclick=fit;
+canvas.onpointerdown=e=>{
+ if(e.target.closest('button')||canvas.classList.contains('compact'))return;
+ canvas.setPointerCapture(e.pointerId);drag=[e.clientX-tx,e.clientY-ty];canvas.classList.add('drag');
+};
+canvas.onpointermove=e=>{if(drag){tx=e.clientX-drag[0];ty=e.clientY-drag[1];transform()}};
+canvas.onlostpointercapture=()=>{drag=null;canvas.classList.remove('drag')};
+canvas.onfocusin=e=>{
+ if(!e.target.matches('.node:focus-visible'))return;
+ const r=e.target.getBoundingClientRect(),c=canvas.getBoundingClientRect();
+ if(r.left<c.left||r.right>c.right||r.top<c.top||r.bottom>c.bottom){
+ tx+=c.left+c.width/2-r.left-r.width/2;ty+=c.top+c.height/2-r.top-r.height/2;transform()}
+};
+$('guide').onclick=()=>show('<span class="label">Reading the map</span>',
+ '<h2>Start with one guarantee</h2><p>Choose a component. Arrows run from a provider to its consumer. Purple links mark direct dependencies and users. Focus hides everything else.</p><p>Each A is an assumption. Its matching G is the guarantee we want under that assumption. The graph describes the design. Most contracts are still open.</p><h3>What has been checked?</h3><p>Open means no formal evidence is attached here. A colored dot means at least one check exists for the component.</p><p>'+pill('dur')+' Finite state exploration of a Quint model compiled to TLA+.</p><p>'+pill('ipc')+' A proof over Rust source and its inputs.</p><p>'+pill('lean')+' A theorem about an abstract model.</p><p>None of these results verifies a whole service. Use Claims to follow a goal and Evidence to read the recorded checks. Source and output are embedded snapshots.</p>');
+$('search').onclick=()=>{
+ show('<span class="label">Find components & contracts</span>','<input id="query" aria-label="Search" placeholder="Try WAL, fencing, OS-IPC-001…" autocomplete="off"><div id="results"></div>');
+ const q=$('query');q.focus();
+ q.oninput=()=>{
+  const text=q.value.toLowerCase().trim();
+  const rank=n=>n.name.toLowerCase()===text||n.id===text?0:n.name.toLowerCase().includes(text)?1:2;
+  const matches=all.filter(n=>[n.name,n.group,n.id,...n.pairs.flat(),...n.checked.map(k=>evidence[k].id)].join(' ').toLowerCase().includes(text)).sort((a,b)=>rank(a)-rank(b));
+  $('results').innerHTML=matches.map(n=>row(n.id,n.group,n.name,n.checked[0])).join('')||'<p>No matching component.</p>';
+ };
+ q.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('results').querySelector('button')?.click()}};q.oninput();
+};
+document.addEventListener('keydown',e=>{if(e.key==='/'&&!dialog.open){e.preventDefault();$('search').click()}});
+dialog.onclick=e=>{if(e.target===dialog)dialog.close()};
+function openLocation(){
+ const hash=location.hash.slice(1);
+ const key=Object.keys(evidence).find(k=>evidence[k].id===hash);
+ dialog.close();
+ current=key?byId[evidence[key].node]:Object.hasOwn(byId,hash)?byId[hash]:byId.wal;
+ mode='graph';
+ render();
+ if(key)proof(key);
+}
+window.onpopstate=openLocation;
+window.onresize=()=>{if(mode==='graph'){graph();fit()}};
+if(innerWidth<600)focused=true;
+openLocation();
+
+</script></body></html>

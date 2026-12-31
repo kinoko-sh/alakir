@@ -66,10 +66,8 @@ pub const fn unpack_boot_cluster_cfg(raw: u64) -> Option<(u64, u8)> {
     }
 }
 
-/// Maximum grantable `Endpoint` badge value (`0..=(1 << 62) - 1`).
-/// Bit 62 is reserved for `NOTIFY_BADGE` (unforgeable by `ipc_call`), bit 63 for `SysError`.
-pub const MAX_GRANT_BADGE: u64 = (1u64 << 62) - 1;
-pub const NOTIFY_BADGE: Badge = Badge(1u64 << 62);
+mod badges;
+pub use badges::*;
 
 /// Kernel virtual address base (`TTBR1_EL1`).
 pub const KERNEL_VMA_BASE: u64 = 0xFFFF_FF80_0000_0000;
@@ -141,9 +139,6 @@ pub struct Pid(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CapSlot(pub u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Badge(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VirtAddr(pub u64);
@@ -426,33 +421,6 @@ pub const INGRESS_CAP_SHM_WORKER0: CapSlot = CapSlot(5);
 pub const INGRESS_CAP_WORKER1_EP: CapSlot = CapSlot(6);
 pub const INGRESS_CAP_SHM_WORKER1: CapSlot = CapSlot(7);
 pub const INGRESS_CAP_NET_EP: CapSlot = CapSlot(8);
-
-/// Well-known IPC badges stamped by `supervisor` via `SYS_GRANT`.
-/// Bitmask-disjoint for processes woken by multiple async peers via `SYS_NOTIFY`.
-pub const CLIENT_BLK_BADGE: Badge = Badge(1);
-pub const WASM_BLK_BADGE: Badge = Badge(2);
-pub const NETD_WASM_BADGE: Badge = Badge(1 << 0);
-pub const BLKD_WASM_BADGE: Badge = Badge(1 << 1);
-pub const TLSD_WASM_BADGE: Badge = Badge(1 << 2);
-pub const WORKER0_WASM_BADGE: Badge = Badge(1 << 3);
-pub const WORKER1_WASM_BADGE: Badge = Badge(1 << 4);
-pub const NETD_TLSD_BADGE: Badge = Badge(1 << 0);
-pub const WASM_TLSD_BADGE: Badge = Badge(1 << 1);
-pub const WORKER_TLSD_BADGE: Badge = Badge(1 << 2);
-pub const INGRESS_TLSD_BADGE: Badge = Badge(1 << 3);
-pub const NETD_WORKER_BADGE: Badge = Badge(1 << 0);
-pub const TLSD_WORKER_BADGE: Badge = Badge(1 << 1);
-pub const WASM_WORKER_BADGE: Badge = Badge(1 << 2);
-pub const INGRESS_WORKER_BADGE: Badge = Badge(1 << 3);
-pub const NETD_INGRESS_BADGE: Badge = Badge(1 << 0);
-pub const TLSD_INGRESS_BADGE: Badge = Badge(1 << 1);
-pub const WORKER0_INGRESS_BADGE: Badge = Badge(1 << 2);
-pub const WORKER1_INGRESS_BADGE: Badge = Badge(1 << 3);
-pub const WASM_NETD_BADGE: Badge = Badge(1 << 0);
-pub const TLSD_NETD_BADGE: Badge = Badge(1 << 1);
-pub const INGRESS_NETD_BADGE: Badge = Badge(1 << 2);
-pub const WORKER0_NETD_BADGE: Badge = Badge(1 << 3);
-pub const WORKER1_NETD_BADGE: Badge = Badge(1 << 4);
 
 /// Block layout granted to `wasm-sys` by `blkd` (relative to `wasm-sys`'s region start):
 /// - `0..4`: `counter-actor` app data

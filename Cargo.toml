@@ -7,7 +7,7 @@ members = [
     "crates/alakir-do-actors",
     "crates/alakir-temporal",
     "crates/alakir",
-    "crates/alakir-canary",
+    "crates/alakir-canary", "tests/verus_test",
 ]
 
 [workspace.package]

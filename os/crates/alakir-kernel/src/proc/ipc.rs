@@ -1,6 +1,8 @@
 //! EL1 capability transfer, shared-memory creation, synchronous IPC, async notifications,
 //! and child-exit reaping syscalls.
 
+mod endpoint;
+
 use alakir_syscall::{
     Badge, CapSlot, MAX_GRANT_BADGE, MAX_IPC_RECV_TIMEOUT_MS, NOTIFY_BADGE, SysError,
 };
@@ -36,18 +38,17 @@ pub(super) fn handle_sys_grant(
             badge,
             rights,
         } => {
-            let new_badge = if rights & RIGHT_RECV != 0 {
-                if badge_or_ro > MAX_GRANT_BADGE {
-                    return Err(SysError::InvalidArg);
-                }
-                Badge(badge_or_ro)
-            } else {
-                badge
-            };
+            let new_badge = endpoint::grant_badge(
+                badge.0,
+                rights & RIGHT_RECV != 0,
+                badge_or_ro,
+                MAX_GRANT_BADGE,
+            )
+            .ok_or(SysError::InvalidArg)?;
             KernelCap::Endpoint {
                 owner,
                 owner_gen,
-                badge: new_badge,
+                badge: Badge(new_badge),
                 rights: RIGHT_SEND,
             }
         }
